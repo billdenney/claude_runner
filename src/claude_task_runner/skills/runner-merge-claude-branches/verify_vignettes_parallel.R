@@ -41,8 +41,12 @@
 # (.github/scripts/pkgdown-parallel-build.R, which calls pkgdown::build_article()):
 # it installs the package's solve-failure gate when the package has one, and
 # fails the article when the gate fired, even if the article caught the error;
-# it sets the seed to 1014 immediately before the render, as pkgdown does; and
-# it evaluates the article in the global environment, as pkgdown does. Before
+# and, as pkgdown does, it sets the seed to 1014 immediately before the render
+# (and htmlwidgets' widget-id seed, when htmlwidgets is installed), sets
+# options(knitr.graphics.rel_path = FALSE), and evaluates the article in the
+# global environment. It renders with rmarkdown's html_document, not pkgdown's
+# format and template, and leaves IN_PKGDOWN unset and options(width) as R
+# has it. Before
 # rendering, the gate prints the rxode2 build the workers load and the one CI
 # installs from r-universe, with a WARNING when they differ: rxode2 changes
 # which subjects solve and the random-number stream between builds, so a pass
@@ -105,6 +109,9 @@ if (length(not_dirs)) {
   cat(sprintf("--libs names %s, which is not a directory\n", paste(not_dirs, collapse = ", ")))
   quit(status = 2L, save = "no")
 }
+# Absolute while a relative path still means what the caller meant: the
+# setwd() below would make it relative to the worktree.
+EXTRA_LIBS <- normalizePath(EXTRA_LIBS, mustWork = TRUE)
 # The package under test, whose solve-failure gate the workers install.
 PKG <- NA_character_
 if (file.exists(file.path(WORKTREE, "DESCRIPTION"))) {
@@ -117,7 +124,6 @@ setwd(WORKTREE)
 # DESCRIPTION-only library links its packages, and the workers load them.
 # R CMD INSTALL, a child process, finds packages through R_LIBS.
 if (length(EXTRA_LIBS)) {
-  EXTRA_LIBS <- normalizePath(EXTRA_LIBS)
   .libPaths(c(EXTRA_LIBS, .libPaths()))
   r_libs <- Sys.getenv("R_LIBS")
   Sys.setenv(R_LIBS = paste(c(EXTRA_LIBS, r_libs[nzchar(r_libs)]), collapse = .Platform$path.sep))
@@ -387,19 +393,29 @@ render_one <- function(rmd) {
         knitr::opts_chunk$set(error = FALSE)
         # From here on this copies launch_one() in nlmixr2lib's
         # .github/scripts/pkgdown-parallel-build.R, CI's render shard, and
-        # pkgdown:::rmarkdown_render_with_seed(), which build_article() calls.
-        # The solve-failure gate (nlmixr2lib's R/solveFailureGate.R) traces
-        # rxode2's solve and stops it when a subject could not be solved,
-        # where rxode2 itself only warns and returns NA rows.
+        # pkgdown:::rmarkdown_render_with_seed(), which build_article() calls:
+        # the solve-failure gate, the seed, htmlwidgets' widget-id seed,
+        # knitr.graphics.rel_path and the global environment. It does not copy
+        # pkgdown's own HTML format and template, its IN_PKGDOWN variable or
+        # its options(width) from code.width. The solve-failure gate
+        # (nlmixr2lib's R/solveFailureGate.R) traces rxode2's solve and stops
+        # it when a subject could not be solved, where rxode2 itself only
+        # warns and returns NA rows.
         ns <- if (!is.na(pkg)) asNamespace(pkg)
         gated <- !is.null(ns) && exists(".installSolveFailureGate", envir = ns, inherits = FALSE)
         if (gated) get(".installSolveFailureGate", envir = ns)(label)
         outfile <- tempfile(fileext = ".html")
         # pkgdown's seed, set immediately before the render; and its
-        # environment, which in a fresh worker holds nothing yet. The
-        # worker's own temporary directory takes the knitted markdown and
+        # environment, which in a fresh worker holds nothing yet. As in
+        # pkgdown, setWidgetIdSeed() seeds the widget ids and then puts back
+        # the global random-number state, so the article draws from seed 1014.
+        # The worker's own temporary directory takes the knitted markdown and
         # the figures, which would otherwise land beside the Rmd.
         set.seed(1014L)
+        if (requireNamespace("htmlwidgets", quietly = TRUE)) {
+          htmlwidgets::setWidgetIdSeed(1014L)
+        }
+        options(knitr.graphics.rel_path = FALSE)
         failed <- tryCatch({
           rmarkdown::render(rmd, output_file = outfile,
                             output_format = "html_document",

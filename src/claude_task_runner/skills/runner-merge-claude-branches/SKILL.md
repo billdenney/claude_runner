@@ -746,9 +746,19 @@ exists to repair. Repair, then regenerate.
       message leads with the gate's, which names the subjects rxode2 could not
       solve. rxode2 itself only warns and returns NA rows for them, so an
       article that filters NA rows passed here and failed in CI;
-    - it calls `set.seed(1014)` immediately before the render, pkgdown's seed;
-    - it renders with `envir = globalenv()`, as pkgdown does (each worker is a
-      fresh process, so the global environment is empty).
+    - as `pkgdown:::rmarkdown_render_with_seed()` does, it calls
+      `set.seed(1014)` immediately before the render, then
+      `htmlwidgets::setWidgetIdSeed(1014)` when htmlwidgets is installed
+      (which seeds the widget ids and puts the global random-number state
+      back, so the article still draws from seed 1014), sets
+      `options(knitr.graphics.rel_path = FALSE)`, and renders with
+      `envir = globalenv()` (each worker is a fresh process, so the global
+      environment is empty).
+
+    It does not copy the rest of `build_article()`: the worker renders with
+    rmarkdown's `html_document`, not pkgdown's format and template, leaves
+    `IN_PKGDOWN` unset (no article reads it), and keeps R's own
+    `options(width)` rather than pkgdown's `code.width`.
 
     The 2026-12-02 consolidation (PR 557) passed all 3,782 articles here and
     then failed 59 render shards in CI: 20 on unsolved subjects, which the

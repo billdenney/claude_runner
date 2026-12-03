@@ -5239,11 +5239,17 @@ def _article(name: str, code: str) -> str:
 
 # set.seed(1014L); runif(1), to 17 significant digits.
 SEED_1014_RUNIF = "0.080750137567520142"
+# seed.Rmd checks what pkgdown sets up before a render: the global environment,
+# the seed, knitr.graphics.rel_path, and, where htmlwidgets is installed, the
+# widget-id seed, which must leave the stream at seed 1014 as it found it.
 GATE_ARTICLES = {
     "seed": _article(
         "seed",
         "stopifnot(identical(environment(), globalenv()))\n"
-        f"stopifnot(abs(runif(1) - {SEED_1014_RUNIF}) < 1e-15)",
+        f"stopifnot(abs(runif(1) - {SEED_1014_RUNIF}) < 1e-15)\n"
+        "stopifnot(isFALSE(getOption('knitr.graphics.rel_path')))\n"
+        "stopifnot(!requireNamespace('htmlwidgets', quietly = TRUE) ||\n"
+        "  !is.null(get('.globals', envir = asNamespace('htmlwidgets'))$idSeed))",
     ),
     "solve_caught": _article(
         "solve_caught",
@@ -5429,14 +5435,15 @@ class TestVerifyVignettesParallel:
         fired it, though the article caught the error, and leads the message
         of an article that then failed otherwise with the gate's, as CI's
         render shard does; one without the gate renders as before. Either
-        way the article is evaluated in the global environment, after
-        set.seed(1014)."""
+        way seed.Rmd finds pkgdown's render setup: the global environment,
+        set.seed(1014), the widget-id seed (gatepkg suggests htmlwidgets, so
+        the DESCRIPTION-only library links it) and knitr.graphics.rel_path."""
         wt = tmp_path / "wt"
         files = {
             "DESCRIPTION": (
                 "Package: gatepkg\nVersion: 0.0.1\nTitle: Gate\nDescription: Gate test.\n"
                 "License: MIT\nAuthor: A\nMaintainer: A <a@example.org>\n"
-                "Suggests: nlmixr2lib, rxode2, knitr, rmarkdown\n"
+                "Suggests: nlmixr2lib, rxode2, knitr, rmarkdown, htmlwidgets\n"
             ),
             "NAMESPACE": "export(gate_solve)\n",
             "R/solve.R": SOLVE_STAND_IN + (SOLVE_GATE_STAND_IN if gated else ""),
@@ -5582,11 +5589,10 @@ class TestVerifyVignettesParallel:
             assert lines[at + 1].endswith("; the build CI renders with is not compared.")
         assert lines[at + 2].startswith("--- rendering 1 vignettes")
 
-    def test_libs_go_first_on_the_workers_path(
-        self, rscript_with_render_stack: str, tmp_path: Path
-    ) -> None:
-        """A package only --libs holds loads in the workers, which have the
-        library first on their path and in their R_LIBS."""
+    @staticmethod
+    def _libs_with_libsonly(rscript: str, tmp_path: Path) -> Path:
+        """``tmp_path/ci-lib``, holding the package libsonly, which no other
+        library has."""
         libs = tmp_path / "ci-lib"
         libs.mkdir()
         src = tmp_path / "libsonly"
@@ -5601,12 +5607,22 @@ class TestVerifyVignettesParallel:
             (src / rel).parent.mkdir(parents=True, exist_ok=True)
             (src / rel).write_text(text)
         installed = run(
-            rscript_with_render_stack,
+            rscript,
             "-e",
             f"install.packages({str(src)!r}, lib = {str(libs)!r}, repos = NULL,"
             " type = 'source', quiet = TRUE)",
         )
         assert (libs / "libsonly").is_dir(), installed.stdout + installed.stderr
+        return libs
+
+    def test_libs_go_first_on_the_workers_path(
+        self, rscript_with_render_stack: str, tmp_path: Path
+    ) -> None:
+        """A package only --libs holds loads in the workers, which have the
+        library first on their path and in their R_LIBS. --libs is relative
+        here: it is read from the directory the gate started in, not the
+        worktree it moves into."""
+        libs = self._libs_with_libsonly(rscript_with_render_stack, tmp_path)
         record = tmp_path / "record.txt"
         chunk = (
             "library(libsonly)\nstopifnot(libsonly_ok())\n"
@@ -5622,14 +5638,66 @@ class TestVerifyVignettesParallel:
             "--jobs",
             "1",
             "--libs",
+            "ci-lib",
+            "--offline",
+            "--results",
+            tmp_path / "results.jsonl",
+            cwd=tmp_path,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert proc.stdout.startswith(f"--- --libs: {libs} first on the library path ---\n")
+        assert record.read_text().splitlines() == [str(libs / "libsonly"), str(libs), str(libs)]
+
+    def test_libs_go_first_into_the_description_only_library(
+        self, rscript_with_render_stack: str, tmp_path: Path
+    ) -> None:
+        """With a DESCRIPTION the workers see only the DESCRIPTION-only
+        library. Its links for rxode2, which the user library has too, and
+        for libsonly, which only --libs has, both point into --libs, and the
+        worker loads libsonly through it."""
+        libs = self._libs_with_libsonly(rscript_with_render_stack, tmp_path)
+        _, _, rxode2 = self._rxode2_here(rscript_with_render_stack)
+        (libs / "rxode2").symlink_to(rxode2)
+        record = tmp_path / "record.txt"
+        wt = tmp_path / "wt"
+        files = {
+            "DESCRIPTION": (
+                "Package: gatepkg\nVersion: 0.0.1\nTitle: Gate\nDescription: Gate test.\n"
+                "License: MIT\nAuthor: A\nMaintainer: A <a@example.org>\n"
+                "Suggests: nlmixr2lib, rxode2, knitr, rmarkdown, libsonly\n"
+            ),
+            "NAMESPACE": "export(gate_answer)\n",
+            "R/answer.R": "gate_answer <- function() 42\n",
+            "vignettes/articles/linked.Rmd": _article(
+                "linked",
+                "library(libsonly)\nlib <- .libPaths()[1]\n"
+                "writeLines(c(basename(lib), Sys.readlink(file.path(lib, 'rxode2')),"
+                f" Sys.readlink(file.path(lib, 'libsonly'))), {str(record)!r})",
+            ),
+        }
+        for rel, text in files.items():
+            (wt / rel).parent.mkdir(parents=True, exist_ok=True)
+            (wt / rel).write_text(text)
+        proc = run(
+            rscript_with_render_stack,
+            VIGNETTES_R,
+            "--worktree",
+            wt,
+            "--jobs",
+            "1",
+            "--libs",
             libs,
             "--offline",
             "--results",
             tmp_path / "results.jsonl",
         )
         assert proc.returncode == 0, proc.stdout + proc.stderr
-        assert proc.stdout.startswith(f"--- --libs: {libs} first on the library path ---\n")
-        assert record.read_text().splitlines() == [str(libs / "libsonly"), str(libs), str(libs)]
+        assert "--- DESCRIPTION-only library path: " in proc.stdout
+        assert record.read_text().splitlines() == [
+            "desc-lib",
+            str(libs / "rxode2"),
+            str(libs / "libsonly"),
+        ]
 
     def test_libs_that_are_not_a_directory_exit_2(
         self, rscript_with_callr: str, tmp_path: Path
