@@ -153,6 +153,10 @@ one `<ref> <merged commit> <fork point>` line each.
    (exit 3), as it does when `--exclude-ref` leaves nothing. A fold-in round
    applies the same filter.
 
+   Regression tests: `TestWipBranches` in
+   `tests/unit/test_merge_skill_scripts.py`, and the WIP case in
+   `tests/unit/test_merge_fold_in.py`.
+
 2. **Operator confirms scope.** Present the list via
    `AskUserQuestion` with options for: all branches, the new-model
    ones only, or a manual pick. (For now `merge_branches.sh` accepts
@@ -695,6 +699,9 @@ exists to repair. Repair, then regenerate.
     with a one-line note. `--skip-source-tree` skips it; the skip is
     recorded and kept on `--finish`, and the PR text says the tests were
     not run.
+
+    Regression tests: `TestSourceTreeStage` in
+    `tests/unit/test_merge_skill_scripts.py`, against a stub `Rscript`.
 
 8b. **Parallel vignette validation pre-push gate** (HARD gate; exit
     code 8 on any failure, including a validator that dies before
