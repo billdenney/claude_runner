@@ -27,7 +27,10 @@
 #      pre-check that stops the run early on what buildModelDb would stop
 #      on: a canonical registered twice in any register, or a convention
 #      error in a model the merge added or changed (precheck_regen.R)
-#   8. devtools::check pre-push gate
+#   8. devtools::check pre-push gate, after the source-tree tests (8a): when
+#      the worktree has .github/scripts/run-source-tree-tests.R, it runs the
+#      tests R CMD check skips, since they read the checkout, not the
+#      installed package. They run first because they fail sooner.
 #   9. Parallel vignette validation pre-push gate
 #  10. Push branch + print PR title/body. When a repair set wording aside
 #      (copies of a canonical worded differently, a model annotated two ways,
@@ -38,7 +41,8 @@
 #      and prints the PR text from the same worktree, once the gates pass
 #      again. --finish completes any run whose repairs completed: one that
 #      stopped for a hand union (exit 9), at the revert check (5), a failed
-#      regeneration (5), check (6), push (7) or vignette run (8), or was
+#      regeneration (5), check (6), push (7), vignette run (8) or source-tree
+#      tests (10), or was
 #      interrupted after its repairs; each of those prints the --finish
 #      command, and every failure names a pending report. A run that
 #      stopped before its repairs completed (a repair that crashed,
@@ -101,6 +105,9 @@
 #   --skip-r-regen          Skip step 7 (the pre-check, buildModelDb and
 #                           document). Use when merging into a repo that
 #                           doesn't have these.
+#   --skip-source-tree      Skip step 8a (the source-tree tests). Use for fast
+#                           iteration; CI runs them, and fails on any
+#                           failure, error or skip.
 #   --skip-check            Skip step 8 (devtools::check). Use for fast
 #                           iteration; the operator runs check separately.
 #   --skip-vignettes        Skip step 9 (parallel vignette validation).
@@ -139,7 +146,8 @@
 #                           (exit 9) while either reports a loss unless
 #                           --accept-verifier-losses or --accept-line-losses
 #                           accepts it; then runs, each unless
-#                           skipped, the regeneration and check if they never
+#                           skipped, the regeneration, the source-tree tests
+#                           and check if they never
 #                           completed or HEAD has moved since they did, and
 #                           the vignettes if they never completed or a commit
 #                           since touched a file other than the run's
@@ -189,7 +197,8 @@
 #      --fold-in, or, for --finish or --fold-in, an input that conflicts with
 #      the one the run recorded
 #   3  pre-flight failure: --repo is not a git working tree, python3 missing,
-#      Rscript missing while an R step is enabled, git fetch failed, --base or
+#      Rscript missing while an R step is enabled (the source-tree tests count
+#      when --base has their script), git fetch failed, --base or
 #      an --extra-ref does not resolve, no branch matched, a survey diff
 #      failed (no merge base, or a shallow clone), no --yes without a
 #      terminal, or the worktree already exists; for --finish or --fold-in, no
@@ -222,6 +231,8 @@
 #      it runs still reports a loss and --accept-verifier-losses or
 #      --accept-line-losses is not given. --fold-in exits 9 before merging
 #      while the round before left a report no --hand-union-done confirmed.
+#  10  the source-tree tests failed; the message names the full log, in the
+#      worktree's git directory, and the --finish command that runs them again
 set -Eeuo pipefail
 # errtrace (-E): functions and subshells inherit the ERR trap, so a command
 # that fails inside a function is reported and exits 1 like one at the top
@@ -242,6 +253,8 @@ REPAIRS_REPORT=""
 # Which of steps 7-9 the run skipped, and the commit each completed at
 # (stage_get); kept in the worktree's git directory for --finish.
 STAGES_FILE=""
+# Steps 7-9 in the order they run.
+R_STAGES=(regen sourcetree check vignettes)
 # The gates' inputs and the refs the run merged (record_inputs), for --finish.
 INPUTS_FILE=""
 MERGED_REFS=()
@@ -288,6 +301,9 @@ DEFAULT_REGISTER_FILES=("inst/references/compartment-names.md" "inst/references/
 REGISTER_FILES=("${DEFAULT_REGISTER_FILES[@]}")
 FORBID_PATHS=("inst/modeldb.qs2")
 SKIP_R_REGEN=0
+SKIP_SOURCE_TREE=0
+# Relative to the worktree, as nlmixr2lib's CI runs it.
+SOURCE_TREE_SCRIPT=".github/scripts/run-source-tree-tests.R"
 SKIP_CHECK=0
 SKIP_VIGNETTES=0
 VIGNETTE_JOBS=""
@@ -723,6 +739,11 @@ join_paths() {  # <path>...: one line, ", " between
   echo "$joined"
 }
 
+join_and() {  # <item>...: "a", "a and b", "a, b and c"
+  if (( $# < 2 )); then echo "${1:-}"; return 0; fi
+  echo "$(join_paths "${@:1:$#-1}") and ${!#}"
+}
+
 stage_get() {  # <stage>: "pending", "skip", or the commit it completed at
   local stage=$1 name value
   if [[ -f "$STAGES_FILE" ]]; then
@@ -748,6 +769,7 @@ stage_set() {  # <stage> <value>
 
 record_skips() {  # the run's --skip-* flags, so --finish keeps them without being told
   stage_set regen "$( (( SKIP_R_REGEN )) && echo skip || echo pending )"
+  stage_set sourcetree "$( (( SKIP_SOURCE_TREE )) && echo skip || echo pending )"
   stage_set check "$( (( SKIP_CHECK )) && echo skip || echo pending )"
   stage_set vignettes "$( (( SKIP_VIGNETTES )) && echo skip || echo pending )"
 }
@@ -1003,7 +1025,7 @@ push_and_report() {  # push the branch (unless --skip-push) and print the PR tex
   echo
   echo "Suggested PR body:"
   echo
-  local regen_text check_line vignette_line
+  local regen_text check_line vignette_line source_tree_line=""
   local check_cmd='`devtools::check(error_on = "error", args = "--no-build-vignettes")`'
   if stage_ran regen; then
     regen_text="After the merges, the registry regeneration ran:"
@@ -1014,6 +1036,13 @@ push_and_report() {  # push the branch (unless --skip-push) and print the PR tex
     check_line="- [x] $check_cmd passed before the push"
   else
     check_line="- [ ] $check_cmd ($(stage_skip_note check); run it before merging)"
+  fi
+  if [[ -f "$SOURCE_TREE_SCRIPT" ]]; then
+    if stage_ran sourcetree; then
+      source_tree_line="- [x] The source-tree tests (\`$SOURCE_TREE_SCRIPT\`) passed before the push"$'\n'
+    else
+      source_tree_line="- [ ] The source-tree tests (\`$SOURCE_TREE_SCRIPT\`) pass ($(stage_skip_note sourcetree); run them before merging)"$'\n'
+    fi
   fi
   if stage_ran vignettes; then
     vignette_line="- [x] Every vignette under \`vignettes/articles/\` rendered before the push"
@@ -1066,7 +1095,7 @@ source branches can then be deleted at the operator's discretion
 
 ## Test plan
 
-$check_line
+$source_tree_line$check_line
 $vignette_line
 - [ ] \`nlmixr2lib::modellib()\` lists all newly-added models
 - [ ] Spot-check one of the new models: \`nlmixr2lib::readModelDb(name = "<one>")\` returns a function
@@ -1179,6 +1208,56 @@ run_regen() {  # step 7: regenerate the registry artifacts and commit them
   stage_set regen "$(git rev-parse HEAD)"
 }
 
+# Step 8a, the source-tree tests. They read _pkgdown.yml, the articles, the
+# registers and R/ from the checkout, so R CMD check, which tests the
+# installed package, skips them; nlmixr2lib's CI runs them from the checkout
+# with this script, which fails on any failure, error or skip. The log goes to
+# the worktree's git directory, like the vignette gate's, so it never dirties
+# the tree --finish and the regeneration require clean.
+run_source_tree() {  # step 8a: the tests R CMD check skips, run from the worktree
+  local log rc=0 shown
+  echo
+  if [[ ! -f "$SOURCE_TREE_SCRIPT" ]]; then
+    echo "==> Source-tree tests: $SOURCE_TREE_SCRIPT is not in this repository; skipping."
+    stage_set sourcetree "$(git rev-parse HEAD)"
+    return 0
+  fi
+  log="$(git rev-parse --path-format=absolute --git-path source-tree-tests.log)"
+  echo "==> Running the source-tree tests ($SOURCE_TREE_SCRIPT)"
+  NOT_CRAN=true NLMIXR2LIB_REQUIRE_SOURCE_TREE=true \
+    Rscript "$SOURCE_TREE_SCRIPT" > "$log" 2>&1 || rc=$?
+  # testthat's progress spinner rewrites its line with carriage returns; of
+  # its running "[ FAIL n | ... ]" counts only the last is the result. The
+  # headers are testthat's for a failure, an error or a skip, in the 3.3
+  # ("FAILURE: 'file:line'") and earlier ("── Failure (file:line): name")
+  # layouts, and the last line is the script's own count.
+  shown="$(tr '\r' '\n' < "$log" | awk '
+    /^\[ FAIL [0-9]+ \|/ { last = $0; next }
+    /^(── )?(Failure|Error|Skip|FAILURE|ERROR|SKIP)( \(|: '\'')/ { print; next }
+    /^[0-9]+ tests in [0-9]+ of [0-9]+ files: / || /^Files that reported no tests:/ { tally = tally $0 "\n" }
+    END { if (last != "") print last; printf "%s", tally }
+  ')"
+  if [[ -n "$shown" ]]; then printf '%s\n' "$shown" | sed 's/^/    /'; fi
+  if (( rc == 0 )); then
+    echo "    source-tree tests passed"
+    stage_set sourcetree "$(git rev-parse HEAD)"
+    return 0
+  fi
+  {
+    if [[ -z "$shown" ]]; then
+      echo "ERROR: the source-tree tests exited $rc without a test result. The log's last lines:"
+      tr '\r' '\n' < "$log" | tail -n 5 | sed 's/^/    /'
+    else
+      echo "ERROR: the source-tree tests failed (exit $rc; the failures are listed above)."
+    fi
+    echo "  Full log: $log"
+    echo "  Fix them in $WT_ABS and commit, then run"
+    echo "     $(finish_command)"
+    echo "  which runs them again, and every later stage still pending, before the push."
+  } >&2
+  exit 10
+}
+
 run_check() {  # step 8: the devtools::check gate
   echo
   echo "==> Running devtools::check (this can take ~5-15 min)"
@@ -1271,6 +1350,7 @@ stage_skip_note() {  # <stage>: how a stage that does not hold at HEAD was skipp
 stage_flag() {  # <stage>: the flag that skips it
   case "$1" in
     regen) echo --skip-r-regen ;;
+    sourcetree) echo --skip-source-tree ;;
     check) echo --skip-check ;;
     vignettes) echo --skip-vignettes ;;
   esac
@@ -1305,6 +1385,7 @@ stage_status() {  # <stage>: due, done, run-skip or finish-skip, for --finish no
   state="$(stage_get "$stage")"
   case "$stage" in
     regen) skipped=$SKIP_R_REGEN ;;
+    sourcetree) skipped=$SKIP_SOURCE_TREE ;;
     check) skipped=$SKIP_CHECK ;;
     vignettes) skipped=$SKIP_VIGNETTES ;;
   esac
@@ -1321,9 +1402,10 @@ stage_status() {  # <stage>: due, done, run-skip or finish-skip, for --finish no
 
 finish_r_stages() {  # --finish: every R stage the run did not complete, or that is out of date
   local stage state status flags="" due=()
-  for stage in regen check vignettes; do
+  for stage in "${R_STAGES[@]}"; do
     status="$(stage_status "$stage")" || exit $?
-    if [[ "$status" == due ]]; then
+    # Without its script the source-tree stage completes without R.
+    if [[ "$status" == due && ( "$stage" != sourcetree || -f "$SOURCE_TREE_SCRIPT" ) ]]; then
       due+=("$stage")
       flags+=" $(stage_flag "$stage")"
     fi
@@ -1333,7 +1415,7 @@ finish_r_stages() {  # --finish: every R stage the run did not complete, or that
   fi
   # Each stage is judged at its turn: a regeneration that commits makes the
   # stages after it out of date.
-  for stage in regen check vignettes; do
+  for stage in "${R_STAGES[@]}"; do
     state="$(stage_get "$stage")"
     status="$(stage_status "$stage")" || exit $?
     case "$status" in
@@ -1342,6 +1424,7 @@ finish_r_stages() {  # --finish: every R stage the run did not complete, or that
       due)
         case "$stage" in
           regen) run_regen ;;
+          sourcetree) run_source_tree ;;
           check) run_check ;;
           vignettes) run_vignettes ;;
         esac ;;
@@ -1370,6 +1453,7 @@ while [[ $# -gt 0 ]]; do
         FORBID_PATHS+=("$2")
       fi; shift 2 ;;
     --skip-r-regen) SKIP_R_REGEN=1; shift ;;
+    --skip-source-tree) SKIP_SOURCE_TREE=1; shift ;;
     --skip-check) SKIP_CHECK=1; shift ;;
     --skip-vignettes) SKIP_VIGNETTES=1; shift ;;
     --vignette-jobs) need_value "$@"; VIGNETTE_JOBS="$2"; VIGNETTE_JOBS_GIVEN=1; shift 2 ;;
@@ -1674,8 +1758,17 @@ fi
 # Checked before anything is created, rather than after the merges.
 [[ -n "$PYTHON3" ]] || die 3 "python3 is not on PATH; the union-merge, dedup, restore and verify steps need it."
 normalise_registers
-if (( ! SKIP_R_REGEN || ! SKIP_CHECK || ! SKIP_VIGNETTES )) && ! command -v Rscript >/dev/null 2>&1; then
-  die 3 "Rscript is not on PATH. Install R, or pass --skip-r-regen, --skip-check and --skip-vignettes and run those steps elsewhere."
+# The flags that skip each R step still enabled; the source-tree tests need R
+# only in a repository that has their script.
+NEED_R=()
+(( SKIP_R_REGEN )) || NEED_R+=(--skip-r-regen)
+if (( ! SKIP_SOURCE_TREE )) && git cat-file -e "$BASE:$SOURCE_TREE_SCRIPT" 2>/dev/null; then
+  NEED_R+=(--skip-source-tree)
+fi
+(( SKIP_CHECK )) || NEED_R+=(--skip-check)
+(( SKIP_VIGNETTES )) || NEED_R+=(--skip-vignettes)
+if (( ${#NEED_R[@]} )) && ! command -v Rscript >/dev/null 2>&1; then
+  die 3 "Rscript is not on PATH. Install R, or pass $(join_and "${NEED_R[@]}") and run those steps elsewhere."
 fi
 
 # Confirm.
@@ -2109,9 +2202,10 @@ stage_set repairs "$(git rev-parse HEAD)"
 # stop: which copy of a block is right needs judgement, so nothing is repaired.
 revert_check
 
-# Steps 7-9, each unless skipped; each records the commit it completed at, so
-# --finish runs whichever the run did not complete.
+# Steps 7, 8a, 8 and 9, each unless skipped; each records the commit it
+# completed at, so --finish runs whichever the run did not complete.
 if (( ! SKIP_R_REGEN )); then run_regen; fi
+if (( ! SKIP_SOURCE_TREE )); then run_source_tree; fi
 if (( ! SKIP_CHECK )); then run_check; fi
 if (( ! SKIP_VIGNETTES )); then run_vignettes; fi
 

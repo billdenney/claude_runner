@@ -75,9 +75,10 @@ prints every flag and exit code. Each exit code has one meaning; the ones that
 stop a run partway are 5 (a repair or verification step failed, the verifier
 or the line check could not run, the revert check found base content the
 merge reverted, or the pre-check found what `buildModelDb()` would stop on),
-6 (`devtools::check`), 7 (push), 8 (vignettes) and 9 (a hand union is needed
+6 (`devtools::check`), 7 (push), 8 (vignettes), 9 (a hand union is needed
 before the push, for wording a repair set aside or a loss the verifier or the
-line check reported, steps 6b, 6e and 7). A run whose repairs completed is completed from
+line check reported, steps 6b, 6e and 7) and 10 (the source-tree tests, step
+8a). A run whose repairs completed is completed from
 the same worktree by the `--finish` command its stop prints: it runs the
 gates again on the branch and every R step that is not up to date, then
 pushes (step 6b). A run that stopped before its repairs completed is re-run
@@ -323,9 +324,10 @@ exists to repair. Repair, then regenerate.
    runs the run's gates again on the branch as the hand edits left it: the
    duplicate check, the revert check (a hand edit that drops base content
    stops it, exit 5) and the contribution verifier. Then it runs the
-   regeneration and check if the run's never completed or HEAD has moved
-   since they did -- both read the registers, so a hand union counts, and
-   the committed artifacts must match the tree pushed -- and the vignettes
+   regeneration, the source-tree tests and check if the run's never
+   completed or HEAD has moved since they did -- all three read the
+   registers, so a hand union counts, and the committed artifacts must
+   match the tree pushed -- and the vignettes
    if they never completed or a commit since touched a file other than the
    run's registers (a model or vignette fix does; a hand union alone does
    not). A step the run skipped stays skipped, and a `--skip-*` given to
@@ -335,7 +337,8 @@ exists to repair. Repair, then regenerate.
    whose repairs (the union, the dedups, the restore and the NEWS union)
    completed: one that stopped for a hand union (exit 9), at the revert check
    or a failed regeneration (exit 5), at check (exit 6), at the push
-   (exit 7) or at the vignettes (exit 8), or was interrupted after its
+   (exit 7), at the vignettes (exit 8) or at the source-tree tests
+   (exit 10), or was interrupted after its
    repairs; each of those prints the `--finish` command, bare except at the
    hand-union stop, so `--finish` itself says when the report needs
    `--hand-union-done`. A run that stopped before its repairs completed (a
@@ -638,7 +641,41 @@ exists to repair. Repair, then regenerate.
    and ignorable).
 
    **Important**: this gate does NOT cover vignette evaluation. Step
-   8b below does that — do not skip it.
+   8b below does that — do not skip it. Nor does it run the source-tree
+   tests, which step 8a runs.
+
+8a. **Source-tree tests** (exit code 10 on any failure, error or skip).
+    The script runs this step after the regeneration (step 5) and before
+    check (step 8): it takes minutes where check takes up to a quarter of
+    an hour, so it fails sooner. When the worktree has
+    `.github/scripts/run-source-tree-tests.R`, it runs, from the worktree,
+
+    ```bash
+    NOT_CRAN=true NLMIXR2LIB_REQUIRE_SOURCE_TREE=true \
+      Rscript .github/scripts/run-source-tree-tests.R
+    ```
+
+    which is what nlmixr2lib's `source-tree-gates` CI job runs. These tests
+    read `_pkgdown.yml`, `vignettes/articles/`, `R/` and `inst/references/`
+    from the checkout: the naming registers, every model having an article,
+    the article-dose gate and the navbar links. `R CMD check` tests the
+    installed package, where those files are absent, so the tests skip
+    there and step 8 cannot catch what they would; with
+    `NLMIXR2LIB_REQUIRE_SOURCE_TREE` set, a test that would skip errors
+    instead. PR 557 passed check and then failed four of them in CI, and
+    one of those errors hid 22 article-dose gaps behind it.
+
+    The full log goes to `source-tree-tests.log` in the worktree's git
+    directory, so it never dirties the tree; the console gets the last
+    `[ FAIL n | WARN n | SKIP n | PASS n ]` count, each failure's, error's
+    or skip's header, and the script's own tally. A failure stops the run
+    (exit 10) with the log's path and the `--finish` command, which runs
+    the tests again once the fix is committed. Like check, the stage is out
+    of date after any commit, so `--finish` runs it again whenever HEAD has
+    moved since it passed. A repository without the script skips the stage
+    with a one-line note. `--skip-source-tree` skips it; the skip is
+    recorded and kept on `--finish`, and the PR text says the tests were
+    not run.
 
 8b. **Parallel vignette validation pre-push gate** (HARD gate; exit
     code 8 on any failure, including a validator that dies before
@@ -996,8 +1033,8 @@ that stops is completed depends on where it stopped:
   the tip the round started from, with the round before's records, lists the
   commits it drops (they stay in the reflog), and folds in afresh;
 - **after its repairs** -- a hand union (exit 9), the revert check or the
-  regeneration (5), check (6), the push (7) or the vignettes (8): `--finish`
-  completes it, as it does a first round.
+  regeneration (5), check (6), the push (7), the vignettes (8) or the
+  source-tree tests (10): `--finish` completes it, as it does a first round.
 
 Before it puts a stopped round back, `--fold-in` fetches the branch from
 origin. If origin has commits the round's start lacks (the stopped round was

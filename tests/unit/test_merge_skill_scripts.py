@@ -294,6 +294,8 @@ class TestMergeBranches:
             "     it runs still reports a loss and --accept-verifier-losses or\n"
             "     --accept-line-losses is not given. --fold-in exits 9 before merging\n"
             "     while the round before left a report no --hand-union-done confirmed.\n"
+            " 10  the source-tree tests failed; the message names the full log, in the\n"
+            "     worktree's git directory, and the --finish command that runs them again\n"
         )
 
     def test_unknown_argument_exits_2(self) -> None:
@@ -1203,13 +1205,35 @@ FOO_B = (
 )
 
 
+SOURCE_TREE = ".github/scripts/run-source-tree-tests.R"
+# What the stub Rscript prints for the source-tree tests: testthat's running
+# counts, rewritten in place with carriage returns, then a 3.3-style and an
+# earlier-style header, the final count and the script's own tally.
+SOURCE_TREE_FAILING = (
+    "[ FAIL 0 | WARN 0 | SKIP 0 | PASS 1 ]\r[ FAIL 1 | WARN 0 | SKIP 0 | PASS 2 ]\r"
+    "FAILURE: 'test-naming.R:12:3' ------\nlhill_dr is registered but unused.\n\n"
+    "── Error (test-navbar.R:4:1): every navbar link resolves ──\nno article\n\n"
+    "[ FAIL 2 | WARN 0 | SKIP 0 | PASS 3 ]\n\n5 tests in 2 of 2 files: 1 failed, 1 errored,"
+    " 0 skipped\n"
+)
+SOURCE_TREE_PASSING = (
+    "[ FAIL 0 | WARN 0 | SKIP 0 | PASS 3 ]\r[ FAIL 0 | WARN 0 | SKIP 0 | PASS 5 ]\n\n"
+    "5 tests in 2 of 2 files: 0 failed, 0 errored, 0 skipped\n"
+)
+
+
 def _stub_rscript(log: Path, flags: Path) -> str:
     """An Rscript that writes each R stage it is asked for to ``log``, in
     order. A stage fails while ``flags/fail-<stage>`` exists. The
     regeneration writes man/modeldb.Rd (an edit when the branch has it) and
-    creates data/modeldb.rda; the vignette validator records one vignette."""
-    flag = {stage: shlex.quote(str(flags / f"fail-{stage}")) for stage in ("regen", "check", "vig")}
+    creates data/modeldb.rda; the source-tree tests print the environment
+    and directory they ran in, then SOURCE_TREE_PASSING or _FAILING; the
+    vignette validator records one vignette."""
+    stages = ("regen", "sourcetree", "check", "vig")
+    flag = {stage: shlex.quote(str(flags / f"fail-{stage}")) for stage in stages}
     out = shlex.quote(str(log))
+    failing = shlex.quote(SOURCE_TREE_FAILING)
+    passing = shlex.quote(SOURCE_TREE_PASSING)
     return f"""#!/bin/bash
 case "$*" in
   *buildModelDb*)
@@ -1218,6 +1242,12 @@ case "$*" in
     mkdir -p man data
     echo "regenerated" > man/modeldb.Rd
     echo "new" > data/modeldb.rda ;;
+  *run-source-tree-tests.R*)
+    echo sourcetree >> {out}
+    echo "NOT_CRAN=$NOT_CRAN NLMIXR2LIB_REQUIRE_SOURCE_TREE=$NLMIXR2LIB_REQUIRE_SOURCE_TREE $*"
+    echo "in $PWD"
+    if [[ -e {flag["sourcetree"]} ]]; then printf '%s' {failing}; exit 1; fi
+    printf '%s' {passing} ;;
   *devtools::check*)
     echo check >> {out}
     if [[ -e {flag["check"]} ]]; then echo "Error: check failed"; exit 1; fi ;;
@@ -2012,6 +2042,217 @@ class TestMergeBranchesHandUnion:
             comp in registers
         )
         assert git(repo, "ls-remote", "origin", f"refs/heads/{CONSOLIDATION}") != ""
+
+
+class TestSourceTreeStage:
+    """Step 8a: the repository's run-source-tree-tests.R, after the
+    regeneration and before check. ``st_repo`` is the claude/a + claude/b
+    repository with the script on main, so the consolidation has it; the
+    stub Rscript stands in for R."""
+
+    @pytest.fixture
+    def st_repo(self, repo: Path) -> Path:
+        update_main(repo, {SOURCE_TREE: "# stand-in; the stub Rscript runs the tests\n"}, "CI")
+        return repo
+
+    @staticmethod
+    def _r_env(tmp_path: Path, fail: str | None = None) -> tuple[dict[str, str], Path, Path]:
+        log, flags = tmp_path / "r-stages.log", tmp_path / "flags"
+        flags.mkdir()
+        if fail:
+            (flags / f"fail-{fail}").touch()
+        bin_dir = _bin_dir(tmp_path, "bin", {"Rscript": _stub_rscript(log, flags)})
+        return _env_with_first(bin_dir), log, flags
+
+    @staticmethod
+    def _run(repo: Path, env: dict[str, str], *flags: str) -> subprocess.CompletedProcess[str]:
+        return run(
+            "bash",
+            MERGE_BRANCHES,
+            "--repo",
+            repo,
+            "--yes",
+            "--skip-push",
+            "--branch-name",
+            CONSOLIDATION,
+            *flags,
+            env=env,
+        )
+
+    @staticmethod
+    def _finish(repo: Path) -> list[str]:
+        """The bare --finish every stop after the repairs prints."""
+        return [
+            "bash",
+            str(MERGE_BRANCHES),
+            "--repo",
+            str(repo),
+            "--branch-name",
+            CONSOLIDATION,
+            "--finish",
+        ]
+
+    @staticmethod
+    def _log_path(wt: Path) -> Path:
+        return Path(
+            git(wt, "rev-parse", "--path-format=absolute", "--git-path", "source-tree-tests.log")
+        )
+
+    @pytest.mark.parametrize("present", [True, False], ids=["script", "no-script"])
+    def test_runs_between_the_regeneration_and_check_when_the_script_exists(
+        self, repo: Path, tmp_path: Path, present: bool
+    ) -> None:
+        """From the worktree, with the two variables CI's job relies on; the
+        console gets the final count and the tally, the full log stays in the
+        git directory. Without the script the stage is a one-line note, and
+        the PR text has no line for it."""
+        if present:
+            update_main(repo, {SOURCE_TREE: "# stand-in\n"}, "CI")
+        env, log, _ = self._r_env(tmp_path)
+        proc = self._run(repo, env)
+        wt = repo / ".worktrees" / CONSOLIDATION
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        if not present:
+            assert log.read_text() == "regen\ncheck\nvignettes\n"
+            assert (
+                f"\n==> Source-tree tests: {SOURCE_TREE} is not in this repository; skipping.\n"
+                "\n==> Running devtools::check"
+            ) in proc.stdout
+            assert "source-tree tests (" not in proc.stdout
+            assert not self._log_path(wt).exists()
+            return
+        assert log.read_text() == "regen\nsourcetree\ncheck\nvignettes\n"
+        assert (
+            f"\n==> Running the source-tree tests ({SOURCE_TREE})\n"
+            "    [ FAIL 0 | WARN 0 | SKIP 0 | PASS 5 ]\n"
+            "    5 tests in 2 of 2 files: 0 failed, 0 errored, 0 skipped\n"
+            "    source-tree tests passed\n"
+            "\n==> Running devtools::check"
+        ) in proc.stdout
+        # Bytes, so the carriage returns are not read as newlines.
+        assert self._log_path(wt).read_bytes().decode() == (
+            f"NOT_CRAN=true NLMIXR2LIB_REQUIRE_SOURCE_TREE=true {SOURCE_TREE}\n"
+            f"in {wt}\n" + SOURCE_TREE_PASSING
+        )
+        assert (
+            f"\n- [x] The source-tree tests (`{SOURCE_TREE}`) passed before the push\n"
+            '- [x] `devtools::check(error_on = "error", args = "--no-build-vignettes")` passed'
+        ) in proc.stdout
+        assert git(wt, "status", "--porcelain") == ""
+
+    def test_a_failure_stops_the_run_with_exit_10_and_finish_runs_it_again(
+        self, st_repo: Path, tmp_path: Path
+    ) -> None:
+        """Check and the vignettes do not run; the console shows each header,
+        the last of the running counts and the tally, and the message names
+        the log, which leaves the worktree clean for --finish."""
+        env, log, flags = self._r_env(tmp_path, fail="sourcetree")
+        proc = self._run(st_repo, env)
+        wt = st_repo / ".worktrees" / CONSOLIDATION
+        assert proc.returncode == 10, proc.stdout + proc.stderr
+        assert log.read_text() == "regen\nsourcetree\n"
+        assert proc.stdout.endswith(
+            f"\n==> Running the source-tree tests ({SOURCE_TREE})\n"
+            "    FAILURE: 'test-naming.R:12:3' ------\n"
+            "    ── Error (test-navbar.R:4:1): every navbar link resolves ──\n"
+            "    [ FAIL 2 | WARN 0 | SKIP 0 | PASS 3 ]\n"
+            "    5 tests in 2 of 2 files: 1 failed, 1 errored, 0 skipped\n"
+        )
+        assert proc.stderr.endswith(
+            "\nERROR: the source-tree tests failed (exit 1; the failures are listed above).\n"
+            f"  Full log: {self._log_path(wt)}\n"
+            f"  Fix them in {wt} and commit, then run\n"
+            f"     {shlex.join(self._finish(st_repo))}\n"
+            "  which runs them again, and every later stage still pending, before the push.\n"
+        )
+        assert self._log_path(wt).read_bytes().decode().endswith(SOURCE_TREE_FAILING)
+        assert git(wt, "status", "--porcelain") == ""
+        (flags / "fail-sourcetree").unlink()
+        done = run(*self._finish(st_repo), "--skip-push", env=env)
+        assert done.returncode == 0, done.stdout + done.stderr
+        assert log.read_text() == "regen\nsourcetree\nsourcetree\ncheck\nvignettes\n"
+
+    def test_a_crash_before_any_result_shows_the_logs_last_lines(
+        self, st_repo: Path, tmp_path: Path
+    ) -> None:
+        """A script that dies before testthat reports prints no count to
+        pick out; the message shows the end of the log instead."""
+        crash = "#!/bin/bash\necho \"Error: there is no package called 'testthat'\"\nexit 1\n"
+        env = _env_with_first(_bin_dir(tmp_path, "bin", {"Rscript": crash}))
+        proc = self._run(st_repo, env, "--skip-r-regen")
+        wt = st_repo / ".worktrees" / CONSOLIDATION
+        assert proc.returncode == 10, proc.stdout + proc.stderr
+        assert (
+            "\nERROR: the source-tree tests exited 1 without a test result. The log's last lines:\n"
+            "    Error: there is no package called 'testthat'\n"
+            f"  Full log: {self._log_path(wt)}\n"
+        ) in proc.stderr
+
+    def test_skip_source_tree_is_kept_on_finish(self, st_repo: Path, tmp_path: Path) -> None:
+        """The run skips the stage and stops at check; --finish, not told
+        again, skips it too, and the PR text says the tests did not run."""
+        env, log, flags = self._r_env(tmp_path, fail="check")
+        proc = self._run(st_repo, env, "--skip-source-tree")
+        assert proc.returncode == 6, proc.stdout + proc.stderr
+        assert log.read_text() == "regen\ncheck\n"
+        assert "source-tree" not in proc.stdout
+        (flags / "fail-check").unlink()
+        done = run(*self._finish(st_repo), "--skip-push", env=env)
+        assert done.returncode == 0, done.stdout + done.stderr
+        assert log.read_text() == "regen\ncheck\ncheck\nvignettes\n"
+        assert "    (sourcetree: skipped with --skip-source-tree on the run)\n" in done.stdout
+        assert (
+            f"\n- [ ] The source-tree tests (`{SOURCE_TREE}`) pass (skipped with"
+            " --skip-source-tree on the run; run them before merging)\n"
+        ) in done.stdout
+
+    def test_a_commit_after_a_pass_puts_the_stage_out_of_date(
+        self, st_repo: Path, tmp_path: Path
+    ) -> None:
+        """With nothing new committed --finish leaves it standing; a commit
+        that touches only a register runs it again with the regeneration and
+        check, though not the vignettes."""
+        env, log, _ = self._r_env(tmp_path)
+        proc = self._run(st_repo, env)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        wt = st_repo / ".worktrees" / CONSOLIDATION
+        passed_at = git(wt, "rev-parse", "HEAD").strip()
+        again = run(*self._finish(st_repo), "--skip-push", env=env)
+        assert again.returncode == 0, again.stdout + again.stderr
+        assert log.read_text() == "regen\nsourcetree\ncheck\nvignettes\n"
+        assert f"    (sourcetree: completed at {passed_at[:12]})\n" in again.stdout
+        (wt / REGISTER).write_text((wt / REGISTER).read_text() + "\nA note added by hand.\n")
+        git(wt, "commit", "-qam", "Edit the register by hand")
+        done = run(*self._finish(st_repo), "--skip-push", env=env)
+        assert done.returncode == 0, done.stdout + done.stderr
+        assert log.read_text() == (
+            "regen\nsourcetree\ncheck\nvignettes\n" + "regen\nsourcetree\ncheck\n"
+        )
+
+    @pytest.mark.parametrize(
+        ("skips", "flags"),
+        [
+            ((), "--skip-r-regen, --skip-source-tree, --skip-check and --skip-vignettes"),
+            (("--skip-r-regen", "--skip-check", "--skip-vignettes"), "--skip-source-tree"),
+            (("--skip-r-regen", "--skip-source-tree", "--skip-check", "--skip-vignettes"), None),
+        ],
+        ids=["all", "source-tree-only", "none"],
+    )
+    def test_without_rscript_the_script_on_the_base_needs_its_skip(
+        self, st_repo: Path, tmp_path: Path, skips: tuple[str, ...], flags: str | None
+    ) -> None:
+        """The pre-flight names the flag of every R step still enabled; with
+        each skipped the run needs no R."""
+        proc = self._run(st_repo, _env_without(tmp_path, "Rscript"), *skips)
+        if flags is None:
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+            return
+        assert (proc.returncode, proc.stderr) == (
+            3,
+            f"ERROR: Rscript is not on PATH. Install R, or pass {flags} and run those steps"
+            " elsewhere.\n",
+        )
+        assert not (st_repo / ".worktrees").exists()
 
 
 class TestVerifyBranchContributions:
