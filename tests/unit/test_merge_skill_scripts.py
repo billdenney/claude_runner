@@ -19,8 +19,9 @@ Each gets a syntax or ``--help`` run here, plus cheap known-answer cases:
   a pattern matching nothing, a missing tool -- is an error with its own exit
   code, never a silent pass: a check that checks nothing reports success.
 * ``verify_vignettes_parallel.R`` needs R, which CI does not install. It is
-  parse-checked, and run against a worktree with no vignettes, only where
-  Rscript is on PATH.
+  parse-checked and run only where Rscript is on PATH, and renders only where
+  nlmixr2lib and rxode2 are installed too. Its r-universe query reads a file
+  or is switched off, so no test reaches the network.
 
 * Every repair and verify helper reads only the merge set (merge_set.py): a
   branch the pattern matches but the consolidation did not merge contributes
@@ -34,6 +35,7 @@ have their own modules for their logic; here they get their CLI, fail-loud and
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
@@ -613,6 +615,27 @@ class TestMergeBranches:
         assert proc.returncode == 1, proc.stdout + proc.stderr
         assert proc.stderr.count("unexpected failure") == 1, proc.stderr
         assert f"ERROR: unexpected failure (exit 128) at line {line}\n" in proc.stderr
+
+    def test_the_validators_rxode2_lines_reach_the_console(
+        self, repo: Path, tmp_path: Path
+    ) -> None:
+        """The console shows only some of the validator's lines; a warning
+        that the workers' rxode2 is not CI's must be one of them."""
+        rxode2 = (
+            "--- rxode2 the workers load: 5.1.8.9000, RemoteSha aaa (/lib/rxode2) ---\n"
+            "--- rxode2 CI installs (https://x): 5.1.8.9000, RemoteSha bbb, built today ---\n"
+            "WARNING: rxode2 here (RemoteSha aaa) is not the r-universe build CI renders with\n"
+        )
+        validator = PASSING_VALIDATOR.replace(
+            'echo "SUMMARY',
+            f"printf '%s' {shlex.quote(rxode2)}\necho '[OK 1.0s] x.Rmd'\necho \"SUMMARY",
+        )
+        env = _env_with_first(_bin_dir(tmp_path, "bin", {"Rscript": validator}))
+        proc = self._full_run(repo, env)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert (
+            rxode2 + "SUMMARY: 1 ok / 0 failed / 1 total\n    all vignettes rendered cleanly\n"
+        ) in proc.stdout
 
     def test_a_validator_that_dies_before_any_result_fails_the_gate(
         self, repo: Path, tmp_path: Path
@@ -5051,10 +5074,62 @@ plot(1:3)
 """
 
 
+# A stand-in for nlmixr2lib's solve-failure gate (R/solveFailureGate.R).
+# gate_solve() is a solve: with the gate installed, a failed one is recorded
+# and stops, as the gate's exit hook on rxSolve() does; without it, it only
+# stops.
+SOLVE_STAND_IN = """\
+.gateState <- new.env(parent = emptyenv())
+.gateState$label <- NA_character_
+.gateState$fired <- character()
+gate_solve <- function(solves) {
+  if (solves) return(data.frame(id = 1:3, cp = c(1, 2, 3)))
+  if (is.na(.gateState$label)) stop("solve fails without a gate", call. = FALSE)
+  msg <- sprintf("%s: rxSolve() could not solve 1 of 3 subject(s) (id=2)", .gateState$label)
+  .gateState$fired <- c(.gateState$fired, msg)
+  stop(msg, call. = FALSE)
+}
+"""
+SOLVE_GATE_STAND_IN = """\
+.installSolveFailureGate <- function(label) {
+  .gateState$label <- label
+  .gateState$fired <- character()
+  invisible(NULL)
+}
+.solveFailureGateFired <- function() .gateState$fired
+"""
+
+
+def _article(name: str, code: str) -> str:
+    return f'---\ntitle: "{name}"\n---\n\n```{{r}}\n{code}\n```\n'
+
+
+# set.seed(1014L); runif(1), to 17 significant digits.
+SEED_1014_RUNIF = "0.080750137567520142"
+GATE_ARTICLES = {
+    "seed": _article(
+        "seed",
+        "stopifnot(identical(environment(), globalenv()))\n"
+        f"stopifnot(abs(runif(1) - {SEED_1014_RUNIF}) < 1e-15)",
+    ),
+    "solve_caught": _article(
+        "solve_caught",
+        "library(gatepkg)\nres <- try(gate_solve(FALSE), silent = TRUE)\n"
+        'stopifnot(inherits(res, "try-error"))',
+    ),
+    "solve_uncaught": _article("solve_uncaught", "library(gatepkg)\ngate_solve(FALSE)"),
+    "solve_ok": _article("solve_ok", "library(gatepkg)\nstopifnot(nrow(gate_solve(TRUE)) == 3L)"),
+    "then_error": _article(
+        "then_error",
+        "library(gatepkg)\nres <- try(gate_solve(FALSE), silent = TRUE)\n"
+        'stop("the article broke afterwards")',
+    ),
+}
+
+
 class TestVerifyVignettesParallel:
-    """Only test_renders_from_a_private_library_and_writes_nothing renders a
-    vignette, where nlmixr2lib and rxode2 are installed: every worker loads
-    them."""
+    """The tests that render need nlmixr2lib and rxode2 installed: every
+    worker loads them."""
 
     @pytest.fixture
     def rscript(self) -> str:
@@ -5129,6 +5204,7 @@ class TestVerifyVignettesParallel:
                 *(["--full-lib"] if library == "full" else []),
                 "--jobs",
                 "1",
+                "--offline",
                 "--results",
                 tmp_path / "results.jsonl",
             )
@@ -5191,4 +5267,251 @@ class TestVerifyVignettesParallel:
         assert proc.returncode == 2, proc.stderr
         assert proc.stdout.endswith(
             "--only names 2 vignette(s) not present under vignettes/articles: nope, Other\n"
+        )
+
+    @pytest.fixture
+    def rscript_with_render_stack(self, rscript_with_callr: str) -> str:
+        """Rscript, when every worker can load nlmixr2lib, rxode2 and rmarkdown."""
+        probe = run(
+            rscript_with_callr,
+            "-e",
+            "ok <- all(vapply(c('nlmixr2lib', 'rxode2', 'rmarkdown'), requireNamespace,"
+            " logical(1), quietly = TRUE)); quit(status = if (ok) 0L else 1L)",
+        )
+        if probe.returncode != 0:
+            pytest.skip("nlmixr2lib, rxode2 or rmarkdown is not installed; the worker loads them")
+        return rscript_with_callr
+
+    @staticmethod
+    def _results(path: Path) -> dict[str, tuple[bool, str]]:
+        """(ok, message) per vignette file, from the gate's JSONL."""
+        records = [json.loads(line) for line in path.read_text().splitlines()]
+        return {r["file"]: (r["ok"], r["msg"]) for r in records}
+
+    @pytest.mark.parametrize("gated", [True, False], ids=["gate", "no-gate"])
+    def test_renders_as_cis_shard_does(
+        self, rscript_with_render_stack: str, tmp_path: Path, gated: bool
+    ) -> None:
+        """A package with the solve-failure gate fails an article whose solve
+        fired it, though the article caught the error, and leads the message
+        of an article that then failed otherwise with the gate's, as CI's
+        render shard does; one without the gate renders as before. Either
+        way the article is evaluated in the global environment, after
+        set.seed(1014)."""
+        wt = tmp_path / "wt"
+        files = {
+            "DESCRIPTION": (
+                "Package: gatepkg\nVersion: 0.0.1\nTitle: Gate\nDescription: Gate test.\n"
+                "License: MIT\nAuthor: A\nMaintainer: A <a@example.org>\n"
+                "Suggests: nlmixr2lib, rxode2, knitr, rmarkdown\n"
+            ),
+            "NAMESPACE": "export(gate_solve)\n",
+            "R/solve.R": SOLVE_STAND_IN + (SOLVE_GATE_STAND_IN if gated else ""),
+            **{f"vignettes/articles/{name}.Rmd": text for name, text in GATE_ARTICLES.items()},
+        }
+        for rel, text in files.items():
+            (wt / rel).parent.mkdir(parents=True, exist_ok=True)
+            (wt / rel).write_text(text)
+        results = tmp_path / "results.jsonl"
+        proc = run(
+            rscript_with_render_stack,
+            VIGNETTES_R,
+            "--worktree",
+            wt,
+            "--jobs",
+            "4",
+            "--offline",
+            "--results",
+            results,
+        )
+        got = self._results(results)
+        fired = "articles/{}: rxSolve() could not solve 1 of 3 subject(s) (id=2)"
+        assert set(got) == {f"{name}.Rmd" for name in GATE_ARTICLES}, proc.stdout
+        assert got["seed.Rmd"] == (True, ""), proc.stdout
+        assert got["solve_ok.Rmd"] == (True, ""), proc.stdout
+        assert proc.returncode == 1, proc.stdout + proc.stderr
+        broke = "the article broke afterwards"
+        if gated:
+            assert got["solve_caught.Rmd"] == (False, fired.format("solve_caught"))
+            # The render's error repeats the gate's message, so it is not
+            # added after it; a different one is.
+            assert got["solve_uncaught.Rmd"] == (False, fired.format("solve_uncaught"))
+            assert got["then_error.Rmd"] == (False, fired.format("then_error") + "\n" + broke)
+            assert "SUMMARY: 2 ok / 3 failed / 5 total\n" in proc.stdout
+        else:
+            assert got["solve_caught.Rmd"] == (True, "")
+            assert got["solve_uncaught.Rmd"] == (False, "solve fails without a gate")
+            assert got["then_error.Rmd"] == (False, broke)
+            assert "SUMMARY: 3 ok / 2 failed / 5 total\n" in proc.stdout
+
+    @staticmethod
+    def _rxode2_here(rscript: str) -> tuple[str, str, str]:
+        """Version, RemoteSha ("none" without one) and real path of the rxode2
+        an Rscript loads by default."""
+        proc = run(
+            rscript,
+            "-e",
+            "p <- find.package('rxode2'); d <- read.dcf(file.path(p, 'DESCRIPTION'),"
+            " fields = c('Version', 'RemoteSha')); cat(d[1, 1],"
+            " if (is.na(d[1, 2])) 'none' else d[1, 2], normalizePath(p), sep = '\\n')",
+        )
+        version, sha, path = proc.stdout.splitlines()
+        return version, sha, path
+
+    def _plain_worktree(self, tmp_path: Path, chunk: str = "") -> Path:
+        """A worktree without a DESCRIPTION holding one vignette, rendered
+        with --skip-install against the library the workers find."""
+        wt = tmp_path / "wt"
+        (wt / "vignettes" / "articles").mkdir(parents=True)
+        body = f"```{{r}}\n{chunk}\n```\n" if chunk else "Nothing to run.\n"
+        (wt / "vignettes" / "articles" / "plain.Rmd").write_text(
+            f'---\ntitle: "plain"\n---\n\n{body}'
+        )
+        return wt
+
+    @pytest.mark.parametrize("same", [True, False], ids=["same-build", "other-build"])
+    def test_reports_the_rxode2_build_against_cis(
+        self, rscript_with_render_stack: str, tmp_path: Path, same: bool
+    ) -> None:
+        """The r-universe response comes from a file, so the test never
+        reaches the network. A different RemoteSha is a WARNING, not a
+        failure."""
+        version, sha, path = self._rxode2_here(rscript_with_render_stack)
+        if same and sha == "none":
+            pytest.skip("the installed rxode2 records no RemoteSha, so no build can match it")
+        ci_sha = sha if same else "0" * 40
+        api = tmp_path / "rxode2.json"
+        api.write_text(
+            json.dumps(
+                {
+                    "Package": "rxode2",
+                    "Version": "5.1.8.9000",
+                    "RemoteSha": ci_sha,
+                    "_created": "2026-12-03T18:30:16.000Z",
+                }
+            )
+        )
+        proc = run(
+            rscript_with_render_stack,
+            VIGNETTES_R,
+            "--worktree",
+            self._plain_worktree(tmp_path),
+            "--skip-install",
+            "--jobs",
+            "1",
+            "--rxode2-api",
+            api,
+            "--results",
+            tmp_path / "results.jsonl",
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        report = (
+            f"--- rxode2 the workers load: {version}, RemoteSha {sha} ({path}) ---\n"
+            f"--- rxode2 CI installs ({api}): 5.1.8.9000, RemoteSha {ci_sha}, built"
+            " 2026-12-03T18:30:16.000Z ---\n"
+        )
+        warning = (
+            f"WARNING: rxode2 here (RemoteSha {sha}) is not the r-universe build CI renders"
+            f" with (RemoteSha {ci_sha}), so an article that renders here may still fail in"
+            " CI. To render against CI's build, install it into a library of its own and run"
+            " the gate again with --libs <that library>.\n"
+        )
+        assert report + ("" if same else warning) + "--- rendering 1 vignettes" in proc.stdout
+
+    @pytest.mark.parametrize("how", ["offline", "unreadable"])
+    def test_without_the_ci_build_the_gate_still_runs(
+        self, rscript_with_render_stack: str, tmp_path: Path, how: str
+    ) -> None:
+        """--offline asks nothing; a response that cannot be read is a
+        WARNING naming where it was read from, and the gate renders on."""
+        flags = ["--offline"] if how == "offline" else ["--rxode2-api", str(tmp_path / "nope")]
+        proc = run(
+            rscript_with_render_stack,
+            VIGNETTES_R,
+            "--worktree",
+            self._plain_worktree(tmp_path),
+            "--skip-install",
+            "--jobs",
+            "1",
+            *flags,
+            "--results",
+            tmp_path / "results.jsonl",
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        lines = proc.stdout.splitlines()
+        at = next(i for i, line in enumerate(lines) if line.startswith("--- rxode2 the workers"))
+        if how == "offline":
+            assert lines[at + 1] == "--- rxode2 CI installs: not checked (--offline) ---"
+        else:
+            assert lines[at + 1].startswith(
+                f"WARNING: rxode2: cannot read {tmp_path / 'nope'} (cannot open file"
+            )
+            assert lines[at + 1].endswith("; the build CI renders with is not compared.")
+        assert lines[at + 2].startswith("--- rendering 1 vignettes")
+
+    def test_libs_go_first_on_the_workers_path(
+        self, rscript_with_render_stack: str, tmp_path: Path
+    ) -> None:
+        """A package only --libs holds loads in the workers, which have the
+        library first on their path and in their R_LIBS."""
+        libs = tmp_path / "ci-lib"
+        libs.mkdir()
+        src = tmp_path / "libsonly"
+        for rel, text in {
+            "DESCRIPTION": (
+                "Package: libsonly\nVersion: 0.0.1\nTitle: L\nDescription: L.\n"
+                "License: MIT\nAuthor: A\nMaintainer: A <a@example.org>\n"
+            ),
+            "NAMESPACE": "export(libsonly_ok)\n",
+            "R/ok.R": "libsonly_ok <- function() TRUE\n",
+        }.items():
+            (src / rel).parent.mkdir(parents=True, exist_ok=True)
+            (src / rel).write_text(text)
+        installed = run(
+            rscript_with_render_stack,
+            "-e",
+            f"install.packages({str(src)!r}, lib = {str(libs)!r}, repos = NULL,"
+            " type = 'source', quiet = TRUE)",
+        )
+        assert (libs / "libsonly").is_dir(), installed.stdout + installed.stderr
+        record = tmp_path / "record.txt"
+        chunk = (
+            "library(libsonly)\nstopifnot(libsonly_ok())\n"
+            "writeLines(c(find.package('libsonly'), .libPaths()[1],"
+            f" strsplit(Sys.getenv('R_LIBS'), ':')[[1]][1]), {str(record)!r})"
+        )
+        proc = run(
+            rscript_with_render_stack,
+            VIGNETTES_R,
+            "--worktree",
+            self._plain_worktree(tmp_path, chunk),
+            "--skip-install",
+            "--jobs",
+            "1",
+            "--libs",
+            libs,
+            "--offline",
+            "--results",
+            tmp_path / "results.jsonl",
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert proc.stdout.startswith(f"--- --libs: {libs} first on the library path ---\n")
+        assert record.read_text().splitlines() == [str(libs / "libsonly"), str(libs), str(libs)]
+
+    def test_libs_that_are_not_a_directory_exit_2(
+        self, rscript_with_callr: str, tmp_path: Path
+    ) -> None:
+        """A typo must not render against the wrong rxode2 and pass."""
+        proc = run(
+            rscript_with_callr,
+            VIGNETTES_R,
+            "--worktree",
+            tmp_path,
+            "--skip-install",
+            "--libs",
+            tmp_path / "nope",
+        )
+        assert (proc.returncode, proc.stdout) == (
+            2,
+            f"--libs names {tmp_path / 'nope'}, which is not a directory\n",
         )

@@ -30,6 +30,23 @@
 #                                           # call site); unknown names exit 2
 #     --skip-install                        # do not install the worktree's package; the
 #                                           # workers load whatever copy the library has
+#     --libs <path>                         # a library to put first on the path, before the
+#                                           # user's (several: separate them with ':'), e.g.
+#                                           # one holding the rxode2 build CI renders with
+#     --offline                             # do not ask r-universe which rxode2 CI installs
+#     --rxode2-api <url|file>               # where to read that build from; default
+#                                           # https://nlmixr2.r-universe.dev/api/packages/rxode2
+#
+# Each worker renders an article as a render shard of nlmixr2lib's CI does
+# (.github/scripts/pkgdown-parallel-build.R, which calls pkgdown::build_article()):
+# it installs the package's solve-failure gate when the package has one, and
+# fails the article when the gate fired, even if the article caught the error;
+# it sets the seed to 1014 immediately before the render, as pkgdown does; and
+# it evaluates the article in the global environment, as pkgdown does. Before
+# rendering, the gate prints the rxode2 build the workers load and the one CI
+# installs from r-universe, with a WARNING when they differ: rxode2 changes
+# which subjects solve and the random-number stream between builds, so a pass
+# here on another build may not hold in CI.
 #
 # The package is installed from the worktree into a private library inside the
 # gate's own temporary directory, never into the user's library: an install
@@ -74,8 +91,39 @@ RESULTS  <- get_arg("--results", "/tmp/vignette_results.jsonl")
 SKIP_INSTALL <- has_flag("--skip-install")
 # DESCRIPTION-only library path: ON by default. --full-lib opts out.
 DESC_LIB <- !has_flag("--full-lib")
+OFFLINE <- has_flag("--offline")
+RXODE2_API <- get_arg("--rxode2-api", "https://nlmixr2.r-universe.dev/api/packages/rxode2")
+LIBS <- get_arg("--libs", "")
+EXTRA_LIBS <- strsplit(LIBS, .Platform$path.sep, fixed = TRUE)[[1]]
+EXTRA_LIBS <- EXTRA_LIBS[nzchar(EXTRA_LIBS)]
+if (nzchar(LIBS) && !length(EXTRA_LIBS)) {
+  cat("--libs names no library\n")
+  quit(status = 2L, save = "no")
+}
+not_dirs <- EXTRA_LIBS[!dir.exists(EXTRA_LIBS)]
+if (length(not_dirs)) {
+  cat(sprintf("--libs names %s, which is not a directory\n", paste(not_dirs, collapse = ", ")))
+  quit(status = 2L, save = "no")
+}
+# The package under test, whose solve-failure gate the workers install.
+PKG <- NA_character_
+if (file.exists(file.path(WORKTREE, "DESCRIPTION"))) {
+  PKG <- read.dcf(file.path(WORKTREE, "DESCRIPTION"), fields = "Package")[1L, 1L]
+}
 
 setwd(WORKTREE)
+
+# --libs goes first, so the install below builds against it, the
+# DESCRIPTION-only library links its packages, and the workers load them.
+# R CMD INSTALL, a child process, finds packages through R_LIBS.
+if (length(EXTRA_LIBS)) {
+  EXTRA_LIBS <- normalizePath(EXTRA_LIBS)
+  .libPaths(c(EXTRA_LIBS, .libPaths()))
+  r_libs <- Sys.getenv("R_LIBS")
+  Sys.setenv(R_LIBS = paste(c(EXTRA_LIBS, r_libs[nzchar(r_libs)]), collapse = .Platform$path.sep))
+  cat(sprintf("--- --libs: %s first on the library path ---\n",
+              paste(EXTRA_LIBS, collapse = .Platform$path.sep)))
+}
 
 # Everything the gate writes: the private library, the DESCRIPTION-only
 # library, the package tarball.
@@ -172,6 +220,60 @@ build_description_libpath <- function(worktree, gate_dir) {
        declared = length(declared), missing = missing)
 }
 
+# One field of a parsed r-universe record, or NA when it is not one string.
+api_field <- function(record, name) {
+  value <- record[[name]]
+  if (is.character(value) && length(value) == 1L && nzchar(value)) value else NA_character_
+}
+
+# Print the rxode2 build the workers load and the one CI's render shards
+# install from r-universe, and WARN when they differ. r-universe rebuilds
+# rxode2 under a fixed version string, so builds are told apart by RemoteSha,
+# the commit built; a build without one (CRAN, a local install) matches none.
+# `api` is the r-universe package endpoint, or a file holding its response.
+report_rxode2_build <- function(libpath, offline, api) {
+  here <- find.package("rxode2", lib.loc = libpath, quiet = TRUE)
+  if (!length(here)) {
+    cat("--- rxode2 is not on the workers' library path; nothing to compare with CI ---\n")
+    return(invisible())
+  }
+  desc <- read.dcf(file.path(here[[1L]], "DESCRIPTION"), fields = c("Version", "RemoteSha"))
+  local_sha <- desc[1L, "RemoteSha"]
+  cat(sprintf("--- rxode2 the workers load: %s, RemoteSha %s (%s) ---\n",
+              desc[1L, "Version"], if (is.na(local_sha)) "none" else local_sha,
+              normalizePath(here[[1L]])))
+  if (offline) {
+    cat("--- rxode2 CI installs: not checked (--offline) ---\n")
+    return(invisible())
+  }
+  old <- options(timeout = 30L)
+  on.exit(options(old), add = TRUE)
+  ci <- tryCatch(
+    jsonlite::fromJSON(paste(readLines(api, warn = FALSE), collapse = "\n")),
+    error = function(e) e,
+    warning = function(w) w
+  )
+  if (inherits(ci, "condition") || !is.list(ci)) {
+    why <- if (inherits(ci, "condition")) conditionMessage(ci) else "not a JSON object"
+    cat(sprintf("WARNING: rxode2: cannot read %s (%s); the build CI renders with is not compared.\n",
+                api, why))
+    return(invisible())
+  }
+  ci_sha <- api_field(ci, "RemoteSha")
+  cat(sprintf("--- rxode2 CI installs (%s): %s, RemoteSha %s, built %s ---\n",
+              api, api_field(ci, "Version"), if (is.na(ci_sha)) "none" else ci_sha,
+              api_field(ci, "_created")))
+  if (is.na(local_sha) || is.na(ci_sha) || local_sha != ci_sha) {
+    cat(sprintf(paste0(
+      "WARNING: rxode2 here (RemoteSha %s) is not the r-universe build CI renders with ",
+      "(RemoteSha %s), so an article that renders here may still fail in CI. To render ",
+      "against CI's build, install it into a library of its own and run the gate again ",
+      "with --libs <that library>.\n"),
+      if (is.na(local_sha)) "none" else local_sha, if (is.na(ci_sha)) "none" else ci_sha))
+  }
+  invisible()
+}
+
 if (!SKIP_INSTALL) {
   cat(sprintf("--- installing the worktree's package into the gate's private library %s ---\n",
               PRIVATE_LIB))
@@ -241,6 +343,8 @@ if (!length(rmds)) {
   quit(status = 0L, save = "no")
 }
 
+report_rxode2_build(LIBPATH, OFFLINE, RXODE2_API)
+
 cat(sprintf("--- rendering %d vignettes on %d cores (timeout %ds per vignette) ---\n",
             length(rmds), JOBS, TIMEOUT))
 invisible(file.create(RESULTS))
@@ -249,7 +353,7 @@ render_one <- function(rmd) {
   t0 <- Sys.time()
   out <- tryCatch({
     callr::r(
-      function(rmd, rxthreads) {
+      function(rmd, rxthreads, pkg, label) {
         suppressPackageStartupMessages({
           library(nlmixr2lib)
           library(rxode2)
@@ -281,16 +385,47 @@ render_one <- function(rmd) {
         # returns success, so a broken vignette silently "passes" -- the exact
         # false negative that shipped latent-broken vignettes to main before.
         knitr::opts_chunk$set(error = FALSE)
+        # From here on this copies launch_one() in nlmixr2lib's
+        # .github/scripts/pkgdown-parallel-build.R, CI's render shard, and
+        # pkgdown:::rmarkdown_render_with_seed(), which build_article() calls.
+        # The solve-failure gate (nlmixr2lib's R/solveFailureGate.R) traces
+        # rxode2's solve and stops it when a subject could not be solved,
+        # where rxode2 itself only warns and returns NA rows.
+        ns <- if (!is.na(pkg)) asNamespace(pkg)
+        gated <- !is.null(ns) && exists(".installSolveFailureGate", envir = ns, inherits = FALSE)
+        if (gated) get(".installSolveFailureGate", envir = ns)(label)
         outfile <- tempfile(fileext = ".html")
-        # The worker's own temporary directory takes the knitted markdown
-        # and the figures, which would otherwise land beside the Rmd.
-        rmarkdown::render(rmd, output_file = outfile,
-                          output_format = "html_document",
-                          intermediates_dir = tempdir(),
-                          quiet = TRUE, envir = new.env())
+        # pkgdown's seed, set immediately before the render; and its
+        # environment, which in a fresh worker holds nothing yet. The
+        # worker's own temporary directory takes the knitted markdown and
+        # the figures, which would otherwise land beside the Rmd.
+        set.seed(1014L)
+        failed <- tryCatch({
+          rmarkdown::render(rmd, output_file = outfile,
+                            output_format = "html_document",
+                            intermediates_dir = tempdir(),
+                            quiet = TRUE, envir = globalenv())
+          NULL
+        }, error = function(e) conditionMessage(e))
+        # The article may have caught the gate's error (try(), tryCatch(), a
+        # chunk with error = TRUE) and rendered on; it fails all the same,
+        # and the message leads with the gate's, which names the subjects.
+        fired <- if (gated) get(".solveFailureGateFired", envir = ns)() else character()
+        if (length(fired)) {
+          msg <- fired[[1L]]
+          if (!is.null(failed) && !identical(failed, msg)) msg <- paste0(msg, "\n", failed)
+          return(list(ok = FALSE, msg = msg, outfile = NA_character_))
+        }
+        if (!is.null(failed)) return(list(ok = FALSE, msg = failed, outfile = NA_character_))
         list(ok = TRUE, msg = "", outfile = outfile)
       },
-      args = list(rmd = rmd, rxthreads = RXTHREADS),
+      args = list(
+        rmd = rmd,
+        rxthreads = RXTHREADS,
+        pkg = PKG,
+        # The name pkgdown gives the article, which CI's gate message names.
+        label = paste0("articles/", sub("\\.Rmd$", "", basename(rmd)))
+      ),
       libpath = LIBPATH,
       env = WORKER_ENV,
       timeout = TIMEOUT,

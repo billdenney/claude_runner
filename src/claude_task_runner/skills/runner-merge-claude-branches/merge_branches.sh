@@ -1328,7 +1328,9 @@ run_check() {  # step 8: the devtools::check gate
 # — a 14-failure consolidation can take 14 CI iterations to drain.
 # A local parallel pass (callr-isolated, continues-on-failure) finds
 # them all in one shot. This is a HARD GATE: a failed vignette
-# blocks push.
+# blocks push. The console also gets the validator's rxode2 lines: the
+# build the workers load, the one CI installs, and a WARNING when they
+# differ, since a pass on another build may not hold in CI.
 #
 # The gate is the validator's own exit status (0 only when every vignette
 # rendered, or there were none) plus the per-file results: an Rscript that is
@@ -1349,7 +1351,7 @@ run_vignettes() {  # step 9: every vignette renders
        --jobs "$VIGNETTE_JOBS" \
        --timeout "$VIGNETTE_TIMEOUT" \
        --results "$VIGNETTE_RESULTS" 2>&1 | tee "$VIGNETTE_LOG" \
-       | { grep -E '^\[FAIL|^SUMMARY|^FAILURES' || true; } || vignette_rc=$?
+       | { grep -E '^\[FAIL|^SUMMARY|^FAILURES|^--- rxode2|^WARNING: rxode2' || true; } || vignette_rc=$?
   if (( vignette_rc != 0 )) || grep -q '"ok":false' "$VIGNETTE_RESULTS" 2>/dev/null; then
     echo
     if [[ -s "$VIGNETTE_RESULTS" ]]; then

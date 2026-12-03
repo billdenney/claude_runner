@@ -725,6 +725,43 @@ exists to repair. Repair, then regenerate.
     leaves as it found it. `--skip-install` renders against whatever copy
     the library already has.
 
+    **Each worker renders an article as CI's render shard does**
+    (`.github/scripts/pkgdown-parallel-build.R`, which calls
+    `pkgdown::build_article()`):
+
+    - when the package under test (DESCRIPTION's `Package`) has
+      `.installSolveFailureGate()`, the worker installs it before the render
+      and fails the article when `.solveFailureGateFired()` returns anything
+      afterwards, even when the article caught the error with `try()`; the
+      message leads with the gate's, which names the subjects rxode2 could not
+      solve. rxode2 itself only warns and returns NA rows for them, so an
+      article that filters NA rows passed here and failed in CI;
+    - it calls `set.seed(1014)` immediately before the render, pkgdown's seed;
+    - it renders with `envir = globalenv()`, as pkgdown does (each worker is a
+      fresh process, so the global environment is empty).
+
+    The 2026-12-02 consolidation (PR 557) passed all 3,782 articles here and
+    then failed 59 render shards in CI: 20 on unsolved subjects, which the
+    gate now catches, and 36 on assertions tuned to a seed stream an rxode2
+    change had moved since the host library's build.
+
+    **It reports the rxode2 build it renders with.** Before rendering, it
+    prints the rxode2 the workers load (version, `RemoteSha`, path) and the
+    build CI installs, from `https://nlmixr2.r-universe.dev/api/packages/rxode2`
+    (`RemoteSha`, `_created`), and prints `WARNING: rxode2 here ... is not the
+    r-universe build CI renders with` when the two `RemoteSha`s differ (a
+    build without one, CRAN or local, matches none). The gate goes on: a
+    warning, not a stop, since matching CI's build means building rxode2 for
+    every consolidation, which is the operator's call. To render against
+    CI's build, install it into a library of its own and run the gate again
+    with `--libs <that library>` (several, separated by `:`), which goes
+    first on the library path: the package install builds against it, the
+    DESCRIPTION-only library links from it, and the workers load from it.
+    `merge_branches.sh` shows these lines on the console with the summary.
+    `--offline` skips the r-universe query; `--rxode2-api <url|file>` reads
+    the response from elsewhere (the tests use a file). A query that fails is
+    a warning too.
+
     **Each worker runs rxode2 and data.table on 2 threads** (`--rx-threads`,
     0 leaves each package's own default). Both default to half the machine's
     cores: 2 on the 4-vCPU `ubuntu-latest` runners CI renders on, 16 on a
