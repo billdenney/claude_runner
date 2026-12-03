@@ -1195,6 +1195,176 @@ class TestMergeBranches:
         )
 
 
+def _not_included(*rows: str) -> str:
+    """The PR text's section for the WIP and held branches the survey left out."""
+    listed = "".join(f"- {row}\n" for row in rows)
+    return (
+        "\n### Not included\n\n"
+        "Left out because the tip commit marks the branch WIP or held\n"
+        "(`--include-wip-ref <ref>` merges one anyway):\n\n"
+        f"{listed}\n### Mechanical regeneration commit\n"
+    )
+
+
+# claude/w's model, in TestWipBranches.
+WIP_MODEL = {"inst/modeldb/W_2016_w.R": "# W\n"}
+
+
+class TestWipBranches:
+    """The survey leaves out a branch whose tip commit subject marks it WIP
+    or held: on top of claude/a and claude/b, claude/w carries a model."""
+
+    @staticmethod
+    def _merge(repo: Path, env: dict[str, str], *flags: str) -> subprocess.CompletedProcess[str]:
+        return run(
+            "bash",
+            MERGE_BRANCHES,
+            "--repo",
+            repo,
+            "--branch-name",
+            CONSOLIDATION,
+            *flags,
+            env=env,
+        )
+
+    def _full(self, repo: Path, tmp_path: Path, *flags: str) -> subprocess.CompletedProcess[str]:
+        """Every step but the regeneration, check and the push."""
+        env = _env_with_first(_bin_dir(tmp_path, "bin", {"Rscript": PASSING_VALIDATOR}))
+        return self._merge(
+            repo, env, "--yes", "--skip-r-regen", "--skip-check", "--skip-push", *flags
+        )
+
+    @staticmethod
+    def _merged(repo: Path, ref: str) -> bool:
+        wt = repo / ".worktrees" / CONSOLIDATION
+        proc = run("git", "-C", wt, "merge-base", "--is-ancestor", ref, "HEAD")
+        assert proc.returncode in (0, 1), proc.stderr
+        return proc.returncode == 0
+
+    def test_a_wip_tip_is_left_out_and_listed(self, repo: Path, tmp_path: Path) -> None:
+        """--dry-run names it with its subject; the run merges the others,
+        records it for --finish and lists it under "Not included"."""
+        push_task_branch(repo, "claude/w", WIP_MODEL, "WIP: x")
+        excluded = "    excluding origin/claude/w, whose tip is WIP or held: WIP: x\n"
+        dry = self._merge(repo, os.environ.copy(), "--dry-run")
+        assert (dry.returncode, dry.stderr) == (0, ""), dry.stdout
+        assert excluded + "    found 2 unmerged branch(es):\n" in dry.stdout
+        assert [row[0] for row in _survey_rows(dry.stdout)] == ["claude/a", "claude/b"]
+        proc = self._full(repo, tmp_path)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert excluded in proc.stdout
+        assert (self._merged(repo, "origin/claude/a"), self._merged(repo, "origin/claude/w")) == (
+            True,
+            False,
+        )
+        assert _not_included("`claude/w`: WIP: x") in proc.stdout
+        wt = repo / ".worktrees" / CONSOLIDATION
+        inputs = git(wt, "rev-parse", "--path-format=absolute", "--git-path", "merge-inputs")
+        assert "\nwip-excluded\torigin/claude/w\tWIP: x\n" in Path(inputs.strip()).read_text()
+
+    def test_only_the_tip_counts(self, repo: Path, tmp_path: Path) -> None:
+        """A WIP commit a later commit finished is merged like any other."""
+        push_task_branch(repo, "claude/w", WIP_MODEL, "WIP: x")
+        push_more(repo, "claude/w", {"inst/modeldb/W_2016_w.R": "# W, done\n"}, "Add W 2016 model")
+        proc = self._full(repo, tmp_path)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "whose tip is WIP or held" not in proc.stdout
+        assert [row[0] for row in _survey_rows(proc.stdout)] == [
+            "claude/a",
+            "claude/b",
+            "claude/w",
+        ]
+        assert self._merged(repo, "origin/claude/w")
+        assert "### Not included" not in proc.stdout
+
+    def test_include_wip_ref_merges_it(self, repo: Path, tmp_path: Path) -> None:
+        """A named WIP branch is merged and said to be; a name that matches
+        no WIP or held branch is a warning."""
+        push_task_branch(repo, "claude/w", WIP_MODEL, "WIP: x")
+        proc = self._full(
+            repo,
+            tmp_path,
+            "--include-wip-ref",
+            "origin/claude/w",
+            "--include-wip-ref",
+            "origin/claude/a",
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert (
+            "    including origin/claude/w, whose tip is WIP or held (--include-wip-ref): WIP: x\n"
+            "    found 3 unmerged branch(es):\n"
+        ) in proc.stdout
+        assert proc.stderr.startswith(
+            "WARNING: --include-wip-ref 'origin/claude/a' matched no unmerged branch whose tip"
+            " is WIP or held\n"
+        )
+        assert self._merged(repo, "origin/claude/w")
+        assert "### Not included" not in proc.stdout
+
+    def test_every_candidate_wip_or_held_exits_3(self, repo: Path) -> None:
+        """As when --exclude-ref leaves nothing: nothing is created."""
+        push_task_branch(repo, "claude/w", WIP_MODEL, "WIP: x")
+        push_task_branch(
+            repo, "claude/h", {"inst/modeldb/H_2016_h.R": "# H\n"}, "H held for review"
+        )
+        proc = self._merge(
+            repo,
+            os.environ.copy(),
+            "--yes",
+            "--exclude-ref",
+            "origin/claude/a",
+            "--exclude-ref",
+            "origin/claude/b",
+        )
+        assert (proc.returncode, proc.stderr) == (
+            3,
+            "ERROR: the tip of every unmerged branch is WIP or held (listed above);"
+            " --include-wip-ref <ref> merges one anyway\n",
+        )
+        assert (
+            "    excluding origin/claude/h, whose tip is WIP or held: H held for review\n"
+            "    excluding origin/claude/w, whose tip is WIP or held: WIP: x\n"
+        ) in proc.stdout
+        assert not (repo / ".worktrees").exists()
+
+    @pytest.mark.parametrize(
+        ("subject", "left_out"),
+        [
+            ("WIP: Kanodia 2016 anti-TfR/BACE1 bispecific QSP model (cyno)", True),
+            ("Kanodia 2016 held for author query on Table 2 DegC", True),
+            ("wip checkpoint", True),
+            ("WIP", True),
+            ("Model parked on hold until the supplement arrives", True),
+            ("DO NOT MERGE: scratch", True),
+            ("Add W 2016 model", False),
+            ("WIPE the stale cache", False),
+            ("Doses withheld for toxicity", False),
+            ("Hold-out validation of the W 2016 model", False),
+        ],
+    )
+    def test_which_subjects_mark_a_branch(self, repo: Path, subject: str, left_out: bool) -> None:
+        """WIP at the start, and "held for", "on hold" or "DO NOT MERGE" as
+        words anywhere; "held for" inside "withheld for" is not one."""
+        push_task_branch(repo, "claude/w", WIP_MODEL, subject)
+        proc = run("bash", MERGE_BRANCHES, "--repo", repo, "--dry-run")
+        assert (proc.returncode, proc.stderr) == (0, ""), proc.stdout
+        assert (
+            f"    excluding origin/claude/w, whose tip is WIP or held: {subject}\n" in proc.stdout
+        ) is left_out
+        assert ("claude/w" in [row[0] for row in _survey_rows(proc.stdout)]) is not left_out
+
+    def test_finish_lists_what_the_run_left_out(self, repo: Path, tmp_path: Path) -> None:
+        """The run stops at the vignettes; the PR text --finish prints lists
+        the WIP branch from the run's record."""
+        push_task_branch(repo, "claude/w", WIP_MODEL, "Kanodia 2016 held for author query")
+        env = _env_with_first(_bin_dir(tmp_path, "bin", {"Rscript": DYING_VALIDATOR}))
+        proc = self._merge(repo, env, "--yes", "--skip-r-regen", "--skip-check", "--skip-push")
+        assert proc.returncode == 8, proc.stdout + proc.stderr
+        done = self._merge(repo, env, "--finish", "--skip-vignettes", "--skip-push")
+        assert done.returncode == 0, done.stdout + done.stderr
+        assert _not_included("`claude/w`: Kanodia 2016 held for author query") in done.stdout
+
+
 AGE_SECTION = (
     "\n## Age\n\n### AGE (**canonical for age**)\n\n- **Example models:** `Base_2000_y.R` (age).\n"
 )

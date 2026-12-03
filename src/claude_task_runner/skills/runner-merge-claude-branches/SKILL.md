@@ -45,7 +45,7 @@ bash /home/bill/.claude/skills/runner-merge-claude-branches/merge_branches.sh \
     --repo /home/bill/github/nlmixr2/nlmixr2lib \
     --base origin/main \
     --pattern 'origin/claude/*' \
-    --exclude-ref origin/claude/<wip-task-branch> \
+    --exclude-ref origin/claude/<branch-with-its-own-pr> \
     --branch-name "merge-all-claude-branches-$(date +%F)"
 ```
 
@@ -60,8 +60,10 @@ content, after the branch forked (a branch that was squash-merged or
 cherry-picked to main and then edited there, say): the merge would replace
 main's copy with the branch's. A file a branch renames onto a path counts as
 adding that path: the survey reads branches without rename detection. `--exclude-ref`
-(repeatable) leaves out a branch the pattern matches -- a WIP checkpoint, or a
-branch that already has its own PR -- and prints each exclusion in the survey. The flags
+(repeatable) leaves out a branch the pattern matches -- a branch that already
+has its own PR, say -- and prints each exclusion in the survey. A branch whose
+tip commit marks it WIP or held is left out without being named (step 1);
+`--include-wip-ref` (repeatable) merges one anyway. The flags
 have sensible defaults for the nlmixr2lib popPK ingestion use case;
 override per repo. `--extra-ref` (repeatable) adds a hand-picked branch the
 pattern does not match; it reaches every repair and verify step. An excluded
@@ -133,6 +135,23 @@ one `<ref> <merged commit> <fork point>` line each.
    one-off transition pass over such branches, fall back to a
    path-based check — "does this branch add a model `.R` file whose
    path is absent on main?".)
+
+   **WIP and held branches are left out.** The survey reads each unmerged
+   branch's tip subject and leaves the branch out when the subject starts
+   with `WIP` (or `wip`) or holds `held for`, `on hold` or `DO NOT MERGE` as
+   words. Parked work is committed with a `WIP:` subject (the
+   `/agent-stop-and-ask` hold path), and its task can be `completed` while
+   the branch waits on an author query, so neither the pattern nor the queue
+   tells it apart: on 2026-12-02 Kanodia 2016's `WIP: ... held for author
+   query` branch reached the consolidation with no article and broke three
+   source-tree tests and a navbar link in CI. Only the tip counts, so a
+   branch whose WIP commit a later commit finished is merged. Each exclusion
+   is printed with its subject (by `--dry-run` too), and the PR text lists
+   them under "Not included". `--include-wip-ref <ref>` (repeatable) merges a
+   named one anyway; one that names no unmerged WIP or held branch is a
+   warning. When every unmerged branch is WIP or held the survey stops
+   (exit 3), as it does when `--exclude-ref` leaves nothing. A fold-in round
+   applies the same filter.
 
 2. **Operator confirms scope.** Present the list via
    `AskUserQuestion` with options for: all branches, the new-model
@@ -931,7 +950,8 @@ branch adds a name), pass `--union-file <path>` to
 ### `--dry-run` mode
 
 `merge_branches.sh --dry-run` runs steps 1-2 (survey + confirm
-scope) but stops before creating the worktree. Use this to see
+scope), the WIP and held branches it leaves out included, but stops
+before creating the worktree. Use this to see
 which branches would be folded in before committing to the merge,
 then run again with `--yes` once the operator agrees.
 
@@ -999,7 +1019,8 @@ round's `--base`):
 It reads `--pattern`, `--union-file`, the register files and `--extra-ref`
 from the round before (a given `--extra-ref` is added; another input that
 conflicts exits 2), so the command needs only `--repo` and `--branch-name`.
-`--exclude-ref` applies to the round it is given on: give it again. The
+`--exclude-ref` and `--include-wip-ref` apply to the round they are given on:
+give them again. The
 worktree must be clean, and the round before must have completed its repairs
 and passed its revert check on the registers as they stand (exit 3): a round
 that stopped at the revert check, or whose registers a commit changed after

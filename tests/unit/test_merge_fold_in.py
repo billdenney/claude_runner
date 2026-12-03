@@ -124,6 +124,24 @@ def test_a_fold_in_keeps_every_bullet_and_entry_the_consolidation_added(
     )
 
 
+def test_a_fold_in_leaves_out_a_wip_or_held_branch(consolidated: Path) -> None:
+    """A later round can pick up a parked branch as a first round can: the
+    survey leaves it out and the PR text lists it; claude/c is folded in."""
+    repo = consolidated
+    held = "Kanodia 2016 held for author query on Table 2 DegC"
+    push_task_branch(repo, "claude/k", {"inst/modeldb/K_2016_k.R": "# K\n"}, held)
+    proc = merge(repo, "--fold-in", "--yes", *NO_R)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert (
+        f"    excluding origin/claude/k, whose tip is WIP or held: {held}\n"
+        "    found 1 unmerged branch(es):\n"
+    ) in proc.stdout
+    assert f"\n- `claude/k`: {held}\n\n### Mechanical regeneration commit\n" in proc.stdout
+    wt = repo / ".worktrees" / BRANCH
+    assert not (wt / "inst" / "modeldb" / "K_2016_k.R").exists()
+    assert (wt / "inst" / "modeldb" / "C_2020_c.R").exists()
+
+
 def test_a_fold_in_with_nothing_new_does_nothing(consolidated: Path) -> None:
     repo = consolidated
     git(repo, "push", "-q", "origin", "--delete", "claude/c")

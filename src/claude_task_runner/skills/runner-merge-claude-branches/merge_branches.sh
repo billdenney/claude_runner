@@ -2,7 +2,8 @@
 # Consolidate per-task claude/* branches into one review-ready branch.
 #
 # End-to-end orchestrator for /runner-merge-claude-branches. Runs:
-#   1. Pre-flight survey (which branches have unmerged commits; stops if two
+#   1. Pre-flight survey (which branches have unmerged commits, leaving out
+#      each whose tip commit subject marks it WIP or held; stops if two
 #      branches add one path with different content, or a branch adds a path
 #      the base already has with other content)
 #   2. Worktree creation off the configured base
@@ -70,8 +71,19 @@
 #                           --extra-ref origin/add-Fiedler-Kelly_2019_fremanezumab.
 #                           Flows through to every repair and verify step.
 #   --exclude-ref <refname> Fully-qualified ref to leave out even though the
-#                           pattern matches it (repeatable), e.g. a WIP task
-#                           branch: --exclude-ref origin/claude/oasweep_PMC6813168.
+#                           pattern matches it (repeatable), e.g. a branch that
+#                           has its own PR:
+#                           --exclude-ref origin/claude/oasweep_PMC6813168.
+#   --include-wip-ref <refname>
+#                           Fully-qualified ref to merge although its tip
+#                           commit's subject marks it WIP or held (repeatable).
+#                           Without it the survey leaves out every branch whose
+#                           tip subject starts with WIP, or holds "held for",
+#                           "on hold" or "DO NOT MERGE" as words; it prints each
+#                           one it leaves out with the subject, and the PR text
+#                           lists them under "Not included". Only the tip
+#                           counts: a later commit on top of a WIP one makes
+#                           the branch eligible again.
 #   --branch-name <name>    New consolidation branch name
 #                           (default: merge-all-claude-branches-<YYYY-MM-DD>).
 #   --forbid-path <path>    Repo-relative path that must NOT come back if the
@@ -172,7 +184,9 @@
 #                           --extra-ref values are added; a conflicting other
 #                           input exits 2); --base, when given, must be the
 #                           base the PR text counts from. --exclude-ref
-#                           applies to this round only. Needs a clean worktree
+#                           and --include-wip-ref apply to this round only;
+#                           the survey leaves out WIP and held tips as a
+#                           first round's does. Needs a clean worktree
 #                           whose round completed its repairs and passed its
 #                           revert check on the registers as they stand
 #                           (exit 3), and
@@ -181,7 +195,9 @@
 #                           confirmed, unless --hand-union-done is given. A
 #                           round that stops is completed with --finish, as a
 #                           run is.
-#   --dry-run               Print the survey and exit before creating the worktree.
+#   --dry-run               Print the survey, the WIP and held branches it
+#                           leaves out included, and exit before creating the
+#                           worktree.
 #   --yes                   Don't prompt; assume yes to "create worktree".
 #                           Required when stdin is not a terminal, as in an
 #                           agent's shell: without it the script stops at the
@@ -199,7 +215,8 @@
 #   3  pre-flight failure: --repo is not a git working tree, python3 missing,
 #      Rscript missing while an R step is enabled (the source-tree tests count
 #      when --base has their script), git fetch failed, --base or
-#      an --extra-ref does not resolve, no branch matched, a survey diff
+#      an --extra-ref does not resolve, no branch matched, the tip of every
+#      unmerged branch is WIP or held, a survey diff
 #      failed (no merge base, or a shallow clone), no --yes without a
 #      terminal, or the worktree already exists; for --finish or --fold-in, no
 #      worktree, a worktree on another branch, one with uncommitted changes or
@@ -319,6 +336,15 @@ DRY_RUN=0
 ASSUME_YES=0
 EXTRA_REFS=()
 EXCLUDE_REFS=()
+INCLUDE_WIP_REFS=()
+# A tip subject that marks a branch parked: WIP (or wip) at the start, or
+# "held for", "on hold" or "DO NOT MERGE" as words anywhere. POSIX ERE has no
+# \b, so each word boundary is spelled out.
+WIP_RE='^(WIP|wip)([^[:alnum:]_]|$)|(^|[^[:alnum:]_])(held for|on hold|DO NOT MERGE)([^[:alnum:]_]|$)'
+# The branches the survey left out for a WIP or held tip, and every surveyed
+# branch's tip subject; --finish reads them back from the recorded inputs.
+WIP_EXCLUDED=()
+declare -A SUBJECT=()
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -565,6 +591,9 @@ record_inputs() {  # the gates' inputs and every ref merged, at the commit merge
     for item in "${MERGED_REFS[@]}"; do
       printf 'merged\t%s\t%s\n' "$item" "$(git rev-parse "$item^{commit}")"
     done
+    for item in "${WIP_EXCLUDED[@]:-}"; do
+      if [[ -n "$item" ]]; then printf 'wip-excluded\t%s\t%s\n' "$item" "${SUBJECT[$item]}"; fi
+    done
   } > "$INPUTS_FILE"
 }
 
@@ -588,6 +617,12 @@ read_inputs() {  # <--finish|--fold-in>: the recorded inputs; a conflicting one 
       merged)
         if [[ "$mode" == --finish ]] && ! git cat-file -e "$sha^{commit}" 2>/dev/null; then
           die 3 "--finish: the run merged $value at $sha, which is not in this repository's objects; fetch it, then run --finish again."
+        fi ;;
+      # The PR text --finish prints lists them; a fold-in surveys afresh.
+      wip-excluded)
+        if [[ "$mode" == --finish ]]; then
+          WIP_EXCLUDED+=("$value")
+          SUBJECT["$value"]=$sha
         fi ;;
     esac
   done < "$INPUTS_FILE"
@@ -1025,7 +1060,7 @@ push_and_report() {  # push the branch (unless --skip-push) and print the PR tex
   echo
   echo "Suggested PR body:"
   echo
-  local regen_text check_line vignette_line source_tree_line=""
+  local regen_text check_line vignette_line source_tree_line="" not_included="" wip
   local check_cmd='`devtools::check(error_on = "error", args = "--no-build-vignettes")`'
   if stage_ran regen; then
     regen_text="After the merges, the registry regeneration ran:"
@@ -1049,6 +1084,15 @@ push_and_report() {  # push the branch (unless --skip-push) and print the PR tex
   else
     vignette_line="- [ ] Every vignette under \`vignettes/articles/\` renders ($(stage_skip_note vignettes); run verify_vignettes_parallel.R before merging)"
   fi
+  if (( ${#WIP_EXCLUDED[@]} )); then
+    not_included="### Not included"$'\n\n'
+    not_included+="Left out because the tip commit marks the branch WIP or held"$'\n'
+    not_included+="(\`--include-wip-ref <ref>\` merges one anyway):"$'\n\n'
+    for wip in "${WIP_EXCLUDED[@]}"; do
+      not_included+="- \`${wip#origin/}\`: ${SUBJECT[$wip]}"$'\n'
+    done
+    not_included+=$'\n'
+  fi
   cat <<EOF
 ## Summary
 
@@ -1062,7 +1106,7 @@ branch.
 - $ASCII_FIXES vignette ASCII-gate cleanup(s)
 - $OTHER_COMMITS other (follow-up edits, model updates, etc.)
 
-### Mechanical regeneration commit
+$not_included### Mechanical regeneration commit
 
 $regen_text
 
@@ -1440,6 +1484,7 @@ while [[ $# -gt 0 ]]; do
     --pattern) need_value "$@"; PATTERN="$2"; PATTERN_GIVEN=1; shift 2 ;;
     --extra-ref) need_value "$@"; EXTRA_REFS+=("$2"); shift 2 ;;
     --exclude-ref) need_value "$@"; EXCLUDE_REFS+=("$2"); shift 2 ;;
+    --include-wip-ref) need_value "$@"; INCLUDE_WIP_REFS+=("$2"); shift 2 ;;
     --branch-name) need_value "$@"; BRANCH_NAME="$2"; shift 2 ;;
     --union-file) need_value "$@"; UNION_FILE="$2"; UNION_FILE_GIVEN=1; shift 2 ;;
     --register-file) need_value "$@"; REGISTER_FILES+=("$2"); REGISTERS_GIVEN=1; shift 2 ;;
@@ -1676,6 +1721,36 @@ if [[ ${#UNMERGED[@]} -eq 0 ]]; then
   exit 0
 fi
 
+# Leave out a branch whose tip is WIP or held. Parked work is committed with a
+# "WIP:" subject (the /agent-stop-and-ask hold path), and its task can be
+# completed while the branch waits, so neither the pattern nor the queue tells
+# it apart from finished work. Only the tip counts: a branch whose WIP commit a
+# later commit finished is merged. --include-wip-ref merges a named one anyway.
+KEPT=()
+for br in "${UNMERGED[@]}"; do
+  subj=$(git log -1 --format=%s "$br")
+  SUBJECT["$br"]=$subj
+  if ! [[ "$subj" =~ $WIP_RE ]]; then
+    KEPT+=("$br")
+  elif [[ " ${INCLUDE_WIP_REFS[*]:-} " == *" $br "* ]]; then
+    echo "    including $br, whose tip is WIP or held (--include-wip-ref): $subj"
+    KEPT+=("$br")
+  else
+    echo "    excluding $br, whose tip is WIP or held: $subj"
+    WIP_EXCLUDED+=("$br")
+  fi
+done
+for inc in "${INCLUDE_WIP_REFS[@]:-}"; do
+  [[ -n "$inc" ]] || continue
+  if [[ -z "${SUBJECT[$inc]+set}" ]] || ! [[ "${SUBJECT[$inc]}" =~ $WIP_RE ]]; then
+    echo "WARNING: --include-wip-ref '$inc' matched no unmerged branch whose tip is WIP or held" >&2
+  fi
+done
+if (( ! ${#KEPT[@]} )); then
+  die 3 "the tip of every unmerged branch is WIP or held (listed above); --include-wip-ref <ref> merges one anyway"
+fi
+UNMERGED=("${KEPT[@]}")
+
 # What a branch changed since it forked from the base (three dots), not the
 # difference between the two tips: a branch cut from an older main would
 # otherwise count main's later changes as its own files. Without rename
@@ -1695,7 +1770,7 @@ for br in "${UNMERGED[@]}"; do
   ahead=$(git rev-list --count "$BASE..$br")
   changed=$(branch_diff "$br" "") || exit $?
   files=$(printf '%s\n' "$changed" | grep -c . || true)
-  subj=$(git log -1 --format='%s' "$br")
+  subj=${SUBJECT[$br]}
   printf "      %-65s  ahead=%s  files=%s  %s\n" "${br#origin/}" "$ahead" "$files" "${subj:0:60}"
 done
 
