@@ -196,7 +196,11 @@
 #                           base the PR text counts from. --exclude-ref
 #                           and --include-wip-ref apply to this round only;
 #                           the survey leaves out WIP and held tips as a
-#                           first round's does. Needs a clean worktree
+#                           first round's does. A round with nothing new to
+#                           fold in -- no unmerged branch, none left after
+#                           --exclude-ref, or only WIP and held ones, which
+#                           the survey lists -- exits 0 without merging.
+#                           Needs a clean worktree
 #                           whose round completed its repairs and passed its
 #                           revert check on the registers as they stand
 #                           (exit 3), and
@@ -216,7 +220,9 @@
 #
 # Exit codes:
 #   0  success; also a completed --dry-run, no unmerged branches, or the
-#      operator answering no at the prompt
+#      operator answering no at the prompt; on --fold-in, also nothing new to
+#      fold in: no branch left after --exclude-ref, or every unmerged branch
+#      WIP or held (the survey lists them)
 #   1  an unexpected command failure
 #   2  bad arguments: an unknown flag, a flag missing its value, a
 #      non-numeric --vignette-jobs / --vignette-timeout, a --vignette-libs
@@ -226,8 +232,8 @@
 #   3  pre-flight failure: --repo is not a git working tree, python3 missing,
 #      Rscript missing while an R step is enabled (the source-tree tests count
 #      when --base has their script), git fetch failed, --base or
-#      an --extra-ref does not resolve, no branch matched, the tip of every
-#      unmerged branch is WIP or held, a survey diff
+#      an --extra-ref does not resolve, no branch matched or, on a first
+#      round, the tip of every unmerged branch is WIP or held, a survey diff
 #      failed (no merge base, or a shallow clone), no --yes without a
 #      terminal, or the worktree already exists; for --finish or --fold-in, no
 #      worktree, a worktree on another branch, one with uncommitted changes or
@@ -1737,6 +1743,12 @@ for ex in "${EXCLUDE_REFS[@]:-}"; do
   fi
 done
 if [[ ${#ALL_MATCHES[@]} -eq 0 && ${#EXTRA_REFS[@]} -eq 0 ]]; then
+  # A fold-in's pattern is the recorded one, so a round it leaves nothing to
+  # has nothing new to fold in; on a first round it is a wrong pattern.
+  if (( FOLD_IN )); then
+    echo "==> No branch matches $PATTERN after any --exclude-ref; nothing new to fold in."
+    exit 0
+  fi
   die 3 "no branches matched refspec '$PATTERN' under refs/remotes/ (after any --exclude-ref) and no --extra-ref supplied"
 fi
 for er in "${EXTRA_REFS[@]:-}"; do
@@ -1791,6 +1803,12 @@ for inc in "${INCLUDE_WIP_REFS[@]:-}"; do
   fi
 done
 if (( ! ${#KEPT[@]} )); then
+  # A branch a fold-in left out stays unmerged against every later round's
+  # base, so a round that finds only parked branches has nothing new.
+  if (( FOLD_IN )); then
+    echo "==> Every unmerged branch is WIP or held (listed above); nothing new to fold in."
+    exit 0
+  fi
   die 3 "the tip of every unmerged branch is WIP or held (listed above); --include-wip-ref <ref> merges one anyway"
 fi
 UNMERGED=("${KEPT[@]}")

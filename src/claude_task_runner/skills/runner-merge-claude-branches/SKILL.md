@@ -149,9 +149,12 @@ one `<ref> <merged commit> <fork point>` line each.
    is printed with its subject (by `--dry-run` too), and the PR text lists
    them under "Not included". `--include-wip-ref <ref>` (repeatable) merges a
    named one anyway; one that names no unmerged WIP or held branch is a
-   warning. When every unmerged branch is WIP or held the survey stops
-   (exit 3), as it does when `--exclude-ref` leaves nothing. A fold-in round
-   applies the same filter.
+   warning. On a first round, when every unmerged branch is WIP or held the
+   survey stops (exit 3), as it does when `--exclude-ref` leaves nothing. A
+   fold-in round applies the same filter; a branch it leaves out stays
+   unmerged against every later round's base, so a fold-in that finds only
+   WIP or held branches, or none left after `--exclude-ref`, lists them and
+   exits 0 with nothing new to fold in.
 
    Regression tests: `TestWipBranches` in
    `tests/unit/test_merge_skill_scripts.py`, and the WIP case in
@@ -1068,7 +1071,9 @@ It reads `--pattern`, `--union-file`, the register files, `--vignette-libs`
 and `--extra-ref` from the round before (a given `--extra-ref` is added; another input that
 conflicts exits 2), so the command needs only `--repo` and `--branch-name`.
 `--exclude-ref` and `--include-wip-ref` apply to the round they are given on:
-give them again. The
+give them again. A round with nothing new to fold in -- no unmerged branch,
+none left after `--exclude-ref`, or only WIP and held ones, which the survey
+lists -- exits 0 and changes nothing. The
 worktree must be clean, and the round before must have completed its repairs
 and passed its revert check on the registers as they stand (exit 3): a round
 that stopped at the revert check, or whose registers a commit changed after

@@ -142,6 +142,46 @@ def test_a_fold_in_leaves_out_a_wip_or_held_branch(consolidated: Path) -> None:
     assert (wt / "inst" / "modeldb" / "C_2020_c.R").exists()
 
 
+def test_a_fold_in_that_finds_only_parked_branches_has_nothing_new(
+    consolidated: Path,
+) -> None:
+    """A branch a round left out stays unmerged against every later round's
+    base. With claude/c gone and only that branch left, the fold-in lists it
+    and exits 0 without merging, rather than failing as a first round whose
+    candidates are all WIP does."""
+    repo = consolidated
+    git(repo, "push", "-q", "origin", "--delete", "claude/c")
+    push_task_branch(repo, "claude/k", {"inst/modeldb/K_2016_k.R": "# K\n"}, "WIP: K 2016")
+    wt = repo / ".worktrees" / BRANCH
+    tip = git(wt, "rev-parse", "HEAD")
+    proc = merge(repo, "--fold-in", "--yes", *NO_R)
+    assert (proc.returncode, proc.stderr) == (0, ""), proc.stdout
+    assert proc.stdout.endswith(
+        "    excluding origin/claude/k, whose tip is WIP or held: WIP: K 2016\n"
+        "==> Every unmerged branch is WIP or held (listed above); nothing new to fold in.\n"
+    )
+    assert git(wt, "rev-parse", "HEAD") == tip
+    assert not path_in_git_dir(wt, "fold-in-merging").exists()
+
+
+def test_a_fold_in_with_every_branch_excluded_has_nothing_new(consolidated: Path) -> None:
+    """With the first round's branches deleted from origin, --exclude-ref
+    leaves the pattern nothing; on a fold-in that is nothing new (exit 0),
+    where a first round stops (exit 3) on a pattern that matches nothing."""
+    repo = consolidated
+    git(repo, "push", "-q", "origin", "--delete", "claude/a", "claude/b")
+    wt = repo / ".worktrees" / BRANCH
+    tip = git(wt, "rev-parse", "HEAD")
+    proc = merge(repo, "--fold-in", "--yes", "--exclude-ref", "origin/claude/c", *NO_R)
+    assert (proc.returncode, proc.stderr) == (0, ""), proc.stdout
+    assert proc.stdout.endswith(
+        "    excluding origin/claude/c (--exclude-ref)\n"
+        "==> No branch matches origin/claude/* after any --exclude-ref; nothing new to fold"
+        " in.\n"
+    )
+    assert git(wt, "rev-parse", "HEAD") == tip
+
+
 def test_a_fold_in_with_nothing_new_does_nothing(consolidated: Path) -> None:
     repo = consolidated
     git(repo, "push", "-q", "origin", "--delete", "claude/c")
