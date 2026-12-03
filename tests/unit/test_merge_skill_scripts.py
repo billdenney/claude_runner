@@ -1421,7 +1421,8 @@ def _stub_rscript(log: Path, flags: Path) -> str:
     regeneration writes man/modeldb.Rd (an edit when the branch has it) and
     creates data/modeldb.rda; the source-tree tests print the environment
     and directory they ran in, then SOURCE_TREE_PASSING or _FAILING; the
-    vignette validator records one vignette."""
+    vignette validator writes its command line to ``<log>.args`` and records
+    one vignette."""
     stages = ("regen", "sourcetree", "check", "vig")
     flag = {stage: shlex.quote(str(flags / f"fail-{stage}")) for stage in stages}
     out = shlex.quote(str(log))
@@ -1446,6 +1447,7 @@ case "$*" in
     if [[ -e {flag["check"]} ]]; then echo "Error: check failed"; exit 1; fi ;;
   *verify_vignettes_parallel.R*)
     echo vignettes >> {out}
+    echo "$*" >> {out}.args
     while [[ $# -gt 0 ]]; do [[ "$1" == --results ]] && results="$2"; shift; done
     if [[ -e {flag["vig"]} ]]; then
       echo '{{"ok":false,"file":"x.Rmd"}}' > "$results"; echo "[FAIL] x.Rmd"; exit 1
@@ -2235,6 +2237,137 @@ class TestMergeBranchesHandUnion:
             comp in registers
         )
         assert git(repo, "ls-remote", "origin", f"refs/heads/{CONSOLIDATION}") != ""
+
+
+class TestVignetteLibs:
+    """--vignette-libs reaches verify_vignettes_parallel.R as --libs, from a
+    run and from the --finish and --fold-in that read it back. The stub
+    Rscript writes each validator command line to ``<log>.args``."""
+
+    @staticmethod
+    def _r_env(tmp_path: Path, fail: str | None = None) -> tuple[dict[str, str], Path, Path]:
+        log, flags = tmp_path / "r-stages.log", tmp_path / "flags"
+        flags.mkdir()
+        if fail:
+            (flags / f"fail-{fail}").touch()
+        bin_dir = _bin_dir(tmp_path, "bin", {"Rscript": _stub_rscript(log, flags)})
+        return _env_with_first(bin_dir), log, flags
+
+    @staticmethod
+    def _merge(
+        repo: Path, env: dict[str, str], *flags: str | Path, cwd: Path | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        return run(
+            "bash",
+            MERGE_BRANCHES,
+            "--repo",
+            repo,
+            "--branch-name",
+            CONSOLIDATION,
+            "--skip-push",
+            *flags,
+            env=env,
+            cwd=cwd,
+        )
+
+    @staticmethod
+    def _libs_given(log: Path) -> list[list[str]]:
+        """``--libs`` and its value in each validator command line, in
+        order; ``[]`` for a line without it."""
+        given = []
+        for line in Path(f"{log}.args").read_text().splitlines():
+            words = shlex.split(line)
+            at = words.index("--libs") if "--libs" in words else len(words)
+            given.append(words[at : at + 2])
+        return given
+
+    @staticmethod
+    def _inputs(repo: Path) -> str:
+        wt = repo / ".worktrees" / CONSOLIDATION
+        path = git(wt, "rev-parse", "--path-format=absolute", "--git-path", "merge-inputs")
+        return Path(path.strip()).read_text()
+
+    def test_a_run_passes_them_and_finish_reuses_them(self, repo: Path, tmp_path: Path) -> None:
+        """A relative path is read from where the run started and recorded
+        absolute; the run stops at the vignettes, a --finish given another
+        library is refused, and one given none renders with the recorded one
+        and names it in the PR text."""
+        libs, other = tmp_path / "ci-lib", tmp_path / "other-lib"
+        libs.mkdir()
+        other.mkdir()
+        env, log, flags = self._r_env(tmp_path, fail="vig")
+        proc = self._merge(repo, env, "--yes", "--vignette-libs", "ci-lib", cwd=tmp_path)
+        assert proc.returncode == 8, proc.stdout + proc.stderr
+        assert f"s/vignette  libs={libs}\n" in proc.stdout
+        assert self._libs_given(log) == [["--libs", str(libs)]]
+        assert f"pattern\torigin/claude/*\nvignette-libs\t{libs}\n" in self._inputs(repo)
+        refused = self._merge(repo, env, "--finish", "--vignette-libs", other)
+        assert (refused.returncode, refused.stderr) == (
+            2,
+            f"ERROR: --finish uses the run's --vignette-libs {libs}; --vignette-libs {other}"
+            " conflicts with it.\n",
+        )
+        (flags / "fail-vig").unlink()
+        done = self._merge(repo, env, "--finish")
+        assert done.returncode == 0, done.stdout + done.stderr
+        assert self._libs_given(log) == [["--libs", str(libs)], ["--libs", str(libs)]]
+        assert (
+            "\n- [x] Every vignette under `vignettes/articles/` rendered before the push, with"
+            f" `{libs}` first on the library path (`--vignette-libs`)\n"
+        ) in done.stdout
+
+    def test_a_fold_in_reuses_them_and_refuses_others(self, repo: Path, tmp_path: Path) -> None:
+        """The round before's value: given again it is no conflict, a
+        different one exits 2 before anything is merged."""
+        libs, other = tmp_path / "ci-lib", tmp_path / "other-lib"
+        libs.mkdir()
+        other.mkdir()
+        env, log, _ = self._r_env(tmp_path)
+        first = self._merge(repo, env, "--yes", "--vignette-libs", libs)
+        assert first.returncode == 0, first.stdout + first.stderr
+        push_task_branch(repo, "claude/c", {"inst/modeldb/C_2022_c.R": "# C\n"}, "Add C 2022")
+        refused = self._merge(repo, env, "--fold-in", "--yes", "--vignette-libs", other)
+        assert (refused.returncode, refused.stderr) == (
+            2,
+            f"ERROR: --fold-in uses the run's --vignette-libs {libs}; --vignette-libs {other}"
+            " conflicts with it.\n",
+        )
+        again = self._merge(repo, env, "--fold-in", "--yes", "--vignette-libs", libs)
+        assert again.returncode == 0, again.stdout + again.stderr
+        assert self._libs_given(log) == [["--libs", str(libs)], ["--libs", str(libs)]]
+        assert f"\nvignette-libs\t{libs}\n" in self._inputs(repo)
+
+    def test_without_them_no_libs_reach_the_gate(self, repo: Path, tmp_path: Path) -> None:
+        """And a --finish of that run may not add them: the vignettes it
+        would not run again were rendered without them."""
+        env, log, _ = self._r_env(tmp_path)
+        proc = self._merge(repo, env, "--yes")
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert self._libs_given(log) == [[]]
+        assert "vignette-libs" not in self._inputs(repo)
+        assert "rendered before the push\n" in proc.stdout
+        refused = self._merge(repo, env, "--finish", "--vignette-libs", tmp_path)
+        assert (refused.returncode, refused.stderr) == (
+            2,
+            "ERROR: --finish uses the run's --vignette-libs (none); --vignette-libs"
+            f" {tmp_path} conflicts with it.\n",
+        )
+
+    @pytest.mark.parametrize("value", ["missing", "", ":"], ids=["missing", "empty", "colon"])
+    def test_a_value_that_names_no_directory_exits_2(
+        self, repo: Path, tmp_path: Path, value: str
+    ) -> None:
+        """Checked before anything is fetched or created: a typo must not
+        render against the wrong rxode2."""
+        given = str(tmp_path / value) if value == "missing" else value
+        proc = run("bash", MERGE_BRANCHES, "--repo", repo, "--vignette-libs", given)
+        message = (
+            f"ERROR: --vignette-libs names {given}, which is not a directory\n"
+            if value == "missing"
+            else f"ERROR: --vignette-libs '{given}' names no library\n"
+        )
+        assert (proc.returncode, proc.stdout, proc.stderr) == (2, "", message)
+        assert not (repo / ".worktrees").exists()
 
 
 class TestSourceTreeStage:

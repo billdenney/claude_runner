@@ -132,6 +132,14 @@
 #   --vignette-timeout <S>  Per-vignette wall-clock ceiling in seconds
 #                           (default: 900). Increase if you have a model
 #                           that legitimately needs >15 minutes.
+#   --vignette-libs <path>  A library the vignette validation puts first on
+#                           the library path, passed to
+#                           verify_vignettes_parallel.R as --libs: one
+#                           holding the rxode2 build CI renders with, say.
+#                           Several are separated with ':'; a relative path
+#                           is read from the current directory. Recorded with
+#                           the run's inputs, so --finish and --fold-in use
+#                           it; a different value given to either exits 2.
 #   --skip-push             Don't push the branch (steps 1-9 only).
 #   --finish                Complete a run that stopped (a hand union, exit 9,
 #                           or a failed gate) once the fix is committed: run the
@@ -141,8 +149,9 @@
 #                           --branch-name (every stop --finish can complete
 #                           prints them, with any vignette settings) and reads
 #                           the run's other inputs -- --base, --pattern,
-#                           --extra-ref, --union-file and the register files
-#                           -- from the worktree, refusing a conflicting one
+#                           --extra-ref, --union-file, the register files and
+#                           --vignette-libs -- from the worktree, refusing a
+#                           conflicting one
 #                           given here (exit 2). Its gates read every ref the
 #                           run merged at the commit it merged, so a ref
 #                           rewritten or pruned since changes nothing; a
@@ -179,8 +188,9 @@
 #                           --pattern branches with commits the branch lacks,
 #                           merge them, run every repair and gate again
 #                           against that tip, the R steps and the push. Reads
-#                           --pattern, --union-file, the register files and
-#                           --extra-ref from the round before (the given
+#                           --pattern, --union-file, the register files,
+#                           --vignette-libs and --extra-ref from the round
+#                           before (the given
 #                           --extra-ref values are added; a conflicting other
 #                           input exits 2); --base, when given, must be the
 #                           base the PR text counts from. --exclude-ref
@@ -209,7 +219,8 @@
 #      operator answering no at the prompt
 #   1  an unexpected command failure
 #   2  bad arguments: an unknown flag, a flag missing its value, a
-#      non-numeric --vignette-jobs / --vignette-timeout, --finish with
+#      non-numeric --vignette-jobs / --vignette-timeout, a --vignette-libs
+#      path that is not a directory, --finish with
 #      --fold-in, or, for --finish or --fold-in, an input that conflicts with
 #      the one the run recorded
 #   3  pre-flight failure: --repo is not a git working tree, python3 missing,
@@ -327,6 +338,9 @@ VIGNETTE_JOBS=""
 DEFAULT_VIGNETTE_TIMEOUT=900
 VIGNETTE_TIMEOUT=$DEFAULT_VIGNETTE_TIMEOUT
 VIGNETTE_JOBS_GIVEN=0
+# --vignette-libs, as absolute paths joined with ':'.
+VIGNETTE_LIBS=""
+VIGNETTE_LIBS_GIVEN=0
 SKIP_PUSH=0
 ACCEPT_VERIFIER_LOSSES=0
 ACCEPT_LINE_LOSSES=0
@@ -581,6 +595,7 @@ record_inputs() {  # the gates' inputs and every ref merged, at the commit merge
     printf 'base\t%s\n' "$BASE"
     printf 'pr-base\t%s\n' "$PR_BASE"
     printf 'pattern\t%s\n' "$PATTERN"
+    if [[ -n "$VIGNETTE_LIBS" ]]; then printf 'vignette-libs\t%s\n' "$VIGNETTE_LIBS"; fi
     printf 'union-file\t%s\n' "$UNION_FILE"
     for item in "${EXTRA_REFS[@]:-}"; do
       if [[ -n "$item" ]]; then printf 'extra-ref\t%s\n' "$item"; fi
@@ -603,6 +618,7 @@ same_list() {  # <a> <b>: two newline-separated lists hold the same items
 
 read_inputs() {  # <--finish|--fold-in>: the recorded inputs; a conflicting one given here is refused
   local mode=$1 key value sha base="" pr_base="" pattern="" union="" extras=() registers=() given
+  local vlibs=""
   if [[ ! -s "$INPUTS_FILE" ]]; then
     die 3 "$mode: $WT_ABS has no recorded inputs: its run stopped before its merges completed. Re-run on a fresh --branch-name."
   fi
@@ -611,6 +627,7 @@ read_inputs() {  # <--finish|--fold-in>: the recorded inputs; a conflicting one 
       base) base=$value ;;
       pr-base) pr_base=$value ;;
       pattern) pattern=$value ;;
+      vignette-libs) vlibs=$value ;;
       union-file) union=$value ;;
       extra-ref) extras+=("$value") ;;
       register-file) registers+=("$value") ;;
@@ -640,6 +657,9 @@ read_inputs() {  # <--finish|--fold-in>: the recorded inputs; a conflicting one 
   if (( UNION_FILE_GIVEN )) && [[ "$UNION_FILE" != "$union" ]]; then
     die 2 "$mode uses the run's --union-file '$union'; --union-file '$UNION_FILE' conflicts with it."
   fi
+  if (( VIGNETTE_LIBS_GIVEN )) && [[ "$VIGNETTE_LIBS" != "$vlibs" ]]; then
+    die 2 "$mode uses the run's --vignette-libs ${vlibs:-(none)}; --vignette-libs $VIGNETTE_LIBS conflicts with it."
+  fi
   given="$(printf '%s\n' "${EXTRA_REFS[@]:-}")"
   if [[ "$mode" == --finish && -n "$given" ]] && ! same_list "$given" "$(printf '%s\n' "${extras[@]:-}")"; then
     die 2 "--finish uses the run's --extra-ref values ($(join_paths "${extras[@]:-}")); those given conflict with them."
@@ -651,6 +671,7 @@ read_inputs() {  # <--finish|--fold-in>: the recorded inputs; a conflicting one 
   PR_BASE=$pr_base
   PATTERN=$pattern
   UNION_FILE=$union
+  VIGNETTE_LIBS=$vlibs
   REGISTER_FILES=("${registers[@]}")
   if [[ "$mode" == --fold-in ]]; then
     # The round before's extra refs that still resolve (one pruned since has
@@ -1081,8 +1102,11 @@ push_and_report() {  # push the branch (unless --skip-push) and print the PR tex
   fi
   if stage_ran vignettes; then
     vignette_line="- [x] Every vignette under \`vignettes/articles/\` rendered before the push"
+    if [[ -n "$VIGNETTE_LIBS" ]]; then
+      vignette_line+=", with \`$VIGNETTE_LIBS\` first on the library path (\`--vignette-libs\`)"
+    fi
   else
-    vignette_line="- [ ] Every vignette under \`vignettes/articles/\` renders ($(stage_skip_note vignettes); run verify_vignettes_parallel.R before merging)"
+    vignette_line="- [ ] Every vignette under \`vignettes/articles/\` renders ($(stage_skip_note vignettes); run verify_vignettes_parallel.R${VIGNETTE_LIBS:+ --libs $VIGNETTE_LIBS} before merging)"
   fi
   if (( ${#WIP_EXCLUDED[@]} )); then
     not_included="### Not included"$'\n\n'
@@ -1339,18 +1363,19 @@ run_check() {  # step 8: the devtools::check gate
 run_vignettes() {  # step 9: every vignette renders
   echo
   echo "==> Parallel vignette validation (every Rmd under vignettes/articles/)"
-  echo "    jobs=$VIGNETTE_JOBS  timeout=${VIGNETTE_TIMEOUT}s/vignette"
+  echo "    jobs=$VIGNETTE_JOBS  timeout=${VIGNETTE_TIMEOUT}s/vignette${VIGNETTE_LIBS:+  libs=$VIGNETTE_LIBS}"
   # In the worktree's git directory, so they never dirty the tree a later
   # regeneration commits.
   VIGNETTE_RESULTS="$(git rev-parse --path-format=absolute --git-path vignette-results.jsonl)"
   VIGNETTE_LOG="$(git rev-parse --path-format=absolute --git-path vignette-build.log)"
   rm -f "$VIGNETTE_RESULTS"  # never judge this run by an earlier run's results
-  local vignette_rc=0
+  local vignette_rc=0 libs=()
+  if [[ -n "$VIGNETTE_LIBS" ]]; then libs=(--libs "$VIGNETTE_LIBS"); fi
   Rscript "$SCRIPT_DIR/verify_vignettes_parallel.R" \
        --worktree "$WT_ABS" \
        --jobs "$VIGNETTE_JOBS" \
        --timeout "$VIGNETTE_TIMEOUT" \
-       --results "$VIGNETTE_RESULTS" 2>&1 | tee "$VIGNETTE_LOG" \
+       --results "$VIGNETTE_RESULTS" ${libs[@]+"${libs[@]}"} 2>&1 | tee "$VIGNETTE_LOG" \
        | { grep -E '^\[FAIL|^SUMMARY|^FAILURES|^--- rxode2|^WARNING: rxode2' || true; } || vignette_rc=$?
   if (( vignette_rc != 0 )) || grep -q '"ok":false' "$VIGNETTE_RESULTS" 2>/dev/null; then
     echo
@@ -1505,6 +1530,7 @@ while [[ $# -gt 0 ]]; do
     --skip-vignettes) SKIP_VIGNETTES=1; shift ;;
     --vignette-jobs) need_value "$@"; VIGNETTE_JOBS="$2"; VIGNETTE_JOBS_GIVEN=1; shift 2 ;;
     --vignette-timeout) need_value "$@"; VIGNETTE_TIMEOUT="$2"; shift 2 ;;
+    --vignette-libs) need_value "$@"; VIGNETTE_LIBS="$2"; VIGNETTE_LIBS_GIVEN=1; shift 2 ;;
     --skip-push) SKIP_PUSH=1; shift ;;
     --finish) FINISH=1; shift ;;
     --fold-in) FOLD_IN=1; shift ;;
@@ -1538,11 +1564,27 @@ fi
 # Each input is one line of the recorded inputs (record_inputs), fields split
 # by tabs, so a tab or a newline in one would cut it short there.
 for item in "--base=$BASE" "--pattern=$PATTERN" "--union-file=$UNION_FILE" \
+  "--vignette-libs=$VIGNETTE_LIBS" \
   "${REGISTER_FILES[@]/#/--register-file=}" "${EXTRA_REFS[@]/#/--extra-ref=}"; do
   if [[ "$item" == *$'\t'* || "$item" == *$'\n'* ]]; then
     die 2 "${item%%=*} $(printf '%q' "${item#*=}") holds a tab or a newline"
   fi
 done
+
+# --vignette-libs as absolute paths, read from the directory the script was
+# started in: --finish and --fold-in compare it with the recorded value, and
+# the validator runs from the worktree.
+if (( VIGNETTE_LIBS_GIVEN )); then
+  libs_given=$VIGNETTE_LIBS
+  VIGNETTE_LIBS=""
+  IFS=: read -r -a lib_dirs <<< "$libs_given"
+  for lib in "${lib_dirs[@]:-}"; do
+    [[ -n "$lib" ]] || continue
+    [[ -d "$lib" ]] || die 2 "--vignette-libs names $lib, which is not a directory"
+    VIGNETTE_LIBS+="${VIGNETTE_LIBS:+:}$(cd "$lib" && pwd)"
+  done
+  [[ -n "$VIGNETTE_LIBS" ]] || die 2 "--vignette-libs '$libs_given' names no library"
+fi
 
 # The same hand-picked refs for every repair and verify step: a step that
 # skips them repairs nothing those branches lost.

@@ -338,8 +338,8 @@ exists to repair. Repair, then regenerate.
    worktree, and run that command, without redoing the merge. The command
    names only `--repo`, `--branch-name` and any vignette settings: the run
    records its other inputs
-   (`--base`, `--pattern`, `--extra-ref`, the union and register files, and
-   every ref it merged) in the worktree's git directory, and `--finish` uses
+   (`--base`, `--pattern`, `--extra-ref`, the union and register files,
+   `--vignette-libs`, and every ref it merged) in the worktree's git directory, and `--finish` uses
    them, refusing a conflicting one given on its command line (exit 2) and
    reading every merged ref at the commit the run merged, so a ref rewritten
    or pruned since changes nothing; a recorded commit missing from the
@@ -764,6 +764,10 @@ exists to repair. Repair, then regenerate.
     with `--libs <that library>` (several, separated by `:`), which goes
     first on the library path: the package install builds against it, the
     DESCRIPTION-only library links from it, and the workers load from it.
+    From a consolidation run, `merge_branches.sh --vignette-libs <path>`
+    passes it as `--libs`; the run records it with its other inputs, so
+    `--finish` and `--fold-in` render with it too and refuse a different
+    value (exit 2), and the PR text names it.
     `merge_branches.sh` shows these lines on the console with the summary.
     `--offline` skips the r-universe query; `--rxode2-api <url|file>` reads
     the response from elsewhere (the tests use a file). A query that fails is
@@ -1060,8 +1064,8 @@ round's `--base`):
   the R steps and the push run as on a first round, and the PR text counts
   the whole branch from the first round's `--base`.
 
-It reads `--pattern`, `--union-file`, the register files and `--extra-ref`
-from the round before (a given `--extra-ref` is added; another input that
+It reads `--pattern`, `--union-file`, the register files, `--vignette-libs`
+and `--extra-ref` from the round before (a given `--extra-ref` is added; another input that
 conflicts exits 2), so the command needs only `--repo` and `--branch-name`.
 `--exclude-ref` and `--include-wip-ref` apply to the round they are given on:
 give them again. The
