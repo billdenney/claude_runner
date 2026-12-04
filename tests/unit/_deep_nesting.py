@@ -4,10 +4,12 @@ YAML loader.
 ``queue.store`` stops composing past :data:`MAX_YAML_DEPTH` levels and
 reports the list that holds the too-deep node. LibYAML 0.2.6 (bundled with
 PyYAML 6.0.4) also stops at :data:`LIBYAML_MAX_NESTING` levels, and its
-scanner reads ahead of the composer, so on a document that deep its
-"exceeded maximum nesting depth" comes first. LibYAML 0.2.5 (bundled with
-PyYAML 6.0.3) and the pure-Python loader have no limit of their own. Tests
-compare against :func:`deep_nesting_error` instead of either message.
+scanner reads a flow collection ahead of the composer, so on flow nesting
+that deep its "exceeded maximum nesting depth" comes first. Block nesting
+is not read ahead and still gets the composer's error. LibYAML 0.2.5
+(bundled with PyYAML 6.0.3) and the pure-Python loader have no limit of
+their own. Tests compare against :func:`deep_nesting_error` instead of
+either message.
 """
 
 from __future__ import annotations

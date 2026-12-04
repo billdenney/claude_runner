@@ -63,9 +63,10 @@ levels) and makes ``CSafeLoader`` on LibYAML 0.2.5 (bundled with PyYAML
 6.0.3) overflow the C stack and SEGFAULT the process (~26,000 levels on
 an 8 MiB stack, i.e. a 26 KB file, far under :data:`MAX_YAML_BYTES`).
 LibYAML 0.2.6 (bundled with PyYAML 6.0.4) has its own limit of 1,000
-levels, and its scanner reads ahead of the composer, so a document that
-deep fails with LibYAML's "exceeded maximum nesting depth" before this
-bound is reached; either way :func:`_load_yaml` raises
+levels, and its scanner reads a flow collection (``[[[...``) ahead of the
+composer, so flow nesting that deep fails with LibYAML's "exceeded
+maximum nesting depth" before this bound is reached; block nesting still
+stops here. Either way :func:`_load_yaml` raises
 :class:`QueueSchemaError`. Like :data:`MAX_YAML_BYTES` this is a
 parser-safety bound, not an operator setting (ADR-0014): raising it far
 enough would bring the segfault back."""

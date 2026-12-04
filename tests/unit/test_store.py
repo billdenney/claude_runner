@@ -53,7 +53,7 @@ from claude_task_runner.queue.store import (
     write_task_atomic,
 )
 
-from ._deep_nesting import deep_nesting_error
+from ._deep_nesting import LIBYAML_MAX_NESTING, deep_nesting_error
 from ._digit_limit import PAST_DIGIT_LIMIT, digit_limit_error
 
 QUEUE_FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "queue"
@@ -615,6 +615,25 @@ class TestDepthLimit:
         path = task_path_for(queue_dir, "x")
         write_task_atomic(Task(id="x", title="T", prompt="P", tags=tags), path)
         assert load_task(path).tags == tags
+
+    def test_deep_block_nesting_stops_at_the_limit(self, queue_dir: Path) -> None:
+        """LibYAML 0.2.6's own 1,000-level limit comes first only on flow
+        nesting, which its scanner reads ahead; block nesting that deep
+        still stops at MAX_YAML_DEPTH under either loader."""
+        path = task_path_for(queue_dir, "x")
+        path.write_text(
+            "id: x\ntitle: T\nprompt: P\ntags:\n" + "- " * (LIBYAML_MAX_NESTING + 1) + "x\n"
+        )
+        with pytest.raises(QueueSchemaError) as excinfo:
+            load_task(path)
+        # The error points at the level-64 list: the root mapping is level 1
+        # and the first "- " level 2, so it is the 63rd "- ", 0-based column
+        # 2 * 62, printed 1-based.
+        assert str(excinfo.value) == (
+            f"{path}: invalid YAML: while composing a collection\n"
+            f'  in "{path}", line 5, column {2 * (MAX_YAML_DEPTH - 2) + 1}\n'
+            f"found a node nested more than {MAX_YAML_DEPTH} levels deep (MAX_YAML_DEPTH)"
+        )
 
     def test_pathological_nesting_is_a_schema_error_not_a_crash(
         self, yaml_backend: str, tmp_path: Path
