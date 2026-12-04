@@ -59,9 +59,14 @@ schema-valid document is five levels (``TaskState.runs[].usage.<field>``),
 so no file that could validate comes near it. The bound exists because
 both loaders recurse once per level while composing, so an unbounded
 deep document makes ``SafeLoader`` raise ``RecursionError`` (~490
-levels) and makes ``CSafeLoader`` overflow the C stack and SEGFAULT the
-process (~26,000 levels on an 8 MiB stack, i.e. a 26 KB file, far under
-:data:`MAX_YAML_BYTES`). Like :data:`MAX_YAML_BYTES` this is a
+levels) and makes ``CSafeLoader`` on LibYAML 0.2.5 (bundled with PyYAML
+6.0.3) overflow the C stack and SEGFAULT the process (~26,000 levels on
+an 8 MiB stack, i.e. a 26 KB file, far under :data:`MAX_YAML_BYTES`).
+LibYAML 0.2.6 (bundled with PyYAML 6.0.4) has its own limit of 1,000
+levels, and its scanner reads ahead of the composer, so a document that
+deep fails with LibYAML's "exceeded maximum nesting depth" before this
+bound is reached; either way :func:`_load_yaml` raises
+:class:`QueueSchemaError`. Like :data:`MAX_YAML_BYTES` this is a
 parser-safety bound, not an operator setting (ADR-0014): raising it far
 enough would bring the segfault back."""
 

@@ -53,6 +53,7 @@ from claude_task_runner.queue.store import (
     write_task_atomic,
 )
 
+from ._deep_nesting import deep_nesting_error
 from ._digit_limit import PAST_DIGIT_LIMIT, digit_limit_error
 
 QUEUE_FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "queue"
@@ -120,7 +121,7 @@ from claude_task_runner.queue.store import QueueSchemaError, load_task
 try:
     print(load_task(Path(sys.argv[1])).model_dump_json())
 except QueueSchemaError as exc:
-    print(str(exc).splitlines()[-1])
+    print(exc)
 """
 
 
@@ -128,7 +129,7 @@ def _load_task_in_child(path: Path, backend: str) -> str:
     """``load_task(path)`` in a fresh interpreter whose PyYAML looks the
     way ``backend`` names, so even an import-time failure is caught, and a
     crash fails the test instead of killing pytest. Returns the Task as
-    JSON, or the last line of the QueueSchemaError."""
+    JSON, or the QueueSchemaError's message."""
     proc = subprocess.run(
         [sys.executable, "-c", _CHILD_LOAD_TASK, str(path), backend],
         capture_output=True,
@@ -619,14 +620,16 @@ class TestDepthLimit:
         self, yaml_backend: str, tmp_path: Path
     ) -> None:
         """Unbounded, 100,000 levels (a 100 KB file, well under
-        MAX_YAML_BYTES) overflow the C stack and SEGFAULT ``CSafeLoader``,
-        killing the supervisor on every tick, and make ``SafeLoader`` raise
-        ``RecursionError``, which escapes ``except QueueSchemaError``."""
+        MAX_YAML_BYTES) overflow the C stack and SEGFAULT ``CSafeLoader`` on
+        LibYAML 0.2.5, killing the supervisor on every tick, and make
+        ``SafeLoader`` raise ``RecursionError``, which escapes
+        ``except QueueSchemaError``. LibYAML 0.2.6 stops at its own limit
+        first (see ``_deep_nesting``)."""
         path = tmp_path / "deep.yaml"
         path.write_bytes(b"id: x\ntitle: T\nprompt: P\ntags: " + b"[" * 100_000 + b"\n")
         assert path.stat().st_size < MAX_YAML_BYTES
-        assert _load_task_in_child(path, yaml_backend) == (
-            f"found a node nested more than {MAX_YAML_DEPTH} levels deep (MAX_YAML_DEPTH)\n"
+        assert (
+            _load_task_in_child(path, yaml_backend) == deep_nesting_error(path, yaml_backend) + "\n"
         )
 
 
