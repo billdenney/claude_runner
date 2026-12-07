@@ -108,6 +108,21 @@ class TestFingerprint:
         assert fp == InputFingerprint(path=str(path), exists=False, error="Permission denied")
 
 
+def test_a_path_with_a_nul_byte_is_a_stat_error_not_a_crash() -> None:
+    """Only a hand-edited state can hold one (the hook's paths are checked);
+    the selector must not stop for every task because of it."""
+    hold = TaskHold(
+        kind="input",
+        since=NOW,
+        reason="",
+        inputs=[InputFingerprint(path="/q/a\0b.pdf", exists=False)],
+    )
+    assert fingerprint("/q/a\0b.pdf") == InputFingerprint(
+        path="/q/a\0b.pdf", exists=False, error="stat: embedded null character in path"
+    )
+    assert input_change(hold) == InputChange(["/q/a\0b.pdf changed"], None)
+
+
 class TestInputChange:
     def test_still_absent_holds(self, tmp_path: Path) -> None:
         assert input_change(_hold(tmp_path / "a.pdf")) == InputChange([], None)

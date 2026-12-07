@@ -61,6 +61,10 @@ def _stat(path: str) -> tuple[os.stat_result | None, str | None]:
         return None, None
     except OSError as exc:
         return None, exc.strerror or str(exc)
+    except ValueError as exc:
+        # A NUL byte in a hand-edited path, which no file has: an error for
+        # this hold, not one that stops the selector for every task.
+        return None, str(exc)
 
 
 def fingerprint(path: str) -> InputFingerprint:
