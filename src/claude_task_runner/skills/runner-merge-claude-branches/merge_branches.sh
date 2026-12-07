@@ -2,7 +2,8 @@
 # Consolidate per-task claude/* branches into one review-ready branch.
 #
 # End-to-end orchestrator for /runner-merge-claude-branches. Runs:
-#   1. Pre-flight survey (which branches have unmerged commits; stops if two
+#   1. Pre-flight survey (which branches have unmerged commits, leaving out
+#      each whose tip commit subject marks it WIP or held; stops if two
 #      branches add one path with different content, or a branch adds a path
 #      the base already has with other content)
 #   2. Worktree creation off the configured base
@@ -27,7 +28,10 @@
 #      pre-check that stops the run early on what buildModelDb would stop
 #      on: a canonical registered twice in any register, or a convention
 #      error in a model the merge added or changed (precheck_regen.R)
-#   8. devtools::check pre-push gate
+#   8. devtools::check pre-push gate, after the source-tree tests (8a): when
+#      the worktree has .github/scripts/run-source-tree-tests.R, it runs the
+#      tests R CMD check skips, since they read the checkout, not the
+#      installed package. They run first because they fail sooner.
 #   9. Parallel vignette validation pre-push gate
 #  10. Push branch + print PR title/body. When a repair set wording aside
 #      (copies of a canonical worded differently, a model annotated two ways,
@@ -38,7 +42,8 @@
 #      and prints the PR text from the same worktree, once the gates pass
 #      again. --finish completes any run whose repairs completed: one that
 #      stopped for a hand union (exit 9), at the revert check (5), a failed
-#      regeneration (5), check (6), push (7) or vignette run (8), or was
+#      regeneration (5), check (6), push (7), vignette run (8) or source-tree
+#      tests (10), or was
 #      interrupted after its repairs; each of those prints the --finish
 #      command, and every failure names a pending report. A run that
 #      stopped before its repairs completed (a repair that crashed,
@@ -66,8 +71,19 @@
 #                           --extra-ref origin/add-Fiedler-Kelly_2019_fremanezumab.
 #                           Flows through to every repair and verify step.
 #   --exclude-ref <refname> Fully-qualified ref to leave out even though the
-#                           pattern matches it (repeatable), e.g. a WIP task
-#                           branch: --exclude-ref origin/claude/oasweep_PMC6813168.
+#                           pattern matches it (repeatable), e.g. a branch that
+#                           has its own PR:
+#                           --exclude-ref origin/claude/oasweep_PMC6813168.
+#   --include-wip-ref <refname>
+#                           Fully-qualified ref to merge although its tip
+#                           commit's subject marks it WIP or held (repeatable).
+#                           Without it the survey leaves out every branch whose
+#                           tip subject starts with WIP, or holds "held for",
+#                           "on hold" or "DO NOT MERGE" as words; it prints each
+#                           one it leaves out with the subject, and the PR text
+#                           lists them under "Not included". Only the tip
+#                           counts: a later commit on top of a WIP one makes
+#                           the branch eligible again.
 #   --branch-name <name>    New consolidation branch name
 #                           (default: merge-all-claude-branches-<YYYY-MM-DD>).
 #   --forbid-path <path>    Repo-relative path that must NOT come back if the
@@ -101,6 +117,9 @@
 #   --skip-r-regen          Skip step 7 (the pre-check, buildModelDb and
 #                           document). Use when merging into a repo that
 #                           doesn't have these.
+#   --skip-source-tree      Skip step 8a (the source-tree tests). Use for fast
+#                           iteration; CI runs them, and fails on any
+#                           failure, error or skip.
 #   --skip-check            Skip step 8 (devtools::check). Use for fast
 #                           iteration; the operator runs check separately.
 #   --skip-vignettes        Skip step 9 (parallel vignette validation).
@@ -113,6 +132,14 @@
 #   --vignette-timeout <S>  Per-vignette wall-clock ceiling in seconds
 #                           (default: 900). Increase if you have a model
 #                           that legitimately needs >15 minutes.
+#   --vignette-libs <path>  A library the vignette validation puts first on
+#                           the library path, passed to
+#                           verify_vignettes_parallel.R as --libs: one
+#                           holding the rxode2 build CI renders with, say.
+#                           Several are separated with ':'; a relative path
+#                           is read from the current directory. Recorded with
+#                           the run's inputs, so --finish and --fold-in use
+#                           it; a different value given to either exits 2.
 #   --skip-push             Don't push the branch (steps 1-9 only).
 #   --finish                Complete a run that stopped (a hand union, exit 9,
 #                           or a failed gate) once the fix is committed: run the
@@ -122,8 +149,9 @@
 #                           --branch-name (every stop --finish can complete
 #                           prints them, with any vignette settings) and reads
 #                           the run's other inputs -- --base, --pattern,
-#                           --extra-ref, --union-file and the register files
-#                           -- from the worktree, refusing a conflicting one
+#                           --extra-ref, --union-file, the register files and
+#                           --vignette-libs -- from the worktree, refusing a
+#                           conflicting one
 #                           given here (exit 2). Its gates read every ref the
 #                           run merged at the commit it merged, so a ref
 #                           rewritten or pruned since changes nothing; a
@@ -139,7 +167,8 @@
 #                           (exit 9) while either reports a loss unless
 #                           --accept-verifier-losses or --accept-line-losses
 #                           accepts it; then runs, each unless
-#                           skipped, the regeneration and check if they never
+#                           skipped, the regeneration, the source-tree tests
+#                           and check if they never
 #                           completed or HEAD has moved since they did, and
 #                           the vignettes if they never completed or a commit
 #                           since touched a file other than the run's
@@ -159,12 +188,19 @@
 #                           --pattern branches with commits the branch lacks,
 #                           merge them, run every repair and gate again
 #                           against that tip, the R steps and the push. Reads
-#                           --pattern, --union-file, the register files and
-#                           --extra-ref from the round before (the given
+#                           --pattern, --union-file, the register files,
+#                           --vignette-libs and --extra-ref from the round
+#                           before (the given
 #                           --extra-ref values are added; a conflicting other
 #                           input exits 2); --base, when given, must be the
 #                           base the PR text counts from. --exclude-ref
-#                           applies to this round only. Needs a clean worktree
+#                           and --include-wip-ref apply to this round only;
+#                           the survey leaves out WIP and held tips as a
+#                           first round's does. A round with nothing new to
+#                           fold in -- no unmerged branch, none left after
+#                           --exclude-ref, or only WIP and held ones, which
+#                           the survey lists -- exits 0 without merging.
+#                           Needs a clean worktree
 #                           whose round completed its repairs and passed its
 #                           revert check on the registers as they stand
 #                           (exit 3), and
@@ -173,7 +209,9 @@
 #                           confirmed, unless --hand-union-done is given. A
 #                           round that stops is completed with --finish, as a
 #                           run is.
-#   --dry-run               Print the survey and exit before creating the worktree.
+#   --dry-run               Print the survey, the WIP and held branches it
+#                           leaves out included, and exit before creating the
+#                           worktree.
 #   --yes                   Don't prompt; assume yes to "create worktree".
 #                           Required when stdin is not a terminal, as in an
 #                           agent's shell: without it the script stops at the
@@ -182,15 +220,20 @@
 #
 # Exit codes:
 #   0  success; also a completed --dry-run, no unmerged branches, or the
-#      operator answering no at the prompt
+#      operator answering no at the prompt; on --fold-in, also nothing new to
+#      fold in: no branch left after --exclude-ref, or every unmerged branch
+#      WIP or held (the survey lists them)
 #   1  an unexpected command failure
 #   2  bad arguments: an unknown flag, a flag missing its value, a
-#      non-numeric --vignette-jobs / --vignette-timeout, --finish with
+#      non-numeric --vignette-jobs / --vignette-timeout, a --vignette-libs
+#      path that is not a directory, --finish with
 #      --fold-in, or, for --finish or --fold-in, an input that conflicts with
 #      the one the run recorded
 #   3  pre-flight failure: --repo is not a git working tree, python3 missing,
-#      Rscript missing while an R step is enabled, git fetch failed, --base or
-#      an --extra-ref does not resolve, no branch matched, a survey diff
+#      Rscript missing while an R step is enabled (the source-tree tests count
+#      when --base has their script), git fetch failed, --base or
+#      an --extra-ref does not resolve, no branch matched or, on a first
+#      round, the tip of every unmerged branch is WIP or held, a survey diff
 #      failed (no merge base, or a shallow clone), no --yes without a
 #      terminal, or the worktree already exists; for --finish or --fold-in, no
 #      worktree, a worktree on another branch, one with uncommitted changes or
@@ -222,6 +265,8 @@
 #      it runs still reports a loss and --accept-verifier-losses or
 #      --accept-line-losses is not given. --fold-in exits 9 before merging
 #      while the round before left a report no --hand-union-done confirmed.
+#  10  the source-tree tests failed; the message names the full log, in the
+#      worktree's git directory, and the --finish command that runs them again
 set -Eeuo pipefail
 # errtrace (-E): functions and subshells inherit the ERR trap, so a command
 # that fails inside a function is reported and exits 1 like one at the top
@@ -242,6 +287,8 @@ REPAIRS_REPORT=""
 # Which of steps 7-9 the run skipped, and the commit each completed at
 # (stage_get); kept in the worktree's git directory for --finish.
 STAGES_FILE=""
+# Steps 7-9 in the order they run.
+R_STAGES=(regen sourcetree check vignettes)
 # The gates' inputs and the refs the run merged (record_inputs), for --finish.
 INPUTS_FILE=""
 MERGED_REFS=()
@@ -288,12 +335,18 @@ DEFAULT_REGISTER_FILES=("inst/references/compartment-names.md" "inst/references/
 REGISTER_FILES=("${DEFAULT_REGISTER_FILES[@]}")
 FORBID_PATHS=("inst/modeldb.qs2")
 SKIP_R_REGEN=0
+SKIP_SOURCE_TREE=0
+# Relative to the worktree, as nlmixr2lib's CI runs it.
+SOURCE_TREE_SCRIPT=".github/scripts/run-source-tree-tests.R"
 SKIP_CHECK=0
 SKIP_VIGNETTES=0
 VIGNETTE_JOBS=""
 DEFAULT_VIGNETTE_TIMEOUT=900
 VIGNETTE_TIMEOUT=$DEFAULT_VIGNETTE_TIMEOUT
 VIGNETTE_JOBS_GIVEN=0
+# --vignette-libs, as absolute paths joined with ':'.
+VIGNETTE_LIBS=""
+VIGNETTE_LIBS_GIVEN=0
 SKIP_PUSH=0
 ACCEPT_VERIFIER_LOSSES=0
 ACCEPT_LINE_LOSSES=0
@@ -303,6 +356,15 @@ DRY_RUN=0
 ASSUME_YES=0
 EXTRA_REFS=()
 EXCLUDE_REFS=()
+INCLUDE_WIP_REFS=()
+# A tip subject that marks a branch parked: WIP (or wip) at the start, or
+# "held for", "on hold" or "DO NOT MERGE" as words anywhere. POSIX ERE has no
+# \b, so each word boundary is spelled out.
+WIP_RE='^(WIP|wip)([^[:alnum:]_]|$)|(^|[^[:alnum:]_])(held for|on hold|DO NOT MERGE)([^[:alnum:]_]|$)'
+# The branches the survey left out for a WIP or held tip, and every surveyed
+# branch's tip subject; --finish reads them back from the recorded inputs.
+WIP_EXCLUDED=()
+declare -A SUBJECT=()
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -539,6 +601,7 @@ record_inputs() {  # the gates' inputs and every ref merged, at the commit merge
     printf 'base\t%s\n' "$BASE"
     printf 'pr-base\t%s\n' "$PR_BASE"
     printf 'pattern\t%s\n' "$PATTERN"
+    if [[ -n "$VIGNETTE_LIBS" ]]; then printf 'vignette-libs\t%s\n' "$VIGNETTE_LIBS"; fi
     printf 'union-file\t%s\n' "$UNION_FILE"
     for item in "${EXTRA_REFS[@]:-}"; do
       if [[ -n "$item" ]]; then printf 'extra-ref\t%s\n' "$item"; fi
@@ -549,6 +612,9 @@ record_inputs() {  # the gates' inputs and every ref merged, at the commit merge
     for item in "${MERGED_REFS[@]}"; do
       printf 'merged\t%s\t%s\n' "$item" "$(git rev-parse "$item^{commit}")"
     done
+    for item in "${WIP_EXCLUDED[@]:-}"; do
+      if [[ -n "$item" ]]; then printf 'wip-excluded\t%s\t%s\n' "$item" "${SUBJECT[$item]}"; fi
+    done
   } > "$INPUTS_FILE"
 }
 
@@ -558,6 +624,7 @@ same_list() {  # <a> <b>: two newline-separated lists hold the same items
 
 read_inputs() {  # <--finish|--fold-in>: the recorded inputs; a conflicting one given here is refused
   local mode=$1 key value sha base="" pr_base="" pattern="" union="" extras=() registers=() given
+  local vlibs=""
   if [[ ! -s "$INPUTS_FILE" ]]; then
     die 3 "$mode: $WT_ABS has no recorded inputs: its run stopped before its merges completed. Re-run on a fresh --branch-name."
   fi
@@ -566,12 +633,19 @@ read_inputs() {  # <--finish|--fold-in>: the recorded inputs; a conflicting one 
       base) base=$value ;;
       pr-base) pr_base=$value ;;
       pattern) pattern=$value ;;
+      vignette-libs) vlibs=$value ;;
       union-file) union=$value ;;
       extra-ref) extras+=("$value") ;;
       register-file) registers+=("$value") ;;
       merged)
         if [[ "$mode" == --finish ]] && ! git cat-file -e "$sha^{commit}" 2>/dev/null; then
           die 3 "--finish: the run merged $value at $sha, which is not in this repository's objects; fetch it, then run --finish again."
+        fi ;;
+      # The PR text --finish prints lists them; a fold-in surveys afresh.
+      wip-excluded)
+        if [[ "$mode" == --finish ]]; then
+          WIP_EXCLUDED+=("$value")
+          SUBJECT["$value"]=$sha
         fi ;;
     esac
   done < "$INPUTS_FILE"
@@ -589,6 +663,9 @@ read_inputs() {  # <--finish|--fold-in>: the recorded inputs; a conflicting one 
   if (( UNION_FILE_GIVEN )) && [[ "$UNION_FILE" != "$union" ]]; then
     die 2 "$mode uses the run's --union-file '$union'; --union-file '$UNION_FILE' conflicts with it."
   fi
+  if (( VIGNETTE_LIBS_GIVEN )) && [[ "$VIGNETTE_LIBS" != "$vlibs" ]]; then
+    die 2 "$mode uses the run's --vignette-libs ${vlibs:-(none)}; --vignette-libs $VIGNETTE_LIBS conflicts with it."
+  fi
   given="$(printf '%s\n' "${EXTRA_REFS[@]:-}")"
   if [[ "$mode" == --finish && -n "$given" ]] && ! same_list "$given" "$(printf '%s\n' "${extras[@]:-}")"; then
     die 2 "--finish uses the run's --extra-ref values ($(join_paths "${extras[@]:-}")); those given conflict with them."
@@ -600,6 +677,7 @@ read_inputs() {  # <--finish|--fold-in>: the recorded inputs; a conflicting one 
   PR_BASE=$pr_base
   PATTERN=$pattern
   UNION_FILE=$union
+  VIGNETTE_LIBS=$vlibs
   REGISTER_FILES=("${registers[@]}")
   if [[ "$mode" == --fold-in ]]; then
     # The round before's extra refs that still resolve (one pruned since has
@@ -723,6 +801,11 @@ join_paths() {  # <path>...: one line, ", " between
   echo "$joined"
 }
 
+join_and() {  # <item>...: "a", "a and b", "a, b and c"
+  if (( $# < 2 )); then echo "${1:-}"; return 0; fi
+  echo "$(join_paths "${@:1:$#-1}") and ${!#}"
+}
+
 stage_get() {  # <stage>: "pending", "skip", or the commit it completed at
   local stage=$1 name value
   if [[ -f "$STAGES_FILE" ]]; then
@@ -748,6 +831,7 @@ stage_set() {  # <stage> <value>
 
 record_skips() {  # the run's --skip-* flags, so --finish keeps them without being told
   stage_set regen "$( (( SKIP_R_REGEN )) && echo skip || echo pending )"
+  stage_set sourcetree "$( (( SKIP_SOURCE_TREE )) && echo skip || echo pending )"
   stage_set check "$( (( SKIP_CHECK )) && echo skip || echo pending )"
   stage_set vignettes "$( (( SKIP_VIGNETTES )) && echo skip || echo pending )"
 }
@@ -1003,7 +1087,7 @@ push_and_report() {  # push the branch (unless --skip-push) and print the PR tex
   echo
   echo "Suggested PR body:"
   echo
-  local regen_text check_line vignette_line
+  local regen_text check_line vignette_line source_tree_line="" not_included="" wip
   local check_cmd='`devtools::check(error_on = "error", args = "--no-build-vignettes")`'
   if stage_ran regen; then
     regen_text="After the merges, the registry regeneration ran:"
@@ -1015,10 +1099,29 @@ push_and_report() {  # push the branch (unless --skip-push) and print the PR tex
   else
     check_line="- [ ] $check_cmd ($(stage_skip_note check); run it before merging)"
   fi
+  if [[ -f "$SOURCE_TREE_SCRIPT" ]]; then
+    if stage_ran sourcetree; then
+      source_tree_line="- [x] The source-tree tests (\`$SOURCE_TREE_SCRIPT\`) passed before the push"$'\n'
+    else
+      source_tree_line="- [ ] The source-tree tests (\`$SOURCE_TREE_SCRIPT\`) pass ($(stage_skip_note sourcetree); run them before merging)"$'\n'
+    fi
+  fi
   if stage_ran vignettes; then
     vignette_line="- [x] Every vignette under \`vignettes/articles/\` rendered before the push"
+    if [[ -n "$VIGNETTE_LIBS" ]]; then
+      vignette_line+=", with \`$VIGNETTE_LIBS\` first on the library path (\`--vignette-libs\`)"
+    fi
   else
-    vignette_line="- [ ] Every vignette under \`vignettes/articles/\` renders ($(stage_skip_note vignettes); run verify_vignettes_parallel.R before merging)"
+    vignette_line="- [ ] Every vignette under \`vignettes/articles/\` renders ($(stage_skip_note vignettes); run verify_vignettes_parallel.R${VIGNETTE_LIBS:+ --libs $VIGNETTE_LIBS} before merging)"
+  fi
+  if (( ${#WIP_EXCLUDED[@]} )); then
+    not_included="### Not included"$'\n\n'
+    not_included+="Left out because the tip commit marks the branch WIP or held"$'\n'
+    not_included+="(\`--include-wip-ref <ref>\` merges one anyway):"$'\n\n'
+    for wip in "${WIP_EXCLUDED[@]}"; do
+      not_included+="- \`${wip#origin/}\`: ${SUBJECT[$wip]}"$'\n'
+    done
+    not_included+=$'\n'
   fi
   cat <<EOF
 ## Summary
@@ -1033,7 +1136,7 @@ branch.
 - $ASCII_FIXES vignette ASCII-gate cleanup(s)
 - $OTHER_COMMITS other (follow-up edits, model updates, etc.)
 
-### Mechanical regeneration commit
+$not_included### Mechanical regeneration commit
 
 $regen_text
 
@@ -1066,7 +1169,7 @@ source branches can then be deleted at the operator's discretion
 
 ## Test plan
 
-$check_line
+$source_tree_line$check_line
 $vignette_line
 - [ ] \`nlmixr2lib::modellib()\` lists all newly-added models
 - [ ] Spot-check one of the new models: \`nlmixr2lib::readModelDb(name = "<one>")\` returns a function
@@ -1179,6 +1282,56 @@ run_regen() {  # step 7: regenerate the registry artifacts and commit them
   stage_set regen "$(git rev-parse HEAD)"
 }
 
+# Step 8a, the source-tree tests. They read _pkgdown.yml, the articles, the
+# registers and R/ from the checkout, so R CMD check, which tests the
+# installed package, skips them; nlmixr2lib's CI runs them from the checkout
+# with this script, which fails on any failure, error or skip. The log goes to
+# the worktree's git directory, like the vignette gate's, so it never dirties
+# the tree --finish and the regeneration require clean.
+run_source_tree() {  # step 8a: the tests R CMD check skips, run from the worktree
+  local log rc=0 shown
+  echo
+  if [[ ! -f "$SOURCE_TREE_SCRIPT" ]]; then
+    echo "==> Source-tree tests: $SOURCE_TREE_SCRIPT is not in this repository; skipping."
+    stage_set sourcetree "$(git rev-parse HEAD)"
+    return 0
+  fi
+  log="$(git rev-parse --path-format=absolute --git-path source-tree-tests.log)"
+  echo "==> Running the source-tree tests ($SOURCE_TREE_SCRIPT)"
+  NOT_CRAN=true NLMIXR2LIB_REQUIRE_SOURCE_TREE=true \
+    Rscript "$SOURCE_TREE_SCRIPT" > "$log" 2>&1 || rc=$?
+  # testthat's progress spinner rewrites its line with carriage returns; of
+  # its running "[ FAIL n | ... ]" counts only the last is the result. The
+  # headers are testthat's for a failure, an error or a skip, in the 3.3
+  # ("FAILURE: 'file:line'") and earlier ("── Failure (file:line): name")
+  # layouts, and the last line is the script's own count.
+  shown="$(tr '\r' '\n' < "$log" | awk '
+    /^\[ FAIL [0-9]+ \|/ { last = $0; next }
+    /^(── )?(Failure|Error|Skip|FAILURE|ERROR|SKIP)( \(|: '\'')/ { print; next }
+    /^[0-9]+ tests in [0-9]+ of [0-9]+ files: / || /^Files that reported no tests:/ { tally = tally $0 "\n" }
+    END { if (last != "") print last; printf "%s", tally }
+  ')"
+  if [[ -n "$shown" ]]; then printf '%s\n' "$shown" | sed 's/^/    /'; fi
+  if (( rc == 0 )); then
+    echo "    source-tree tests passed"
+    stage_set sourcetree "$(git rev-parse HEAD)"
+    return 0
+  fi
+  {
+    if [[ -z "$shown" ]]; then
+      echo "ERROR: the source-tree tests exited $rc without a test result. The log's last lines:"
+      tr '\r' '\n' < "$log" | tail -n 5 | sed 's/^/    /'
+    else
+      echo "ERROR: the source-tree tests failed (exit $rc; the failures are listed above)."
+    fi
+    echo "  Full log: $log"
+    echo "  Fix them in $WT_ABS and commit, then run"
+    echo "     $(finish_command)"
+    echo "  which runs them again, and every later stage still pending, before the push."
+  } >&2
+  exit 10
+}
+
 run_check() {  # step 8: the devtools::check gate
   echo
   echo "==> Running devtools::check (this can take ~5-15 min)"
@@ -1205,7 +1358,9 @@ run_check() {  # step 8: the devtools::check gate
 # — a 14-failure consolidation can take 14 CI iterations to drain.
 # A local parallel pass (callr-isolated, continues-on-failure) finds
 # them all in one shot. This is a HARD GATE: a failed vignette
-# blocks push.
+# blocks push. The console also gets the validator's rxode2 lines: the
+# build the workers load, the one CI installs, and a WARNING when they
+# differ, since a pass on another build may not hold in CI.
 #
 # The gate is the validator's own exit status (0 only when every vignette
 # rendered, or there were none) plus the per-file results: an Rscript that is
@@ -1214,19 +1369,20 @@ run_check() {  # step 8: the devtools::check gate
 run_vignettes() {  # step 9: every vignette renders
   echo
   echo "==> Parallel vignette validation (every Rmd under vignettes/articles/)"
-  echo "    jobs=$VIGNETTE_JOBS  timeout=${VIGNETTE_TIMEOUT}s/vignette"
+  echo "    jobs=$VIGNETTE_JOBS  timeout=${VIGNETTE_TIMEOUT}s/vignette${VIGNETTE_LIBS:+  libs=$VIGNETTE_LIBS}"
   # In the worktree's git directory, so they never dirty the tree a later
   # regeneration commits.
   VIGNETTE_RESULTS="$(git rev-parse --path-format=absolute --git-path vignette-results.jsonl)"
   VIGNETTE_LOG="$(git rev-parse --path-format=absolute --git-path vignette-build.log)"
   rm -f "$VIGNETTE_RESULTS"  # never judge this run by an earlier run's results
-  local vignette_rc=0
+  local vignette_rc=0 libs=()
+  if [[ -n "$VIGNETTE_LIBS" ]]; then libs=(--libs "$VIGNETTE_LIBS"); fi
   Rscript "$SCRIPT_DIR/verify_vignettes_parallel.R" \
        --worktree "$WT_ABS" \
        --jobs "$VIGNETTE_JOBS" \
        --timeout "$VIGNETTE_TIMEOUT" \
-       --results "$VIGNETTE_RESULTS" 2>&1 | tee "$VIGNETTE_LOG" \
-       | { grep -E '^\[FAIL|^SUMMARY|^FAILURES' || true; } || vignette_rc=$?
+       --results "$VIGNETTE_RESULTS" ${libs[@]+"${libs[@]}"} 2>&1 | tee "$VIGNETTE_LOG" \
+       | { grep -E '^\[FAIL|^SUMMARY|^FAILURES|^--- rxode2|^WARNING: rxode2' || true; } || vignette_rc=$?
   if (( vignette_rc != 0 )) || grep -q '"ok":false' "$VIGNETTE_RESULTS" 2>/dev/null; then
     echo
     if [[ -s "$VIGNETTE_RESULTS" ]]; then
@@ -1271,6 +1427,7 @@ stage_skip_note() {  # <stage>: how a stage that does not hold at HEAD was skipp
 stage_flag() {  # <stage>: the flag that skips it
   case "$1" in
     regen) echo --skip-r-regen ;;
+    sourcetree) echo --skip-source-tree ;;
     check) echo --skip-check ;;
     vignettes) echo --skip-vignettes ;;
   esac
@@ -1305,6 +1462,7 @@ stage_status() {  # <stage>: due, done, run-skip or finish-skip, for --finish no
   state="$(stage_get "$stage")"
   case "$stage" in
     regen) skipped=$SKIP_R_REGEN ;;
+    sourcetree) skipped=$SKIP_SOURCE_TREE ;;
     check) skipped=$SKIP_CHECK ;;
     vignettes) skipped=$SKIP_VIGNETTES ;;
   esac
@@ -1321,9 +1479,10 @@ stage_status() {  # <stage>: due, done, run-skip or finish-skip, for --finish no
 
 finish_r_stages() {  # --finish: every R stage the run did not complete, or that is out of date
   local stage state status flags="" due=()
-  for stage in regen check vignettes; do
+  for stage in "${R_STAGES[@]}"; do
     status="$(stage_status "$stage")" || exit $?
-    if [[ "$status" == due ]]; then
+    # Without its script the source-tree stage completes without R.
+    if [[ "$status" == due && ( "$stage" != sourcetree || -f "$SOURCE_TREE_SCRIPT" ) ]]; then
       due+=("$stage")
       flags+=" $(stage_flag "$stage")"
     fi
@@ -1333,7 +1492,7 @@ finish_r_stages() {  # --finish: every R stage the run did not complete, or that
   fi
   # Each stage is judged at its turn: a regeneration that commits makes the
   # stages after it out of date.
-  for stage in regen check vignettes; do
+  for stage in "${R_STAGES[@]}"; do
     state="$(stage_get "$stage")"
     status="$(stage_status "$stage")" || exit $?
     case "$status" in
@@ -1342,6 +1501,7 @@ finish_r_stages() {  # --finish: every R stage the run did not complete, or that
       due)
         case "$stage" in
           regen) run_regen ;;
+          sourcetree) run_source_tree ;;
           check) run_check ;;
           vignettes) run_vignettes ;;
         esac ;;
@@ -1357,6 +1517,7 @@ while [[ $# -gt 0 ]]; do
     --pattern) need_value "$@"; PATTERN="$2"; PATTERN_GIVEN=1; shift 2 ;;
     --extra-ref) need_value "$@"; EXTRA_REFS+=("$2"); shift 2 ;;
     --exclude-ref) need_value "$@"; EXCLUDE_REFS+=("$2"); shift 2 ;;
+    --include-wip-ref) need_value "$@"; INCLUDE_WIP_REFS+=("$2"); shift 2 ;;
     --branch-name) need_value "$@"; BRANCH_NAME="$2"; shift 2 ;;
     --union-file) need_value "$@"; UNION_FILE="$2"; UNION_FILE_GIVEN=1; shift 2 ;;
     --register-file) need_value "$@"; REGISTER_FILES+=("$2"); REGISTERS_GIVEN=1; shift 2 ;;
@@ -1370,10 +1531,12 @@ while [[ $# -gt 0 ]]; do
         FORBID_PATHS+=("$2")
       fi; shift 2 ;;
     --skip-r-regen) SKIP_R_REGEN=1; shift ;;
+    --skip-source-tree) SKIP_SOURCE_TREE=1; shift ;;
     --skip-check) SKIP_CHECK=1; shift ;;
     --skip-vignettes) SKIP_VIGNETTES=1; shift ;;
     --vignette-jobs) need_value "$@"; VIGNETTE_JOBS="$2"; VIGNETTE_JOBS_GIVEN=1; shift 2 ;;
     --vignette-timeout) need_value "$@"; VIGNETTE_TIMEOUT="$2"; shift 2 ;;
+    --vignette-libs) need_value "$@"; VIGNETTE_LIBS="$2"; VIGNETTE_LIBS_GIVEN=1; shift 2 ;;
     --skip-push) SKIP_PUSH=1; shift ;;
     --finish) FINISH=1; shift ;;
     --fold-in) FOLD_IN=1; shift ;;
@@ -1407,11 +1570,27 @@ fi
 # Each input is one line of the recorded inputs (record_inputs), fields split
 # by tabs, so a tab or a newline in one would cut it short there.
 for item in "--base=$BASE" "--pattern=$PATTERN" "--union-file=$UNION_FILE" \
+  "--vignette-libs=$VIGNETTE_LIBS" \
   "${REGISTER_FILES[@]/#/--register-file=}" "${EXTRA_REFS[@]/#/--extra-ref=}"; do
   if [[ "$item" == *$'\t'* || "$item" == *$'\n'* ]]; then
     die 2 "${item%%=*} $(printf '%q' "${item#*=}") holds a tab or a newline"
   fi
 done
+
+# --vignette-libs as absolute paths, read from the directory the script was
+# started in: --finish and --fold-in compare it with the recorded value, and
+# the validator runs from the worktree.
+if (( VIGNETTE_LIBS_GIVEN )); then
+  libs_given=$VIGNETTE_LIBS
+  VIGNETTE_LIBS=""
+  IFS=: read -r -a lib_dirs <<< "$libs_given"
+  for lib in "${lib_dirs[@]:-}"; do
+    [[ -n "$lib" ]] || continue
+    [[ -d "$lib" ]] || die 2 "--vignette-libs names $lib, which is not a directory"
+    VIGNETTE_LIBS+="${VIGNETTE_LIBS:+:}$(cd "$lib" && pwd)"
+  done
+  [[ -n "$VIGNETTE_LIBS" ]] || die 2 "--vignette-libs '$libs_given' names no library"
+fi
 
 # The same hand-picked refs for every repair and verify step: a step that
 # skips them repairs nothing those branches lost.
@@ -1564,6 +1743,12 @@ for ex in "${EXCLUDE_REFS[@]:-}"; do
   fi
 done
 if [[ ${#ALL_MATCHES[@]} -eq 0 && ${#EXTRA_REFS[@]} -eq 0 ]]; then
+  # A fold-in's pattern is the recorded one, so a round it leaves nothing to
+  # has nothing new to fold in; on a first round it is a wrong pattern.
+  if (( FOLD_IN )); then
+    echo "==> No branch matches $PATTERN after any --exclude-ref; nothing new to fold in."
+    exit 0
+  fi
   die 3 "no branches matched refspec '$PATTERN' under refs/remotes/ (after any --exclude-ref) and no --extra-ref supplied"
 fi
 for er in "${EXTRA_REFS[@]:-}"; do
@@ -1592,6 +1777,42 @@ if [[ ${#UNMERGED[@]} -eq 0 ]]; then
   exit 0
 fi
 
+# Leave out a branch whose tip is WIP or held. Parked work is committed with a
+# "WIP:" subject (the /agent-stop-and-ask hold path), and its task can be
+# completed while the branch waits, so neither the pattern nor the queue tells
+# it apart from finished work. Only the tip counts: a branch whose WIP commit a
+# later commit finished is merged. --include-wip-ref merges a named one anyway.
+KEPT=()
+for br in "${UNMERGED[@]}"; do
+  subj=$(git log -1 --format=%s "$br")
+  SUBJECT["$br"]=$subj
+  if ! [[ "$subj" =~ $WIP_RE ]]; then
+    KEPT+=("$br")
+  elif [[ " ${INCLUDE_WIP_REFS[*]:-} " == *" $br "* ]]; then
+    echo "    including $br, whose tip is WIP or held (--include-wip-ref): $subj"
+    KEPT+=("$br")
+  else
+    echo "    excluding $br, whose tip is WIP or held: $subj"
+    WIP_EXCLUDED+=("$br")
+  fi
+done
+for inc in "${INCLUDE_WIP_REFS[@]:-}"; do
+  [[ -n "$inc" ]] || continue
+  if [[ -z "${SUBJECT[$inc]+set}" ]] || ! [[ "${SUBJECT[$inc]}" =~ $WIP_RE ]]; then
+    echo "WARNING: --include-wip-ref '$inc' matched no unmerged branch whose tip is WIP or held" >&2
+  fi
+done
+if (( ! ${#KEPT[@]} )); then
+  # A branch a fold-in left out stays unmerged against every later round's
+  # base, so a round that finds only parked branches has nothing new.
+  if (( FOLD_IN )); then
+    echo "==> Every unmerged branch is WIP or held (listed above); nothing new to fold in."
+    exit 0
+  fi
+  die 3 "the tip of every unmerged branch is WIP or held (listed above); --include-wip-ref <ref> merges one anyway"
+fi
+UNMERGED=("${KEPT[@]}")
+
 # What a branch changed since it forked from the base (three dots), not the
 # difference between the two tips: a branch cut from an older main would
 # otherwise count main's later changes as its own files. Without rename
@@ -1611,7 +1832,7 @@ for br in "${UNMERGED[@]}"; do
   ahead=$(git rev-list --count "$BASE..$br")
   changed=$(branch_diff "$br" "") || exit $?
   files=$(printf '%s\n' "$changed" | grep -c . || true)
-  subj=$(git log -1 --format='%s' "$br")
+  subj=${SUBJECT[$br]}
   printf "      %-65s  ahead=%s  files=%s  %s\n" "${br#origin/}" "$ahead" "$files" "${subj:0:60}"
 done
 
@@ -1674,8 +1895,17 @@ fi
 # Checked before anything is created, rather than after the merges.
 [[ -n "$PYTHON3" ]] || die 3 "python3 is not on PATH; the union-merge, dedup, restore and verify steps need it."
 normalise_registers
-if (( ! SKIP_R_REGEN || ! SKIP_CHECK || ! SKIP_VIGNETTES )) && ! command -v Rscript >/dev/null 2>&1; then
-  die 3 "Rscript is not on PATH. Install R, or pass --skip-r-regen, --skip-check and --skip-vignettes and run those steps elsewhere."
+# The flags that skip each R step still enabled; the source-tree tests need R
+# only in a repository that has their script.
+NEED_R=()
+(( SKIP_R_REGEN )) || NEED_R+=(--skip-r-regen)
+if (( ! SKIP_SOURCE_TREE )) && git cat-file -e "$BASE:$SOURCE_TREE_SCRIPT" 2>/dev/null; then
+  NEED_R+=(--skip-source-tree)
+fi
+(( SKIP_CHECK )) || NEED_R+=(--skip-check)
+(( SKIP_VIGNETTES )) || NEED_R+=(--skip-vignettes)
+if (( ${#NEED_R[@]} )) && ! command -v Rscript >/dev/null 2>&1; then
+  die 3 "Rscript is not on PATH. Install R, or pass $(join_and "${NEED_R[@]}") and run those steps elsewhere."
 fi
 
 # Confirm.
@@ -2109,9 +2339,10 @@ stage_set repairs "$(git rev-parse HEAD)"
 # stop: which copy of a block is right needs judgement, so nothing is repaired.
 revert_check
 
-# Steps 7-9, each unless skipped; each records the commit it completed at, so
-# --finish runs whichever the run did not complete.
+# Steps 7, 8a, 8 and 9, each unless skipped; each records the commit it
+# completed at, so --finish runs whichever the run did not complete.
 if (( ! SKIP_R_REGEN )); then run_regen; fi
+if (( ! SKIP_SOURCE_TREE )); then run_source_tree; fi
 if (( ! SKIP_CHECK )); then run_check; fi
 if (( ! SKIP_VIGNETTES )); then run_vignettes; fi
 

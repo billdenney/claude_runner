@@ -83,6 +83,14 @@ This rule is about NOTIFICATIONS. A genuine question — an ambiguous
 source value, a novel canonical name, a structural choice — still gets a
 sidecar, exactly as described below.
 
+## Parking work on hold
+
+When an answer puts the task on hold (pending an author query, say) and
+tells you to push what you have, **commit the parked work with a subject
+that starts `WIP:`**. The consolidation (`/runner-merge-claude-branches`)
+leaves out every branch whose tip commit is marked WIP or held, so the
+parked work stays out of the bulk PR until a later commit finishes it.
+
 ## Protocol
 
 ### 1. Build the SidecarRequest payload

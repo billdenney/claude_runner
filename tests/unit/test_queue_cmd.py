@@ -20,6 +20,8 @@ from claude_task_runner.queue.store import (
     write_task_atomic,
 )
 
+from ._deep_nesting import deep_nesting_error
+
 
 @pytest.fixture
 def runner() -> CliRunner:
@@ -115,9 +117,7 @@ class TestList:
         rows = json.loads(result.stdout)["tasks"]
         assert [row["id"] for row in rows] == ["001-ok", "002-deep"]
         assert "error" not in rows[0]
-        assert rows[1]["error"].endswith(
-            "found a node nested more than 64 levels deep (MAX_YAML_DEPTH)"
-        )
+        assert rows[1]["error"] == deep_nesting_error(deep, yaml_backend)
 
     def test_order_by_dispatch_high_first(self, runner: CliRunner, queue_dir: Path) -> None:
         """With --order-by-dispatch, priority high precedes normal even when

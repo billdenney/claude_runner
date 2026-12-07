@@ -19,8 +19,9 @@ Each gets a syntax or ``--help`` run here, plus cheap known-answer cases:
   a pattern matching nothing, a missing tool -- is an error with its own exit
   code, never a silent pass: a check that checks nothing reports success.
 * ``verify_vignettes_parallel.R`` needs R, which CI does not install. It is
-  parse-checked, and run against a worktree with no vignettes, only where
-  Rscript is on PATH.
+  parse-checked and run only where Rscript is on PATH, and renders only where
+  nlmixr2lib and rxode2 are installed too. Its r-universe query reads a file
+  or is switched off, so no test reaches the network.
 
 * Every repair and verify helper reads only the merge set (merge_set.py): a
   branch the pattern matches but the consolidation did not merge contributes
@@ -34,6 +35,7 @@ have their own modules for their logic; here they get their CLI, fail-loud and
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
@@ -294,6 +296,8 @@ class TestMergeBranches:
             "     it runs still reports a loss and --accept-verifier-losses or\n"
             "     --accept-line-losses is not given. --fold-in exits 9 before merging\n"
             "     while the round before left a report no --hand-union-done confirmed.\n"
+            " 10  the source-tree tests failed; the message names the full log, in the\n"
+            "     worktree's git directory, and the --finish command that runs them again\n"
         )
 
     def test_unknown_argument_exits_2(self) -> None:
@@ -611,6 +615,27 @@ class TestMergeBranches:
         assert proc.returncode == 1, proc.stdout + proc.stderr
         assert proc.stderr.count("unexpected failure") == 1, proc.stderr
         assert f"ERROR: unexpected failure (exit 128) at line {line}\n" in proc.stderr
+
+    def test_the_validators_rxode2_lines_reach_the_console(
+        self, repo: Path, tmp_path: Path
+    ) -> None:
+        """The console shows only some of the validator's lines; a warning
+        that the workers' rxode2 is not CI's must be one of them."""
+        rxode2 = (
+            "--- rxode2 the workers load: 5.1.8.9000, RemoteSha aaa (/lib/rxode2) ---\n"
+            "--- rxode2 CI installs (https://x): 5.1.8.9000, RemoteSha bbb, built today ---\n"
+            "WARNING: rxode2 here (RemoteSha aaa) is not the r-universe build CI renders with\n"
+        )
+        validator = PASSING_VALIDATOR.replace(
+            'echo "SUMMARY',
+            f"printf '%s' {shlex.quote(rxode2)}\necho '[OK 1.0s] x.Rmd'\necho \"SUMMARY",
+        )
+        env = _env_with_first(_bin_dir(tmp_path, "bin", {"Rscript": validator}))
+        proc = self._full_run(repo, env)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert (
+            rxode2 + "SUMMARY: 1 ok / 0 failed / 1 total\n    all vignettes rendered cleanly\n"
+        ) in proc.stdout
 
     def test_a_validator_that_dies_before_any_result_fails_the_gate(
         self, repo: Path, tmp_path: Path
@@ -1193,6 +1218,176 @@ class TestMergeBranches:
         )
 
 
+def _not_included(*rows: str) -> str:
+    """The PR text's section for the WIP and held branches the survey left out."""
+    listed = "".join(f"- {row}\n" for row in rows)
+    return (
+        "\n### Not included\n\n"
+        "Left out because the tip commit marks the branch WIP or held\n"
+        "(`--include-wip-ref <ref>` merges one anyway):\n\n"
+        f"{listed}\n### Mechanical regeneration commit\n"
+    )
+
+
+# claude/w's model, in TestWipBranches.
+WIP_MODEL = {"inst/modeldb/W_2016_w.R": "# W\n"}
+
+
+class TestWipBranches:
+    """The survey leaves out a branch whose tip commit subject marks it WIP
+    or held: on top of claude/a and claude/b, claude/w carries a model."""
+
+    @staticmethod
+    def _merge(repo: Path, env: dict[str, str], *flags: str) -> subprocess.CompletedProcess[str]:
+        return run(
+            "bash",
+            MERGE_BRANCHES,
+            "--repo",
+            repo,
+            "--branch-name",
+            CONSOLIDATION,
+            *flags,
+            env=env,
+        )
+
+    def _full(self, repo: Path, tmp_path: Path, *flags: str) -> subprocess.CompletedProcess[str]:
+        """Every step but the regeneration, check and the push."""
+        env = _env_with_first(_bin_dir(tmp_path, "bin", {"Rscript": PASSING_VALIDATOR}))
+        return self._merge(
+            repo, env, "--yes", "--skip-r-regen", "--skip-check", "--skip-push", *flags
+        )
+
+    @staticmethod
+    def _merged(repo: Path, ref: str) -> bool:
+        wt = repo / ".worktrees" / CONSOLIDATION
+        proc = run("git", "-C", wt, "merge-base", "--is-ancestor", ref, "HEAD")
+        assert proc.returncode in (0, 1), proc.stderr
+        return proc.returncode == 0
+
+    def test_a_wip_tip_is_left_out_and_listed(self, repo: Path, tmp_path: Path) -> None:
+        """--dry-run names it with its subject; the run merges the others,
+        records it for --finish and lists it under "Not included"."""
+        push_task_branch(repo, "claude/w", WIP_MODEL, "WIP: x")
+        excluded = "    excluding origin/claude/w, whose tip is WIP or held: WIP: x\n"
+        dry = self._merge(repo, os.environ.copy(), "--dry-run")
+        assert (dry.returncode, dry.stderr) == (0, ""), dry.stdout
+        assert excluded + "    found 2 unmerged branch(es):\n" in dry.stdout
+        assert [row[0] for row in _survey_rows(dry.stdout)] == ["claude/a", "claude/b"]
+        proc = self._full(repo, tmp_path)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert excluded in proc.stdout
+        assert (self._merged(repo, "origin/claude/a"), self._merged(repo, "origin/claude/w")) == (
+            True,
+            False,
+        )
+        assert _not_included("`claude/w`: WIP: x") in proc.stdout
+        wt = repo / ".worktrees" / CONSOLIDATION
+        inputs = git(wt, "rev-parse", "--path-format=absolute", "--git-path", "merge-inputs")
+        assert "\nwip-excluded\torigin/claude/w\tWIP: x\n" in Path(inputs.strip()).read_text()
+
+    def test_only_the_tip_counts(self, repo: Path, tmp_path: Path) -> None:
+        """A WIP commit a later commit finished is merged like any other."""
+        push_task_branch(repo, "claude/w", WIP_MODEL, "WIP: x")
+        push_more(repo, "claude/w", {"inst/modeldb/W_2016_w.R": "# W, done\n"}, "Add W 2016 model")
+        proc = self._full(repo, tmp_path)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "whose tip is WIP or held" not in proc.stdout
+        assert [row[0] for row in _survey_rows(proc.stdout)] == [
+            "claude/a",
+            "claude/b",
+            "claude/w",
+        ]
+        assert self._merged(repo, "origin/claude/w")
+        assert "### Not included" not in proc.stdout
+
+    def test_include_wip_ref_merges_it(self, repo: Path, tmp_path: Path) -> None:
+        """A named WIP branch is merged and said to be; a name that matches
+        no WIP or held branch is a warning."""
+        push_task_branch(repo, "claude/w", WIP_MODEL, "WIP: x")
+        proc = self._full(
+            repo,
+            tmp_path,
+            "--include-wip-ref",
+            "origin/claude/w",
+            "--include-wip-ref",
+            "origin/claude/a",
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert (
+            "    including origin/claude/w, whose tip is WIP or held (--include-wip-ref): WIP: x\n"
+            "    found 3 unmerged branch(es):\n"
+        ) in proc.stdout
+        assert proc.stderr.startswith(
+            "WARNING: --include-wip-ref 'origin/claude/a' matched no unmerged branch whose tip"
+            " is WIP or held\n"
+        )
+        assert self._merged(repo, "origin/claude/w")
+        assert "### Not included" not in proc.stdout
+
+    def test_every_candidate_wip_or_held_exits_3(self, repo: Path) -> None:
+        """As when --exclude-ref leaves nothing: nothing is created."""
+        push_task_branch(repo, "claude/w", WIP_MODEL, "WIP: x")
+        push_task_branch(
+            repo, "claude/h", {"inst/modeldb/H_2016_h.R": "# H\n"}, "H held for review"
+        )
+        proc = self._merge(
+            repo,
+            os.environ.copy(),
+            "--yes",
+            "--exclude-ref",
+            "origin/claude/a",
+            "--exclude-ref",
+            "origin/claude/b",
+        )
+        assert (proc.returncode, proc.stderr) == (
+            3,
+            "ERROR: the tip of every unmerged branch is WIP or held (listed above);"
+            " --include-wip-ref <ref> merges one anyway\n",
+        )
+        assert (
+            "    excluding origin/claude/h, whose tip is WIP or held: H held for review\n"
+            "    excluding origin/claude/w, whose tip is WIP or held: WIP: x\n"
+        ) in proc.stdout
+        assert not (repo / ".worktrees").exists()
+
+    @pytest.mark.parametrize(
+        ("subject", "left_out"),
+        [
+            ("WIP: Kanodia 2016 anti-TfR/BACE1 bispecific QSP model (cyno)", True),
+            ("Kanodia 2016 held for author query on Table 2 DegC", True),
+            ("wip checkpoint", True),
+            ("WIP", True),
+            ("Model parked on hold until the supplement arrives", True),
+            ("DO NOT MERGE: scratch", True),
+            ("Add W 2016 model", False),
+            ("WIPE the stale cache", False),
+            ("Doses withheld for toxicity", False),
+            ("Hold-out validation of the W 2016 model", False),
+        ],
+    )
+    def test_which_subjects_mark_a_branch(self, repo: Path, subject: str, left_out: bool) -> None:
+        """WIP at the start, and "held for", "on hold" or "DO NOT MERGE" as
+        words anywhere; "held for" inside "withheld for" is not one."""
+        push_task_branch(repo, "claude/w", WIP_MODEL, subject)
+        proc = run("bash", MERGE_BRANCHES, "--repo", repo, "--dry-run")
+        assert (proc.returncode, proc.stderr) == (0, ""), proc.stdout
+        assert (
+            f"    excluding origin/claude/w, whose tip is WIP or held: {subject}\n" in proc.stdout
+        ) is left_out
+        assert ("claude/w" in [row[0] for row in _survey_rows(proc.stdout)]) is not left_out
+
+    def test_finish_lists_what_the_run_left_out(self, repo: Path, tmp_path: Path) -> None:
+        """The run stops at the vignettes; the PR text --finish prints lists
+        the WIP branch from the run's record."""
+        push_task_branch(repo, "claude/w", WIP_MODEL, "Kanodia 2016 held for author query")
+        env = _env_with_first(_bin_dir(tmp_path, "bin", {"Rscript": DYING_VALIDATOR}))
+        proc = self._merge(repo, env, "--yes", "--skip-r-regen", "--skip-check", "--skip-push")
+        assert proc.returncode == 8, proc.stdout + proc.stderr
+        done = self._merge(repo, env, "--finish", "--skip-vignettes", "--skip-push")
+        assert done.returncode == 0, done.stdout + done.stderr
+        assert _not_included("`claude/w`: Kanodia 2016 held for author query") in done.stdout
+
+
 AGE_SECTION = (
     "\n## Age\n\n### AGE (**canonical for age**)\n\n- **Example models:** `Base_2000_y.R` (age).\n"
 )
@@ -1203,13 +1398,36 @@ FOO_B = (
 )
 
 
+SOURCE_TREE = ".github/scripts/run-source-tree-tests.R"
+# What the stub Rscript prints for the source-tree tests: testthat's running
+# counts, rewritten in place with carriage returns, then a 3.3-style and an
+# earlier-style header, the final count and the script's own tally.
+SOURCE_TREE_FAILING = (
+    "[ FAIL 0 | WARN 0 | SKIP 0 | PASS 1 ]\r[ FAIL 1 | WARN 0 | SKIP 0 | PASS 2 ]\r"
+    "FAILURE: 'test-naming.R:12:3' ------\nlhill_dr is registered but unused.\n\n"
+    "── Error (test-navbar.R:4:1): every navbar link resolves ──\nno article\n\n"
+    "[ FAIL 2 | WARN 0 | SKIP 0 | PASS 3 ]\n\n5 tests in 2 of 2 files: 1 failed, 1 errored,"
+    " 0 skipped\n"
+)
+SOURCE_TREE_PASSING = (
+    "[ FAIL 0 | WARN 0 | SKIP 0 | PASS 3 ]\r[ FAIL 0 | WARN 0 | SKIP 0 | PASS 5 ]\n\n"
+    "5 tests in 2 of 2 files: 0 failed, 0 errored, 0 skipped\n"
+)
+
+
 def _stub_rscript(log: Path, flags: Path) -> str:
     """An Rscript that writes each R stage it is asked for to ``log``, in
     order. A stage fails while ``flags/fail-<stage>`` exists. The
     regeneration writes man/modeldb.Rd (an edit when the branch has it) and
-    creates data/modeldb.rda; the vignette validator records one vignette."""
-    flag = {stage: shlex.quote(str(flags / f"fail-{stage}")) for stage in ("regen", "check", "vig")}
+    creates data/modeldb.rda; the source-tree tests print the environment
+    and directory they ran in, then SOURCE_TREE_PASSING or _FAILING; the
+    vignette validator writes its command line to ``<log>.args`` and records
+    one vignette."""
+    stages = ("regen", "sourcetree", "check", "vig")
+    flag = {stage: shlex.quote(str(flags / f"fail-{stage}")) for stage in stages}
     out = shlex.quote(str(log))
+    failing = shlex.quote(SOURCE_TREE_FAILING)
+    passing = shlex.quote(SOURCE_TREE_PASSING)
     return f"""#!/bin/bash
 case "$*" in
   *buildModelDb*)
@@ -1218,11 +1436,18 @@ case "$*" in
     mkdir -p man data
     echo "regenerated" > man/modeldb.Rd
     echo "new" > data/modeldb.rda ;;
+  *run-source-tree-tests.R*)
+    echo sourcetree >> {out}
+    echo "NOT_CRAN=$NOT_CRAN NLMIXR2LIB_REQUIRE_SOURCE_TREE=$NLMIXR2LIB_REQUIRE_SOURCE_TREE $*"
+    echo "in $PWD"
+    if [[ -e {flag["sourcetree"]} ]]; then printf '%s' {failing}; exit 1; fi
+    printf '%s' {passing} ;;
   *devtools::check*)
     echo check >> {out}
     if [[ -e {flag["check"]} ]]; then echo "Error: check failed"; exit 1; fi ;;
   *verify_vignettes_parallel.R*)
     echo vignettes >> {out}
+    echo "$*" >> {out}.args
     while [[ $# -gt 0 ]]; do [[ "$1" == --results ]] && results="$2"; shift; done
     if [[ -e {flag["vig"]} ]]; then
       echo '{{"ok":false,"file":"x.Rmd"}}' > "$results"; echo "[FAIL] x.Rmd"; exit 1
@@ -2012,6 +2237,348 @@ class TestMergeBranchesHandUnion:
             comp in registers
         )
         assert git(repo, "ls-remote", "origin", f"refs/heads/{CONSOLIDATION}") != ""
+
+
+class TestVignetteLibs:
+    """--vignette-libs reaches verify_vignettes_parallel.R as --libs, from a
+    run and from the --finish and --fold-in that read it back. The stub
+    Rscript writes each validator command line to ``<log>.args``."""
+
+    @staticmethod
+    def _r_env(tmp_path: Path, fail: str | None = None) -> tuple[dict[str, str], Path, Path]:
+        log, flags = tmp_path / "r-stages.log", tmp_path / "flags"
+        flags.mkdir()
+        if fail:
+            (flags / f"fail-{fail}").touch()
+        bin_dir = _bin_dir(tmp_path, "bin", {"Rscript": _stub_rscript(log, flags)})
+        return _env_with_first(bin_dir), log, flags
+
+    @staticmethod
+    def _merge(
+        repo: Path, env: dict[str, str], *flags: str | Path, cwd: Path | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        return run(
+            "bash",
+            MERGE_BRANCHES,
+            "--repo",
+            repo,
+            "--branch-name",
+            CONSOLIDATION,
+            "--skip-push",
+            *flags,
+            env=env,
+            cwd=cwd,
+        )
+
+    @staticmethod
+    def _libs_given(log: Path) -> list[list[str]]:
+        """``--libs`` and its value in each validator command line, in
+        order; ``[]`` for a line without it."""
+        given = []
+        for line in Path(f"{log}.args").read_text().splitlines():
+            words = shlex.split(line)
+            at = words.index("--libs") if "--libs" in words else len(words)
+            given.append(words[at : at + 2])
+        return given
+
+    @staticmethod
+    def _inputs(repo: Path) -> str:
+        wt = repo / ".worktrees" / CONSOLIDATION
+        path = git(wt, "rev-parse", "--path-format=absolute", "--git-path", "merge-inputs")
+        return Path(path.strip()).read_text()
+
+    def test_a_run_passes_them_and_finish_reuses_them(self, repo: Path, tmp_path: Path) -> None:
+        """A relative path is read from where the run started and recorded
+        absolute; the run stops at the vignettes, a --finish given another
+        library is refused, and one given none renders with the recorded one
+        and names it in the PR text."""
+        libs, other = tmp_path / "ci-lib", tmp_path / "other-lib"
+        libs.mkdir()
+        other.mkdir()
+        env, log, flags = self._r_env(tmp_path, fail="vig")
+        proc = self._merge(repo, env, "--yes", "--vignette-libs", "ci-lib", cwd=tmp_path)
+        assert proc.returncode == 8, proc.stdout + proc.stderr
+        assert f"s/vignette  libs={libs}\n" in proc.stdout
+        assert self._libs_given(log) == [["--libs", str(libs)]]
+        assert f"pattern\torigin/claude/*\nvignette-libs\t{libs}\n" in self._inputs(repo)
+        refused = self._merge(repo, env, "--finish", "--vignette-libs", other)
+        assert (refused.returncode, refused.stderr) == (
+            2,
+            f"ERROR: --finish uses the run's --vignette-libs {libs}; --vignette-libs {other}"
+            " conflicts with it.\n",
+        )
+        (flags / "fail-vig").unlink()
+        done = self._merge(repo, env, "--finish")
+        assert done.returncode == 0, done.stdout + done.stderr
+        assert self._libs_given(log) == [["--libs", str(libs)], ["--libs", str(libs)]]
+        assert (
+            "\n- [x] Every vignette under `vignettes/articles/` rendered before the push, with"
+            f" `{libs}` first on the library path (`--vignette-libs`)\n"
+        ) in done.stdout
+
+    def test_a_fold_in_reuses_them_and_refuses_others(self, repo: Path, tmp_path: Path) -> None:
+        """The round before's value: given again it is no conflict, a
+        different one exits 2 before anything is merged."""
+        libs, other = tmp_path / "ci-lib", tmp_path / "other-lib"
+        libs.mkdir()
+        other.mkdir()
+        env, log, _ = self._r_env(tmp_path)
+        first = self._merge(repo, env, "--yes", "--vignette-libs", libs)
+        assert first.returncode == 0, first.stdout + first.stderr
+        push_task_branch(repo, "claude/c", {"inst/modeldb/C_2022_c.R": "# C\n"}, "Add C 2022")
+        refused = self._merge(repo, env, "--fold-in", "--yes", "--vignette-libs", other)
+        assert (refused.returncode, refused.stderr) == (
+            2,
+            f"ERROR: --fold-in uses the run's --vignette-libs {libs}; --vignette-libs {other}"
+            " conflicts with it.\n",
+        )
+        again = self._merge(repo, env, "--fold-in", "--yes", "--vignette-libs", libs)
+        assert again.returncode == 0, again.stdout + again.stderr
+        assert self._libs_given(log) == [["--libs", str(libs)], ["--libs", str(libs)]]
+        assert f"\nvignette-libs\t{libs}\n" in self._inputs(repo)
+
+    def test_without_them_no_libs_reach_the_gate(self, repo: Path, tmp_path: Path) -> None:
+        """And a --finish of that run may not add them: the vignettes it
+        would not run again were rendered without them."""
+        env, log, _ = self._r_env(tmp_path)
+        proc = self._merge(repo, env, "--yes")
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert self._libs_given(log) == [[]]
+        assert "vignette-libs" not in self._inputs(repo)
+        assert "rendered before the push\n" in proc.stdout
+        refused = self._merge(repo, env, "--finish", "--vignette-libs", tmp_path)
+        assert (refused.returncode, refused.stderr) == (
+            2,
+            "ERROR: --finish uses the run's --vignette-libs (none); --vignette-libs"
+            f" {tmp_path} conflicts with it.\n",
+        )
+
+    @pytest.mark.parametrize("value", ["missing", "", ":"], ids=["missing", "empty", "colon"])
+    def test_a_value_that_names_no_directory_exits_2(
+        self, repo: Path, tmp_path: Path, value: str
+    ) -> None:
+        """Checked before anything is fetched or created: a typo must not
+        render against the wrong rxode2."""
+        given = str(tmp_path / value) if value == "missing" else value
+        proc = run("bash", MERGE_BRANCHES, "--repo", repo, "--vignette-libs", given)
+        message = (
+            f"ERROR: --vignette-libs names {given}, which is not a directory\n"
+            if value == "missing"
+            else f"ERROR: --vignette-libs '{given}' names no library\n"
+        )
+        assert (proc.returncode, proc.stdout, proc.stderr) == (2, "", message)
+        assert not (repo / ".worktrees").exists()
+
+
+class TestSourceTreeStage:
+    """Step 8a: the repository's run-source-tree-tests.R, after the
+    regeneration and before check. ``st_repo`` is the claude/a + claude/b
+    repository with the script on main, so the consolidation has it; the
+    stub Rscript stands in for R."""
+
+    @pytest.fixture
+    def st_repo(self, repo: Path) -> Path:
+        update_main(repo, {SOURCE_TREE: "# stand-in; the stub Rscript runs the tests\n"}, "CI")
+        return repo
+
+    @staticmethod
+    def _r_env(tmp_path: Path, fail: str | None = None) -> tuple[dict[str, str], Path, Path]:
+        log, flags = tmp_path / "r-stages.log", tmp_path / "flags"
+        flags.mkdir()
+        if fail:
+            (flags / f"fail-{fail}").touch()
+        bin_dir = _bin_dir(tmp_path, "bin", {"Rscript": _stub_rscript(log, flags)})
+        return _env_with_first(bin_dir), log, flags
+
+    @staticmethod
+    def _run(repo: Path, env: dict[str, str], *flags: str) -> subprocess.CompletedProcess[str]:
+        return run(
+            "bash",
+            MERGE_BRANCHES,
+            "--repo",
+            repo,
+            "--yes",
+            "--skip-push",
+            "--branch-name",
+            CONSOLIDATION,
+            *flags,
+            env=env,
+        )
+
+    @staticmethod
+    def _finish(repo: Path) -> list[str]:
+        """The bare --finish every stop after the repairs prints."""
+        return [
+            "bash",
+            str(MERGE_BRANCHES),
+            "--repo",
+            str(repo),
+            "--branch-name",
+            CONSOLIDATION,
+            "--finish",
+        ]
+
+    @staticmethod
+    def _log_path(wt: Path) -> Path:
+        return Path(
+            git(wt, "rev-parse", "--path-format=absolute", "--git-path", "source-tree-tests.log")
+        )
+
+    @pytest.mark.parametrize("present", [True, False], ids=["script", "no-script"])
+    def test_runs_between_the_regeneration_and_check_when_the_script_exists(
+        self, repo: Path, tmp_path: Path, present: bool
+    ) -> None:
+        """From the worktree, with the two variables CI's job relies on; the
+        console gets the final count and the tally, the full log stays in the
+        git directory. Without the script the stage is a one-line note, and
+        the PR text has no line for it."""
+        if present:
+            update_main(repo, {SOURCE_TREE: "# stand-in\n"}, "CI")
+        env, log, _ = self._r_env(tmp_path)
+        proc = self._run(repo, env)
+        wt = repo / ".worktrees" / CONSOLIDATION
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        if not present:
+            assert log.read_text() == "regen\ncheck\nvignettes\n"
+            assert (
+                f"\n==> Source-tree tests: {SOURCE_TREE} is not in this repository; skipping.\n"
+                "\n==> Running devtools::check"
+            ) in proc.stdout
+            assert "source-tree tests (" not in proc.stdout
+            assert not self._log_path(wt).exists()
+            return
+        assert log.read_text() == "regen\nsourcetree\ncheck\nvignettes\n"
+        assert (
+            f"\n==> Running the source-tree tests ({SOURCE_TREE})\n"
+            "    [ FAIL 0 | WARN 0 | SKIP 0 | PASS 5 ]\n"
+            "    5 tests in 2 of 2 files: 0 failed, 0 errored, 0 skipped\n"
+            "    source-tree tests passed\n"
+            "\n==> Running devtools::check"
+        ) in proc.stdout
+        # Bytes, so the carriage returns are not read as newlines.
+        assert self._log_path(wt).read_bytes().decode() == (
+            f"NOT_CRAN=true NLMIXR2LIB_REQUIRE_SOURCE_TREE=true {SOURCE_TREE}\n"
+            f"in {wt}\n" + SOURCE_TREE_PASSING
+        )
+        assert (
+            f"\n- [x] The source-tree tests (`{SOURCE_TREE}`) passed before the push\n"
+            '- [x] `devtools::check(error_on = "error", args = "--no-build-vignettes")` passed'
+        ) in proc.stdout
+        assert git(wt, "status", "--porcelain") == ""
+
+    def test_a_failure_stops_the_run_with_exit_10_and_finish_runs_it_again(
+        self, st_repo: Path, tmp_path: Path
+    ) -> None:
+        """Check and the vignettes do not run; the console shows each header,
+        the last of the running counts and the tally, and the message names
+        the log, which leaves the worktree clean for --finish."""
+        env, log, flags = self._r_env(tmp_path, fail="sourcetree")
+        proc = self._run(st_repo, env)
+        wt = st_repo / ".worktrees" / CONSOLIDATION
+        assert proc.returncode == 10, proc.stdout + proc.stderr
+        assert log.read_text() == "regen\nsourcetree\n"
+        assert proc.stdout.endswith(
+            f"\n==> Running the source-tree tests ({SOURCE_TREE})\n"
+            "    FAILURE: 'test-naming.R:12:3' ------\n"
+            "    ── Error (test-navbar.R:4:1): every navbar link resolves ──\n"
+            "    [ FAIL 2 | WARN 0 | SKIP 0 | PASS 3 ]\n"
+            "    5 tests in 2 of 2 files: 1 failed, 1 errored, 0 skipped\n"
+        )
+        assert proc.stderr.endswith(
+            "\nERROR: the source-tree tests failed (exit 1; the failures are listed above).\n"
+            f"  Full log: {self._log_path(wt)}\n"
+            f"  Fix them in {wt} and commit, then run\n"
+            f"     {shlex.join(self._finish(st_repo))}\n"
+            "  which runs them again, and every later stage still pending, before the push.\n"
+        )
+        assert self._log_path(wt).read_bytes().decode().endswith(SOURCE_TREE_FAILING)
+        assert git(wt, "status", "--porcelain") == ""
+        (flags / "fail-sourcetree").unlink()
+        done = run(*self._finish(st_repo), "--skip-push", env=env)
+        assert done.returncode == 0, done.stdout + done.stderr
+        assert log.read_text() == "regen\nsourcetree\nsourcetree\ncheck\nvignettes\n"
+
+    def test_a_crash_before_any_result_shows_the_logs_last_lines(
+        self, st_repo: Path, tmp_path: Path
+    ) -> None:
+        """A script that dies before testthat reports prints no count to
+        pick out; the message shows the end of the log instead."""
+        crash = "#!/bin/bash\necho \"Error: there is no package called 'testthat'\"\nexit 1\n"
+        env = _env_with_first(_bin_dir(tmp_path, "bin", {"Rscript": crash}))
+        proc = self._run(st_repo, env, "--skip-r-regen")
+        wt = st_repo / ".worktrees" / CONSOLIDATION
+        assert proc.returncode == 10, proc.stdout + proc.stderr
+        assert (
+            "\nERROR: the source-tree tests exited 1 without a test result. The log's last lines:\n"
+            "    Error: there is no package called 'testthat'\n"
+            f"  Full log: {self._log_path(wt)}\n"
+        ) in proc.stderr
+
+    def test_skip_source_tree_is_kept_on_finish(self, st_repo: Path, tmp_path: Path) -> None:
+        """The run skips the stage and stops at check; --finish, not told
+        again, skips it too, and the PR text says the tests did not run."""
+        env, log, flags = self._r_env(tmp_path, fail="check")
+        proc = self._run(st_repo, env, "--skip-source-tree")
+        assert proc.returncode == 6, proc.stdout + proc.stderr
+        assert log.read_text() == "regen\ncheck\n"
+        assert "source-tree" not in proc.stdout
+        (flags / "fail-check").unlink()
+        done = run(*self._finish(st_repo), "--skip-push", env=env)
+        assert done.returncode == 0, done.stdout + done.stderr
+        assert log.read_text() == "regen\ncheck\ncheck\nvignettes\n"
+        assert "    (sourcetree: skipped with --skip-source-tree on the run)\n" in done.stdout
+        assert (
+            f"\n- [ ] The source-tree tests (`{SOURCE_TREE}`) pass (skipped with"
+            " --skip-source-tree on the run; run them before merging)\n"
+        ) in done.stdout
+
+    def test_a_commit_after_a_pass_puts_the_stage_out_of_date(
+        self, st_repo: Path, tmp_path: Path
+    ) -> None:
+        """With nothing new committed --finish leaves it standing; a commit
+        that touches only a register runs it again with the regeneration and
+        check, though not the vignettes."""
+        env, log, _ = self._r_env(tmp_path)
+        proc = self._run(st_repo, env)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        wt = st_repo / ".worktrees" / CONSOLIDATION
+        passed_at = git(wt, "rev-parse", "HEAD").strip()
+        again = run(*self._finish(st_repo), "--skip-push", env=env)
+        assert again.returncode == 0, again.stdout + again.stderr
+        assert log.read_text() == "regen\nsourcetree\ncheck\nvignettes\n"
+        assert f"    (sourcetree: completed at {passed_at[:12]})\n" in again.stdout
+        (wt / REGISTER).write_text((wt / REGISTER).read_text() + "\nA note added by hand.\n")
+        git(wt, "commit", "-qam", "Edit the register by hand")
+        done = run(*self._finish(st_repo), "--skip-push", env=env)
+        assert done.returncode == 0, done.stdout + done.stderr
+        assert log.read_text() == (
+            "regen\nsourcetree\ncheck\nvignettes\n" + "regen\nsourcetree\ncheck\n"
+        )
+
+    @pytest.mark.parametrize(
+        ("skips", "flags"),
+        [
+            ((), "--skip-r-regen, --skip-source-tree, --skip-check and --skip-vignettes"),
+            (("--skip-r-regen", "--skip-check", "--skip-vignettes"), "--skip-source-tree"),
+            (("--skip-r-regen", "--skip-source-tree", "--skip-check", "--skip-vignettes"), None),
+        ],
+        ids=["all", "source-tree-only", "none"],
+    )
+    def test_without_rscript_the_script_on_the_base_needs_its_skip(
+        self, st_repo: Path, tmp_path: Path, skips: tuple[str, ...], flags: str | None
+    ) -> None:
+        """The pre-flight names the flag of every R step still enabled; with
+        each skipped the run needs no R."""
+        proc = self._run(st_repo, _env_without(tmp_path, "Rscript"), *skips)
+        if flags is None:
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+            return
+        assert (proc.returncode, proc.stderr) == (
+            3,
+            f"ERROR: Rscript is not on PATH. Install R, or pass {flags} and run those steps"
+            " elsewhere.\n",
+        )
+        assert not (st_repo / ".worktrees").exists()
 
 
 class TestVerifyBranchContributions:
@@ -4640,10 +5207,68 @@ plot(1:3)
 """
 
 
+# A stand-in for nlmixr2lib's solve-failure gate (R/solveFailureGate.R).
+# gate_solve() is a solve: with the gate installed, a failed one is recorded
+# and stops, as the gate's exit hook on rxSolve() does; without it, it only
+# stops.
+SOLVE_STAND_IN = """\
+.gateState <- new.env(parent = emptyenv())
+.gateState$label <- NA_character_
+.gateState$fired <- character()
+gate_solve <- function(solves) {
+  if (solves) return(data.frame(id = 1:3, cp = c(1, 2, 3)))
+  if (is.na(.gateState$label)) stop("solve fails without a gate", call. = FALSE)
+  msg <- sprintf("%s: rxSolve() could not solve 1 of 3 subject(s) (id=2)", .gateState$label)
+  .gateState$fired <- c(.gateState$fired, msg)
+  stop(msg, call. = FALSE)
+}
+"""
+SOLVE_GATE_STAND_IN = """\
+.installSolveFailureGate <- function(label) {
+  .gateState$label <- label
+  .gateState$fired <- character()
+  invisible(NULL)
+}
+.solveFailureGateFired <- function() .gateState$fired
+"""
+
+
+def _article(name: str, code: str) -> str:
+    return f'---\ntitle: "{name}"\n---\n\n```{{r}}\n{code}\n```\n'
+
+
+# set.seed(1014L); runif(1), to 17 significant digits.
+SEED_1014_RUNIF = "0.080750137567520142"
+# seed.Rmd checks what pkgdown sets up before a render: the global environment,
+# the seed, knitr.graphics.rel_path, and, where htmlwidgets is installed, the
+# widget-id seed, which must leave the stream at seed 1014 as it found it.
+GATE_ARTICLES = {
+    "seed": _article(
+        "seed",
+        "stopifnot(identical(environment(), globalenv()))\n"
+        f"stopifnot(abs(runif(1) - {SEED_1014_RUNIF}) < 1e-15)\n"
+        "stopifnot(isFALSE(getOption('knitr.graphics.rel_path')))\n"
+        "stopifnot(!requireNamespace('htmlwidgets', quietly = TRUE) ||\n"
+        "  !is.null(get('.globals', envir = asNamespace('htmlwidgets'))$idSeed))",
+    ),
+    "solve_caught": _article(
+        "solve_caught",
+        "library(gatepkg)\nres <- try(gate_solve(FALSE), silent = TRUE)\n"
+        'stopifnot(inherits(res, "try-error"))',
+    ),
+    "solve_uncaught": _article("solve_uncaught", "library(gatepkg)\ngate_solve(FALSE)"),
+    "solve_ok": _article("solve_ok", "library(gatepkg)\nstopifnot(nrow(gate_solve(TRUE)) == 3L)"),
+    "then_error": _article(
+        "then_error",
+        "library(gatepkg)\nres <- try(gate_solve(FALSE), silent = TRUE)\n"
+        'stop("the article broke afterwards")',
+    ),
+}
+
+
 class TestVerifyVignettesParallel:
-    """Only test_renders_from_a_private_library_and_writes_nothing renders a
-    vignette, where nlmixr2lib and rxode2 are installed: every worker loads
-    them."""
+    """The tests that render need nlmixr2lib and rxode2 installed: every
+    worker loads them."""
 
     @pytest.fixture
     def rscript(self) -> str:
@@ -4718,6 +5343,7 @@ class TestVerifyVignettesParallel:
                 *(["--full-lib"] if library == "full" else []),
                 "--jobs",
                 "1",
+                "--offline",
                 "--results",
                 tmp_path / "results.jsonl",
             )
@@ -4780,4 +5406,313 @@ class TestVerifyVignettesParallel:
         assert proc.returncode == 2, proc.stderr
         assert proc.stdout.endswith(
             "--only names 2 vignette(s) not present under vignettes/articles: nope, Other\n"
+        )
+
+    @pytest.fixture
+    def rscript_with_render_stack(self, rscript_with_callr: str) -> str:
+        """Rscript, when every worker can load nlmixr2lib, rxode2 and rmarkdown."""
+        probe = run(
+            rscript_with_callr,
+            "-e",
+            "ok <- all(vapply(c('nlmixr2lib', 'rxode2', 'rmarkdown'), requireNamespace,"
+            " logical(1), quietly = TRUE)); quit(status = if (ok) 0L else 1L)",
+        )
+        if probe.returncode != 0:
+            pytest.skip("nlmixr2lib, rxode2 or rmarkdown is not installed; the worker loads them")
+        return rscript_with_callr
+
+    @staticmethod
+    def _results(path: Path) -> dict[str, tuple[bool, str]]:
+        """(ok, message) per vignette file, from the gate's JSONL."""
+        records = [json.loads(line) for line in path.read_text().splitlines()]
+        return {r["file"]: (r["ok"], r["msg"]) for r in records}
+
+    @pytest.mark.parametrize("gated", [True, False], ids=["gate", "no-gate"])
+    def test_renders_as_cis_shard_does(
+        self, rscript_with_render_stack: str, tmp_path: Path, gated: bool
+    ) -> None:
+        """A package with the solve-failure gate fails an article whose solve
+        fired it, though the article caught the error, and leads the message
+        of an article that then failed otherwise with the gate's, as CI's
+        render shard does; one without the gate renders as before. Either
+        way seed.Rmd finds pkgdown's render setup: the global environment,
+        set.seed(1014), the widget-id seed (gatepkg suggests htmlwidgets, so
+        the DESCRIPTION-only library links it) and knitr.graphics.rel_path."""
+        wt = tmp_path / "wt"
+        files = {
+            "DESCRIPTION": (
+                "Package: gatepkg\nVersion: 0.0.1\nTitle: Gate\nDescription: Gate test.\n"
+                "License: MIT\nAuthor: A\nMaintainer: A <a@example.org>\n"
+                "Suggests: nlmixr2lib, rxode2, knitr, rmarkdown, htmlwidgets\n"
+            ),
+            "NAMESPACE": "export(gate_solve)\n",
+            "R/solve.R": SOLVE_STAND_IN + (SOLVE_GATE_STAND_IN if gated else ""),
+            **{f"vignettes/articles/{name}.Rmd": text for name, text in GATE_ARTICLES.items()},
+        }
+        for rel, text in files.items():
+            (wt / rel).parent.mkdir(parents=True, exist_ok=True)
+            (wt / rel).write_text(text)
+        results = tmp_path / "results.jsonl"
+        proc = run(
+            rscript_with_render_stack,
+            VIGNETTES_R,
+            "--worktree",
+            wt,
+            "--jobs",
+            "4",
+            "--offline",
+            "--results",
+            results,
+        )
+        got = self._results(results)
+        fired = "articles/{}: rxSolve() could not solve 1 of 3 subject(s) (id=2)"
+        assert set(got) == {f"{name}.Rmd" for name in GATE_ARTICLES}, proc.stdout
+        assert got["seed.Rmd"] == (True, ""), proc.stdout
+        assert got["solve_ok.Rmd"] == (True, ""), proc.stdout
+        assert proc.returncode == 1, proc.stdout + proc.stderr
+        broke = "the article broke afterwards"
+        if gated:
+            assert got["solve_caught.Rmd"] == (False, fired.format("solve_caught"))
+            # The render's error repeats the gate's message, so it is not
+            # added after it; a different one is.
+            assert got["solve_uncaught.Rmd"] == (False, fired.format("solve_uncaught"))
+            assert got["then_error.Rmd"] == (False, fired.format("then_error") + "\n" + broke)
+            assert "SUMMARY: 2 ok / 3 failed / 5 total\n" in proc.stdout
+        else:
+            assert got["solve_caught.Rmd"] == (True, "")
+            assert got["solve_uncaught.Rmd"] == (False, "solve fails without a gate")
+            assert got["then_error.Rmd"] == (False, broke)
+            assert "SUMMARY: 3 ok / 2 failed / 5 total\n" in proc.stdout
+
+    @staticmethod
+    def _rxode2_here(rscript: str) -> tuple[str, str, str]:
+        """Version, RemoteSha ("none" without one) and real path of the rxode2
+        an Rscript loads by default."""
+        proc = run(
+            rscript,
+            "-e",
+            "p <- find.package('rxode2'); d <- read.dcf(file.path(p, 'DESCRIPTION'),"
+            " fields = c('Version', 'RemoteSha')); cat(d[1, 1],"
+            " if (is.na(d[1, 2])) 'none' else d[1, 2], normalizePath(p), sep = '\\n')",
+        )
+        version, sha, path = proc.stdout.splitlines()
+        return version, sha, path
+
+    def _plain_worktree(self, tmp_path: Path, chunk: str = "") -> Path:
+        """A worktree without a DESCRIPTION holding one vignette, rendered
+        with --skip-install against the library the workers find."""
+        wt = tmp_path / "wt"
+        (wt / "vignettes" / "articles").mkdir(parents=True)
+        body = f"```{{r}}\n{chunk}\n```\n" if chunk else "Nothing to run.\n"
+        (wt / "vignettes" / "articles" / "plain.Rmd").write_text(
+            f'---\ntitle: "plain"\n---\n\n{body}'
+        )
+        return wt
+
+    @pytest.mark.parametrize("same", [True, False], ids=["same-build", "other-build"])
+    def test_reports_the_rxode2_build_against_cis(
+        self, rscript_with_render_stack: str, tmp_path: Path, same: bool
+    ) -> None:
+        """The r-universe response comes from a file, so the test never
+        reaches the network. A different RemoteSha is a WARNING, not a
+        failure."""
+        version, sha, path = self._rxode2_here(rscript_with_render_stack)
+        if same and sha == "none":
+            pytest.skip("the installed rxode2 records no RemoteSha, so no build can match it")
+        ci_sha = sha if same else "0" * 40
+        api = tmp_path / "rxode2.json"
+        api.write_text(
+            json.dumps(
+                {
+                    "Package": "rxode2",
+                    "Version": "5.1.8.9000",
+                    "RemoteSha": ci_sha,
+                    "_created": "2026-12-03T18:30:16.000Z",
+                }
+            )
+        )
+        proc = run(
+            rscript_with_render_stack,
+            VIGNETTES_R,
+            "--worktree",
+            self._plain_worktree(tmp_path),
+            "--skip-install",
+            "--jobs",
+            "1",
+            "--rxode2-api",
+            api,
+            "--results",
+            tmp_path / "results.jsonl",
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        report = (
+            f"--- rxode2 the workers load: {version}, RemoteSha {sha} ({path}) ---\n"
+            f"--- rxode2 CI installs ({api}): 5.1.8.9000, RemoteSha {ci_sha}, built"
+            " 2026-12-03T18:30:16.000Z ---\n"
+        )
+        warning = (
+            f"WARNING: rxode2 here (RemoteSha {sha}) is not the r-universe build CI renders"
+            f" with (RemoteSha {ci_sha}), so an article that renders here may still fail in"
+            " CI. To render against CI's build, install it into a library of its own and run"
+            " the gate again with --libs <that library>.\n"
+        )
+        assert report + ("" if same else warning) + "--- rendering 1 vignettes" in proc.stdout
+
+    @pytest.mark.parametrize("how", ["offline", "unreadable"])
+    def test_without_the_ci_build_the_gate_still_runs(
+        self, rscript_with_render_stack: str, tmp_path: Path, how: str
+    ) -> None:
+        """--offline asks nothing; a response that cannot be read is a
+        WARNING naming where it was read from, and the gate renders on."""
+        flags = ["--offline"] if how == "offline" else ["--rxode2-api", str(tmp_path / "nope")]
+        proc = run(
+            rscript_with_render_stack,
+            VIGNETTES_R,
+            "--worktree",
+            self._plain_worktree(tmp_path),
+            "--skip-install",
+            "--jobs",
+            "1",
+            *flags,
+            "--results",
+            tmp_path / "results.jsonl",
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        lines = proc.stdout.splitlines()
+        at = next(i for i, line in enumerate(lines) if line.startswith("--- rxode2 the workers"))
+        if how == "offline":
+            assert lines[at + 1] == "--- rxode2 CI installs: not checked (--offline) ---"
+        else:
+            assert lines[at + 1].startswith(
+                f"WARNING: rxode2: cannot read {tmp_path / 'nope'} (cannot open file"
+            )
+            assert lines[at + 1].endswith("; the build CI renders with is not compared.")
+        assert lines[at + 2].startswith("--- rendering 1 vignettes")
+
+    @staticmethod
+    def _libs_with_libsonly(rscript: str, tmp_path: Path) -> Path:
+        """``tmp_path/ci-lib``, holding the package libsonly, which no other
+        library has."""
+        libs = tmp_path / "ci-lib"
+        libs.mkdir()
+        src = tmp_path / "libsonly"
+        for rel, text in {
+            "DESCRIPTION": (
+                "Package: libsonly\nVersion: 0.0.1\nTitle: L\nDescription: L.\n"
+                "License: MIT\nAuthor: A\nMaintainer: A <a@example.org>\n"
+            ),
+            "NAMESPACE": "export(libsonly_ok)\n",
+            "R/ok.R": "libsonly_ok <- function() TRUE\n",
+        }.items():
+            (src / rel).parent.mkdir(parents=True, exist_ok=True)
+            (src / rel).write_text(text)
+        installed = run(
+            rscript,
+            "-e",
+            f"install.packages({str(src)!r}, lib = {str(libs)!r}, repos = NULL,"
+            " type = 'source', quiet = TRUE)",
+        )
+        assert (libs / "libsonly").is_dir(), installed.stdout + installed.stderr
+        return libs
+
+    def test_libs_go_first_on_the_workers_path(
+        self, rscript_with_render_stack: str, tmp_path: Path
+    ) -> None:
+        """A package only --libs holds loads in the workers, which have the
+        library first on their path and in their R_LIBS. --libs is relative
+        here: it is read from the directory the gate started in, not the
+        worktree it moves into."""
+        libs = self._libs_with_libsonly(rscript_with_render_stack, tmp_path)
+        record = tmp_path / "record.txt"
+        chunk = (
+            "library(libsonly)\nstopifnot(libsonly_ok())\n"
+            "writeLines(c(find.package('libsonly'), .libPaths()[1],"
+            f" strsplit(Sys.getenv('R_LIBS'), ':')[[1]][1]), {str(record)!r})"
+        )
+        proc = run(
+            rscript_with_render_stack,
+            VIGNETTES_R,
+            "--worktree",
+            self._plain_worktree(tmp_path, chunk),
+            "--skip-install",
+            "--jobs",
+            "1",
+            "--libs",
+            "ci-lib",
+            "--offline",
+            "--results",
+            tmp_path / "results.jsonl",
+            cwd=tmp_path,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert proc.stdout.startswith(f"--- --libs: {libs} first on the library path ---\n")
+        assert record.read_text().splitlines() == [str(libs / "libsonly"), str(libs), str(libs)]
+
+    def test_libs_go_first_into_the_description_only_library(
+        self, rscript_with_render_stack: str, tmp_path: Path
+    ) -> None:
+        """With a DESCRIPTION the workers see only the DESCRIPTION-only
+        library. Its links for rxode2, which the user library has too, and
+        for libsonly, which only --libs has, both point into --libs, and the
+        worker loads libsonly through it."""
+        libs = self._libs_with_libsonly(rscript_with_render_stack, tmp_path)
+        _, _, rxode2 = self._rxode2_here(rscript_with_render_stack)
+        (libs / "rxode2").symlink_to(rxode2)
+        record = tmp_path / "record.txt"
+        wt = tmp_path / "wt"
+        files = {
+            "DESCRIPTION": (
+                "Package: gatepkg\nVersion: 0.0.1\nTitle: Gate\nDescription: Gate test.\n"
+                "License: MIT\nAuthor: A\nMaintainer: A <a@example.org>\n"
+                "Suggests: nlmixr2lib, rxode2, knitr, rmarkdown, libsonly\n"
+            ),
+            "NAMESPACE": "export(gate_answer)\n",
+            "R/answer.R": "gate_answer <- function() 42\n",
+            "vignettes/articles/linked.Rmd": _article(
+                "linked",
+                "library(libsonly)\nlib <- .libPaths()[1]\n"
+                "writeLines(c(basename(lib), Sys.readlink(file.path(lib, 'rxode2')),"
+                f" Sys.readlink(file.path(lib, 'libsonly'))), {str(record)!r})",
+            ),
+        }
+        for rel, text in files.items():
+            (wt / rel).parent.mkdir(parents=True, exist_ok=True)
+            (wt / rel).write_text(text)
+        proc = run(
+            rscript_with_render_stack,
+            VIGNETTES_R,
+            "--worktree",
+            wt,
+            "--jobs",
+            "1",
+            "--libs",
+            libs,
+            "--offline",
+            "--results",
+            tmp_path / "results.jsonl",
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "--- DESCRIPTION-only library path: " in proc.stdout
+        assert record.read_text().splitlines() == [
+            "desc-lib",
+            str(libs / "rxode2"),
+            str(libs / "libsonly"),
+        ]
+
+    def test_libs_that_are_not_a_directory_exit_2(
+        self, rscript_with_callr: str, tmp_path: Path
+    ) -> None:
+        """A typo must not render against the wrong rxode2 and pass."""
+        proc = run(
+            rscript_with_callr,
+            VIGNETTES_R,
+            "--worktree",
+            tmp_path,
+            "--skip-install",
+            "--libs",
+            tmp_path / "nope",
+        )
+        assert (proc.returncode, proc.stdout) == (
+            2,
+            f"--libs names {tmp_path / 'nope'}, which is not a directory\n",
         )

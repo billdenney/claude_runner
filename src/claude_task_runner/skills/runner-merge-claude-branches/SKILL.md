@@ -45,7 +45,7 @@ bash /home/bill/.claude/skills/runner-merge-claude-branches/merge_branches.sh \
     --repo /home/bill/github/nlmixr2/nlmixr2lib \
     --base origin/main \
     --pattern 'origin/claude/*' \
-    --exclude-ref origin/claude/<wip-task-branch> \
+    --exclude-ref origin/claude/<branch-with-its-own-pr> \
     --branch-name "merge-all-claude-branches-$(date +%F)"
 ```
 
@@ -60,8 +60,10 @@ content, after the branch forked (a branch that was squash-merged or
 cherry-picked to main and then edited there, say): the merge would replace
 main's copy with the branch's. A file a branch renames onto a path counts as
 adding that path: the survey reads branches without rename detection. `--exclude-ref`
-(repeatable) leaves out a branch the pattern matches -- a WIP checkpoint, or a
-branch that already has its own PR -- and prints each exclusion in the survey. The flags
+(repeatable) leaves out a branch the pattern matches -- a branch that already
+has its own PR, say -- and prints each exclusion in the survey. A branch whose
+tip commit marks it WIP or held is left out without being named (step 1);
+`--include-wip-ref` (repeatable) merges one anyway. The flags
 have sensible defaults for the nlmixr2lib popPK ingestion use case;
 override per repo. `--extra-ref` (repeatable) adds a hand-picked branch the
 pattern does not match; it reaches every repair and verify step. An excluded
@@ -75,9 +77,10 @@ prints every flag and exit code. Each exit code has one meaning; the ones that
 stop a run partway are 5 (a repair or verification step failed, the verifier
 or the line check could not run, the revert check found base content the
 merge reverted, or the pre-check found what `buildModelDb()` would stop on),
-6 (`devtools::check`), 7 (push), 8 (vignettes) and 9 (a hand union is needed
+6 (`devtools::check`), 7 (push), 8 (vignettes), 9 (a hand union is needed
 before the push, for wording a repair set aside or a loss the verifier or the
-line check reported, steps 6b, 6e and 7). A run whose repairs completed is completed from
+line check reported, steps 6b, 6e and 7) and 10 (the source-tree tests, step
+8a). A run whose repairs completed is completed from
 the same worktree by the `--finish` command its stop prints: it runs the
 gates again on the branch and every R step that is not up to date, then
 pushes (step 6b). A run that stopped before its repairs completed is re-run
@@ -132,6 +135,30 @@ one `<ref> <merged commit> <fork point>` line each.
    one-off transition pass over such branches, fall back to a
    path-based check — "does this branch add a model `.R` file whose
    path is absent on main?".)
+
+   **WIP and held branches are left out.** The survey reads each unmerged
+   branch's tip subject and leaves the branch out when the subject starts
+   with `WIP` (or `wip`) or holds `held for`, `on hold` or `DO NOT MERGE` as
+   words. Parked work is committed with a `WIP:` subject (the
+   `/agent-stop-and-ask` hold path), and its task can be `completed` while
+   the branch waits on an author query, so neither the pattern nor the queue
+   tells it apart: on 2026-12-02 Kanodia 2016's `WIP: ... held for author
+   query` branch reached the consolidation with no article and broke three
+   source-tree tests and a navbar link in CI. Only the tip counts, so a
+   branch whose WIP commit a later commit finished is merged. Each exclusion
+   is printed with its subject (by `--dry-run` too), and the PR text lists
+   them under "Not included". `--include-wip-ref <ref>` (repeatable) merges a
+   named one anyway; one that names no unmerged WIP or held branch is a
+   warning. On a first round, when every unmerged branch is WIP or held the
+   survey stops (exit 3), as it does when `--exclude-ref` leaves nothing. A
+   fold-in round applies the same filter; a branch it leaves out stays
+   unmerged against every later round's base, so a fold-in that finds only
+   WIP or held branches, or none left after `--exclude-ref`, lists them and
+   exits 0 with nothing new to fold in.
+
+   Regression tests: `TestWipBranches` in
+   `tests/unit/test_merge_skill_scripts.py`, and the WIP case in
+   `tests/unit/test_merge_fold_in.py`.
 
 2. **Operator confirms scope.** Present the list via
    `AskUserQuestion` with options for: all branches, the new-model
@@ -314,8 +341,8 @@ exists to repair. Repair, then regenerate.
    worktree, and run that command, without redoing the merge. The command
    names only `--repo`, `--branch-name` and any vignette settings: the run
    records its other inputs
-   (`--base`, `--pattern`, `--extra-ref`, the union and register files, and
-   every ref it merged) in the worktree's git directory, and `--finish` uses
+   (`--base`, `--pattern`, `--extra-ref`, the union and register files,
+   `--vignette-libs`, and every ref it merged) in the worktree's git directory, and `--finish` uses
    them, refusing a conflicting one given on its command line (exit 2) and
    reading every merged ref at the commit the run merged, so a ref rewritten
    or pruned since changes nothing; a recorded commit missing from the
@@ -323,9 +350,10 @@ exists to repair. Repair, then regenerate.
    runs the run's gates again on the branch as the hand edits left it: the
    duplicate check, the revert check (a hand edit that drops base content
    stops it, exit 5) and the contribution verifier. Then it runs the
-   regeneration and check if the run's never completed or HEAD has moved
-   since they did -- both read the registers, so a hand union counts, and
-   the committed artifacts must match the tree pushed -- and the vignettes
+   regeneration, the source-tree tests and check if the run's never
+   completed or HEAD has moved since they did -- all three read the
+   registers, so a hand union counts, and the committed artifacts must
+   match the tree pushed -- and the vignettes
    if they never completed or a commit since touched a file other than the
    run's registers (a model or vignette fix does; a hand union alone does
    not). A step the run skipped stays skipped, and a `--skip-*` given to
@@ -335,7 +363,8 @@ exists to repair. Repair, then regenerate.
    whose repairs (the union, the dedups, the restore and the NEWS union)
    completed: one that stopped for a hand union (exit 9), at the revert check
    or a failed regeneration (exit 5), at check (exit 6), at the push
-   (exit 7) or at the vignettes (exit 8), or was interrupted after its
+   (exit 7), at the vignettes (exit 8) or at the source-tree tests
+   (exit 10), or was interrupted after its
    repairs; each of those prints the `--finish` command, bare except at the
    hand-union stop, so `--finish` itself says when the report needs
    `--hand-union-done`. A run that stopped before its repairs completed (a
@@ -638,7 +667,44 @@ exists to repair. Repair, then regenerate.
    and ignorable).
 
    **Important**: this gate does NOT cover vignette evaluation. Step
-   8b below does that — do not skip it.
+   8b below does that — do not skip it. Nor does it run the source-tree
+   tests, which step 8a runs.
+
+8a. **Source-tree tests** (exit code 10 on any failure, error or skip).
+    The script runs this step after the regeneration (step 5) and before
+    check (step 8): it takes minutes where check takes up to a quarter of
+    an hour, so it fails sooner. When the worktree has
+    `.github/scripts/run-source-tree-tests.R`, it runs, from the worktree,
+
+    ```bash
+    NOT_CRAN=true NLMIXR2LIB_REQUIRE_SOURCE_TREE=true \
+      Rscript .github/scripts/run-source-tree-tests.R
+    ```
+
+    which is what nlmixr2lib's `source-tree-gates` CI job runs. These tests
+    read `_pkgdown.yml`, `vignettes/articles/`, `R/` and `inst/references/`
+    from the checkout: the naming registers, every model having an article,
+    the article-dose gate and the navbar links. `R CMD check` tests the
+    installed package, where those files are absent, so the tests skip
+    there and step 8 cannot catch what they would; with
+    `NLMIXR2LIB_REQUIRE_SOURCE_TREE` set, a test that would skip errors
+    instead. PR 557 passed check and then failed four of them in CI, and
+    one of those errors hid 22 article-dose gaps behind it.
+
+    The full log goes to `source-tree-tests.log` in the worktree's git
+    directory, so it never dirties the tree; the console gets the last
+    `[ FAIL n | WARN n | SKIP n | PASS n ]` count, each failure's, error's
+    or skip's header, and the script's own tally. A failure stops the run
+    (exit 10) with the log's path and the `--finish` command, which runs
+    the tests again once the fix is committed. Like check, the stage is out
+    of date after any commit, so `--finish` runs it again whenever HEAD has
+    moved since it passed. A repository without the script skips the stage
+    with a one-line note. `--skip-source-tree` skips it; the skip is
+    recorded and kept on `--finish`, and the PR text says the tests were
+    not run.
+
+    Regression tests: `TestSourceTreeStage` in
+    `tests/unit/test_merge_skill_scripts.py`, against a stub `Rscript`.
 
 8b. **Parallel vignette validation pre-push gate** (HARD gate; exit
     code 8 on any failure, including a validator that dies before
@@ -668,6 +734,57 @@ exists to repair. Repair, then regenerate.
     the same worktree running alongside the gate reads a tree the gate
     leaves as it found it. `--skip-install` renders against whatever copy
     the library already has.
+
+    **Each worker renders an article as CI's render shard does**
+    (`.github/scripts/pkgdown-parallel-build.R`, which calls
+    `pkgdown::build_article()`):
+
+    - when the package under test (DESCRIPTION's `Package`) has
+      `.installSolveFailureGate()`, the worker installs it before the render
+      and fails the article when `.solveFailureGateFired()` returns anything
+      afterwards, even when the article caught the error with `try()`; the
+      message leads with the gate's, which names the subjects rxode2 could not
+      solve. rxode2 itself only warns and returns NA rows for them, so an
+      article that filters NA rows passed here and failed in CI;
+    - as `pkgdown:::rmarkdown_render_with_seed()` does, it calls
+      `set.seed(1014)` immediately before the render, then
+      `htmlwidgets::setWidgetIdSeed(1014)` when htmlwidgets is installed
+      (which seeds the widget ids and puts the global random-number state
+      back, so the article still draws from seed 1014), sets
+      `options(knitr.graphics.rel_path = FALSE)`, and renders with
+      `envir = globalenv()` (each worker is a fresh process, so the global
+      environment is empty).
+
+    It does not copy the rest of `build_article()`: the worker renders with
+    rmarkdown's `html_document`, not pkgdown's format and template, leaves
+    `IN_PKGDOWN` unset (no article reads it), and keeps R's own
+    `options(width)` rather than pkgdown's `code.width`.
+
+    The 2026-12-02 consolidation (PR 557) passed all 3,782 articles here and
+    then failed 59 render shards in CI: 20 on unsolved subjects, which the
+    gate now catches, and 36 on assertions tuned to a seed stream an rxode2
+    change had moved since the host library's build.
+
+    **It reports the rxode2 build it renders with.** Before rendering, it
+    prints the rxode2 the workers load (version, `RemoteSha`, path) and the
+    build CI installs, from `https://nlmixr2.r-universe.dev/api/packages/rxode2`
+    (`RemoteSha`, `_created`), and prints `WARNING: rxode2 here ... is not the
+    r-universe build CI renders with` when the two `RemoteSha`s differ (a
+    build without one, CRAN or local, matches none). The gate goes on: a
+    warning, not a stop, since matching CI's build means building rxode2 for
+    every consolidation, which is the operator's call. To render against
+    CI's build, install it into a library of its own and run the gate again
+    with `--libs <that library>` (several, separated by `:`), which goes
+    first on the library path: the package install builds against it, the
+    DESCRIPTION-only library links from it, and the workers load from it.
+    From a consolidation run, `merge_branches.sh --vignette-libs <path>`
+    passes it as `--libs`; the run records it with its other inputs, so
+    `--finish` and `--fold-in` render with it too and refuse a different
+    value (exit 2), and the PR text names it.
+    `merge_branches.sh` shows these lines on the console with the summary.
+    `--offline` skips the r-universe query; `--rxode2-api <url|file>` reads
+    the response from elsewhere (the tests use a file). A query that fails is
+    a warning too.
 
     **Each worker runs rxode2 and data.table on 2 threads** (`--rx-threads`,
     0 leaves each package's own default). Both default to half the machine's
@@ -894,7 +1011,8 @@ branch adds a name), pass `--union-file <path>` to
 ### `--dry-run` mode
 
 `merge_branches.sh --dry-run` runs steps 1-2 (survey + confirm
-scope) but stops before creating the worktree. Use this to see
+scope), the WIP and held branches it leaves out included, but stops
+before creating the worktree. Use this to see
 which branches would be folded in before committing to the merge,
 then run again with `--yes` once the operator agrees.
 
@@ -959,10 +1077,13 @@ round's `--base`):
   the R steps and the push run as on a first round, and the PR text counts
   the whole branch from the first round's `--base`.
 
-It reads `--pattern`, `--union-file`, the register files and `--extra-ref`
-from the round before (a given `--extra-ref` is added; another input that
+It reads `--pattern`, `--union-file`, the register files, `--vignette-libs`
+and `--extra-ref` from the round before (a given `--extra-ref` is added; another input that
 conflicts exits 2), so the command needs only `--repo` and `--branch-name`.
-`--exclude-ref` applies to the round it is given on: give it again. The
+`--exclude-ref` and `--include-wip-ref` apply to the round they are given on:
+give them again. A round with nothing new to fold in -- no unmerged branch,
+none left after `--exclude-ref`, or only WIP and held ones, which the survey
+lists -- exits 0 and changes nothing. The
 worktree must be clean, and the round before must have completed its repairs
 and passed its revert check on the registers as they stand (exit 3): a round
 that stopped at the revert check, or whose registers a commit changed after
@@ -996,8 +1117,8 @@ that stops is completed depends on where it stopped:
   the tip the round started from, with the round before's records, lists the
   commits it drops (they stay in the reflog), and folds in afresh;
 - **after its repairs** -- a hand union (exit 9), the revert check or the
-  regeneration (5), check (6), the push (7) or the vignettes (8): `--finish`
-  completes it, as it does a first round.
+  regeneration (5), check (6), the push (7), the vignettes (8) or the
+  source-tree tests (10): `--finish` completes it, as it does a first round.
 
 Before it puts a stopped round back, `--fold-in` fetches the branch from
 origin. If origin has commits the round's start lacks (the stopped round was
