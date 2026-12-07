@@ -688,10 +688,12 @@ exit code says what the runner does (ADR-0026, ADR-0042):
 
 Write the marker lines to stdout, at the start of the line, exactly as
 shown; write the human-readable message to stderr as before. A 66 without a
-valid `BLOCKED_ON:` line (none, a relative path, `BLOCKED_ON:/x` without the
-space) or a 79 without a `NOT_NEEDED:` reason is a hard failure: the run's
-error says what was missing, and the supervisor log has an ERROR `the
-pre-dispatch hook broke its exit-code contract`. Name the file the task
+valid `BLOCKED_ON:` line (none, a relative path, a path ending in a space
+or tab, `BLOCKED_ON:/x` without the space) or a 79 without a `NOT_NEEDED:`
+reason is a hard failure: the run's error says what was missing, and the
+supervisor log has an ERROR `the pre-dispatch hook broke its exit-code
+contract`. Paths are normalised (`/q/./a` is `/q/a`) and each counted
+once. Name the file the task
 reads, not a register that names it: the hold is released when that file
 changes. ADR-0042 has the change the nlmixr2lib queue's hook needs.
 

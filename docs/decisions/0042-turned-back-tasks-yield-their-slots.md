@@ -49,11 +49,14 @@ each.
   human-readable message stays on stderr and becomes the hold's reason (for
   66) as before. A marker line is the prefix, exactly as written (upper
   case, one space after the colon), at the start of a line; other stdout
-  lines are ignored. Paths must be absolute; repeated paths count once; the
-  `NOT_NEEDED:` texts are joined with `; `.
+  lines are ignored. Paths must be absolute; each is normalised with
+  `os.path.normpath` (lexically, so `/q/./a` and `/q/x/../a` are `/q/a`)
+  and counted once; the `NOT_NEEDED:` texts are joined with `; `.
 - **A 66 or 79 without its lines breaks the contract and fails loud**: a
-  66 with no `BLOCKED_ON:` line, with a relative or empty path, or with a
-  line that starts `BLOCKED_ON:` but not `BLOCKED_ON: `; a 79 with no
+  66 with no `BLOCKED_ON:` line, with a relative or empty path, with a path
+  that ends in whitespace (kept, the hold would wait for a file of that
+  name and never end), or with a line that starts `BLOCKED_ON:` but not
+  `BLOCKED_ON: `; a 79 with no
   non-empty `NOT_NEEDED:` text. It is recorded as a hard failure (counted
   toward the breaker like any other) whose error says what was missing,
   and logged as an ERROR. A hook therefore cannot park a task on a hold by

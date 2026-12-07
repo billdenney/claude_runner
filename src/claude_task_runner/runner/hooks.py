@@ -106,7 +106,8 @@ class PreDispatchVerdict:
     kind: PreDispatchKind
     paths: tuple[str, ...] = ()
     """For ``blocked_on_input``: the absolute paths the hook named, each
-    once, in the order it named them."""
+    normalised (:func:`os.path.normpath`) and listed once, in the order the
+    hook first named it."""
     reason: str = ""
     """For ``not_needed``: the ``NOT_NEEDED:`` text. For ``failed``: why the
     result breaks the contract, when it does (an exit 66 or 79 without its
@@ -144,6 +145,18 @@ def _blocked_on(result: HookResult) -> PreDispatchVerdict:
                 f"{bad[0]!r}; each line must be '{BLOCKED_ON_PREFIX}<absolute path>'"
             ),
         )
+    padded = [v for v in values if v != v.rstrip()]
+    if padded:
+        # Kept, the hold would wait for a file whose name ends in the
+        # whitespace, which never appears: a hold that silently never ends.
+        return PreDispatchVerdict(
+            "failed",
+            reason=(
+                f"exit {EXIT_BLOCKED_ON_INPUT} (blocked on input) with a path that ends in "
+                f"whitespace: {BLOCKED_ON_PREFIX + padded[0]!r}; the hold would wait for a "
+                "file of that exact name, so print the path without it"
+            ),
+        )
     if not values:
         return PreDispatchVerdict(
             "failed",
@@ -152,7 +165,11 @@ def _blocked_on(result: HookResult) -> PreDispatchVerdict:
                 f"one '{BLOCKED_ON_PREFIX}<absolute path>' line per file it waits for"
             ),
         )
-    return PreDispatchVerdict("blocked_on_input", paths=tuple(dict.fromkeys(values)))
+    # normpath folds the spellings of one path (``/q/./a``, ``/q//a``,
+    # ``/q/x/../a``) into one entry. It is lexical: a ``..`` after a symlink
+    # names the symlink's parent, not its target's.
+    paths = dict.fromkeys(os.path.normpath(v) for v in values)
+    return PreDispatchVerdict("blocked_on_input", paths=tuple(paths))
 
 
 def _not_needed(result: HookResult) -> PreDispatchVerdict:

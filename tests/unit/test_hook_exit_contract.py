@@ -93,6 +93,40 @@ class TestClassify:
             "blocked_on_input", paths=("/q/papers/b.pdf", "/q/papers/a b.pdf")
         )
 
+    def test_exit_66_folds_the_spellings_of_one_path(self) -> None:
+        stdout = (
+            "BLOCKED_ON: /q/papers/a.pdf\n"
+            "BLOCKED_ON: /q/papers/./a.pdf\n"
+            "BLOCKED_ON: /q//papers/b.pdf\n"
+            "BLOCKED_ON: /q/papers/x/../a.pdf\n"
+            "BLOCKED_ON: /q/papers/b.pdf/\n"
+        )
+        assert classify_pre_dispatch(_result(66, stdout=stdout)) == PreDispatchVerdict(
+            "blocked_on_input", paths=("/q/papers/a.pdf", "/q/papers/b.pdf")
+        )
+
+    @pytest.mark.parametrize("tail", [" ", "\t", "  \t "])
+    def test_exit_66_with_a_path_ending_in_whitespace_is_a_contract_failure(
+        self, tail: str
+    ) -> None:
+        """Kept as written, the hold would wait for a file whose name ends in
+        the whitespace and never end."""
+        stdout = f"BLOCKED_ON: /q/good.pdf\nBLOCKED_ON: /q/papers/a.pdf{tail}\n"
+        assert classify_pre_dispatch(_result(66, stdout=stdout)) == PreDispatchVerdict(
+            "failed",
+            reason=(
+                "exit 66 (blocked on input) with a path that ends in whitespace: "
+                f"{'BLOCKED_ON: /q/papers/a.pdf' + tail!r}; the hold would wait for a file "
+                "of that exact name, so print the path without it"
+            ),
+        )
+
+    def test_a_crlf_line_end_is_not_trailing_whitespace(self) -> None:
+        stdout = "BLOCKED_ON: /q/a.pdf\r\nBLOCKED_ON: /q/b.pdf\r\n"
+        assert classify_pre_dispatch(_result(66, stdout=stdout)) == PreDispatchVerdict(
+            "blocked_on_input", paths=("/q/a.pdf", "/q/b.pdf")
+        )
+
     def test_exit_66_without_a_path_is_a_contract_failure(self) -> None:
         verdict = classify_pre_dispatch(_result(66, stderr="BLOCKED_ON: /q/a.pdf"))
         assert verdict == PreDispatchVerdict(
