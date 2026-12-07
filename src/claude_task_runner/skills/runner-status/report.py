@@ -114,6 +114,14 @@ _HELD_WORDS: dict[str, tuple[str, str]] = {
         "wait for a task that cannot finish",
     ),
     "deferred_cooldown": ("waits for a retry time", "wait for a retry time"),
+    "input_hold": (
+        "waits for an input file to arrive or change",
+        "wait for an input file to arrive or change",
+    ),
+    "review_hold": (
+        "was found not needed and waits for your review",
+        "were found not needed and wait for your review",
+    ),
     "next_eligible_at_without_timezone": (
         "has a retry time with no timezone (fix its state file)",
         "have retry times with no timezone (fix their state files)",
@@ -158,6 +166,8 @@ _HELD_ORDER = (
     "depends_on",
     "depends_on_missing",
     "depends_on_unmeetable",
+    "input_hold",
+    "review_hold",
     "deferred_cooldown",
     "next_eligible_at_without_timezone",
     "block_dispatch",

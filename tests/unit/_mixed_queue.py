@@ -127,6 +127,30 @@ def build_mixed_queue(qd: Path, missing_file: Path) -> None:
 
     add_task(qd, "needs-file", requires=[{"kind": "file", "path": str(missing_file)}])
 
+    # Holds the pre-dispatch hook asked for (ADR-0042): an input hold on a
+    # file still absent, and a review hold.
+    add_task(qd, "input-held")
+    add_state(
+        qd,
+        "input-held",
+        "deferred",
+        deferred_reason=f"input hold: waiting for a change to {missing_file}",
+        hold={
+            "kind": "input",
+            "since": NOW - timedelta(days=1),
+            "reason": "DEFERRED: awaits re-acquisition",
+            "inputs": [{"path": str(missing_file), "exists": False}],
+        },
+    )
+    add_task(qd, "review-held")
+    add_state(
+        qd,
+        "review-held",
+        "deferred",
+        deferred_reason="review hold: already extracted",
+        hold={"kind": "review", "since": NOW - timedelta(days=1), "reason": "already extracted"},
+    )
+
     add_task(qd, "needs-answer", requires=[{"kind": "sidecar_response"}])
     write_request(qd, make_request("needs-answer"))
 
@@ -170,6 +194,21 @@ def build_mixed_queue(qd: Path, missing_file: Path) -> None:
         "deferred",
         deferred_reason="readiness hold: file arrived.md does not exist",
     )
+    # An input hold recorded while the file was absent; it is there now.
+    add_task(qd, "input-arrived")
+    add_state(
+        qd,
+        "input-arrived",
+        "deferred",
+        deferred_reason="input hold: waiting for a change to arrived.md",
+        hold={
+            "kind": "input",
+            "since": NOW - timedelta(days=1),
+            "reason": "",
+            "inputs": [{"path": str(qd / "arrived.md"), "exists": False}],
+        },
+        last_turned_back_at=NOW - timedelta(days=1),
+    )
 
 
 MIXED_EXPECTED_SKIPS = Counter(
@@ -192,6 +231,8 @@ MIXED_EXPECTED_SKIPS = Counter(
         "readiness_missing_file": 1,
         "readiness_awaiting_sidecar_response": 1,
         "readiness_awaiting_sidecar_response+missing_file": 1,
+        "input_hold": 1,
+        "review_hold": 1,
         "completed": 2,
     }
 )
@@ -199,9 +240,21 @@ MIXED_EXPECTED_ELIGIBLE = [
     "cooldown-over",
     "effort-fixed",
     "file-arrived",
+    "input-arrived",
     "ready",
     "sidecar-answered",
 ]
+"""The eligible tasks, by id."""
+MIXED_EXPECTED_DISPATCH_ORDER = [
+    "cooldown-over",
+    "effort-fixed",
+    "file-arrived",
+    "ready",
+    "sidecar-answered",
+    "input-arrived",
+]
+"""The eligible tasks in dispatch order: those the hook has not turned back
+by id, then ``input-arrived``, which it has (ADR-0042)."""
 MIXED_EXPECTED_MISSING = {"names-a-missing-task": ["no-such-task"]}
 """The ``depends_on_missing`` task and the dependency it names that no task has."""
 MIXED_EXPECTED_UNMEETABLE = {
@@ -214,7 +267,7 @@ MIXED_EXPECTED_UNMEETABLE = {
 """The ``depends_on_unmeetable`` task and the circuit-broken task it names."""
 MIXED_EXPECTED_WITHOUT_TIMEZONE = {"retry-no-timezone": "2026-10-15T12:00:00"}
 """The ``next_eligible_at_without_timezone`` task and its retry time, as written."""
-STALE_HOLDS = ("effort-fixed", "file-arrived")
+STALE_HOLDS = ("effort-fixed", "file-arrived", "input-arrived")
 """The eligible tasks whose state still carries a gate's cleared hold."""
 
 
@@ -225,10 +278,13 @@ SELECTOR_WRITERS = (
     "_unpark",
     "_clear_session_for_fresh_dispatch",
     "_park_live_worker",
+    "_release_input_hold",
+    "_write_hold_refresh",
 )
 """Every name through which the selector writes a task's state or creates
 its directory: the gates' park and un-park, the live-worker park, the
-expired-affinity session clear, and the store functions they call."""
+expired-affinity session clear, the input hold's release and refresh, and
+the store functions they call."""
 
 
 def _refuse(calls: list[str], name: str, *_args: object, **_kwargs: object) -> NoReturn:

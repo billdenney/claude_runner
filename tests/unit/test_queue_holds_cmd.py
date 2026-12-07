@@ -63,12 +63,14 @@ HELD = {
     "depends_on_unmeetable": 1,
     "failed_circuit_breaker": 1,
     "in_flight": 1,
+    "input_hold": 1,
     "invalid_effort": 1,
     "next_eligible_at_without_timezone": 1,
     "possibly_hung": 1,
     "readiness_awaiting_sidecar_response": 1,
     "readiness_awaiting_sidecar_response+missing_file": 1,
     "readiness_missing_file": 1,
+    "review_hold": 1,
     "running": 1,
     "unanswered_sidecar": 1,
     "unparseable_state": 1,
@@ -123,7 +125,7 @@ def mixed(queue: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return queue
 
 
-def test_every_task_lands_in_one_place(mixed: Path) -> None:
+def test_every_task_lands_in_one_place(mixed: Path, tmp_path: Path) -> None:
     """supervisor.json records no account state, so no account can take a
     task yet (a cold start): every eligible task waits for a slot."""
     queue = mixed
@@ -132,21 +134,22 @@ def test_every_task_lands_in_one_place(mixed: Path) -> None:
 
     assert _holds(queue) == {
         "eligible": {
-            "count": 5,
+            "count": 6,
             "task_ids": [
                 "cooldown-over",
                 "effort-fixed",
                 "file-arrived",
                 "ready",
                 "sidecar-answered",
+                "input-arrived",
             ],
-            "by_status": {"awaiting_sidecar": 1, "deferred": 3, "new": 1},
+            "by_status": {"awaiting_sidecar": 1, "deferred": 4, "new": 1},
             "can_start_now": 0,
             "waiting_for_their_account": 0,
         },
         "held": HELD,
         "completed": 2,
-        "todo_tasks": 25,
+        "todo_tasks": 28,
         "poll_interval_s": 60.0,
         "affinity_ttl_s": 5400.0,
         "queue_cap": None,
@@ -164,6 +167,21 @@ def test_every_task_lands_in_one_place(mixed: Path) -> None:
                 "task_id": "retry-no-timezone",
                 "state_file": str(state_path_for(queue, "retry-no-timezone")),
                 "next_eligible_at": "2026-10-15T12:00:00",
+            }
+        ],
+        "input_holds": [
+            {
+                "task_id": "input-held",
+                "since": "2026-10-13T12:00:00+00:00",
+                "reason": "DEFERRED: awaits re-acquisition",
+                "inputs": [{"path": str(tmp_path / "absent.md"), "exists": False}],
+            }
+        ],
+        "review_holds": [
+            {
+                "task_id": "review-held",
+                "since": "2026-10-13T12:00:00+00:00",
+                "reason": "already extracted",
             }
         ],
         "missing_dependencies": [

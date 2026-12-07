@@ -58,6 +58,7 @@ from claude_task_runner.usage.source import FakeUsageSource
 
 from ._mixed_queue import (
     BLOCK_FILE,
+    MIXED_EXPECTED_DISPATCH_ORDER,
     MIXED_EXPECTED_ELIGIBLE,
     MIXED_EXPECTED_MISSING,
     MIXED_EXPECTED_SKIPS,
@@ -131,7 +132,7 @@ def test_every_task_yaml_is_eligible_or_counted(queue_dir: Path, tmp_path: Path)
     eligible = _select(queue_dir, skips)
 
     n_yamls = len(list(todo_dir(queue_dir).glob("*.yaml")))
-    assert n_yamls == 25
+    assert n_yamls == 28
     assert len(eligible) + sum(skips.values()) == n_yamls
 
 
@@ -223,7 +224,8 @@ def test_preview_is_the_selector_without_its_side_effects(
         )
     )
 
-    assert [t.id for t in preview.eligible] == ticked_ids == MIXED_EXPECTED_ELIGIBLE
+    assert ticked_ids == MIXED_EXPECTED_ELIGIBLE
+    assert [t.id for t in preview.eligible] == MIXED_EXPECTED_DISPATCH_ORDER
     assert preview.skips == skips == MIXED_EXPECTED_SKIPS
     assert preview.missing_dependencies == MIXED_EXPECTED_MISSING
     assert preview.unmeetable_dependencies == MIXED_EXPECTED_UNMEETABLE
@@ -231,6 +233,7 @@ def test_preview_is_the_selector_without_its_side_effects(
         "cooldown-over": "deferred",
         "effort-fixed": "deferred",
         "file-arrived": "deferred",
+        "input-arrived": "deferred",
         "ready": "new",
         "sidecar-answered": "awaiting_sidecar",
     }

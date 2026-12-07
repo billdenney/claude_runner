@@ -36,6 +36,8 @@ Migrates an older file one way at load time, one version at a time:
 * v8 → v9: only the version changes. ``last_5h_util_pct`` may now be
   ``null``, for an account whose reading reports no 5-hour window
   (ADR-0038); every v8 value is still valid.
+* v9 → v10: only the version changes. The new ``recent_dispatches`` list
+  (ADR-0042) starts empty.
 """
 
 from __future__ import annotations
@@ -259,6 +261,17 @@ def _migrate_v8_to_v9(payload: dict[str, Any]) -> dict[str, Any]:
     return migrated
 
 
+def _migrate_v9_to_v10(payload: dict[str, Any]) -> dict[str, Any]:
+    """Upgrade a v9 supervisor.json payload to v10.
+
+    v10 adds ``recent_dispatches``, which starts empty; nothing else
+    changes meaning.
+    """
+    migrated = dict(payload)
+    migrated["schema_version"] = 10
+    return migrated
+
+
 def load(path: Path) -> SupervisorSnapshot | None:
     """Read a persisted snapshot, or ``None`` if the file doesn't exist.
 
@@ -266,7 +279,7 @@ def load(path: Path) -> SupervisorSnapshot | None:
     can't be parsed — the daemon treats that as "fail loudly" rather
     than silently overwriting potentially-recoverable state.
 
-    An older file is migrated one way (v2 → v3 → ... → v9) before
+    An older file is migrated one way (v2 → v3 → ... → v10) before
     it is validated; the module docstring describes each step.
     """
     if not path.exists():
@@ -306,6 +319,9 @@ def load(path: Path) -> SupervisorSnapshot | None:
     if sv == 8:
         payload = _migrate_v8_to_v9(payload)
         sv = 9
+    if sv == 9:
+        payload = _migrate_v9_to_v10(payload)
+        sv = 10
     if sv != SUPERVISOR_SCHEMA_VERSION:
         raise SupervisorPersistenceError(
             f"{path}: schema_version={sv} does not match supported {SUPERVISOR_SCHEMA_VERSION}"

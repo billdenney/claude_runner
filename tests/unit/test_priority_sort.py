@@ -1,8 +1,9 @@
 """Tests for priority-based dispatch ordering.
 
-The orchestrator sorts the per-tick dispatch candidates by
-``(priority_rank, task_id)`` with ``high=0, normal=1, low=2``. The
-ranking lives in :func:`runner.orchestrator.priority_sort_key` and is
+The orchestrator sorts the per-tick dispatch candidates by priority rank
+(``high=0, normal=1, low=2``), then by turn-back (ADR-0042, pinned in
+``test_dispatch_order_turn_backs.py``), then by task id. The ranking lives
+in :func:`runner.orchestrator.dispatch_sort_key` and is
 consumed by :func:`runner.orchestrator.tick_dispatch` AND the CLI's
 ``queue list --order-by-dispatch`` flag. This file is the single
 source of truth for "is priority handled correctly?"; if the operator
@@ -50,11 +51,14 @@ from claude_task_runner.queue.store import (
 )
 from claude_task_runner.runner.in_flight import DispatchSlot
 from claude_task_runner.runner.orchestrator import (
+    dispatch_sort_key,
     planned_dispatch_order,
-    priority_sort_key,
     tick_dispatch,
 )
 from claude_task_runner.supervisor.states import SupervisorSnapshot, SupervisorState
+
+NOT_TURNED_BACK = datetime.min.replace(tzinfo=UTC)
+"""The third element of the sort key of a task the hook has not turned back."""
 
 
 @pytest.fixture
@@ -175,28 +179,29 @@ def _capture_dispatch_order(*, queue_dir: Path, settings: Any, cap: int = 5) -> 
 
 
 # ---------------------------------------------------------------------------
-# priority_sort_key — the sort function itself.
+# dispatch_sort_key — the sort function itself, for tasks the hook has not
+# turned back (the second element 0, the third the same for all).
 # ---------------------------------------------------------------------------
 
 
 class TestPrioritySortKey:
     def test_high_ranks_zero(self) -> None:
         t = _make_task_in_memory("any", priority="high")
-        assert priority_sort_key(t) == (0, "any")
+        assert dispatch_sort_key(t) == (0, 0, NOT_TURNED_BACK, "any")
 
     def test_normal_ranks_one(self) -> None:
         t = _make_task_in_memory("any", priority="normal")
-        assert priority_sort_key(t) == (1, "any")
+        assert dispatch_sort_key(t) == (1, 0, NOT_TURNED_BACK, "any")
 
     def test_low_ranks_two(self) -> None:
         t = _make_task_in_memory("any", priority="low")
-        assert priority_sort_key(t) == (2, "any")
+        assert dispatch_sort_key(t) == (2, 0, NOT_TURNED_BACK, "any")
 
     def test_default_priority_is_normal(self) -> None:
         """Tasks without an explicit ``priority`` default to ``normal`` per
         the schema; the sort key must reflect that without special-casing."""
         t = _make_task_in_memory("any")  # no priority kw
-        assert priority_sort_key(t) == (1, "any")
+        assert dispatch_sort_key(t) == (1, 0, NOT_TURNED_BACK, "any")
 
     def test_unknown_priority_sinks_to_99(self) -> None:
         """The schema's ``Literal`` accepts only low/normal/high at parse
@@ -209,10 +214,10 @@ class TestPrioritySortKey:
             prompt="x",
             priority="urgent",  # not in the Literal
         )
-        assert priority_sort_key(t) == (99, "any")
+        assert dispatch_sort_key(t) == (99, 0, NOT_TURNED_BACK, "any")
 
     def test_sort_key_is_lexicographic_within_band(self) -> None:
-        """Sorting a list of tasks using ``priority_sort_key`` orders by
+        """Sorting a list of tasks using ``dispatch_sort_key`` orders by
         band, then by id ascending within the band."""
         tasks = [
             _make_task_in_memory("z-high", priority="high"),
@@ -221,7 +226,7 @@ class TestPrioritySortKey:
             _make_task_in_memory("a-high", priority="high"),
             _make_task_in_memory("a-normal", priority="normal"),
         ]
-        tasks.sort(key=priority_sort_key)
+        tasks.sort(key=dispatch_sort_key)
         assert [t.id for t in tasks] == [
             "a-high",
             "z-high",
@@ -410,7 +415,8 @@ class TestOrderByDispatchCLI:
         self, queue_dir: Path, cli: CliRunner
     ) -> None:
         """Each entry has a ``dispatch_rank`` starting from 1 and a
-        ``sort_key`` matching the priority_sort_key tuple."""
+        ``sort_key`` matching the dispatch_sort_key tuple: a task never
+        turned back has 0 and ``null`` in its second and third places."""
         from claude_task_runner.cli.queue_cmd import app
 
         _make_task(queue_dir, "n-aaa", priority="normal")
@@ -427,9 +433,13 @@ class TestOrderByDispatchCLI:
         assert ids == ["h-aaa", "h-zzz", "n-aaa", "l-mmm"]
         ranks = [t["dispatch_rank"] for t in payload["tasks"]]
         assert ranks == [1, 2, 3, 4]
-        # sort_key reflects the priority rank tuple.
         sort_keys = [tuple(t["sort_key"]) for t in payload["tasks"]]
-        assert sort_keys == [(0, "h-aaa"), (0, "h-zzz"), (1, "n-aaa"), (2, "l-mmm")]
+        assert sort_keys == [
+            (0, 0, None, "h-aaa"),
+            (0, 0, None, "h-zzz"),
+            (1, 0, None, "n-aaa"),
+            (2, 0, None, "l-mmm"),
+        ]
 
     def test_empty_queue_returns_empty_list(self, queue_dir: Path, cli: CliRunner) -> None:
         from claude_task_runner.cli.queue_cmd import app
