@@ -37,7 +37,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import FrameType
 from typing import cast
@@ -64,6 +64,7 @@ from claude_task_runner.runner import orchestrator as orch_mod
 from claude_task_runner.runner.account_dispatch import QueueCeiling
 from claude_task_runner.runner.in_flight import DispatchSlot
 from claude_task_runner.runner.spawn_gate import SpawnGate
+from claude_task_runner.runner.turn_backs import TurnBackLog
 from claude_task_runner.supervisor import account_pause
 from claude_task_runner.supervisor import adoption as adoption_mod
 from claude_task_runner.supervisor import persistence as persist_mod
@@ -614,12 +615,71 @@ def next_wakeup(actions: list[Action]) -> datetime | None:
     return when
 
 
+REFILL_JOIN_TIMEOUT_S = 1.0
+"""Longest a refill pass waits for each turned-back dispatch thread to end.
+The thread asks for the pass as the last thing it does, so the wait is
+normally a few microseconds; the bound keeps a thread stuck in its exit
+from stalling the sleep, and its slot is then reaped at a later pass."""
+
+
+@dataclass
+class RefillPasses:
+    """The refill passes the sleep between two ticks may run (ADR-0042).
+
+    A dispatch the pre-dispatch hook turns back frees its slot within
+    seconds; a refill pass reuses it before the next tick. ``run_pass`` is
+    one pass (:func:`run_refill_pass`), from and to the snapshot it keeps.
+    A pass is :meth:`wanted` while ``requested`` says a dispatch was turned
+    back since the last one, ``interrupted`` (a stop, a drain, or another
+    wake) is false, and fewer than ``max_passes`` have run since the tick,
+    so a queue whose every candidate is turned back stops after
+    ``max_passes``, with one WARNING.
+    """
+
+    run_pass: Callable[[SupervisorSnapshot], SupervisorSnapshot]
+    requested: Callable[[], bool]
+    interrupted: Callable[[], bool]
+    max_passes: int
+    snapshot: SupervisorSnapshot
+    """The snapshot as the last pass left it; the tick's own before the first."""
+    passes: int = 0
+    cap_logged: bool = False
+
+    def wanted(self) -> bool:
+        """Whether a refill pass should run now."""
+        if self.interrupted() or not self.requested():
+            return False
+        if self.passes < self.max_passes:
+            return True
+        if not self.cap_logged and self.max_passes > 0:
+            self.cap_logged = True
+            logger.warning(
+                "the pre-dispatch hook turned back the dispatches of all %d refill passes "
+                "since the last tick ([dispatch].refill_passes_per_tick); the next tick "
+                "dispatches again",
+                self.max_passes,
+            )
+        return False
+
+    def run(self) -> None:
+        """Run one pass. A pass that raises is logged and ends the refills
+        until the next tick, which dispatches as usual."""
+        self.passes += 1
+        try:
+            self.snapshot = self.run_pass(self.snapshot)
+        except Exception:
+            logger.exception("refill pass failed; the next tick dispatches as usual")
+            self.passes = self.max_passes
+            self.cap_logged = True
+
+
 def sleep_for_next_poll(
     *,
     wakeup_at: datetime | None,
     poll_interval_s: float,
     clock: Clock,
     sleep_fn: Callable[[float], None] = time.sleep,
+    refill: RefillPasses | None = None,
 ) -> None:
     """Sleep until the next poll tick.
 
@@ -635,7 +695,11 @@ def sleep_for_next_poll(
 
     ``sleep_fn`` does the sleeping. :func:`start_daemon` passes
     :func:`sleep_until_woken`, so that a stop or drain signal ends the
-    sleep early.
+    sleep early, and so does a turned-back dispatch's request for a refill
+    pass. With ``refill``, each time the sleep ends early and a pass is
+    :meth:`RefillPasses.wanted`, one runs, and the sleep goes on until the
+    time it was first due, measured on ``clock``; the next tick is not
+    pushed back except by the pass that is running when it falls due.
     """
     now = clock.now()
     delay = float(poll_interval_s)
@@ -650,8 +714,143 @@ def sleep_for_next_poll(
                 wakeup_at.isoformat(),
             )
         delay = min(delay, max(until, 0.0))
-    if delay > 0:
+    due = now + timedelta(seconds=delay)
+    while delay > 0:
         sleep_fn(delay)
+        if refill is None or not refill.wanted():
+            return
+        refill.run()
+        delay = (due - clock.now()).total_seconds()
+
+
+def sleep_between_ticks(
+    *,
+    wakeup_at: datetime | None,
+    settings: Settings,
+    clock: Clock,
+    snapshot: SupervisorSnapshot,
+    wake_flag: Mapping[str, bool],
+    stopping: Callable[[], bool],
+    turn_backs: TurnBackLog,
+    run_pass: Callable[[SupervisorSnapshot], SupervisorSnapshot],
+    slice_sleep: Callable[[float], None] = time.sleep,
+) -> SupervisorSnapshot:
+    """The supervisor's sleep after a tick, with its refill passes (ADR-0042).
+
+    Sleeps until the next poll is due (:func:`sleep_for_next_poll`), in
+    slices of :func:`sleep_until_woken` that ``slice_sleep`` sleeps. It ends
+    early when a signal handler sets ``wake_flag``, and wakes for each
+    refill pass ``turn_backs`` asks for, up to
+    ``[dispatch].refill_passes_per_tick``, unless ``wake_flag`` is set or
+    ``stopping`` (a stop or drain) is true. ``run_pass`` is one pass
+    (:func:`run_refill_pass` with the supervisor's arguments). Returns the
+    snapshot as the last pass left it, ``snapshot`` itself without one.
+    """
+    refill = RefillPasses(
+        run_pass=run_pass,
+        requested=turn_backs.refill_requested,
+        interrupted=functools.partial(_woken_or_stopping, wake_flag, stopping),
+        max_passes=settings.dispatch.refill_passes_per_tick,
+        snapshot=snapshot,
+    )
+    sleep_for_next_poll(
+        wakeup_at=wakeup_at,
+        poll_interval_s=settings.usage.poll_interval_s,
+        clock=clock,
+        sleep_fn=functools.partial(
+            sleep_until_woken,
+            woken=functools.partial(_woken_or_refill, wake_flag, refill),
+            sleep_fn=slice_sleep,
+        ),
+        refill=refill,
+    )
+    return refill.snapshot
+
+
+def _stopping(stop_flag: Mapping[str, bool], drain_flag: Mapping[str, bool]) -> bool:
+    """Whether the supervisor is stopping or draining, so it starts nothing new."""
+    return stop_flag["stop"] or drain_flag["draining"]
+
+
+def _woken_or_stopping(wake_flag: Mapping[str, bool], stopping: Callable[[], bool]) -> bool:
+    """Whether a refill pass must leave the rest to the loop: a signal
+    handler asked for a wake, or the supervisor is stopping or draining."""
+    return wake_flag["pending"] or stopping()
+
+
+def _woken_or_refill(wake_flag: Mapping[str, bool], refill: RefillPasses) -> bool:
+    """Whether the sleep between ticks ends now: a stop or drain handler set
+    ``wake_flag``, or ``refill`` wants a pass."""
+    return wake_flag["pending"] or refill.wanted()
+
+
+def run_refill_pass(
+    snapshot: SupervisorSnapshot,
+    *,
+    queue_dir: Path,
+    settings: Settings,
+    clock: Clock,
+    in_flight_slots: dict[str, DispatchSlot],
+    turn_backs: TurnBackLog,
+    state_path: Path,
+    spawn_gate: SpawnGate | None = None,
+    idle_log: orch_mod.IdleDispatchLog | None = None,
+    parked_tracker: adoption_mod.ParkedWorkerTracker | None = None,
+    notify_callback: Callable[[str, str], None] | None = None,
+    event_callback: Callable[[str, dict[str, object]], None] | None = None,
+) -> SupervisorSnapshot:
+    """One refill pass (ADR-0042): wait for the turned-back dispatch threads
+    to end, then reap, select and dispatch as a tick's dispatch step does,
+    on the account states of the last tick, and save the snapshot.
+
+    No usage is read: the pass only reuses slots the last tick's decisions
+    already allowed, and each account's cap and throttle target still bound
+    it. The account pause markers are read again, as before a tick's
+    dispatch.
+    """
+    answer_refill_requests(turn_backs, in_flight_slots)
+    snapshot = account_pause.refresh(queue_dir, snapshot)
+    snapshot = orch_mod.tick_dispatch(
+        queue_dir=queue_dir,
+        settings=settings,
+        clock=clock,
+        snapshot=snapshot,
+        in_flight_slots=in_flight_slots,
+        claude_executable=settings.claude.executable,
+        notify_callback=notify_callback,
+        event_callback=event_callback,
+        spawn_gate=spawn_gate,
+        idle_log=idle_log,
+        parked_tracker=parked_tracker,
+        turn_backs=turn_backs,
+    )
+    snapshot = with_recent_dispatches(snapshot, turn_backs)
+    persist_mod.write_atomic(snapshot, state_path)
+    return snapshot
+
+
+def answer_refill_requests(
+    turn_backs: TurnBackLog, in_flight_slots: dict[str, DispatchSlot]
+) -> None:
+    """Take the refill requests made so far, and wait for each requesting
+    dispatch thread to end, so that the reap that follows frees its slot.
+
+    Called just before each dispatch step, a tick's and a refill pass's:
+    that step answers every request made before it, as a tick answers every
+    wake request made before it, and only a turn-back after it asks for
+    another pass. A request left over when the passes ran out is answered by
+    the next tick rather than spending one of its passes."""
+    for task_id in turn_backs.take_refill():
+        slot = in_flight_slots.get(task_id)
+        if slot is not None:
+            slot.thread.join(timeout=REFILL_JOIN_TIMEOUT_S)
+
+
+def with_recent_dispatches(
+    snapshot: SupervisorSnapshot, turn_backs: TurnBackLog
+) -> SupervisorSnapshot:
+    """``snapshot`` with ``turn_backs``' recent dispatches, for ``supervisor.json``."""
+    return snapshot.model_copy(update={"recent_dispatches": turn_backs.recent()})
 
 
 SIGNAL_CHECK_INTERVAL_S = 0.5
@@ -1073,6 +1272,9 @@ def start_daemon(
                 since=clk.now(),
                 account_names=account_names,
             )
+            # Dispatches the pre-dispatch hook turns back ask for refill
+            # passes through this; the recent ones carry over a restart.
+            turn_backs = TurnBackLog(snapshot.recent_dispatches)
             # Operator pauses live in marker files (supervisor.account_pause).
             # On a queue's first start, pauses supervisor.json records get
             # markers so the first refresh keeps them.
@@ -1475,6 +1677,7 @@ def start_daemon(
                     # force-dispatch and silent-reaper steps since the last read
                     # can take long enough for a pause to land in between.
                     snapshot = account_pause.refresh(queue_dir, snapshot)
+                    answer_refill_requests(turn_backs, in_flight_slots)
                     snapshot = orch_mod.tick_dispatch(
                         queue_dir=queue_dir,
                         settings=settings,
@@ -1488,7 +1691,9 @@ def start_daemon(
                         spawn_gate=spawn_gate,
                         idle_log=idle_log,
                         parked_tracker=parked_tracker,
+                        turn_backs=turn_backs,
                     )
+                    snapshot = with_recent_dispatches(snapshot, turn_backs)
                     persist_mod.write_atomic(snapshot, state_path)
                 except Exception:
                     # Dispatch is the supervisor's core job: if it is fully
@@ -1599,13 +1804,29 @@ def start_daemon(
                     break
 
                 wakeup = next_wakeup(actions)
-                sleep_for_next_poll(
+                # Slots that dispatches the pre-dispatch hook turns back
+                # free are reused before the next tick (ADR-0042).
+                snapshot = sleep_between_ticks(
                     wakeup_at=wakeup,
-                    poll_interval_s=settings.usage.poll_interval_s,
+                    settings=settings,
                     clock=clk,
-                    # Ends early when a stop or drain handler sets wake_flag.
-                    sleep_fn=functools.partial(
-                        sleep_until_woken, woken=lambda: wake_flag["pending"]
+                    snapshot=snapshot,
+                    wake_flag=wake_flag,
+                    stopping=functools.partial(_stopping, stop_flag, drain_flag),
+                    turn_backs=turn_backs,
+                    run_pass=functools.partial(
+                        run_refill_pass,
+                        queue_dir=queue_dir,
+                        settings=settings,
+                        clock=clk,
+                        in_flight_slots=in_flight_slots,
+                        turn_backs=turn_backs,
+                        state_path=state_path,
+                        spawn_gate=spawn_gate,
+                        idle_log=idle_log,
+                        parked_tracker=parked_tracker,
+                        notify_callback=notify_callback,
+                        event_callback=event_callback,
                     ),
                 )
                 ticks += 1
