@@ -284,9 +284,8 @@ def run_pre_dispatch(
 ) -> HookResult | None:
     """Run the pre-dispatch hook, if configured.
 
-    Returns ``None`` when no command is configured. Caller should
-    abort dispatch when ``result.exit_code != 0`` or
-    ``result.timed_out``.
+    Returns ``None`` when no command is configured. The caller reads the
+    result with :func:`classify_pre_dispatch`.
     """
     if not settings.pre_dispatch_command.strip():
         return None

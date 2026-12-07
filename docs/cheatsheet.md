@@ -153,6 +153,21 @@ page changed). `queue holds` runs the supervisor's task selection once,
 read-only: which tasks can start as soon as a slot is free and what holds
 each of the rest. `/runner-status` words both for a non-specialist.
 
+### Release a task the pre-dispatch hook put on hold
+
+```sh
+claude-task-runner queue holds --json        # input_holds (with files), review_holds (with reasons)
+claude-task-runner queue release <task_id>   # back to pending; the hook runs again at its next dispatch
+```
+
+A hook that exits 66 (`BLOCKED_ON: <absolute path>` lines on stdout) puts
+the task on an input hold, released by itself when a named file appears,
+changes or disappears; one that exits 79 (`NOT_NEEDED: <reason>`) puts it on
+a review hold, released only by `queue release` (ADR-0042). Exit 1 waits
+`[failure_classifier].deferral_recheck_cooldown_s`, doubling per exit 1 in a
+row up to `deferral_recheck_max_cooldown_s`. `queue list --order-by-dispatch`
+shows turned-back tasks after the rest of their priority.
+
 ### Make a queue push harder during the day
 
 ```toml

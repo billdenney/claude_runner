@@ -11,7 +11,10 @@ This is the top of the runner stack. It composes:
 
 Subprocess lifecycle:
 
-1. ``run_pre_dispatch`` — abort with an error RunRecord on non-zero exit.
+1. ``run_pre_dispatch`` — a non-zero exit spawns no worker: exit 1 parks the
+   task ``deferred`` with a back-off cooldown, 66 and 79 park it on an input
+   or review hold, anything else is a failed run
+   (:func:`runner.hooks.classify_pre_dispatch`, ADR-0042).
 2. Build argv via :func:`build_argv` (uses :class:`SpawnPlan`).
 3. ``Popen`` with ``stdout=PIPE``, line-buffered text mode, and
    ``start_new_session=True`` so a cap-kill can signal the whole

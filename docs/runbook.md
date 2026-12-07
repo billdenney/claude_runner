@@ -625,10 +625,31 @@ task that does not run.
      depends on a member waits under `depends_on`.
    - `pre-dispatch hook deferred (exit 1):` — the pre-dispatch hook asked
      to wait, and the rest of the reason is its stderr (ADR-0026). Once the
-     `next_eligible_at` printed below the reason has passed
-     (`[failure_classifier].deferral_recheck_cooldown_s` after the deferral,
-     15 minutes by default), the supervisor tries the task again and runs
-     the hook again.
+     `next_eligible_at` printed below the reason has passed, the supervisor
+     tries the task again and runs the hook again. The wait doubles with
+     each exit 1 in a row (ADR-0042): `[failure_classifier].deferral_recheck_cooldown_s`
+     (15 minutes by default) after the first, then 30 minutes, an hour and
+     so on, up to `deferral_recheck_max_cooldown_s` (a day by default). A
+     worker that starts for the task resets it. `queue force-dispatch <id>`
+     runs the hook at once when you know the wait is over.
+   - `input hold:` — the pre-dispatch hook exited 66: the task is blocked on
+     the files the reason lists (ADR-0042), missing or present but bad. The
+     supervisor skips the task without running the hook or taking a slot,
+     and releases it to `pending` the first tick after one of those files
+     appears, changes or disappears; a file touched without its contents
+     changing keeps the hold. The rest of the reason is the hook's stderr.
+     Supply or replace the file, and the task runs. If the blocker cleared
+     without the file changing (an acquisition row closed by hand),
+     `claude-task-runner queue release <id>` releases it; the hook runs
+     again at its next dispatch and holds it again if it still applies.
+     `queue holds --json` lists each with its files under `input_holds`.
+   - `review hold:` — the pre-dispatch hook exited 79: it says the task is
+     not needed (on the nlmixr2lib queue, the paper is already extracted),
+     and the reason is its `NOT_NEEDED:` text. The supervisor never
+     releases it. Check the reason; remove the task's YAML from `todo/` if
+     it is indeed not needed, or run `claude-task-runner queue release
+     <id>` to let it dispatch again (the hook then runs again and may hold
+     it again).
    - `cannot start the worker:` — the supervisor could not start `claude`
      for the task: the `claude` binary is not on PATH, the account's
      `config_dir` does not exist or names an unknown `~user`, `sudo` is
@@ -650,6 +671,38 @@ task that does not run.
      has none. Write the time in UTC with an offset
      (`2026-10-15T12:00:00+00:00`): one with no offset never passes, and the
      task is held as `next_eligible_at_without_timezone` until it is fixed.
+
+## The pre-dispatch hook's exit codes
+
+The hook (`[hooks].pre_dispatch_command`) runs before each dispatch, and its
+exit code says what the runner does (ADR-0026, ADR-0042):
+
+| exit | meaning | stdout must carry | the runner |
+|---|---|---|---|
+| 0 | ready | nothing | starts the worker |
+| 1 | wait a while | nothing | parks `deferred`; retries after a cooldown that doubles per exit 1 in a row |
+| 66 | blocked on input files | `BLOCKED_ON: <absolute path>`, one line per file | parks on an input hold until a named file appears, changes or disappears |
+| 79 | not needed | `NOT_NEEDED: <reason>` | parks on a review hold until `queue release` |
+| other, or a timeout | hard failure | | records a failed run, counted toward the circuit breaker |
+
+Write the marker lines to stdout, at the start of the line, exactly as
+shown; write the human-readable message to stderr as before. A 66 without a
+valid `BLOCKED_ON:` line (none, a relative path, `BLOCKED_ON:/x` without the
+space) or a 79 without a `NOT_NEEDED:` reason is a hard failure: the run's
+error says what was missing, and the supervisor log has an ERROR `the
+pre-dispatch hook broke its exit-code contract`. Name the file the task
+reads, not a register that names it: the hold is released when that file
+changes. ADR-0042 has the change the nlmixr2lib queue's hook needs.
+
+After a turn-back the supervisor reuses the freed slot before its next tick,
+up to `[dispatch].refill_passes_per_tick` extra passes (5 by default; `0`
+waits for the tick). A WARNING `the pre-dispatch hook turned back the
+dispatches of all N refill passes since the last tick` means the hook turned
+back everything the supervisor tried in a whole tick: look at the reasons in
+`queue holds`. Tasks the hook has turned back dispatch after every task it
+has not (within a priority), least recently turned back first, which `queue
+list --order-by-dispatch` shows. `/runner-status` says how many of the last
+50 dispatches the hook turned back.
 
 ## Nothing dispatches, but an account has room
 
@@ -719,6 +772,9 @@ not paused or throttled.
    - `deferred_cooldown` — a `deferred` state whose `next_eligible_at` has
      not passed, whoever wrote it: a pre-dispatch hook deferral or a
      deferral written by hand. See "A task stays `deferred`".
+   - `input_hold`, `review_hold` — the pre-dispatch hook said the task is
+     blocked on input files (exit 66), or not needed (exit 79). See "A task
+     stays `deferred`" and "The pre-dispatch hook's exit codes".
    - `next_eligible_at_without_timezone` — a `deferred` state whose
      `next_eligible_at` has no timezone, as a hand edit such as
      `2099-01-01T00:00:00` does. It cannot be compared with the clock, so the
