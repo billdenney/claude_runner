@@ -29,7 +29,7 @@ bash /home/bill/.claude/skills/runner-status/snapshot.sh --queue <CWD>
 ```
 
 The bundled `snapshot.sh` prints, first, **In plain words**, a summary a
-non-specialist can read in ten seconds, as five short lines:
+non-specialist can read in ten seconds, as five or six short lines:
 
 - **Supervisor**: running, not running, or running but no longer saving
   its state (stuck). Running means its PID is alive and `supervisor.json`,
@@ -51,8 +51,16 @@ non-specialist can read in ten seconds, as five short lines:
   `todo/`: how many run, how many can start as soon as a slot is free
   (and how many of those were answered after asking), how many wait for
   your answer, a file, another task or a retry time, how many wait for a
-  task that does not exist or cannot finish, how many the block list
-  holds, how many look stuck or failed for good, how many finished.
+  task that does not exist or cannot finish, how many wait for an input
+  file the pre-dispatch hook named, how many it found not needed, how many
+  the block list holds, how many look stuck or failed for good, how many
+  finished.
+- **Turned back by the pre-dispatch hook**: how many of the supervisor's
+  last dispatches (up to 50, recorded in `supervisor.json`'s
+  `recent_dispatches`) the queue's pre-dispatch hook turned back without
+  starting a worker (ADR-0042). Shown once the supervisor has recorded a
+  dispatch. Most of them turned back means the slots go on tasks the hook
+  keeps refusing.
 - **Questions for you**: the open sidecar questions, and notices to
   acknowledge.
 
@@ -63,15 +71,17 @@ binding queue-wide cap, tasks that look stuck, failed for good or cannot be
 read, tasks whose `depends_on` names a task that does not exist (each with
 the ids it is missing) or that cannot finish (itself, a loop of tasks
 waiting on one another, a task stopped after repeated failures; each with
-why), tasks whose worker could not be started, an
+why), tasks the pre-dispatch hook found not needed, which wait for your
+review, tasks whose worker could not be started, an
 unwatched worker past its time limit while no supervisor runs to stop it,
 or one that exited unrecorded, unreadable sidecar requests,
 a supervisor that is down or stuck, an unreadable `supervisor.json` or
 queue settings file, nothing running although tasks can start). And **For
 your information**: routine conditions that resolve by themselves, with
 when (an account throttled until a time, tasks waiting for the account
-their session runs on, a worker still running that the supervisor does
-not watch, the queue drained because every task is held). While the supervisor is not
+their session runs on, tasks waiting for input files the pre-dispatch hook
+named, a worker still running that the supervisor does not watch, the
+queue drained because every task is held). While the supervisor is not
 running, the tasks and accounts it last recorded as running are given as
 its last record, not as running now.
 "Everything looks normal." when there is neither.
@@ -83,8 +93,11 @@ and `usage_error`, and the
 queue ceiling), `claude-task-runner queue holds --json` (the supervisor's
 candidate selection run once, read-only, with the poll interval, the
 parked workers, why each task waiting for a retry time was deferred, the
-missing dependency ids of each task held `depends_on_missing`, and the
-dependencies that cannot finish of each task held `depends_on_unmeetable`) and
+files of each task on an input hold and the reason of each on a review
+hold, the missing dependency ids of each task held `depends_on_missing`,
+and the dependencies that cannot finish of each task held
+`depends_on_unmeetable`), `supervisor.json` (the recent dispatches and
+whether the hook turned each back) and
 `claude-task-runner sidecar list --json`. The script passes the live
 supervisor's own `--config` to `account list` and `queue holds`
 (`sidecar list` reads no settings), resolving a relative path against the
@@ -133,8 +146,10 @@ with a line saying what it shows and defining its terms:
   decision has set one.
 - **What holds the tasks**: `queue holds`' counts per category, why the
   tasks waiting for a retry time were deferred, the parked workers, every
-  task held `depends_on_missing` with its missing dependency ids, and every
-  task held `depends_on_unmeetable` with its dependencies that cannot
+  task on an input hold with its files and every task on a review hold
+  with the hook's reason, how many recent dispatches the hook turned back,
+  every task held `depends_on_missing` with its missing dependency ids, and
+  every task held `depends_on_unmeetable` with its dependencies that cannot
   finish and why.
 - **Queue counts**: a row for every task status across every state file,
   finished tasks included, one for any status the runner does not know,
@@ -166,8 +181,10 @@ with a line saying what it shows and defining its terms:
      this status until it runs again, so an awaiting_sidecar task may
      already be answered and only waiting for a slot. Only **Questions for
      you** counts questions that are still open;
-   - "deferred": on hold until a file appears, a retry time passes or a
-     setting is fixed;
+   - "deferred": on hold until a file appears or changes, a retry time
+     passes, a setting is fixed, or you release it;
+   - "turned back": the queue's pre-dispatch hook, which runs before each
+     task starts, refused to start it this time and said why;
    - "concurrency ceiling": the most tasks the queue may run at once.
 
    Give every **Not normal right now** item with what to do, then the
@@ -364,9 +381,30 @@ or recent failures), follow the prioritized triage flow below.
          list each task with the dependencies and causes its reason names.
        - `pre-dispatch hook deferred (exit 1)` — the queue's pre-dispatch
          hook asked to wait. The hook runs again once the task's
-         `next_eligible_at` passes, which is `deferral_recheck_cooldown_s`
-         in `[failure_classifier]` (900 s by default) after the deferral.
-         Give the count and the earliest `next_eligible_at`.
+         `next_eligible_at` passes. The wait starts at
+         `deferral_recheck_cooldown_s` in `[failure_classifier]` (900 s by
+         default) and doubles with each exit 1 in a row, up to
+         `deferral_recheck_max_cooldown_s` (by default a day, or the
+         cooldown when that is longer); a worker
+         that starts for the task resets it (ADR-0042). Give the count and
+         the earliest `next_eligible_at`.
+       - `input hold:` — the pre-dispatch hook exited 66: the task is
+         blocked on the input files the reason names (missing, or present
+         but bad, such as a paywall page saved as a PDF). The supervisor
+         skips it without running the hook or taking a slot, and releases
+         it the first check after one of those files appears, changes or
+         disappears (ADR-0042). Nothing to do unless the blocker cleared
+         without its file changing (a register row closed by hand): then
+         `claude-task-runner queue release <id>` releases it. Give the
+         count and offer the task IDs; `queue holds --json` lists each
+         with its files under `input_holds`.
+       - `review hold:` — the pre-dispatch hook exited 79: it says the task
+         is not needed (on this queue, the paper is already extracted).
+         The runner never releases it. This needs the operator: list each
+         task with the hook's reason (`queue holds --json`
+         `review_holds`), and say to remove each task that is indeed not
+         needed from `todo/`, or run `claude-task-runner queue release
+         <id>` to let it dispatch anyway.
        - `cannot start the worker:` (stop reason `worker_start_deferred`)
          — the worker failed its checks before it was spawned: the
          account's `config_dir` is missing or cannot be expanded, `sudo`
@@ -381,8 +419,8 @@ or recent failures), follow the prioritized triage flow below.
          "could not start its worker".
 
          Of the runner's own deferrals, these two set
-         `next_eligible_at`; the readiness, effort, missing-dependency and
-         unmeetable-dependency holds do not.
+         `next_eligible_at`; the readiness, effort, missing-dependency,
+         unmeetable-dependency, input and review holds do not.
        - Anything else was written by hand or by another tool. The
          reason is only a label and does not hold the task. Once its
          `next_eligible_at` passes, or at the next tick if it has none,
@@ -401,8 +439,10 @@ or recent failures), follow the prioritized triage flow below.
        is open for dispatch, `queue holds --json` says why now: no task
        can start when `eligible.count` is 0 and `held` counts what holds
        the rest (`block_dispatch`, `readiness_missing_file`, `depends_on`,
-       `depends_on_missing`, `depends_on_unmeetable`,
-       `unanswered_sidecar`, a status name, ...). `depends_on` waits for a
+       `depends_on_missing`, `depends_on_unmeetable`, `input_hold`,
+       `review_hold`, `unanswered_sidecar`, a status name, ...).
+       `input_hold` and `review_hold` are the pre-dispatch hook's holds
+       (see Deferred tasks above). `depends_on` waits for a
        task that exists and has not finished; `depends_on_missing` names
        one with no task file in `todo/` that is not completed or running,
        and `depends_on_unmeetable` one that exists but cannot complete

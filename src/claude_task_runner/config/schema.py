@@ -140,6 +140,11 @@ class ConcurrencySettings(_StrictModel):
     out) means no warm-up cap."""
 
 
+DEFAULT_DEFERRAL_MAX_COOLDOWN_S: Final = 86400.0
+"""The exit-1 back-off's cap when ``[failure_classifier].deferral_recheck_max_cooldown_s``
+is left out and ``deferral_recheck_cooldown_s`` is no longer: one day."""
+
+
 class SessionSettings(_StrictModel):
     max_resume_attempts: int = Field(ge=0)
 
@@ -152,7 +157,9 @@ class FailureClassifierSettings(_StrictModel):
     (its documented transient-defer contract), and one whose worker could
     not be started (``worker_start_deferred``: no ``claude`` binary, an
     account's ``CLAUDE_CONFIG_DIR`` that cannot be used, a ``working_dir``
-    that cannot be expanded or does not exist). Deferrals are NOT failures
+    that cannot be expanded or does not exist). For the hook's exit 1 this
+    is the first wait: each further exit 1 in a row doubles it, up to
+    ``deferral_recheck_max_cooldown_s`` (ADR-0042). Deferrals are NOT failures
     and do not trip the circuit breaker; this cooldown only bounds how
     often a still-blocked task is tried again, so a long wait (e.g. a paper
     awaiting operator re-acquisition, a mount not up yet) re-checks
@@ -163,6 +170,25 @@ class FailureClassifierSettings(_StrictModel):
     tick's work later, so a cooldown of one interval has passed by then and
     the task would be re-picked every tick. Two intervals make it skip at
     least one tick (see ``Settings``)."""
+    deferral_recheck_max_cooldown_s: float | None = Field(default=None, ge=0, le=MAX_DURATION_S)
+    """The longest a task waits after a pre-dispatch hook exit 1 before the
+    hook runs again (seconds). Each exit 1 in a row doubles the wait,
+    starting from ``deferral_recheck_cooldown_s``, until it reaches this
+    cap; a worker that starts for the task resets it (ADR-0042). Left out
+    (``None``), the cap is a day, or ``deferral_recheck_cooldown_s`` when
+    that is longer, so a queue that set a cooldown over a day before this
+    setting existed keeps loading (:meth:`deferral_backoff_cap_s`). Set, it
+    must be at least ``deferral_recheck_cooldown_s`` (see ``Settings``); set
+    it equal to that to turn the back-off off."""
+
+    def deferral_backoff_cap_s(self) -> float:
+        """The cap the exit-1 back-off applies: ``deferral_recheck_max_cooldown_s``
+        when set, else the larger of :data:`DEFAULT_DEFERRAL_MAX_COOLDOWN_S`
+        and ``deferral_recheck_cooldown_s``."""
+        if self.deferral_recheck_max_cooldown_s is not None:
+            return self.deferral_recheck_max_cooldown_s
+        return max(DEFAULT_DEFERRAL_MAX_COOLDOWN_S, self.deferral_recheck_cooldown_s)
+
     sidecar_refile_loop_threshold: int = Field(default=4, ge=1)
     """Consecutive no-progress sidecar re-files (a dispatch that ends
     ``awaiting_sidecar`` without committing anything) after which the
@@ -1069,6 +1095,17 @@ class DispatchSettings(_StrictModel):
     wrongly resumes a session on the wrong account (it clears first,
     then dispatches fresh)."""
 
+    refill_passes_per_tick: int = Field(default=5, ge=0)
+    """How many extra dispatch passes the supervisor may run between two
+    ticks to reuse the slots of dispatches the pre-dispatch hook turned
+    back (ADR-0042). A turned-back dispatch frees its slot within seconds,
+    and without these passes the slot stays empty until the next tick, a
+    ``[usage].poll_interval_s`` later. Each pass reaps, selects and
+    dispatches as a tick does, without a usage reading, and runs only when
+    a dispatch was turned back since the last pass, so a queue whose every
+    candidate is turned back stops after this many. ``0`` waits for the
+    next tick."""
+
 
 class Settings(_StrictModel):
     """Root settings model — the merged effective configuration."""
@@ -1199,6 +1236,22 @@ class Settings(_StrictModel):
                 f"{2 * poll_s:.10g} s. Deferred tasks are checked once a tick, so a shorter "
                 "cooldown re-dispatches a still-blocked task every tick. Raise "
                 "deferral_recheck_cooldown_s or lower poll_interval_s."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_deferral_backoff_cap(self) -> Settings:
+        """Reject a back-off cap set below the cooldown it starts from: the
+        first exit-1 deferral would already wait longer than the cap allows.
+        A cap left out is never rejected (see ``deferral_backoff_cap_s``)."""
+        base_s = self.failure_classifier.deferral_recheck_cooldown_s
+        cap_s = self.failure_classifier.deferral_recheck_max_cooldown_s
+        if cap_s is not None and cap_s < base_s:
+            raise ValueError(
+                f"[failure_classifier].deferral_recheck_max_cooldown_s = {cap_s:.10g} s is "
+                f"under deferral_recheck_cooldown_s = {base_s:.10g} s, the cooldown the "
+                "back-off starts from. Raise deferral_recheck_max_cooldown_s, or set it "
+                "equal to deferral_recheck_cooldown_s to turn the back-off off."
             )
         return self
 

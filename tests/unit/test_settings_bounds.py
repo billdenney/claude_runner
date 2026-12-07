@@ -161,6 +161,17 @@ class TestEveryDurationIsAtMostTenYears:
         )
         assert load_settings(toml).usage.poll_interval_s == MAX_DURATION_S // 2
 
+    def test_cooldown_ceiling_with_an_explicit_cap_below_it_fails(self, tmp_path: Path) -> None:
+        """Left out, the back-off's cap follows the cooldown up
+        (test_the_ceiling_loads); set below it, the cap is refused."""
+        toml = tmp_path / "claude_runner.toml"
+        toml.write_text(
+            f"[failure_classifier]\ndeferral_recheck_cooldown_s = {MAX_DURATION_S}\n"
+            "deferral_recheck_max_cooldown_s = 86400\n"
+        )
+        with pytest.raises(ConfigError, match="under deferral_recheck_cooldown_s"):
+            load_settings(toml)
+
     @pytest.mark.parametrize(
         ("interval", "thresholds"),
         [

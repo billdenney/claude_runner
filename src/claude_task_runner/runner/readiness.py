@@ -151,8 +151,8 @@ def unmet_requirements(
 #: Marker every runner-written readiness hold reason starts with. It is what
 #: distinguishes a hold this gate parked (and may therefore un-park on its own,
 #: the moment the requirement is satisfied) from an operator's manual
-#: ``deferred_reason`` or the pre-dispatch hook's exit-1 deferral — neither of
-#: which the runner may silently overwrite or clear.
+#: ``deferred_reason`` or the pre-dispatch hook's deferrals and holds — none of
+#: which this gate may silently overwrite or clear.
 HOLD_REASON_PREFIX = "readiness hold: "
 
 

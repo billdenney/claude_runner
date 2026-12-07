@@ -114,6 +114,14 @@ _HELD_WORDS: dict[str, tuple[str, str]] = {
         "wait for a task that cannot finish",
     ),
     "deferred_cooldown": ("waits for a retry time", "wait for a retry time"),
+    "input_hold": (
+        "waits for an input file to arrive or change",
+        "wait for an input file to arrive or change",
+    ),
+    "review_hold": (
+        "was found not needed and waits for your review",
+        "were found not needed and wait for your review",
+    ),
     "next_eligible_at_without_timezone": (
         "has a retry time with no timezone (fix its state file)",
         "have retry times with no timezone (fix their state files)",
@@ -158,6 +166,8 @@ _HELD_ORDER = (
     "depends_on",
     "depends_on_missing",
     "depends_on_unmeetable",
+    "input_hold",
+    "review_hold",
     "deferred_cooldown",
     "next_eligible_at_without_timezone",
     "block_dispatch",
@@ -862,6 +872,58 @@ def _retry_notes(facts: Facts, holds: dict[str, Any], notes: Notes) -> None:
     )
 
 
+def _hook_hold_rows(holds: dict[str, Any], key: str) -> list[dict[str, Any]]:
+    """``queue holds``' ``input_holds`` or ``review_holds`` (ADR-0042)."""
+    return [r for r in holds.get(key) or [] if isinstance(r, dict)]
+
+
+def _input_files(row: dict[str, Any]) -> str:
+    return ", ".join(str(f.get("path")) for f in row.get("inputs") or [] if isinstance(f, dict))
+
+
+def _hook_hold_notes(facts: Facts, holds: dict[str, Any], notes: Notes) -> None:
+    """Tasks the pre-dispatch hook put on hold: a review hold needs the
+    operator, an input hold releases itself when a file it names changes."""
+    release = f"`claude-task-runner queue release <id> --queue {facts.queue}`"
+    review = _hook_hold_rows(holds, "review_holds")
+    if review:
+        n = len(review)
+        which = _listing([f"{r.get('task_id')}: {r.get('reason')}" for r in review])
+        notes.attention.append(
+            f"The pre-dispatch hook found {_plural(n, 'task')} not needed, and "
+            f"{'it waits' if n == 1 else 'they wait'} for your review ({which}). Remove each "
+            f"task you agree is not needed from todo/, or let one run anyway with {release}."
+        )
+    waiting = _hook_hold_rows(holds, "input_holds")
+    if waiting:
+        n = len(waiting)
+        which = _listing([f"{r.get('task_id')}: {_input_files(r)}" for r in waiting])
+        notes.info.append(
+            f"{_plural(n, 'task')} {'waits' if n == 1 else 'wait'} for input files the "
+            f"pre-dispatch hook named ({which}). The supervisor releases each the first check "
+            f"after one of its files arrives, changes or disappears, and takes no slot for "
+            f"{_them(n)} meanwhile. If a blocker cleared without its file changing, {release} "
+            f"releases the task."
+        )
+
+
+def turned_back_words(facts: Facts) -> str | None:
+    """How many of the supervisor's recent dispatches the pre-dispatch hook
+    turned back, from ``supervisor.json``'s ``recent_dispatches`` (ADR-0042);
+    ``None`` when it records none (no dispatch yet, a supervisor from before
+    ADR-0042, or no readable supervisor.json, which the summary reports)."""
+    recent = [
+        d for d in (facts.snapshot or {}).get("recent_dispatches") or [] if isinstance(d, dict)
+    ]
+    if not recent:
+        return None
+    n_back = sum(1 for d in recent if d.get("turned_back"))
+    first = _parse_time(recent[0].get("at"))
+    since = f", since {_when(first)}" if first else ""
+    noun = "dispatch" if len(recent) == 1 else "dispatches"
+    return f"{n_back} of the last {len(recent)} {noun}{since}."
+
+
 def _missing_dependency_rows(holds: dict[str, Any]) -> list[tuple[str, list[str]]]:
     """``queue holds``' ``missing_dependencies``: each task held
     ``depends_on_missing``, with the ids in its depends_on that have no task
@@ -1061,6 +1123,7 @@ def _tasks_line(facts: Facts, notes: Notes, live: bool, room: int | None) -> str
     _missing_dependency_notes(holds, notes)
     _unmeetable_dependency_notes(holds, notes)
     _retry_without_timezone_notes(holds, notes)
+    _hook_hold_notes(facts, holds, notes)
 
     queue = facts.queue
     doctor = f"`claude-task-runner doctor --queue {queue}` lists the files."
@@ -1247,6 +1310,9 @@ def plain_summary(facts: Facts) -> str:
     if capacity:
         lines.append(f"- **How many can run:** {capacity}")
     lines.append(f"- **Tasks:** {_tasks_line(facts, notes, live, room)}")
+    turned_back = turned_back_words(facts)
+    if turned_back is not None:
+        lines.append(f"- **Turned back by the pre-dispatch hook:** {turned_back}")
     lines.append(f"- **Questions for you:** {_questions_line(facts, notes)}")
 
     out = ["### In plain words", "", *lines, ""]
@@ -1519,6 +1585,35 @@ def holds_section(facts: Facts) -> str:
             f"| {'yes' if w.get('running') else 'no'} | {'yes' if w.get('past_cap') else 'no'} |"
             for w in parked
         ]
+    waiting = _hook_hold_rows(data, "input_holds")
+    if waiting:
+        out += [
+            "",
+            "_Counted under input_hold: the pre-dispatch hook said each is blocked on these "
+            "files; released when one of them arrives, changes or disappears:_",
+            "",
+            "| task | since | files |",
+            "|---|---|---|",
+        ]
+        out += [f"| {r.get('task_id')} | {r.get('since')} | {_input_files(r)} |" for r in waiting]
+    review = _hook_hold_rows(data, "review_holds")
+    if review:
+        out += [
+            "",
+            "_Counted under review_hold: the pre-dispatch hook said each is not needed; only "
+            "`queue release` lets one run:_",
+            "",
+            "| task | since | the hook's reason |",
+            "|---|---|---|",
+        ]
+        out += [
+            f"| {r.get('task_id')} | {r.get('since')} | "
+            f"{str(r.get('reason')).replace('|', chr(92) + '|')} |"
+            for r in review
+        ]
+    turned_back = turned_back_words(facts)
+    if turned_back is not None:
+        out += ["", f"_Turned back by the pre-dispatch hook:_ {turned_back}"]
     missing = _missing_dependency_rows(data)
     if missing:
         out += [

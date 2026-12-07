@@ -40,6 +40,12 @@ introduces a new on-disk file MUST update this document in the same PR.
    Task YAML lands in `<queue>/todo/<id>.yaml`.
 2. Supervisor poll tick: reads usage, asks the throttle decision
    (`throttle.decision.decide`, via `supervisor.state_machine.step`) whether to dispatch.
+   Eligible tasks go in `runner.orchestrator.dispatch_sort_key` order:
+   priority, then tasks the pre-dispatch hook has not turned back before
+   those it has (least recently turned back first), then id. A dispatch
+   the hook turns back frees its slot at once, and the sleep before the
+   next tick runs a refill pass to reuse it, up to
+   `[dispatch].refill_passes_per_tick` (ADR-0042).
 3. If dispatch is approved: `runner.dispatcher` spawns `claude --print
    --output-format=stream-json --verbose --model <model> --effort <effort> ...`.
    Captures `session_id` from the first stream-json `system/init` event.
@@ -374,7 +380,14 @@ Operators extend behavior without code changes:
   caps how many runs in a row a task may fail before it stops being retried.
 - **Effort levels**: edit `[effort_levels]` in `claude_runner.toml`.
 - **Pre/post-dispatch hooks**: set `[hooks].pre_dispatch_command` and
-  `post_dispatch_command`.
+  `post_dispatch_command`. The pre-dispatch hook's exit code says what to do
+  with the task (`runner.hooks.classify_pre_dispatch`): 0 dispatch; 1 wait,
+  retried after a cooldown that doubles per exit 1 in a row; 66 hold until a
+  file named on stdout as `BLOCKED_ON: <absolute path>` appears, changes or
+  disappears; 79 hold for the operator's review (`NOT_NEEDED: <reason>` on
+  stdout) until `queue release`; anything else, or a 66 or 79 without its
+  lines, a hard failure (ADR-0026, ADR-0042; the runbook's "The
+  pre-dispatch hook's exit codes").
 - **Worktree reclamation**: `[worktree_reclaim]` sets the branch template,
   parent branch, disposable untracked paths, the hook's lock file, and the
   opt-in periodic supervisor pass (ADR-0034).

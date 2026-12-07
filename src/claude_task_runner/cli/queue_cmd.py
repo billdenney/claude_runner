@@ -18,6 +18,8 @@ Subcommands:
 * ``queue restart-fresh``         — abandon a task's current claude session
                                     so the next dispatch starts on any
                                     available account (ADR-0024 escape hatch).
+* ``queue release``               — release a hold the pre-dispatch hook asked for
+                                    (a review hold, or an input hold) (ADR-0042).
 * ``queue force-dispatch``        — bypass throttle gates and dispatch one task now.
 * ``queue template``              — print an annotated example Task YAML
                                     (``--reference`` prints the field table).
@@ -46,7 +48,7 @@ from claude_task_runner.cli._helpers import (
 )
 from claude_task_runner.clock import RealClock
 from claude_task_runner.config.schema import Settings
-from claude_task_runner.queue.schema import Task, TaskState
+from claude_task_runner.queue.schema import Task, TaskHold, TaskState
 from claude_task_runner.queue.store import (
     QueueIOError,
     QueueSchemaError,
@@ -63,6 +65,7 @@ from claude_task_runner.queue.store import (
 )
 from claude_task_runner.runner import dispatcher as dispatcher_mod
 from claude_task_runner.runner import force_dispatch as fd_mod
+from claude_task_runner.runner import holds as holds_mod
 from claude_task_runner.runner import orchestrator as orch_mod
 from claude_task_runner.runner import readiness as readiness_mod
 from claude_task_runner.runner.caps import effective_duration_cap_s
@@ -186,7 +189,9 @@ def list_tasks(
         "--order-by-dispatch",
         help=(
             "Sort tasks in the order the supervisor will dispatch them "
-            "(priority high→normal→low, then task id). Default is filename order."
+            "(priority high→normal→low; then the tasks the pre-dispatch hook has "
+            "not turned back before those it has, least recently turned back "
+            "first; then task id). Default is filename order."
         ),
     ),
 ) -> None:
@@ -196,10 +201,16 @@ def list_tasks(
     queue's ``[effort_levels]`` accepts its (model, effort) pair, else the
     reason it does not. The supervisor parks such a task as ``deferred``
     instead of dispatching it (ADR-0010).
+
+    With ``--order-by-dispatch`` each row also has its ``dispatch_rank`` and
+    ``sort_key``: the priority rank (0 high, 1 normal, 2 low), 1 when the
+    pre-dispatch hook has turned the task back since a worker last started
+    for it (else 0), when it last did (``null`` for 0), and the task id
+    (ADR-0042).
     """
     from claude_task_runner.runner.orchestrator import (
+        dispatch_sort_key,
         planned_dispatch_order,
-        priority_sort_key,
     )
 
     console = Console()
@@ -213,7 +224,8 @@ def list_tasks(
     )
 
     if order_by_dispatch:
-        ordered_tasks = planned_dispatch_order(qd)
+        order_states: dict[str, TaskState | None] = {}
+        ordered_tasks = planned_dispatch_order(qd, order_states)
         # Surface unparseable YAMLs separately so the JSON consumer sees them.
         ordered_ids = {t.id for t in ordered_tasks}
         for path in list_pending_tasks(qd):
@@ -225,6 +237,7 @@ def list_tasks(
                 out.append({"id": path.stem, "path": str(path), "error": str(exc)})
         for rank, task in enumerate(ordered_tasks, start=1):
             path = qd / "todo" / f"{task.id}.yaml"
+            band, turned_back, turned_at, _id = dispatch_sort_key(task, order_states[task.id])
             out.append(
                 {
                     "id": task.id,
@@ -233,7 +246,12 @@ def list_tasks(
                     "effort": task.effort,
                     "priority": task.priority,
                     "dispatch_rank": rank,
-                    "sort_key": list(priority_sort_key(task)),
+                    "sort_key": [
+                        band,
+                        turned_back,
+                        turned_at.isoformat() if turned_back else None,
+                        task.id,
+                    ],
                     "weekly_critical": task.weekly_critical,
                     "weekly_deferrable": task.weekly_deferrable,
                     "tags": task.tags,
@@ -318,10 +336,12 @@ def _print_deferral(console: Console, state: dict[str, object]) -> None:
     the earliest time the supervisor tries the task again. A
     ``next_eligible_at`` with no offset is flagged: the supervisor holds the
     task until it is written in UTC with an offset. Of the runner's
-    own deferrals, only a pre-dispatch hook's sets it (ADR-0026). A
-    readiness hold (ADR-0030), an effort hold (ADR-0010) and a missing- or
-    unmeetable-dependency hold (ADR-0036) do not, because their gate
-    re-checks the task on every tick.
+    own deferrals, only a pre-dispatch hook's exit 1 (ADR-0026, with the
+    ADR-0042 back-off) and a worker that could not be started set it. A
+    readiness hold (ADR-0030), an effort hold (ADR-0010), a missing- or
+    unmeetable-dependency hold (ADR-0036) and the hook's input hold do not,
+    because their gate re-checks the task on every tick, and the hook's
+    review hold waits for ``queue release``.
 
     Printed as written: Rich markup would drop the ``[effort_levels]`` in
     an unknown model's effort hold and raise on a ``[/]`` in a hook's
@@ -472,7 +492,7 @@ def holds(
     queue-wide cap on tasks in flight now (the warm-up cap while
     ``warming_up``), ``null`` when there is none.
 
-    Five holds carry their tasks' details. ``parked_workers``: the
+    Seven holds carry their tasks' details. ``parked_workers``: the
     ``possibly_hung`` tasks parked while a worker ran unwatched (stop reason
     ``worker_still_running``), each with its ``pid``, ``started_at``,
     whether it is still ``running``, its ``duration_cap_s`` (0: none) and
@@ -489,6 +509,13 @@ def holds(
     there with no offset; each is held until that value is rewritten in
     UTC with an offset. A task whose state no longer loads when it is read
     is listed under ``unread_states`` instead.
+    ``input_holds``: the ``input_hold`` tasks (the pre-dispatch hook exited
+    66, ADR-0042), each with ``since``, the hook's ``reason`` and its
+    ``inputs``, each a ``path`` and whether it ``exists`` as recorded; the
+    supervisor releases one when a file appears, changes or disappears.
+    ``review_holds``: the ``review_hold`` tasks (the hook exited 79, the
+    task is not needed), each with ``since`` and the hook's ``reason``;
+    only ``queue release`` releases one.
     ``missing_dependencies``: the ``depends_on_missing`` tasks, each with
     the ``missing`` ids in its ``depends_on``, in the order it lists them.
     ``unmeetable_dependencies``: the ``depends_on_unmeetable`` tasks, each
@@ -528,6 +555,8 @@ def holds(
     no_timezone = _retries_without_timezone(
         qd, preview.held.get("next_eligible_at_without_timezone", []), unread
     )
+    input_holds = _hook_holds(qd, preview.held.get("input_hold", []), unread)
+    review_holds = _hook_holds(qd, preview.held.get("review_hold", []), unread)
     missing = sorted(preview.missing_dependencies.items())
     unmeetable = sorted(preview.unmeetable_dependencies.items())
     cycles, cycle_index = _dependency_cycles_json(unmeetable)
@@ -549,6 +578,8 @@ def holds(
         "parked_workers": parked,
         "retrying": retrying,
         "retries_without_timezone": no_timezone,
+        "input_holds": [_hook_hold_json(t, h) for t, h in input_holds],
+        "review_holds": [_hook_hold_json(t, h) for t, h in review_holds],
         "missing_dependencies": [{"task_id": t, "missing": ids} for t, ids in missing],
         "unmeetable_dependencies": [
             {
@@ -615,6 +646,22 @@ def holds(
                 styled("retry time without a timezone:", "bold"),
                 f" {item['task_id']}: next_eligible_at {item['next_eligible_at']} in "
                 f"{item['state_file']}; held until it is written in UTC with an offset",
+            )
+        )
+    for task_id, hold in input_holds:
+        console.print(
+            literal(
+                styled("input hold:", "bold"),
+                f" {task_id} since {hold.since.isoformat()}, waiting for a change to "
+                f"{', '.join(f.path for f in hold.inputs)}",
+            )
+        )
+    for task_id, hold in review_holds:
+        console.print(
+            literal(
+                styled("review hold:", "bold"),
+                f" {task_id} since {hold.since.isoformat()}: {hold.reason}; release with "
+                f"`claude-task-runner queue release {task_id}`",
             )
         )
     for task_id, ids in missing:
@@ -722,6 +769,30 @@ def _retrying(qd: Path, tasks: list[Task], unread: list[dict[str, str]]) -> list
             }
         )
     return out
+
+
+def _hook_holds(
+    qd: Path, tasks: list[Task], unread: list[dict[str, str]]
+) -> list[tuple[str, TaskHold]]:
+    """``tasks`` (held ``input_hold`` or ``review_hold``), each with its hold."""
+    return [
+        (task.id, state.hold)
+        for task, state in _held_states(qd, tasks, unread)
+        if state.hold is not None
+    ]
+
+
+def _hook_hold_json(task_id: str, hold: TaskHold) -> dict[str, object]:
+    """One of ``queue holds``' ``input_holds`` or ``review_holds``: when the
+    hook asked for the hold, its reason and, for an input hold, the files."""
+    row: dict[str, object] = {
+        "task_id": task_id,
+        "since": hold.since.isoformat(),
+        "reason": hold.reason,
+    }
+    if hold.kind == "input":
+        row["inputs"] = [{"path": f.path, "exists": f.exists} for f in hold.inputs]
+    return row
 
 
 def _retries_without_timezone(
@@ -1253,6 +1324,80 @@ def restart_fresh(
                 f" session_id={prior_session!r}, session_account={prior_account!r}. "
                 "Next dispatch starts fresh on any available account.",
             )
+        )
+
+
+def _release_error(msg: str, *, json: bool, console: Console) -> typer.Exit:
+    """Print ``msg`` as ``queue release``'s error and return the exit to raise."""
+    if json:
+        print(_json.dumps({"ok": False, "error": msg}))
+    else:
+        console.print(literal(msg, style="bold red"), soft_wrap=True)
+    return typer.Exit(code=1)
+
+
+@app.command("release")
+def release(
+    task_id: str = typer.Argument(..., help="Task id whose hold to release."),
+    *,
+    queue_dir: Path = typer.Option(
+        Path.cwd, "--queue", help="Queue directory.", show_default=CWD_DEFAULT_LABEL
+    ),
+    json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+) -> None:
+    """Release a task's input or review hold.
+
+    Both are holds the pre-dispatch hook asked for (ADR-0042). A review hold (the hook exited 79: the task is not needed) is never
+    released by the runner: review the task, then either remove its YAML
+    from ``todo/`` or run this to let it dispatch again. An input hold (the
+    hook exited 66: blocked on input files) is released by the supervisor
+    when a file it named appears, changes or disappears; run this when the
+    blocker cleared some other way, say a register row closed without the
+    file changing. The task goes back to ``pending`` and the hook runs again
+    at its next dispatch, so a hold that still applies comes back.
+
+    \b
+    Exit codes:
+      0  released
+      1  the task has no state, its state does not load, or it is not on a
+         hold the hook asked for (its status and reason are printed)
+      2  --queue is not an existing directory
+    """
+    console = Console()
+    qd = require_queue_option(queue_dir, console, json=json)
+    path = state_file_path(qd, task_id)
+    if not path.exists():
+        raise _release_error(
+            f"no state for task {task_id!r} ({path}), so there is no hold to release",
+            json=json,
+            console=console,
+        )
+    try:
+        state = load_state(path)
+    except (QueueIOError, QueueSchemaError) as exc:
+        raise _release_error(
+            f"cannot read the state of task {task_id!r}: {exc}", json=json, console=console
+        ) from exc
+    if not holds_mod.is_held(state):
+        raise _release_error(
+            f"task {task_id!r} is not on a hold the pre-dispatch hook asked for "
+            f"(status {state.status}, reason: {state.deferred_reason or 'none'}); "
+            "nothing released",
+            json=json,
+            console=console,
+        )
+    assert state.hold is not None
+    kind = state.hold.kind
+    write_state_atomic(holds_mod.released(state), path)
+    if json:
+        print(_json.dumps({"ok": True, "task_id": task_id, "released": kind}))
+    else:
+        console.print(
+            literal(
+                styled(f"released the {kind} hold of task {task_id}:", "green"),
+                " it is pending again, and the pre-dispatch hook runs at its next dispatch.",
+            ),
+            soft_wrap=True,
         )
 
 

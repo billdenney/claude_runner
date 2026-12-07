@@ -49,7 +49,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 from claude_task_runner.once import first_time
-from claude_task_runner.queue.schema import RunRecord, Task, TaskState
+from claude_task_runner.queue.schema import RunRecord, Task, TaskHold, TaskState
 from claude_task_runner.queue.sidecar import list_open_sidecars
 from claude_task_runner.queue.store import (
     QueueIOError,
@@ -66,11 +66,13 @@ from claude_task_runner.queue.store import (
 from claude_task_runner.runner import account_dispatch as account_dispatch_mod
 from claude_task_runner.runner import dispatcher as dispatcher_mod
 from claude_task_runner.runner import effort_levels as effort_levels_mod
+from claude_task_runner.runner import holds as holds_mod
 from claude_task_runner.runner import readiness as readiness_mod
 from claude_task_runner.runner.block_list import blocked_task_ids
 from claude_task_runner.runner.in_flight import DispatchSlot, to_in_flight_records
 from claude_task_runner.runner.session import plan_next_spawn
 from claude_task_runner.runner.spawn_gate import SpawnGate
+from claude_task_runner.runner.turn_backs import TurnBackLog
 from claude_task_runner.supervisor import adoption as adoption_mod
 from claude_task_runner.supervisor import reconcile as reconcile_mod
 from claude_task_runner.supervisor.states import InFlightRecord, SupervisorState
@@ -95,20 +97,51 @@ that complete "worker pid=N is still running ..." for it."""
 
 _PRIORITY_ORDER = {"high": 0, "normal": 1, "low": 2}
 
+_NOT_TURNED_BACK = datetime.min.replace(tzinfo=UTC)
+"""The third element of :func:`dispatch_sort_key` for a task the hook has not
+turned back: the same for all of them, so the task id orders them."""
 
-def priority_sort_key(task: Task) -> tuple[int, str]:
-    """Public sort key matching the orchestrator's dispatch order.
+DispatchSortKey = tuple[int, int, datetime, str]
 
-    Returns ``(priority_rank, task_id)`` where rank is 0 for ``high``,
-    1 for ``normal``, 2 for ``low``, and 99 for any unrecognized value
-    (sinks to the back). Exposed so the CLI's
-    ``queue list --order-by-dispatch`` flag can show the same ordering
-    the supervisor will actually apply.
+
+def dispatch_sort_key(task: Task, state: TaskState | None = None) -> DispatchSortKey:
+    """The supervisor's dispatch order, as a sort key (ADR-0042).
+
+    ``(priority rank, turned back, last turned back at, task id)``:
+
+    * the rank is 0 for ``high``, 1 for ``normal``, 2 for ``low`` and 99
+      for any unrecognised value, which sinks to the back;
+    * within a rank, every task the pre-dispatch hook has not turned back
+      since a worker last started for it (``state`` has no
+      ``last_turned_back_at``, which includes every task never tried)
+      comes before every task it has;
+    * the turned-back ones go least recently turned back first, so each
+      gets its turn before any goes again;
+    * the task id breaks the remaining ties.
+
+    ``state`` is the task's state, ``None`` when it has none. A
+    ``last_turned_back_at`` with no offset (a hand edit) is read as UTC,
+    since it only orders tasks. Exposed so the CLI's ``queue list
+    --order-by-dispatch`` shows the order the supervisor applies.
     """
-    return (_PRIORITY_ORDER.get(task.priority, 99), task.id)
+    rank = _PRIORITY_ORDER.get(task.priority, 99)
+    turned = state.last_turned_back_at if state is not None else None
+    if turned is None:
+        return (rank, 0, _NOT_TURNED_BACK, task.id)
+    if turned.utcoffset() is None:
+        turned = turned.replace(tzinfo=UTC)
+    return (rank, 1, turned, task.id)
 
 
-def planned_dispatch_order(queue_dir: Path) -> list[Task]:
+def _in_dispatch_order(tasks: list[Task], states: Mapping[str, TaskState | None]) -> None:
+    """Sort ``tasks`` in place by :func:`dispatch_sort_key`, each with its
+    state from ``states`` (``None`` when absent)."""
+    tasks.sort(key=lambda t: dispatch_sort_key(t, states.get(t.id)))
+
+
+def planned_dispatch_order(
+    queue_dir: Path, states: dict[str, TaskState | None] | None = None
+) -> list[Task]:
     """Return all pending tasks sorted in the order the supervisor would dispatch.
 
     Does NOT consult ``depends_on``, in-flight state, or per-tick
@@ -116,7 +149,11 @@ def planned_dispatch_order(queue_dir: Path) -> list[Task]:
     what the operator usually wants to verify. A task currently in
     ``running`` / ``awaiting_sidecar`` / ``completed`` is still listed
     if its YAML is in ``todo/``; consumers can cross-reference with
-    ``queue states`` if they need state-filtered output.
+    ``queue states`` if they need state-filtered output. Each task's state
+    is read for its turn-back mark (:func:`dispatch_sort_key`); one that
+    does not load orders the task as never turned back, with a warning.
+    ``states``, when given, gets each listed task's state as read (``None``
+    for none), so a caller can show the sort key without reading it again.
     """
     tasks: list[Task] = []
     for path in list_pending_tasks(queue_dir):
@@ -127,8 +164,24 @@ def planned_dispatch_order(queue_dir: Path) -> list[Task]:
             # YAML must not blind the operator to the rest of the pending
             # pool. The path is logged so the bad file is locatable.
             logger.warning("skipping unparseable task at %s: %s", path, exc)
-    tasks.sort(key=priority_sort_key)
+    read = {t.id: _state_for_dispatch_order(queue_dir, t.id) for t in tasks}
+    _in_dispatch_order(tasks, read)
+    if states is not None:
+        states.update(read)
     return tasks
+
+
+def _state_for_dispatch_order(queue_dir: Path, task_id: str) -> TaskState | None:
+    """``task_id``'s state for :func:`dispatch_sort_key`: ``None`` when it
+    has none or it does not load (logged as a WARNING)."""
+    sp = state_file_path(queue_dir, task_id)
+    if not sp.exists():
+        return None
+    try:
+        return load_state(sp)
+    except Exception as exc:
+        logger.warning("ordering task %s as never turned back: state %s: %s", task_id, sp, exc)
+        return None
 
 
 # Task statuses that ARE eligible for (re-)dispatch.
@@ -176,7 +229,8 @@ _DISPATCHABLE_STATUSES = frozenset({"pending", "failed"})
 # task itself, a dependency cycle, a circuit-broken task (ADR-0036). A
 # task held by readiness is ``readiness_`` plus the categories of its unmet
 # requirements, sorted and joined by ``+`` (``readiness_missing_file``,
-# ``readiness_awaiting_sidecar_response+missing_file``).
+# ``readiness_awaiting_sidecar_response+missing_file``). ``input_hold`` and
+# ``review_hold`` are the holds the pre-dispatch hook asked for (ADR-0042).
 _SKIP_UNPARSEABLE_TASK = "unparseable_task"
 _SKIP_BLOCK_DISPATCH = "block_dispatch"
 _SKIP_IN_FLIGHT = "in_flight"
@@ -190,6 +244,8 @@ _SKIP_DEPENDS_ON_MISSING = "depends_on_missing"
 _SKIP_DEPENDS_ON_UNMEETABLE = "depends_on_unmeetable"
 _SKIP_READINESS_PREFIX = "readiness_"
 _SKIP_LIVE_WORKER = "live_worker"
+_SKIP_INPUT_HOLD = "input_hold"
+_SKIP_REVIEW_HOLD = "review_hold"
 # Finished, not held: left out of the summary's unfinished count.
 _COMPLETED = "completed"
 
@@ -271,6 +327,7 @@ def tick_dispatch(
     spawn_gate: SpawnGate | None = None,
     idle_log: IdleDispatchLog | None = None,
     parked_tracker: adoption_mod.ParkedWorkerTracker | None = None,
+    turn_backs: TurnBackLog | None = None,
 ) -> SupervisorSnapshot:
     """Reap finished threads and dispatch new tasks up to the target.
 
@@ -328,6 +385,13 @@ def tick_dispatch(
     from this tick on. Every park made here, or by a dispatch thread since
     the previous tick, is reported (a ``warning`` notify and a
     ``live_worker_parked`` event).
+
+    ``turn_backs`` is the supervisor's :class:`runner.turn_backs.TurnBackLog`:
+    each dispatch started here is noted in it, and a dispatch thread the
+    pre-dispatch hook turns back tells it so, which asks the supervisor for
+    a refill pass (ADR-0042). ``None`` notes nothing.
+
+    Candidates are dispatched in :func:`dispatch_sort_key` order.
     """
     _reap_finished(
         in_flight_slots,
@@ -412,6 +476,7 @@ def tick_dispatch(
     # tests pass; the real strict ``Settings`` always carries the field.
     block_file = getattr(getattr(settings, "dispatch", None), "dispatch_block_file", None)
     skips: Counter[str] = Counter()
+    admitted: dict[str, TaskState | None] = {}
     candidates = _eligible_candidates(
         queue_dir,
         in_flight_slots,
@@ -423,6 +488,7 @@ def tick_dispatch(
         on_park=tracker.note_park,
         may_complete_ids=state_ids.may_complete,
         circuit_broken_ids=state_ids.circuit_broken,
+        admitted_states=admitted,
     )
     # A task the selector just parked (or a dispatch thread did since the
     # tick began) holds its account's slot from now on, not from next tick.
@@ -450,7 +516,7 @@ def tick_dispatch(
     if not candidates:
         return _refresh_in_flight(snapshot, in_flight_slots, held)
 
-    candidates.sort(key=priority_sort_key)
+    _in_dispatch_order(candidates, admitted)
 
     dispatched = 0
     for task in candidates:
@@ -485,13 +551,21 @@ def tick_dispatch(
                 acct.linux_user,
                 choice.account,
             ),
-            kwargs={"spawn_gate": spawn_gate, "on_park": tracker.note_park},
+            kwargs={
+                "spawn_gate": spawn_gate,
+                "on_park": tracker.note_park,
+                "on_turned_back": turn_backs.note_turned_back if turn_backs else None,
+            },
             name=f"dispatch-{task.id}",
             # ADR-0025: daemon when adoption is on so a fast stop need not
             # join the worker thread; the file-backed worker survives as
             # its own process and is adopted by the next supervisor.
             daemon=adopt_on,
         )
+        if turn_backs is not None:
+            # Noted before the thread starts, so a turn-back it reports
+            # always finds its dispatch.
+            turn_backs.note_dispatch(task.id, clock.now())
         thread.start()
         in_flight_slots[task.id] = DispatchSlot(
             task_id=task.id,
@@ -1067,6 +1141,7 @@ def _park_deferred(
             "status": "deferred",
             "deferred_reason": reason,
             "next_eligible_at": None,
+            "hold": None,
         }
     )
     sp = state_path_for(queue_dir, task_id)
@@ -1364,6 +1439,7 @@ def _eligible_candidates(
     circuit_broken_ids: Collection[str] | None = None,
     missing_dependencies: dict[str, list[str]] | None = None,
     unmeetable_dependencies: dict[str, list[UnmeetableDependency]] | None = None,
+    admitted_states: dict[str, TaskState | None] | None = None,
 ) -> list[Task]:
     # ``now`` gates the re-check cooldown for `deferred` tasks; the
     # production caller (tick_dispatch) always passes ``clock.now()``.
@@ -1398,6 +1474,9 @@ def _eligible_candidates(
     # ``missing_dependencies`` and ``unmeetable_dependencies``, when given,
     # get each task held ``depends_on_missing`` or
     # ``depends_on_unmeetable`` with the dependencies that hold it.
+    # ``admitted_states``, when given, gets each returned task's state as
+    # the selector last saw it (``None`` for a task with none), for
+    # :func:`dispatch_sort_key`.
     tally: Counter[str] = skips if skips is not None else Counter()
     out: list[Task] = []
     in_flight_ids = set(in_flight_slots)
@@ -1455,6 +1534,7 @@ def _eligible_candidates(
             read_only=read_only,
             on_park=on_park,
             dependencies=view,
+            admitted_states=admitted_states,
         )
         if category is None:
             out.append(task)
@@ -1484,6 +1564,7 @@ def _skip_category(
     read_only: bool,
     on_park: ParkCallback | None = None,
     dependencies: _DependencyView,
+    admitted_states: dict[str, TaskState | None] | None = None,
 ) -> str | None:
     """Decide whether the selector admits ``task`` this tick.
 
@@ -1506,10 +1587,16 @@ def _skip_category(
 
     The effort, missing-dependency, unmeetable-dependency and readiness
     gates also park a held task as ``deferred`` and un-park it once its
-    hold clears (see :func:`_park_deferred`).
+    hold clears (see :func:`_park_deferred`). A hold the pre-dispatch hook
+    asked for (ADR-0042) is checked before them: a review hold is never
+    released here, and an input hold is released once a file it named
+    appears, changes or disappears (:mod:`runner.holds`).
     ``read_only`` skips that bookkeeping and its warning, for a caller that
     only wants to know what the selector would do (:func:`preview_selection`);
     the category returned is the same.
+
+    An admitted task's state, as the gates left it, goes into
+    ``admitted_states`` when given.
     """
     if task.id in blocked_ids:
         # An operator has flagged this task `block_dispatch: true`
@@ -1600,6 +1687,27 @@ def _skip_category(
             if not read_only:
                 _park_live_worker(queue_dir, state, _SELECTOR_PARK, on_park)
             return _SKIP_LIVE_WORKER
+
+    # Holds the pre-dispatch hook asked for (ADR-0042): checked without
+    # running the hook or taking a slot. A review hold waits for the
+    # operator's `queue release`; an input hold for a change to a file the
+    # hook named, one stat per file, a hash only when a stat moved.
+    if holds_mod.is_held(state):
+        assert state is not None and state.hold is not None
+        if state.hold.kind == "review":
+            return _SKIP_REVIEW_HOLD
+        change = holds_mod.input_change(state.hold)
+        if not change.changed:
+            if change.refreshed is not None and not read_only:
+                _write_hold_refresh(queue_dir, state, change.refreshed)
+            return _SKIP_INPUT_HOLD
+        if not read_only:
+            state = _release_input_hold(queue_dir, state, change.changed)
+            if holds_mod.is_held(state):
+                # Another writer put the task on a new hold while this one was
+                # checked; that hold stands until the next tick checks it.
+                assert state is not None and state.hold is not None
+                return _SKIP_REVIEW_HOLD if state.hold.kind == "review" else _SKIP_INPUT_HOLD
 
     # Effort gate (ADR-0010): a task whose (model, effort) pair the merged
     # [effort_levels] rejects is never dispatched. It is parked as
@@ -1711,9 +1819,84 @@ def _skip_category(
     # Satisfied — if THIS gate is what parked the task, un-park it so the
     # state stops advertising a block that has cleared.
     if not read_only:
-        _unpark(queue_dir, task.id, state, readiness_mod.is_hold_reason)
+        state = _unpark(queue_dir, task.id, state, readiness_mod.is_hold_reason)
 
+    if admitted_states is not None:
+        admitted_states[task.id] = state
     return None
+
+
+def _same_hold_on_disk(queue_dir: Path, seen: TaskState) -> tuple[bool, TaskState | None]:
+    """Read ``seen``'s task state again, just before a write based on ``seen``.
+
+    Checking a hold can take a while (a hash of a large file), and ``queue
+    release`` or a dispatch thread may rewrite the state meanwhile. Returns
+    whether the state on disk is still ``deferred`` on the very hold ``seen``
+    carries, and that state (``None`` when the file is gone or cannot be
+    read). A caller writes only when it is, so it never undoes another
+    writer's change; the writes are atomic, so what is left is the moment
+    between this read and the write.
+    """
+    sp = state_path_for(queue_dir, seen.task_id)
+    try:
+        current = load_state(sp) if sp.exists() else None
+    except Exception as exc:
+        logger.warning("task %s: cannot read its state again (%s)", seen.task_id, exc)
+        return False, None
+    same = current is not None and current.status == "deferred" and current.hold == seen.hold
+    return same, current
+
+
+def _write_hold_refresh(queue_dir: Path, state: TaskState, hold: TaskHold) -> None:
+    """Record ``hold``'s new sizes and times for files whose contents did not
+    change, so the next tick's check need not hash them again. Written only
+    while the state on disk still carries the hold ``state`` was checked
+    against (:func:`_same_hold_on_disk`), so a ``queue release`` made during
+    the check stands. Best-effort: a write not made costs one more hash next
+    tick, never the hold."""
+    same, current = _same_hold_on_disk(queue_dir, state)
+    if not same or current is None:
+        logger.info(
+            "task %s: its hold changed while it was checked; left as it is now", state.task_id
+        )
+        return
+    try:
+        write_state_atomic(
+            current.model_copy(update={"hold": hold}), state_path_for(queue_dir, state.task_id)
+        )
+    except Exception as exc:
+        logger.warning("could not refresh the input hold of task %s: %s", state.task_id, exc)
+
+
+def _release_input_hold(queue_dir: Path, state: TaskState, changed: list[str]) -> TaskState:
+    """Release ``state``'s input hold because of ``changed`` and return the
+    state the rest of the selector sees.
+
+    The release is written only while the state on disk still carries the
+    hold ``state`` was checked against (:func:`_same_hold_on_disk`).
+    Otherwise another writer changed it during the check, and the state it
+    left is returned unwritten: released already (``queue release``), or on
+    a new hold, which the caller then honours. A state that is gone or cannot
+    be read is not written either; the released state is returned, and the
+    task is admitted, as its dispatch writes the state again. A failed write
+    also returns the released state."""
+    same, current = _same_hold_on_disk(queue_dir, state)
+    if not same:
+        if current is not None:
+            logger.info(
+                "task %s: its hold changed while it was checked; left as it is now",
+                state.task_id,
+            )
+            return current
+        return holds_mod.released(state)
+    assert current is not None
+    new_state = holds_mod.released(current)
+    logger.info("task %s: input hold released: %s", state.task_id, "; ".join(changed))
+    try:
+        write_state_atomic(new_state, state_path_for(queue_dir, state.task_id))
+    except Exception as exc:
+        logger.warning("could not record the release of task %s: %s", state.task_id, exc)
+    return new_state
 
 
 _SELECTOR_PARK = "though its task was dispatchable"
@@ -1824,6 +2007,7 @@ def preview_selection(
     held: dict[str, list[Task]] = {}
     missing: dict[str, list[str]] = {}
     unmeetable: dict[str, list[UnmeetableDependency]] = {}
+    admitted: dict[str, TaskState | None] = {}
     state_ids = _state_task_ids(queue_dir)
     eligible = _eligible_candidates(
         queue_dir,
@@ -1839,8 +2023,9 @@ def preview_selection(
         circuit_broken_ids=state_ids.circuit_broken,
         missing_dependencies=missing,
         unmeetable_dependencies=unmeetable,
+        admitted_states=admitted,
     )
-    eligible.sort(key=priority_sort_key)
+    _in_dispatch_order(eligible, admitted)
 
     from claude_task_runner.config.loader import resolve_accounts
 
@@ -1931,6 +2116,7 @@ def _dispatch_one_safely(
     spawn_gate: SpawnGate | None = None,
     allow_live_worker: bool = False,
     on_park: ParkCallback | None = None,
+    on_turned_back: Callable[[str], None] | None = None,
 ) -> None:
     """Thread entrypoint — load state, plan spawn, call dispatch, log errors.
 
@@ -1963,6 +2149,10 @@ def _dispatch_one_safely(
     produced the state. ``allow_live_worker`` (``queue force-dispatch
     --allow-live-worker``) is the operator's override. ``on_park`` receives
     the park, to be reported at the next tick.
+
+    ``on_turned_back`` receives the task id when the pre-dispatch hook
+    turns the dispatch back (:data:`runner.dispatcher.TURNED_BACK_STOP_REASONS`),
+    so the supervisor can reuse the slot before its next tick (ADR-0042).
     """
     sp = state_path_for(queue_dir, task.id)
     if sp.exists():
@@ -1998,7 +2188,7 @@ def _dispatch_one_safely(
 
     try:
         plan = plan_next_spawn(task, state, settings=settings.session)
-        dispatcher_mod.dispatch(
+        outcome = dispatcher_mod.dispatch(
             task=task,
             state=state,
             plan=plan,
@@ -2025,3 +2215,9 @@ def _dispatch_one_safely(
         )
     except Exception:
         logger.exception("dispatch failed for task %s", task.id)
+        return
+    if (
+        on_turned_back is not None
+        and outcome.run_record.stop_reason in dispatcher_mod.TURNED_BACK_STOP_REASONS
+    ):
+        on_turned_back(task.id)

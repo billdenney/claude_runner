@@ -46,10 +46,12 @@ from claude_task_runner.queue.sidecar import sidecar_dir_for, write_response
 from claude_task_runner.queue.store import queue_runtime_dir, state_path_for
 from claude_task_runner.runner import orchestrator as orchestrator_mod
 from claude_task_runner.runner import readiness as readiness_mod
+from claude_task_runner.runner.holds import fingerprint
 from claude_task_runner.supervisor import persistence as persist_mod
 from claude_task_runner.supervisor.states import (
     AccountState,
     InFlightRecord,
+    RecentDispatch,
     SupervisorSnapshot,
     SupervisorState,
 )
@@ -848,6 +850,126 @@ def test_tasks_whose_dependency_does_not_exist(
         )
         + _info("No task can start right now: every unfinished task is held, as Tasks shows.")
     )
+
+
+def _hook_holds(queue: Path) -> None:
+    """An input hold on two files, one present, and a review hold (ADR-0042)."""
+    stub = queue / "papers" / "stub.pdf"
+    stub.parent.mkdir()
+    stub.write_bytes(b"<html>paywall</html>")
+    add_task(queue, "waits-for-paper")
+    add_state(
+        queue,
+        "waits-for-paper",
+        "deferred",
+        deferred_reason="input hold: waiting",
+        hold={
+            "kind": "input",
+            "since": SINCE,
+            "reason": "awaits re-acquisition",
+            "inputs": [
+                fingerprint(str(stub)).model_dump(),
+                fingerprint(str(queue / "papers" / "supp.pdf")).model_dump(),
+            ],
+        },
+    )
+    add_task(queue, "already-done")
+    add_state(
+        queue,
+        "already-done",
+        "deferred",
+        deferred_reason="review hold: already extracted",
+        hold={"kind": "review", "since": SINCE, "reason": "already extracted as Foo_2020_bar.R"},
+    )
+
+
+def _recent_dispatches(queue: Path, *turned_back: bool) -> None:
+    """Add ``recent_dispatches`` to supervisor.json, one a minute from SINCE,
+    keeping the file's modification time."""
+    path = persist_mod.supervisor_state_path(queue)
+    stat = path.stat()
+    snapshot = persist_mod.load(path)
+    assert snapshot is not None
+    recent = [
+        RecentDispatch(task_id=f"t{i}", at=SINCE + timedelta(minutes=i), turned_back=back)
+        for i, back in enumerate(turned_back)
+    ]
+    persist_mod.write_atomic(snapshot.model_copy(update={"recent_dispatches": recent}), path)
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+
+def test_tasks_the_hook_put_on_hold_and_how_many_it_turned_back(
+    queue: Path, tmp_path: Path, bin_dir: Path, supervisor: Callable[..., int]
+) -> None:
+    """A review hold needs the operator; an input hold releases itself.
+    The line on turned-back dispatches counts supervisor.json's record."""
+    _two_accounts(queue, tmp_path)
+    _hook_holds(queue)
+    _recent_dispatches(queue, True, False, True, True)
+    supervisor()
+
+    stub = queue / "papers" / "stub.pdf"
+    supp = queue / "papers" / "supp.pdf"
+    release = f"`claude-task-runner queue release <id> --queue {queue}`"
+    assert _summary(queue, bin_dir) == (
+        RUNNING
+        + _accounts(
+            "personal: taking tasks, 0 of 5 slots in use", "work: taking tasks, 0 of 3 slots in use"
+        )
+        + f"- **How many can run:** {EIGHT} Right now 0 running, with room for 8 more.\n"
+        "- **Tasks:** 1 waits for an input file to arrive or change; 1 was found not needed "
+        "and waits for your review; 0 finished.\n"
+        f"- **Turned back by the pre-dispatch hook:** 3 of the last 4 dispatches, since "
+        f"{_when(SINCE)}.\n"
+        + NO_QUESTIONS
+        + _attention(
+            "The pre-dispatch hook found 1 task not needed, and it waits for your review "
+            "(already-done: already extracted as Foo_2020_bar.R). Remove each task you agree "
+            f"is not needed from todo/, or let one run anyway with {release}."
+        )
+        + _info(
+            f"1 task waits for input files the pre-dispatch hook named (waits-for-paper: "
+            f"{stub}, {supp}). The supervisor releases each the first check after one of its "
+            f"files arrives, changes or disappears, and takes no slot for it meanwhile. If a "
+            f"blocker cleared without its file changing, {release} releases the task.",
+            "No task can start right now: every unfinished task is held, as Tasks shows.",
+        )
+    )
+
+    proc = _run(queue, bin_dir)
+    _, _, details = proc.stdout.partition("**What holds the tasks**")
+    section = details.split("\n**Queue counts**")[0]
+    since = SINCE.isoformat()
+    assert section.endswith(
+        "| input_hold | 1 |\n"
+        "| review_hold | 1 |\n"
+        "| completed | 0 |\n"
+        "| todo/ tasks (total) | 2 |\n\n"
+        "_Counted under input_hold: the pre-dispatch hook said each is blocked on these files; "
+        "released when one of them arrives, changes or disappears:_\n\n"
+        "| task | since | files |\n"
+        "|---|---|---|\n"
+        f"| waits-for-paper | {since} | {stub}, {supp} |\n\n"
+        "_Counted under review_hold: the pre-dispatch hook said each is not needed; only "
+        "`queue release` lets one run:_\n\n"
+        "| task | since | the hook's reason |\n"
+        "|---|---|---|\n"
+        f"| already-done | {since} | already extracted as Foo_2020_bar.R |\n\n"
+        f"_Turned back by the pre-dispatch hook:_ 3 of the last 4 dispatches, since "
+        f"{_when(SINCE)}.\n"
+    ), section
+
+
+def test_one_recent_dispatch_is_worded_in_the_singular(
+    queue: Path, tmp_path: Path, bin_dir: Path, supervisor: Callable[..., int]
+) -> None:
+    _two_accounts(queue, tmp_path)
+    _recent_dispatches(queue, False)
+    supervisor()
+    assert (
+        f"- **Turned back by the pre-dispatch hook:** 0 of the last 1 dispatch, since "
+        f"{_when(SINCE)}.\n"
+    ) in _summary(queue, bin_dir)
 
 
 def test_tasks_whose_dependency_cannot_finish(

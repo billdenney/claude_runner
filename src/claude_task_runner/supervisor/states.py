@@ -29,7 +29,7 @@ from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict, Field
 
-SUPERVISOR_SCHEMA_VERSION = 9
+SUPERVISOR_SCHEMA_VERSION = 10
 """Supervisor.json schema version.
 
 Bumped from 3 to 4 (ADR-0022) when ``paused_weekly`` and
@@ -65,7 +65,11 @@ Bumped from 8 to 9 when ``last_5h_util_pct`` became nullable, for an
 account whose reading reports no 5-hour window (ADR-0038). A v8 file
 needs no rewrite: every value it holds is still valid. The bump makes an
 older supervisor refuse a v9 file with a version error rather than a
-validation error on the first ``null``."""
+validation error on the first ``null``.
+
+Bumped from 9 to 10 when ``recent_dispatches`` was added (ADR-0042). A v9
+file needs no rewrite: the list starts empty. As with v6, the bump makes
+an older supervisor refuse the file with a version error."""
 
 
 class SupervisorState(StrEnum):
@@ -209,6 +213,21 @@ class InFlightRecord(BaseModel):
     started_at: datetime
 
 
+class RecentDispatch(BaseModel):
+    """One of the supervisor's recent dispatches, and whether the
+    pre-dispatch hook turned it back (ADR-0042)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    task_id: str
+    at: datetime
+    """When the dispatch thread was started."""
+    turned_back: bool = False
+    """Whether the hook turned it back (exit 1, 66 or 79). ``False`` while
+    the hook still runs, and for a dispatch that started a worker, failed,
+    or was refused before its hook ran."""
+
+
 class SupervisorSnapshot(BaseModel):
     """Persisted state for ``supervisor.json`` (schema :data:`SUPERVISOR_SCHEMA_VERSION`).
 
@@ -271,3 +290,10 @@ class SupervisorSnapshot(BaseModel):
     """In-flight tasks with account attribution. Populated by the
     orchestrator at dispatch time. The daemon writes this to the
     snapshot each tick from the live :class:`DispatchSlot` set."""
+
+    recent_dispatches: list[RecentDispatch] = Field(default_factory=list)
+    """The supervisor's most recent dispatches, oldest first, at most
+    :data:`runner.turn_backs.RECENT_DISPATCH_WINDOW` of them, each with
+    whether the pre-dispatch hook turned it back. ``runner-status`` reports
+    how many were. Kept across a restart; empty in a file written before
+    this field (ADR-0042)."""

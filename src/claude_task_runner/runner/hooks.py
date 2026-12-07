@@ -7,7 +7,24 @@ the ``tracking/sync_worktrees.py`` step the existing mAb queue runs.
 Behaviour:
 
 * **Pre-dispatch**: a non-zero exit aborts that task's dispatch. Stderr
-  is captured and surfaced to the operator.
+  is captured and surfaced to the operator. The exit code says why
+  (:func:`classify_pre_dispatch`, ADR-0026 and ADR-0042):
+
+  ==========  ==========================================================
+  exit code   meaning
+  ==========  ==========================================================
+  0           ready: the worker starts
+  1           wait a while: re-checked after a cooldown that doubles
+              with each exit 1 in a row
+  66          blocked on input files, each named on stdout as
+              ``BLOCKED_ON: <absolute path>``; held until one of them
+              appears, changes or disappears
+  79          not needed, the reason on stdout as ``NOT_NEEDED: <text>``;
+              held for the operator's review until ``queue release``
+  other       hard failure, counted toward the circuit breaker; so is a
+              timeout, and a 66 or 79 without its stdout lines
+  ==========  ==========================================================
+
 * **Post-dispatch**: a non-zero exit logs a warning but does NOT mark
   the task failed — by then the actual claude work is done.
 
@@ -30,14 +47,40 @@ opt into shell evaluation, prefix the command with ``shell:``::
 
 from __future__ import annotations
 
+import logging
 import os
 import shlex
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from claude_task_runner.config.schema import HookSettings
 from claude_task_runner.queue.schema import Task
+
+logger = logging.getLogger(__name__)
+
+EXIT_DEFER = 1
+"""Pre-dispatch hook exit code: wait a while, then run the hook again."""
+
+EXIT_BLOCKED_ON_INPUT = 66
+"""Pre-dispatch hook exit code: blocked on the input files named on stdout.
+``sysexits.h``'s ``EX_NOINPUT`` ("an input file did not exist or was not
+readable"), which neither the shell nor the tools a hook usually runs exit
+with."""
+
+EXIT_NOT_NEEDED = 79
+"""Pre-dispatch hook exit code: the task is not needed, for the reason on
+stdout. The first code above the ``sysexits.h`` range (64-78), so it
+carries no meaning of its own, and one no common tool exits with."""
+
+BLOCKED_ON_PREFIX = "BLOCKED_ON: "
+"""Starts each stdout line that names a file an exit-66 hook is blocked on."""
+
+NOT_NEEDED_PREFIX = "NOT_NEEDED: "
+"""Starts each stdout line that says why an exit-79 hook's task is not needed."""
+
+PreDispatchKind = Literal["proceed", "defer", "blocked_on_input", "not_needed", "failed"]
 
 
 class HookError(RuntimeError):
@@ -54,6 +97,125 @@ class HookResult:
     stderr: str
     duration_s: float
     timed_out: bool
+
+
+@dataclass(frozen=True)
+class PreDispatchVerdict:
+    """What a pre-dispatch hook's result asks of the runner (ADR-0042)."""
+
+    kind: PreDispatchKind
+    paths: tuple[str, ...] = ()
+    """For ``blocked_on_input``: the absolute paths the hook named, each
+    normalised (:func:`os.path.normpath`) and listed once, in the order the
+    hook first named it."""
+    reason: str = ""
+    """For ``not_needed``: the ``NOT_NEEDED:`` text. For ``failed``: why the
+    result breaks the contract, when it does (an exit 66 or 79 without its
+    stdout lines); empty for a plain hard failure."""
+
+
+def _marker_values(stdout: str, prefix: str) -> tuple[list[str], list[str]]:
+    """The values of ``stdout``'s lines that start with ``prefix``, and the
+    lines that start with its marker word but not with ``prefix`` itself
+    (``BLOCKED_ON:/x``, a lowercase or missing space), which are malformed."""
+    word = prefix.rstrip()
+    values: list[str] = []
+    malformed: list[str] = []
+    for line in stdout.splitlines():
+        if line.startswith(prefix):
+            values.append(line[len(prefix) :])
+        elif line.startswith(word):
+            malformed.append(line)
+    return values, malformed
+
+
+def _blocked_on(result: HookResult) -> PreDispatchVerdict:
+    """The verdict for an exit 66: each named path, or a contract violation."""
+    values, malformed = _marker_values(result.stdout, BLOCKED_ON_PREFIX)
+    bad = malformed + [
+        f"{BLOCKED_ON_PREFIX}{v}"
+        for v in values
+        if not v.strip() or "\0" in v or not os.path.isabs(v)
+    ]
+    if bad:
+        return PreDispatchVerdict(
+            "failed",
+            reason=(
+                f"exit {EXIT_BLOCKED_ON_INPUT} (blocked on input) with a malformed stdout line: "
+                f"{bad[0]!r}; each line must be '{BLOCKED_ON_PREFIX}<absolute path>'"
+            ),
+        )
+    padded = [v for v in values if v != v.rstrip()]
+    if padded:
+        # Kept, the hold would wait for a file whose name ends in the
+        # whitespace, which never appears: a hold that silently never ends.
+        return PreDispatchVerdict(
+            "failed",
+            reason=(
+                f"exit {EXIT_BLOCKED_ON_INPUT} (blocked on input) with a path that ends in "
+                f"whitespace: {BLOCKED_ON_PREFIX + padded[0]!r}; the hold would wait for a "
+                "file of that exact name, so print the path without it"
+            ),
+        )
+    if not values:
+        return PreDispatchVerdict(
+            "failed",
+            reason=(
+                f"exit {EXIT_BLOCKED_ON_INPUT} (blocked on input) named no file: stdout needs "
+                f"one '{BLOCKED_ON_PREFIX}<absolute path>' line per file it waits for"
+            ),
+        )
+    # normpath folds the spellings of one path (``/q/./a``, ``/q//a``,
+    # ``/q/x/../a``) into one entry. It is lexical: a ``..`` after a symlink
+    # names the symlink's parent, not its target's.
+    paths = dict.fromkeys(os.path.normpath(v) for v in values)
+    return PreDispatchVerdict("blocked_on_input", paths=tuple(paths))
+
+
+def _not_needed(result: HookResult) -> PreDispatchVerdict:
+    """The verdict for an exit 79: its reason, or a contract violation."""
+    values, malformed = _marker_values(result.stdout, NOT_NEEDED_PREFIX)
+    texts = [v.strip() for v in values if v.strip()]
+    if malformed or not texts:
+        shown = f": {malformed[0]!r}" if malformed else ""
+        return PreDispatchVerdict(
+            "failed",
+            reason=(
+                f"exit {EXIT_NOT_NEEDED} (not needed) without a reason{shown}; stdout needs a "
+                f"'{NOT_NEEDED_PREFIX}<why>' line"
+            ),
+        )
+    return PreDispatchVerdict("not_needed", reason="; ".join(texts))
+
+
+def classify_pre_dispatch(result: HookResult | None) -> PreDispatchVerdict:
+    """What the pre-dispatch hook's ``result`` asks for; ``None`` (no hook
+    configured) proceeds. See the exit-code table in this module's
+    docstring. Marker lines are read only with their own exit code; one
+    that comes with another code is logged as a WARNING, since the hook
+    most likely meant that code."""
+    if result is None or (not result.timed_out and result.exit_code == 0):
+        return PreDispatchVerdict("proceed")
+    if result.timed_out:
+        return PreDispatchVerdict("failed")
+    if result.exit_code == EXIT_BLOCKED_ON_INPUT:
+        return _blocked_on(result)
+    if result.exit_code == EXIT_NOT_NEEDED:
+        return _not_needed(result)
+    markers = ((BLOCKED_ON_PREFIX, EXIT_BLOCKED_ON_INPUT), (NOT_NEEDED_PREFIX, EXIT_NOT_NEEDED))
+    for prefix, code in markers:
+        if any(line.startswith(prefix.rstrip()) for line in result.stdout.splitlines()):
+            logger.warning(
+                "pre-dispatch hook %r printed %s lines but exited %d; they are read only "
+                "with exit %d",
+                result.command,
+                prefix.rstrip(),
+                result.exit_code,
+                code,
+            )
+    if result.exit_code == EXIT_DEFER:
+        return PreDispatchVerdict("defer")
+    return PreDispatchVerdict("failed")
 
 
 def _build_env(task: Task, *, attempt: int, session_id: str | None) -> dict[str, str]:
@@ -139,9 +301,8 @@ def run_pre_dispatch(
 ) -> HookResult | None:
     """Run the pre-dispatch hook, if configured.
 
-    Returns ``None`` when no command is configured. Caller should
-    abort dispatch when ``result.exit_code != 0`` or
-    ``result.timed_out``.
+    Returns ``None`` when no command is configured. The caller reads the
+    result with :func:`classify_pre_dispatch`.
     """
     if not settings.pre_dispatch_command.strip():
         return None
