@@ -214,6 +214,12 @@ failure_circuit_breaker_threshold = 3
 # A run that commits resets the counter. Stops the answered-sidecar ->
 # re-dispatch -> re-file-same-blocker loop.
 sidecar_refile_loop_threshold = 4
+# ADR-0026 / ADR-0042: a pre-dispatch hook exit 1 parks the task for
+# deferral_recheck_cooldown_s, and each further exit 1 in a row doubles the
+# wait, up to deferral_recheck_max_cooldown_s (a day). A worker that starts
+# for the task resets the doubling. Set the two equal to turn it off.
+deferral_recheck_cooldown_s = 900
+deferral_recheck_max_cooldown_s = 86400
 
 # ---------------------------------------------------------------------------
 # Per-task safety caps
@@ -391,3 +397,8 @@ git_timeout_s         = 300
 [dispatch]
 auto_detect_paths_in_prompt = false
 # dispatch_block_file = "needs_acquisition.jsonl"
+# ADR-0042: after a dispatch the pre-dispatch hook turned back, the
+# supervisor runs up to this many extra dispatch passes before the next
+# tick, so the freed slot is reused at once instead of a poll interval
+# later. 0 waits for the next tick.
+refill_passes_per_tick = 5

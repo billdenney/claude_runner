@@ -54,7 +54,7 @@ import tempfile
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -88,6 +88,7 @@ from claude_task_runner.queue.store import (
 from claude_task_runner.runner import add_dirs as add_dirs_mod
 from claude_task_runner.runner import caps as caps_mod
 from claude_task_runner.runner import heartbeat as hb_mod
+from claude_task_runner.runner import holds as holds_mod
 from claude_task_runner.runner import hooks as hooks_mod
 from claude_task_runner.runner import retry as retry_mod
 from claude_task_runner.runner import terminal_gate as terminal_gate_mod
@@ -2286,25 +2287,23 @@ def dispatch(
         session_id=state.session_id,
         cwd=pre_hook_cwd,
     )
-    if hook_result is not None and (hook_result.timed_out or hook_result.exit_code != 0):
-        # Honor the pre-dispatch hook's documented exit-code contract
-        # (ADR-0013 / queue setup_worktree.sh):
-        #   exit 1         -> TRANSIENT DEFER (input awaiting operator
-        #                     re-acquisition or a pending trim). NOT a
-        #                     task failure: park in `deferred` with a
-        #                     re-check cooldown; never count toward the
-        #                     circuit breaker.
-        #   other non-zero -> HARD failure (config/git bug); count toward
-        #                     the breaker so a permanently-broken hook
-        #                     stops being re-dispatched.
-        # A timeout is treated as a hard failure (the hook did not get to
-        # signal a clean deferral). Before this gate, every exit-1 defer
-        # was recorded as `pre_dispatch_hook_failed` and tripped the
-        # breaker after `failure_circuit_breaker_threshold` attempts —
-        # so a paper merely awaiting re-acquisition died as
-        # `failed_circuit_breaker` (observed live: 5 tasks, June 2026).
-        if not hook_result.timed_out and hook_result.exit_code == 1:
-            return _record_pre_dispatch_deferral(
+    # The hook's exit code says what it asks for (runner.hooks, ADR-0026 and
+    # ADR-0042). A wait, an input hold and a review hold park the task
+    # `deferred` and never count toward the circuit breaker; anything else
+    # non-zero, a timeout, and a 66 or 79 without the stdout lines the
+    # contract asks for, are hard failures counted toward it, so a
+    # permanently broken hook stops being re-dispatched.
+    verdict = hooks_mod.classify_pre_dispatch(hook_result)
+    if hook_result is not None and verdict.kind != "proceed":
+        if verdict.kind == "failed":
+            if verdict.reason:
+                logger.error(
+                    "task %s: the pre-dispatch hook broke its exit-code contract (ADR-0042): "
+                    "%s; recorded as a hard failure",
+                    task.id,
+                    verdict.reason,
+                )
+            return _record_pre_dispatch_failure(
                 task=task,
                 state=state,
                 plan=plan,
@@ -2314,9 +2313,9 @@ def dispatch(
                 persist_state=persist_state,
                 settings_failure_classifier=settings_failure_classifier,
                 account=account,
+                contract_violation=verdict.reason or None,
             )
-        # Pre-dispatch hook hard failure aborts dispatch with an error RunRecord.
-        return _record_pre_dispatch_failure(
+        return _record_pre_dispatch_deferral(
             task=task,
             state=state,
             plan=plan,
@@ -2326,6 +2325,7 @@ def dispatch(
             persist_state=persist_state,
             settings_failure_classifier=settings_failure_classifier,
             account=account,
+            verdict=verdict,
         )
 
     # Snapshot HEAD before spawning so the post-run output-evidence
@@ -2363,10 +2363,13 @@ def dispatch(
             "log_path": None,
             # The task is dispatching, so any deferral has ended. A worker
             # that then fails to start defers from ``state``, which keeps
-            # the count of deferrals in a row.
+            # the count of deferrals in a row and the turn-back marks.
             "deferral_count": 0,
             "deferred_reason": None,
             "next_eligible_at": None,
+            "consecutive_hook_deferrals": 0,
+            "last_turned_back_at": None,
+            "hold": None,
         }
     )
     if persist_state:
@@ -3697,6 +3700,23 @@ def _start_error(exc: Exception) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
+PRE_DISPATCH_DEFERRED_STOP_REASON = "pre_dispatch_deferred"
+"""``stop_reason`` of a task the pre-dispatch hook asked to wait (exit 1)."""
+
+INPUT_HOLD_STOP_REASON = "pre_dispatch_input_hold"
+"""``stop_reason`` of a task the pre-dispatch hook put on an input hold (exit 66)."""
+
+REVIEW_HOLD_STOP_REASON = "pre_dispatch_review_hold"
+"""``stop_reason`` of a task the pre-dispatch hook said is not needed (exit 79)."""
+
+TURNED_BACK_STOP_REASONS = frozenset(
+    {PRE_DISPATCH_DEFERRED_STOP_REASON, INPUT_HOLD_STOP_REASON, REVIEW_HOLD_STOP_REASON}
+)
+"""The ``stop_reason`` of every dispatch the pre-dispatch hook turned back
+without a worker: its slot is free again as soon as the thread ends
+(ADR-0042)."""
+
+
 def _record_pre_dispatch_deferral(
     *,
     task: Task,
@@ -3708,10 +3728,24 @@ def _record_pre_dispatch_deferral(
     persist_state: bool,
     settings_failure_classifier: FailureClassifierSettings | None = None,
     account: str | None = None,
+    verdict: hooks_mod.PreDispatchVerdict | None = None,
 ) -> DispatchOutcome:
-    """Park a task whose pre-dispatch hook exited 1 (its documented
-    transient-defer contract) in the ``deferred`` status WITHOUT counting
-    it as a failure.
+    """Park a task the pre-dispatch hook turned back in the ``deferred``
+    status WITHOUT counting it as a failure.
+
+    ``verdict`` (:func:`runner.hooks.classify_pre_dispatch`; a ``defer``
+    when ``None``) says how:
+
+    * ``defer`` (exit 1): ``next_eligible_at`` is ``now`` plus the
+      back-off cooldown (:func:`deferral_backoff_s`) for this many exit-1
+      deferrals in a row, so a still-blocked hook re-checks on a cadence
+      that slows as it keeps deferring, instead of being re-picked every
+      tick and starving ready work.
+    * ``blocked_on_input`` (exit 66): an input hold, with no
+      ``next_eligible_at``; the selector releases it when a named file
+      appears, changes or disappears (:mod:`runner.holds`).
+    * ``not_needed`` (exit 79): a review hold, which only ``queue
+      release`` clears.
 
     Unlike :func:`_record_pre_dispatch_failure`, this deliberately does
     NOT append a RunRecord to ``state.runs`` and does NOT bump
@@ -3721,29 +3755,56 @@ def _record_pre_dispatch_deferral(
     long-deferred task (e.g. a paper awaiting operator re-acquisition)
     never trips the breaker no matter how many times it re-checks. The
     deferral is instead recorded compactly on the state itself
-    (``deferral_count``, ``deferred_reason``, ``next_eligible_at``); the
-    returned ``run_record`` carries ``stop_reason="pre_dispatch_deferred"``
-    purely for the attempt log/stream.
-
-    ``next_eligible_at`` is set to ``now + deferral_recheck_cooldown_s``
-    so the orchestrator re-attempts (and so re-runs the hook) only after
-    the cooldown elapses — a still-blocked hook re-checks on a cadence
-    instead of being re-picked at every tick and starving ready work.
+    (``deferral_count``, ``deferred_reason``, ``next_eligible_at``,
+    ``hold``, and the turn-back marks the dispatch order reads); the
+    returned ``run_record`` carries one of
+    :data:`TURNED_BACK_STOP_REASONS` purely for the attempt log/stream.
     """
-    reason = "pre-dispatch hook deferred (exit 1)" + (
-        f": {hook_result.stderr.strip()}" if hook_result.stderr.strip() else ""
-    )
+    kind = verdict.kind if verdict is not None else "defer"
+    now = clock.now()
+    stderr = hook_result.stderr.strip()
+    update: dict[str, object] = {"last_turned_back_at": now}
+    if kind == "blocked_on_input":
+        assert verdict is not None
+        hold = holds_mod.input_hold(verdict.paths, stderr, now)
+        update["hold"] = hold
+        reason = holds_mod.input_hold_reason(hold)
+        stop_reason = INPUT_HOLD_STOP_REASON
+        cooldown_s: float | None = None
+        logger.info("task %s: the pre-dispatch hook turned it back: %s", task.id, reason)
+    elif kind == "not_needed":
+        assert verdict is not None
+        hold = holds_mod.review_hold(verdict.reason, now)
+        update["hold"] = hold
+        reason = holds_mod.review_hold_reason(hold, task.id)
+        stop_reason = REVIEW_HOLD_STOP_REASON
+        cooldown_s = None
+        logger.warning("task %s: the pre-dispatch hook turned it back: %s", task.id, reason)
+    else:
+        streak = state.consecutive_hook_deferrals + 1
+        cooldown_s = deferral_backoff_s(settings_failure_classifier, streak)
+        update["consecutive_hook_deferrals"] = streak
+        update["hold"] = None
+        reason = "pre-dispatch hook deferred (exit 1)" + (f": {stderr}" if stderr else "")
+        stop_reason = PRE_DISPATCH_DEFERRED_STOP_REASON
+        logger.info(
+            "task %s: the pre-dispatch hook deferred it (exit 1, %d in a row); next try in %.0f s",
+            task.id,
+            streak,
+            cooldown_s,
+        )
     return _record_deferral(
         task=task,
         state=state,
         plan=plan,
         queue_dir=queue_dir,
         reason=reason,
-        stop_reason="pre_dispatch_deferred",
+        stop_reason=stop_reason,
         clock=clock,
         persist_state=persist_state,
-        settings_failure_classifier=settings_failure_classifier,
+        cooldown_s=cooldown_s,
         account=account,
+        update=update,
     )
 
 
@@ -3757,11 +3818,13 @@ def _record_deferral(
     stop_reason: str,
     clock: Clock,
     persist_state: bool,
-    settings_failure_classifier: FailureClassifierSettings | None,
+    cooldown_s: float | None,
     account: str | None,
+    update: Mapping[str, object] | None = None,
 ) -> DispatchOutcome:
-    """Park ``task`` in ``deferred`` with ``reason``, re-checked after the
-    cooldown, without counting an attempt.
+    """Park ``task`` in ``deferred`` with ``reason`` without counting an
+    attempt: re-checked ``cooldown_s`` from now, or, with ``None``, held
+    with no ``next_eligible_at`` until what ``update`` records releases it.
 
     Built on ``state`` as it was before the dispatch, so it also replaces
     a ``running`` state written for a worker that never started. See
@@ -3782,17 +3845,17 @@ def _record_deferral(
         resumed_from_session=plan.session_id if plan.strategy is ResumeStrategy.RESUME else None,
         account=account,
     )
-    cooldown_s = _deferral_cooldown_s(settings_failure_classifier)
     new_state = state.model_copy(
         update={
             "status": "deferred",
             "deferral_count": state.deferral_count + 1,
             "deferred_reason": reason,
-            "next_eligible_at": now + timedelta(seconds=cooldown_s),
+            "next_eligible_at": None if cooldown_s is None else now + timedelta(seconds=cooldown_s),
             "last_started_at": now,
             "last_finished_at": now,
             "stop_reason": stop_reason,
             "error": None,
+            **(update or {}),
         }
     )
     if persist_state:
@@ -3810,6 +3873,30 @@ def _deferral_cooldown_s(settings_failure_classifier: FailureClassifierSettings 
     if settings_failure_classifier is None:
         return 900.0
     return settings_failure_classifier.deferral_recheck_cooldown_s
+
+
+_BACKOFF_MAX_DOUBLINGS = 1023
+"""The most doublings :func:`deferral_backoff_s` computes: ``2.0 ** 1023``
+is the largest power of two a float holds, and every cooldown this far up
+is far past any cap the settings allow."""
+
+
+def deferral_backoff_s(
+    settings_failure_classifier: FailureClassifierSettings | None, consecutive: int
+) -> float:
+    """The re-check cooldown after the ``consecutive``-th exit-1 deferral in a
+    row: ``deferral_recheck_cooldown_s * 2 ** (consecutive - 1)``, capped at
+    ``deferral_recheck_max_cooldown_s`` (ADR-0042). ``consecutive`` below 1
+    is treated as 1. Without settings, the defaults: 900 s doubling to a day.
+    """
+    base = _deferral_cooldown_s(settings_failure_classifier)
+    cap = (
+        86400.0
+        if settings_failure_classifier is None
+        else settings_failure_classifier.deferral_recheck_max_cooldown_s
+    )
+    doublings = min(max(consecutive, 1) - 1, _BACKOFF_MAX_DOUBLINGS)
+    return min(cap, base * 2.0**doublings)
 
 
 @dataclass(frozen=True)
@@ -3871,7 +3958,7 @@ def _defer_unstartable(ctx: _UnstartableContext, error: str | Exception) -> Disp
         stop_reason=UNSTARTABLE_STOP_REASON,
         clock=ctx.clock,
         persist_state=ctx.persist_state,
-        settings_failure_classifier=ctx.settings_failure_classifier,
+        cooldown_s=_deferral_cooldown_s(ctx.settings_failure_classifier),
         account=ctx.account,
     )
 
@@ -3887,9 +3974,15 @@ def _record_pre_dispatch_failure(
     persist_state: bool,
     settings_failure_classifier: FailureClassifierSettings | None = None,
     account: str | None = None,
+    contract_violation: str | None = None,
 ) -> DispatchOutcome:
     """When the pre-dispatch hook fails, write a RunRecord and TaskState
     showing the failure without ever spawning ``claude``.
+
+    ``contract_violation`` says how the result broke the hook's exit-code
+    contract, when it did (an exit 66 or 79 without its stdout lines,
+    :func:`runner.hooks.classify_pre_dispatch`); the run's error then says
+    so before the hook's stderr.
 
     Routes through :func:`_finalize_state` so consecutive hook failures
     are counted toward the circuit-breaker threshold. Without that,
@@ -3909,6 +4002,11 @@ def _record_pre_dispatch_failure(
         error=(
             f"pre-dispatch hook exited {hook_result.exit_code}"
             + (" (timed out)" if hook_result.timed_out else "")
+            + (
+                f" in breach of its exit-code contract: {contract_violation}"
+                if contract_violation
+                else ""
+            )
             + (f": {hook_result.stderr.strip()}" if hook_result.stderr.strip() else "")
         ),
         usage=TokenUsage(),

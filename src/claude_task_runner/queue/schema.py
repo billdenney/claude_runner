@@ -48,13 +48,21 @@ TaskStatus = Literal[
 ]
 """Lifecycle states a task can occupy in its state YAML.
 
-``deferred`` is a *parked* state, distinct from ``failed``: the
-pre-dispatch hook exited 1 (its documented "transient defer" contract —
-e.g. an input paper awaiting operator re-acquisition or a pending trim),
-which is NOT a task failure and must never trip the circuit breaker. The
-orchestrator skips a ``deferred`` task until ``next_eligible_at``, then
-re-dispatches (re-running the hook). Contrast ``failed`` (a real
-attempt that errored, counted toward the breaker)."""
+``deferred`` is a *parked* state, distinct from ``failed``, and never
+trips the circuit breaker. The pre-dispatch hook parks a task there in
+three ways (ADR-0026, ADR-0042): exit 1, a temporary wait the orchestrator
+re-checks once ``next_eligible_at`` passes (re-running the hook); exit 66,
+blocked on input files, held (:attr:`TaskState.hold`) until one of the
+named files appears, changes or disappears; exit 79, the task is not
+needed, held for the operator's review until ``queue release``. The
+selector's own gates park it there too, each under its own
+``deferred_reason`` prefix. Contrast ``failed`` (a real attempt that
+errored, counted toward the breaker)."""
+
+HoldKind = Literal["input", "review"]
+"""What a :class:`TaskHold` waits for. ``input``: a change to one of the
+files the pre-dispatch hook named; ``review``: the operator's
+``queue release``. See ADR-0042."""
 
 Effort = Annotated[str, Field(min_length=1)]
 """Free-form string. The schema cannot check it, because the accepted set
@@ -197,6 +205,57 @@ class ReadinessRequirement(_StrictBase):
             raise ValueError("readiness requirement kind='file' requires a non-empty 'path'")
         if self.kind == "sidecar_response" and self.path is not None:
             raise ValueError("readiness requirement kind='sidecar_response' takes no 'path'")
+        return self
+
+
+class InputFingerprint(_StrictBase):
+    """What one file the pre-dispatch hook named looked like when a task was
+    put on an input hold (ADR-0042).
+
+    The selector compares the file with this on every tick: a stat first,
+    and a SHA-256 of the contents only when the size or modification time
+    differs, so a file rewritten with the same bytes keeps the hold and a
+    bad stub replaced by a good file of another size or time releases it.
+    """
+
+    path: str = Field(min_length=1)
+    """The absolute path the hook named."""
+    exists: bool
+    """Whether ``os.stat`` found the file. ``False`` also when the stat
+    failed for another reason, which ``error`` then gives."""
+    size: int | None = Field(default=None, ge=0)
+    """``st_size``; ``None`` when the file does not exist."""
+    mtime_ns: int | None = None
+    """``st_mtime_ns``; ``None`` when the file does not exist."""
+    sha256: str | None = None
+    """Hex SHA-256 of the contents; ``None`` when the file does not exist or
+    could not be read, which ``error`` then gives. Without it a change of
+    size or time alone releases the hold."""
+    error: str | None = None
+    """Why the file could not be stat'ed or read, when it could not."""
+
+
+class TaskHold(_StrictBase):
+    """A hold the pre-dispatch hook asked for (ADR-0042). The selector skips
+    a ``deferred`` task that carries one without running the hook or taking
+    a slot."""
+
+    kind: HoldKind
+    since: datetime
+    """When the hook asked for the hold."""
+    reason: str
+    """The hook's own words: its stderr for an input hold, its
+    ``NOT_NEEDED:`` text for a review hold."""
+    inputs: list[InputFingerprint] = Field(default_factory=list)
+    """For ``input``, each file the hook named, as it was then; empty for
+    ``review``."""
+
+    @model_validator(mode="after")
+    def _validate_inputs(self) -> TaskHold:
+        if self.kind == "input" and not self.inputs:
+            raise ValueError("an input hold names at least one file in 'inputs'")
+        if self.kind == "review" and self.inputs:
+            raise ValueError("a review hold takes no 'inputs'")
         return self
 
 
@@ -393,12 +452,29 @@ class TaskState(_StrictBase):
     stop_reason: str | None = None
     error: str | None = None
     deferral_count: int = Field(ge=0, default=0)
-    """Deferrals in a row since the task last dispatched: pre-dispatch
-    hook exits 1, and workers that could not be started
-    (``worker_start_deferred``). Deferrals are NOT failures and are
-    deliberately kept out of ``runs`` so they never reach the
-    circuit-breaker counter. Reset to 0 by the ``running`` write. ``0``
+    """Deferrals in a row since the task last dispatched: every time the
+    pre-dispatch hook turned it back (exit 1, 66 or 79), and workers that
+    could not be started (``worker_start_deferred``). Deferrals are NOT
+    failures and are deliberately kept out of ``runs`` so they never reach
+    the circuit-breaker counter. Reset to 0 by the ``running`` write. ``0``
     on legacy state YAMLs that pre-date the field."""
+    consecutive_hook_deferrals: int = Field(ge=0, default=0)
+    """Pre-dispatch hook exit-1 deferrals since a worker last started for
+    the task. The re-check cooldown doubles with each one, from
+    ``[failure_classifier].deferral_recheck_cooldown_s`` up to
+    ``deferral_recheck_max_cooldown_s`` (ADR-0042). Reset to 0 by the
+    ``running`` write. ``0`` on state YAMLs written before this field."""
+    last_turned_back_at: datetime | None = None
+    """When the pre-dispatch hook last turned the task back (exit 1, 66 or
+    79) since a worker last started for it. The dispatch order puts a task
+    with one after every task without, and the least recently turned back
+    first among them (ADR-0042). Cleared by the ``running`` write."""
+    hold: TaskHold | None = None
+    """The hold the pre-dispatch hook asked for, while the task is
+    ``deferred`` on one (ADR-0042): an input hold until a file it named
+    appears, changes or disappears, or a review hold until ``queue
+    release``. ``None`` otherwise; cleared by the release and by the
+    ``running`` write."""
     sidecar_refile_count: int = Field(ge=0, default=0)
     """Consecutive sidecars this task has filed WITHOUT committing any
     progress (ADR-0027). Incremented by each dispatch that ends
@@ -418,10 +494,10 @@ class TaskState(_StrictBase):
     UTC with an offset. Cleared by the ``running`` write. ``None`` when not
     parked / on legacy state YAMLs."""
     deferred_reason: str | None = None
-    """Last pre-dispatch deferral message (hook stderr) while a task is
-    parked in ``deferred`` — operator-visible context for *why* it's
-    waiting (which input awaits re-acquisition/trim). Cleared by the
-    ``running`` write. ``None`` when not parked."""
+    """Why a task is parked in ``deferred``, for the operator: the
+    pre-dispatch hook's message (its stderr) under a prefix that says which
+    kind of deferral or hold it is, or a selector gate's reason. Cleared by
+    the ``running`` write. ``None`` when not parked."""
     runs: list[RunRecord] = Field(default_factory=list)
 
     def session_host_account(self) -> str | None:
