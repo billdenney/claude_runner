@@ -55,6 +55,7 @@ from claude_task_runner.queue.store import (
     write_task_atomic,
 )
 
+from ._deep_nesting import LIBYAML_MAX_NESTING, deep_nesting_error
 from ._digit_limit import PAST_DIGIT_LIMIT, digit_limit_error
 
 QUEUE_FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "queue"
@@ -122,7 +123,7 @@ from claude_task_runner.queue.store import QueueSchemaError, load_task
 try:
     print(load_task(Path(sys.argv[1])).model_dump_json())
 except QueueSchemaError as exc:
-    print(str(exc).splitlines()[-1])
+    print(exc)
 """
 
 
@@ -130,7 +131,7 @@ def _load_task_in_child(path: Path, backend: str) -> str:
     """``load_task(path)`` in a fresh interpreter whose PyYAML looks the
     way ``backend`` names, so even an import-time failure is caught, and a
     crash fails the test instead of killing pytest. Returns the Task as
-    JSON, or the last line of the QueueSchemaError."""
+    JSON, or the QueueSchemaError's message."""
     proc = subprocess.run(
         [sys.executable, "-c", _CHILD_LOAD_TASK, str(path), backend],
         capture_output=True,
@@ -619,18 +620,39 @@ class TestDepthLimit:
         write_task_atomic(Task(id="x", title="T", prompt="P", tags=tags), path)
         assert load_task(path).tags == tags
 
+    def test_deep_block_nesting_stops_at_the_limit(self, queue_dir: Path) -> None:
+        """LibYAML 0.2.6's own 1,000-level limit comes first only on flow
+        nesting, which its scanner reads ahead; block nesting that deep
+        still stops at MAX_YAML_DEPTH under either loader."""
+        path = task_path_for(queue_dir, "x")
+        path.write_text(
+            "id: x\ntitle: T\nprompt: P\ntags:\n" + "- " * (LIBYAML_MAX_NESTING + 1) + "x\n"
+        )
+        with pytest.raises(QueueSchemaError) as excinfo:
+            load_task(path)
+        # The error points at the level-64 list: the root mapping is level 1
+        # and the first "- " level 2, so it is the 63rd "- ", 0-based column
+        # 2 * 62, printed 1-based.
+        assert str(excinfo.value) == (
+            f"{path}: invalid YAML: while composing a collection\n"
+            f'  in "{path}", line 5, column {2 * (MAX_YAML_DEPTH - 2) + 1}\n'
+            f"found a node nested more than {MAX_YAML_DEPTH} levels deep (MAX_YAML_DEPTH)"
+        )
+
     def test_pathological_nesting_is_a_schema_error_not_a_crash(
         self, yaml_backend: str, tmp_path: Path
     ) -> None:
         """Unbounded, 100,000 levels (a 100 KB file, well under
-        MAX_YAML_BYTES) overflow the C stack and SEGFAULT ``CSafeLoader``,
-        killing the supervisor on every tick, and make ``SafeLoader`` raise
-        ``RecursionError``, which escapes ``except QueueSchemaError``."""
+        MAX_YAML_BYTES) overflow the C stack and SEGFAULT ``CSafeLoader`` on
+        LibYAML 0.2.5, killing the supervisor on every tick, and make
+        ``SafeLoader`` raise ``RecursionError``, which escapes
+        ``except QueueSchemaError``. LibYAML 0.2.6 stops at its own limit
+        first (see ``_deep_nesting``)."""
         path = tmp_path / "deep.yaml"
         path.write_bytes(b"id: x\ntitle: T\nprompt: P\ntags: " + b"[" * 100_000 + b"\n")
         assert path.stat().st_size < MAX_YAML_BYTES
-        assert _load_task_in_child(path, yaml_backend) == (
-            f"found a node nested more than {MAX_YAML_DEPTH} levels deep (MAX_YAML_DEPTH)\n"
+        assert (
+            _load_task_in_child(path, yaml_backend) == deep_nesting_error(path, yaml_backend) + "\n"
         )
 
 
