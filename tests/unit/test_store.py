@@ -23,9 +23,11 @@ from pydantic import BaseModel, ValidationError
 from claude_task_runner.queue import store as store_mod
 from claude_task_runner.queue.schema import (
     CURRENT_SCHEMA_VERSION,
+    InputFingerprint,
     ReadinessRequirement,
     RunRecord,
     Task,
+    TaskHold,
     TaskState,
     TokenUsage,
 )
@@ -526,6 +528,8 @@ class TestQueueFixtures:
         assert [set(r) for r in task["requires"]] == [set(ReadinessRequirement.model_fields)] * 2
         state = _load_yaml(QUEUE_FIXTURES / "states" / "runner_written.yaml")
         assert set(state) == set(TaskState.model_fields)
+        assert set(state["hold"]) == set(TaskHold.model_fields)
+        assert [set(f) for f in state["hold"]["inputs"]] == [set(InputFingerprint.model_fields)] * 2
         assert [set(run) for run in state["runs"]] == [set(RunRecord.model_fields)] * 2
         assert [set(run["usage"]) for run in state["runs"]] == [set(TokenUsage.model_fields)] * 2
 

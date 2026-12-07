@@ -15,6 +15,26 @@ pre_dispatch_sha: 3b18e512dba79e4c8300dd08aeb37f8e728b8dad
 stop_reason: end_turn
 error: 'sidecar filed: covariate encoding is ambiguous'
 deferral_count: 3
+consecutive_hook_deferrals: 2
+last_turned_back_at: '2026-09-24T21:01:02.543428Z'
+hold:
+  kind: input
+  since: '2026-09-24T21:01:02.543428Z'
+  reason: "DEFERRED: 042-smith_2021_examplumab \u2014 input awaits re-acquisition:\
+    \ inputs/smith_2021.pdf (file flagged (no status))"
+  inputs:
+  - path: /q/inputs/smith_2021.pdf
+    exists: true
+    size: 20
+    mtime_ns: 1727211661543428000
+    sha256: f556529019a28ab0e4004840659e6936e92ca22529439b963f567cd68cb4f3cb
+    error: null
+  - path: /q/inputs/smith_2021_supp.pdf
+    exists: false
+    size: null
+    mtime_ns: null
+    sha256: null
+    error: Permission denied
 sidecar_refile_count: 1
 next_eligible_at: '2026-09-25T21:05:01.543428Z'
 deferred_reason: 'readiness hold: inputs/smith_2021.pdf missing'
