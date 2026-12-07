@@ -30,8 +30,9 @@ from claude_task_runner.queue.store import (
     write_state_atomic,
 )
 from claude_task_runner.runner import dispatcher as dispatcher_mod
+from claude_task_runner.runner import holds as holds_mod
 from claude_task_runner.runner import orchestrator as orch_mod
-from claude_task_runner.runner.holds import input_hold, review_hold
+from claude_task_runner.runner.holds import input_hold, released, review_hold
 from claude_task_runner.runner.orchestrator import _dispatch_one_safely, _eligible_candidates
 
 from ._mixed_queue import add_task, forbid_selector_writes
@@ -175,6 +176,94 @@ class TestInputHold:
         )
         write_state_atomic(state, state_path_for(queue_dir, "t"))
         assert _select(queue_dir) == (["t"], Counter())
+
+
+class TestAnotherWriterDuringTheCheck:
+    """Checking a hold can take a while: the selector hashes a file whose stat
+    moved. A ``queue release`` (or a new hold) written meanwhile must stand;
+    the selector writes only while the state on disk still carries the hold
+    it checked."""
+
+    def _stub(self, queue_dir: Path) -> Path:
+        paper = queue_dir / "paper.pdf"
+        paper.write_bytes(b"<html>stub</html>")
+        os.utime(paper, ns=(1_700_000_000_000_000_000,) * 2)
+        return paper
+
+    def _during_the_hash(
+        self, monkeypatch: pytest.MonkeyPatch, queue_dir: Path, write: TaskState
+    ) -> None:
+        """While the selector hashes the file, ``write`` lands on disk."""
+        real = holds_mod._sha256
+
+        def slow_hash(path: str) -> tuple[str | None, str | None]:
+            write_state_atomic(write, state_path_for(queue_dir, write.task_id))
+            return real(path)
+
+        monkeypatch.setattr(holds_mod, "_sha256", slow_hash)
+
+    def test_a_release_during_a_refresh_stands(
+        self, queue_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A touch: the bytes are the same, so the selector would write the
+        hold back with the new time. The release made meanwhile wins."""
+        paper = self._stub(queue_dir)
+        add_task(queue_dir, "t")
+        held = _hold_input(queue_dir, "t", paper)
+        os.utime(paper, ns=(1_700_000_900_000_000_000,) * 2)
+        self._during_the_hash(monkeypatch, queue_dir, released(held))
+
+        assert _select(queue_dir) == ([], Counter({"input_hold": 1}))
+        assert load_state(state_path_for(queue_dir, "t")) == released(held)
+        monkeypatch.undo()
+        assert _select(queue_dir) == (["t"], Counter())
+
+    def test_a_release_during_a_release_is_kept_as_written(
+        self, queue_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paper = self._stub(queue_dir)
+        add_task(queue_dir, "t")
+        held = _hold_input(queue_dir, "t", paper)
+        paper.write_bytes(b"%PDF-1.7 the real paper")
+        released_by_hand = released(held).model_copy(update={"deferral_count": 9})
+        self._during_the_hash(monkeypatch, queue_dir, released_by_hand)
+
+        assert _select(queue_dir) == (["t"], Counter())
+        assert load_state(state_path_for(queue_dir, "t")) == released_by_hand
+
+    def test_a_new_hold_during_a_release_stands(
+        self, queue_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The file changed, so the selector would release the input hold; a
+        review hold written meanwhile is kept, and holds the task."""
+        paper = self._stub(queue_dir)
+        add_task(queue_dir, "t")
+        held = _hold_input(queue_dir, "t", paper)
+        paper.write_bytes(b"%PDF-1.7 the real paper")
+        reheld = held.model_copy(
+            update={"hold": review_hold("dup", NOW), "deferred_reason": "review hold: dup"}
+        )
+        self._during_the_hash(monkeypatch, queue_dir, reheld)
+
+        assert _select(queue_dir) == ([], Counter({"review_hold": 1}))
+        assert load_state(state_path_for(queue_dir, "t")) == reheld
+
+    def test_a_state_removed_during_a_release_admits_the_task(
+        self, queue_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paper = self._stub(queue_dir)
+        add_task(queue_dir, "t")
+        _hold_input(queue_dir, "t", paper)
+        paper.write_bytes(b"%PDF-1.7 the real paper")
+        real = holds_mod._sha256
+
+        def remove_then_hash(path: str) -> tuple[str | None, str | None]:
+            state_path_for(queue_dir, "t").unlink()
+            return real(path)
+
+        monkeypatch.setattr(holds_mod, "_sha256", remove_then_hash)
+        assert _select(queue_dir) == (["t"], Counter())
+        assert not state_path_for(queue_dir, "t").exists()
 
 
 class TestReviewHold:

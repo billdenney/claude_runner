@@ -1703,6 +1703,11 @@ def _skip_category(
             return _SKIP_INPUT_HOLD
         if not read_only:
             state = _release_input_hold(queue_dir, state, change.changed)
+            if holds_mod.is_held(state):
+                # Another writer put the task on a new hold while this one was
+                # checked; that hold stands until the next tick checks it.
+                assert state is not None and state.hold is not None
+                return _SKIP_REVIEW_HOLD if state.hold.kind == "review" else _SKIP_INPUT_HOLD
 
     # Effort gate (ADR-0010): a task whose (model, effort) pair the merged
     # [effort_levels] rejects is never dispatched. It is parked as
@@ -1821,13 +1826,43 @@ def _skip_category(
     return None
 
 
+def _same_hold_on_disk(queue_dir: Path, seen: TaskState) -> tuple[bool, TaskState | None]:
+    """Read ``seen``'s task state again, just before a write based on ``seen``.
+
+    Checking a hold can take a while (a hash of a large file), and ``queue
+    release`` or a dispatch thread may rewrite the state meanwhile. Returns
+    whether the state on disk is still ``deferred`` on the very hold ``seen``
+    carries, and that state (``None`` when the file is gone or cannot be
+    read). A caller writes only when it is, so it never undoes another
+    writer's change; the writes are atomic, so what is left is the moment
+    between this read and the write.
+    """
+    sp = state_path_for(queue_dir, seen.task_id)
+    try:
+        current = load_state(sp) if sp.exists() else None
+    except Exception as exc:
+        logger.warning("task %s: cannot read its state again (%s)", seen.task_id, exc)
+        return False, None
+    same = current is not None and current.status == "deferred" and current.hold == seen.hold
+    return same, current
+
+
 def _write_hold_refresh(queue_dir: Path, state: TaskState, hold: TaskHold) -> None:
     """Record ``hold``'s new sizes and times for files whose contents did not
-    change, so the next tick's check need not hash them again. Best-effort:
-    a failed write costs one more hash next tick, never the hold."""
+    change, so the next tick's check need not hash them again. Written only
+    while the state on disk still carries the hold ``state`` was checked
+    against (:func:`_same_hold_on_disk`), so a ``queue release`` made during
+    the check stands. Best-effort: a write not made costs one more hash next
+    tick, never the hold."""
+    same, current = _same_hold_on_disk(queue_dir, state)
+    if not same or current is None:
+        logger.info(
+            "task %s: its hold changed while it was checked; left as it is now", state.task_id
+        )
+        return
     try:
         write_state_atomic(
-            state.model_copy(update={"hold": hold}), state_path_for(queue_dir, state.task_id)
+            current.model_copy(update={"hold": hold}), state_path_for(queue_dir, state.task_id)
         )
     except Exception as exc:
         logger.warning("could not refresh the input hold of task %s: %s", state.task_id, exc)
@@ -1835,10 +1870,27 @@ def _write_hold_refresh(queue_dir: Path, state: TaskState, hold: TaskHold) -> No
 
 def _release_input_hold(queue_dir: Path, state: TaskState, changed: list[str]) -> TaskState:
     """Release ``state``'s input hold because of ``changed`` and return the
-    released state, which the rest of the selector sees even when the write
-    fails (the task is admitted either way, and its dispatch writes the
-    state again)."""
-    new_state = holds_mod.released(state)
+    state the rest of the selector sees.
+
+    The release is written only while the state on disk still carries the
+    hold ``state`` was checked against (:func:`_same_hold_on_disk`).
+    Otherwise another writer changed it during the check, and the state it
+    left is returned unwritten: released already (``queue release``), or on
+    a new hold, which the caller then honours. A state that is gone or cannot
+    be read is not written either; the released state is returned, and the
+    task is admitted, as its dispatch writes the state again. A failed write
+    also returns the released state."""
+    same, current = _same_hold_on_disk(queue_dir, state)
+    if not same:
+        if current is not None:
+            logger.info(
+                "task %s: its hold changed while it was checked; left as it is now",
+                state.task_id,
+            )
+            return current
+        return holds_mod.released(state)
+    assert current is not None
+    new_state = holds_mod.released(current)
     logger.info("task %s: input hold released: %s", state.task_id, "; ".join(changed))
     try:
         write_state_atomic(new_state, state_path_for(queue_dir, state.task_id))
