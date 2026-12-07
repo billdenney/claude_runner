@@ -644,6 +644,12 @@ task that does not run.
      `claude-task-runner queue release <id>` releases it; the hook runs
      again at its next dispatch and holds it again if it still applies.
      `queue holds --json` lists each with its files under `input_holds`.
+     A file that arrived or changed while the hook ran (its ctime is that
+     late) is released at the next check, logged as `changed while the
+     hook ran`, so the hook judges it again. On a filesystem whose ctimes
+     lag the supervisor's clock by more than a second, such a file can be
+     missed and the hold keeps waiting: `queue release <id>` ends it. A
+     hook must not write the files it names.
    - `review hold:` — the pre-dispatch hook exited 79: it says the task is
      not needed (on the nlmixr2lib queue, the paper is already extracted),
      and the reason is its `NOT_NEEDED:` text. The supervisor never

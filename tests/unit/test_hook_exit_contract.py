@@ -31,6 +31,7 @@ from claude_task_runner.queue.schema import InputFingerprint, Task, TaskState
 from claude_task_runner.queue.store import load_state, queue_runtime_dir, state_path_for
 from claude_task_runner.runner import dispatcher as dispatcher_mod
 from claude_task_runner.runner.dispatcher import DispatchOutcome
+from claude_task_runner.runner.holds import CTIME_SLACK_NS, InputChange, input_change
 from claude_task_runner.runner.hooks import (
     EXIT_BLOCKED_ON_INPUT,
     EXIT_DEFER,
@@ -244,10 +245,16 @@ def _dispatch(
 
 
 class TestDispatchRoutesEachExit:
-    def test_exit_66_records_an_input_hold(self, queue_dir: Path, tmp_path: Path) -> None:
+    def test_exit_66_records_an_input_hold(
+        self, queue_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         present = tmp_path / "stub.pdf"
         present.write_bytes(b"<html>paywall</html>")
         absent = tmp_path / "missing.pdf"
+        # The stub is older than the hook by more than the slack, so it was
+        # there, as it is, when the hook judged it.
+        started = present.stat().st_ctime_ns + CTIME_SLACK_NS + 1
+        monkeypatch.setattr(dispatcher_mod, "_wall_clock_ns", lambda: started)
         hook = (
             f"shell:echo 'BLOCKED_ON: {present}'; echo 'BLOCKED_ON: {absent}'; "
             "echo 'DEFERRED: t1 awaits re-acquisition' >&2; exit 66"
@@ -281,6 +288,30 @@ class TestDispatchRoutesEachExit:
             ),
             InputFingerprint(path=str(absent), exists=False),
         ]
+
+    def test_a_file_that_lands_while_the_hook_runs_is_released_at_once(
+        self, queue_dir: Path, tmp_path: Path
+    ) -> None:
+        """The hook decides the file is missing, then the file arrives before
+        the runner fingerprints it. Recorded as it is, the hold would wait
+        for a change that already happened; it is marked instead, and the
+        next check releases it so the hook judges the file it now sees."""
+        paper = tmp_path / "paper.pdf"
+        hook = (
+            f"shell:echo 'BLOCKED_ON: {paper}'; printf '%%PDF' > {paper}; "
+            "echo 'DEFERRED: awaits the paper' >&2; exit 66"
+        )
+        state = _dispatch(queue_dir, hook).new_state
+        assert state.hold is not None
+        [fp] = state.hold.inputs
+        assert (fp.path, fp.exists, fp.size, fp.changed_while_hook_ran) == (
+            str(paper),
+            True,
+            4,
+            True,
+        )
+        change = input_change(state.hold)
+        assert change == InputChange([f"{paper} changed while the hook ran"], None)
 
     def test_exit_79_records_a_review_hold(self, queue_dir: Path) -> None:
         hook = "shell:echo 'NOT_NEEDED: already extracted as Foo_2020_bar.R'; exit 79"

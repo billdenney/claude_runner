@@ -2284,6 +2284,9 @@ def dispatch(
     # $TASK_WORKING_DIR from its env (see HookEnv) when it needs to know
     # the target path.
     pre_hook_cwd = queue_dir if queue_dir.exists() else None
+    # Wall clock, not ``clock``: an input hold compares it with the ctimes
+    # the kernel stamps on the files the hook names (runner.holds.fingerprint).
+    hook_started_ns = _wall_clock_ns()
     hook_result = hooks_mod.run_pre_dispatch(
         settings_hooks,
         task,
@@ -2330,6 +2333,7 @@ def dispatch(
             settings_failure_classifier=settings_failure_classifier,
             account=account,
             verdict=verdict,
+            hook_started_ns=hook_started_ns,
         )
 
     # Snapshot HEAD before spawning so the post-run output-evidence
@@ -3704,6 +3708,10 @@ def _start_error(exc: Exception) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
+_wall_clock_ns = time.time_ns
+"""When a pre-dispatch hook starts, as file timestamps count time; tests
+replace it."""
+
 PRE_DISPATCH_DEFERRED_STOP_REASON = "pre_dispatch_deferred"
 """``stop_reason`` of a task the pre-dispatch hook asked to wait (exit 1)."""
 
@@ -3733,6 +3741,7 @@ def _record_pre_dispatch_deferral(
     settings_failure_classifier: FailureClassifierSettings | None = None,
     account: str | None = None,
     verdict: hooks_mod.PreDispatchVerdict | None = None,
+    hook_started_ns: int | None = None,
 ) -> DispatchOutcome:
     """Park a task the pre-dispatch hook turned back in the ``deferred``
     status WITHOUT counting it as a failure.
@@ -3747,7 +3756,9 @@ def _record_pre_dispatch_deferral(
       tick and starving ready work.
     * ``blocked_on_input`` (exit 66): an input hold, with no
       ``next_eligible_at``; the selector releases it when a named file
-      appears, changes or disappears (:mod:`runner.holds`).
+      appears, changes or disappears (:mod:`runner.holds`). ``hook_started_ns``
+      (wall clock) marks a file that changed while the hook ran, which the
+      selector releases at once.
     * ``not_needed`` (exit 79): a review hold, which only ``queue
       release`` clears.
 
@@ -3770,7 +3781,7 @@ def _record_pre_dispatch_deferral(
     update: dict[str, object] = {"last_turned_back_at": now}
     if kind == "blocked_on_input":
         assert verdict is not None
-        hold = holds_mod.input_hold(verdict.paths, stderr, now)
+        hold = holds_mod.input_hold(verdict.paths, stderr, now, hook_started_ns=hook_started_ns)
         update["hold"] = hold
         reason = holds_mod.input_hold_reason(hold)
         stop_reason = INPUT_HOLD_STOP_REASON

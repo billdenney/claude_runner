@@ -233,6 +233,11 @@ class InputFingerprint(_StrictBase):
     size or time alone releases the hold."""
     error: str | None = None
     """Why the file could not be stat'ed or read, when it could not."""
+    changed_while_hook_ran: bool = False
+    """The file changed after the hook that named it started (its ctime is
+    that late, or it changed while it was fingerprinted), so the hook may
+    have judged an older version. The selector releases the hold at its next
+    check and the hook runs again (:func:`runner.holds.fingerprint`)."""
 
 
 class TaskHold(_StrictBase):

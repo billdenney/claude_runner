@@ -20,6 +20,7 @@ import pytest
 from claude_task_runner.queue.schema import InputFingerprint, TaskHold, TaskState
 from claude_task_runner.runner import holds as holds_mod
 from claude_task_runner.runner.holds import (
+    CTIME_SLACK_NS,
     InputChange,
     fingerprint,
     input_change,
@@ -121,6 +122,66 @@ def test_a_path_with_a_nul_byte_is_a_stat_error_not_a_crash() -> None:
         path="/q/a\0b.pdf", exists=False, error="stat: embedded null character in path"
     )
     assert input_change(hold) == InputChange(["/q/a\0b.pdf changed"], None)
+
+
+class TestChangedWhileTheHookRan:
+    """A file the hook judged, then changed before the runner fingerprinted
+    it, must not be recorded as the file the hook saw (ADR-0042)."""
+
+    def _file(self, tmp_path: Path) -> tuple[Path, int]:
+        path = tmp_path / "a.pdf"
+        path.write_bytes(b"%PDF")
+        return path, path.stat().st_ctime_ns
+
+    def test_a_file_older_than_the_hook_by_more_than_the_slack_is_settled(
+        self, tmp_path: Path
+    ) -> None:
+        path, ctime = self._file(tmp_path)
+        fp = fingerprint(str(path), changed_since_ns=ctime + CTIME_SLACK_NS + 1)
+        assert fp.changed_while_hook_ran is False
+        assert input_change(TaskHold(kind="input", since=NOW, reason="", inputs=[fp])) == (
+            InputChange([], None)
+        )
+
+    @pytest.mark.parametrize("after_ctime_ns", [CTIME_SLACK_NS, 1, 0, -(10**9)])
+    def test_a_file_changed_after_the_hook_started_less_the_slack_is_marked(
+        self, tmp_path: Path, after_ctime_ns: int
+    ) -> None:
+        path, ctime = self._file(tmp_path)
+        fp = fingerprint(str(path), changed_since_ns=ctime + after_ctime_ns)
+        assert fp.changed_while_hook_ran is True
+        hold = TaskHold(kind="input", since=NOW, reason="", inputs=[fp])
+        assert input_change(hold) == InputChange([f"{path} changed while the hook ran"], None)
+
+    def test_a_file_that_changes_while_it_is_hashed_is_marked(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        path, ctime = self._file(tmp_path)
+        real = holds_mod._sha256
+
+        def write_while_hashing(p: str) -> tuple[str | None, str | None]:
+            digest = real(p)
+            path.write_bytes(b"%PDF-1.7 longer now")
+            return digest
+
+        monkeypatch.setattr(holds_mod, "_sha256", write_while_hashing)
+        fp = fingerprint(str(path), changed_since_ns=ctime + 10 * CTIME_SLACK_NS)
+        assert (fp.size, fp.changed_while_hook_ran) == (4, True)
+
+    def test_an_absent_file_is_never_marked(self, tmp_path: Path) -> None:
+        fp = fingerprint(str(tmp_path / "a.pdf"), changed_since_ns=0)
+        assert fp == InputFingerprint(path=str(tmp_path / "a.pdf"), exists=False)
+
+    def test_without_a_start_time_nothing_is_marked(self, tmp_path: Path) -> None:
+        path, _ctime = self._file(tmp_path)
+        assert fingerprint(str(path)).changed_while_hook_ran is False
+
+    def test_input_hold_passes_the_start_time_on(self, tmp_path: Path) -> None:
+        path, ctime = self._file(tmp_path)
+        hold = input_hold((str(path),), "", NOW, hook_started_ns=ctime)
+        assert [f.changed_while_hook_ran for f in hold.inputs] == [True]
+        hold = input_hold((str(path),), "", NOW, hook_started_ns=ctime + 2 * CTIME_SLACK_NS)
+        assert [f.changed_while_hook_ran for f in hold.inputs] == [False]
 
 
 class TestInputChange:

@@ -67,13 +67,34 @@ def _stat(path: str) -> tuple[os.stat_result | None, str | None]:
         return None, str(exc)
 
 
-def fingerprint(path: str) -> InputFingerprint:
+CTIME_SLACK_NS = 1_000_000_000
+"""How far before the hook started a file's ctime may be and still count as
+a change the hook may not have seen (:func:`fingerprint`). Linux stamps a
+ctime from a coarse clock that can trail the time a process reads by a
+clock tick, and a network filesystem stamps it from its server's clock; a
+second covers both. Too wide costs one extra hook run, never a hold."""
+
+
+def _stat_key(st: os.stat_result) -> tuple[int, int, int]:
+    return (st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def fingerprint(path: str, *, changed_since_ns: int | None = None) -> InputFingerprint:
     """``path`` as it is now: absent, or its size, time and contents' hash.
 
     A file that exists but cannot be read is recorded without a hash and
     with the error, so a later change of its size or time still releases
     the hold. A stat that fails for a reason other than a missing file is
     recorded as not existing, with the error.
+
+    ``changed_since_ns`` is when the hook that named the file started (wall
+    clock, ns). The hook judged the file before this runs, so a file that
+    changed since may be one it never saw, which a hold recorded now would
+    keep waiting on forever. Such a file is recorded with
+    ``changed_while_hook_ran``, and the next check releases the hold: its
+    ctime, which the kernel sets on every write, rename or ``touch`` and no
+    caller can set back, is at or after that time (less
+    :data:`CTIME_SLACK_NS`), or its stat moved while it was hashed.
     """
     st, error = _stat(path)
     if st is None:
@@ -85,6 +106,14 @@ def fingerprint(path: str) -> InputFingerprint:
             path,
             read_error,
         )
+    unsettled = False
+    if changed_since_ns is not None:
+        after, _error = _stat(path)
+        unsettled = (
+            st.st_ctime_ns >= changed_since_ns - CTIME_SLACK_NS
+            or after is None
+            or _stat_key(after) != _stat_key(st)
+        )
     return InputFingerprint(
         path=path,
         exists=True,
@@ -92,6 +121,7 @@ def fingerprint(path: str) -> InputFingerprint:
         mtime_ns=st.st_mtime_ns,
         sha256=sha,
         error=read_error,
+        changed_while_hook_ran=unsettled,
     )
 
 
@@ -126,6 +156,9 @@ def input_change(hold: TaskHold) -> InputChange:
     refreshed: list[InputFingerprint] = []
     moved = False
     for recorded in hold.inputs:
+        if recorded.changed_while_hook_ran:
+            changed.append(f"{recorded.path} changed while the hook ran")
+            continue
         st, error = _stat(recorded.path)
         if _same_stat(recorded, st, error):
             refreshed.append(recorded)
@@ -151,13 +184,21 @@ def input_change(hold: TaskHold) -> InputChange:
     return InputChange([], None)
 
 
-def input_hold(paths: tuple[str, ...], stderr: str, since: datetime) -> TaskHold:
-    """The input hold for a hook that named ``paths``, each fingerprinted now."""
+def input_hold(
+    paths: tuple[str, ...],
+    stderr: str,
+    since: datetime,
+    *,
+    hook_started_ns: int | None = None,
+) -> TaskHold:
+    """The input hold for a hook that named ``paths``, each fingerprinted now.
+    ``hook_started_ns`` is when the hook started (wall clock, ns), to mark a
+    file that changed while it ran (:func:`fingerprint`)."""
     return TaskHold(
         kind="input",
         since=since,
         reason=stderr.strip(),
-        inputs=[fingerprint(p) for p in paths],
+        inputs=[fingerprint(p, changed_since_ns=hook_started_ns) for p in paths],
     )
 
 

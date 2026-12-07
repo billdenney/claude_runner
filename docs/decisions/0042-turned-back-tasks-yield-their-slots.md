@@ -97,6 +97,25 @@ nothing else can tell. This is what covers a bad stub: a paywall page saved
 as the PDF is present, so a test for existence (a `requires` element) would
 pass it; replacing it with the real paper changes its size, time and hash.
 
+The files are fingerprinted after the hook has exited, so a file that
+arrives or changes between the hook's look at it and the fingerprint would
+be recorded as the file the hook judged, and the hold would wait for a
+change that has already happened. The dispatcher closes that window: it
+notes the wall-clock time the hook started, and a file whose ctime (set by
+the kernel on every write, rename into place or `touch`, and not settable
+by a caller) is at or after that time, less a one-second slack for the
+kernel's coarse timestamps (`holds.CTIME_SLACK_NS`), or whose stat moves
+while it is hashed, is recorded with `changed_while_hook_ran`. The next
+check releases such a hold at once ("changed while the hook ran"), so the
+hook judges the file again; a file just placed before the hook costs at
+most that one extra run. What is left open is a filesystem whose ctimes do
+not follow the local clock (a network filesystem whose server clock is
+more than the slack behind) or that does not update ctime on a rename;
+there, and for any hold that should have ended, `claude-task-runner queue
+release <task_id>` releases it. A hook must not write the files it names:
+each would be marked and released at every check, which only the refill
+cap would bound.
+
 The queue's hook stays responsible for its own acquisition register: the
 runner never reads or writes `needs_acquisition.jsonl` for this. A register
 row closed without its file changing (marked resolved by hand) leaves the

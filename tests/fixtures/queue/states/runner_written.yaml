@@ -29,12 +29,14 @@ hold:
     mtime_ns: 1727211661543428000
     sha256: f556529019a28ab0e4004840659e6936e92ca22529439b963f567cd68cb4f3cb
     error: null
+    changed_while_hook_ran: true
   - path: /q/inputs/smith_2021_supp.pdf
     exists: false
     size: null
     mtime_ns: null
     sha256: null
     error: Permission denied
+    changed_while_hook_ran: false
 sidecar_refile_count: 1
 next_eligible_at: '2026-09-25T21:05:01.543428Z'
 deferred_reason: 'readiness hold: inputs/smith_2021.pdf missing'
