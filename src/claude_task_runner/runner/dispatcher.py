@@ -69,6 +69,7 @@ from claude_task_runner.clock import Clock, utc_from_timestamp
 from claude_task_runner.config.linux_user import current_username as _resolve_self_user
 from claude_task_runner.config.paths import ConfigDirError, TaskPathError, existing_config_dir
 from claude_task_runner.config.schema import (
+    DEFAULT_DEFERRAL_MAX_COOLDOWN_S,
     DispatchSettings,
     FailureClassifierSettings,
     HookSettings,
@@ -3889,14 +3890,15 @@ def deferral_backoff_s(
 ) -> float:
     """The re-check cooldown after the ``consecutive``-th exit-1 deferral in a
     row: ``deferral_recheck_cooldown_s * 2 ** (consecutive - 1)``, capped at
-    ``deferral_recheck_max_cooldown_s`` (ADR-0042). ``consecutive`` below 1
-    is treated as 1. Without settings, the defaults: 900 s doubling to a day.
+    :meth:`FailureClassifierSettings.deferral_backoff_cap_s` (ADR-0042).
+    ``consecutive`` below 1 is treated as 1. Without settings, the defaults:
+    900 s doubling to a day.
     """
     base = _deferral_cooldown_s(settings_failure_classifier)
     cap = (
-        86400.0
+        max(DEFAULT_DEFERRAL_MAX_COOLDOWN_S, base)
         if settings_failure_classifier is None
-        else settings_failure_classifier.deferral_recheck_max_cooldown_s
+        else settings_failure_classifier.deferral_backoff_cap_s()
     )
     doublings = min(max(consecutive, 1) - 1, _BACKOFF_MAX_DOUBLINGS)
     return min(cap, base * 2.0**doublings)

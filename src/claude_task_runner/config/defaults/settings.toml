@@ -216,10 +216,11 @@ failure_circuit_breaker_threshold = 3
 sidecar_refile_loop_threshold = 4
 # ADR-0026 / ADR-0042: a pre-dispatch hook exit 1 parks the task for
 # deferral_recheck_cooldown_s, and each further exit 1 in a row doubles the
-# wait, up to deferral_recheck_max_cooldown_s (a day). A worker that starts
-# for the task resets the doubling. Set the two equal to turn it off.
+# wait, up to deferral_recheck_max_cooldown_s. A worker that starts for the
+# task resets the doubling. Left out, the cap is a day (86400), or the
+# cooldown when that is longer; set it equal to the cooldown to turn the
+# doubling off. A cap set below the cooldown fails to load.
 deferral_recheck_cooldown_s = 900
-deferral_recheck_max_cooldown_s = 86400
 
 # ---------------------------------------------------------------------------
 # Per-task safety caps

@@ -112,9 +112,11 @@ rejected by the operator in favour of a hold for review.
 ### Back-off on exit 1
 
 The n-th exit 1 in a row waits `deferral_recheck_cooldown_s * 2^(n-1)`,
-capped at the new `[failure_classifier].deferral_recheck_max_cooldown_s`
-(default 86400 s, one day; the settings refuse a cap below the base, and a
-cap equal to it turns the back-off off). With the defaults: 15 min, 30 min,
+capped at the new `[failure_classifier].deferral_recheck_max_cooldown_s`.
+Left out, the cap is one day (86400 s), or the base cooldown when that is
+longer; set, it must be at least the base (the settings refuse a cap set
+below it), and a cap equal to the base turns the back-off off. With the
+defaults: 15 min, 30 min,
 1 h, 2 h, 4 h, 8 h, 16 h, then a day. The count is a new state field,
 `consecutive_hook_deferrals`, which the `running` write resets to 0 when a
 worker starts. `deferral_count` keeps its meaning (every deferral in a row
@@ -227,6 +229,11 @@ takes several seconds to select, and five of them fit in a 60 s tick.
   task dispatches at tick 3 with the defaults and at tick 18 with refills
   off; before this decision it never did. A hold released before every
   selection is held to six dispatches a tick.
+- **Compatibility of the settings:** a queue TOML that sets
+  `deferral_recheck_cooldown_s` above a day and no cap keeps loading: the
+  cap left out follows the cooldown up, so its exit 1 waits the cooldown
+  every time, as before. Only a cap set explicitly below the cooldown is
+  refused.
 - **Deploy:** the queue's hook keeps working unchanged (its exit 1 now
   backs off). To use the holds, change the hook as below after the runner
   is deployed: a hook that exits 66 or 79 for an older runner records a

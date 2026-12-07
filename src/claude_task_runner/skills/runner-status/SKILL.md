@@ -384,7 +384,8 @@ or recent failures), follow the prioritized triage flow below.
          `next_eligible_at` passes. The wait starts at
          `deferral_recheck_cooldown_s` in `[failure_classifier]` (900 s by
          default) and doubles with each exit 1 in a row, up to
-         `deferral_recheck_max_cooldown_s` (a day by default); a worker
+         `deferral_recheck_max_cooldown_s` (by default a day, or the
+         cooldown when that is longer); a worker
          that starts for the task resets it (ADR-0042). Give the count and
          the earliest `next_eligible_at`.
        - `input hold:` — the pre-dispatch hook exited 66: the task is

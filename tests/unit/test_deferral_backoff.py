@@ -124,8 +124,29 @@ class TestSettings:
     def test_defaults(self) -> None:
         loaded = load_settings(None)
         assert loaded.failure_classifier.deferral_recheck_cooldown_s == 900.0
-        assert loaded.failure_classifier.deferral_recheck_max_cooldown_s == 86400.0
+        assert loaded.failure_classifier.deferral_recheck_max_cooldown_s is None
+        assert loaded.failure_classifier.deferral_backoff_cap_s() == 86400.0
         assert loaded.dispatch.refill_passes_per_tick == 5
+
+    @pytest.mark.parametrize(
+        ("cooldown_s", "cap_s"),
+        [(900, 86400.0), (86400, 86400.0), (172800, 172800.0), (604800.5, 604800.5)],
+    )
+    def test_a_cap_left_out_follows_a_cooldown_over_a_day(
+        self, tmp_path: Path, cooldown_s: float, cap_s: float
+    ) -> None:
+        """A queue that set a cooldown over a day before the cap existed still
+        loads; its exit 1 then waits the cooldown every time."""
+        toml = tmp_path / "claude_runner.toml"
+        toml.write_text(f"[failure_classifier]\ndeferral_recheck_cooldown_s = {cooldown_s}\n")
+        loaded = load_settings(toml).failure_classifier
+        assert loaded.deferral_recheck_max_cooldown_s is None
+        assert loaded.deferral_backoff_cap_s() == cap_s
+        assert [deferral_backoff_s(loaded, n) for n in (1, 2, 30)] == [
+            float(cooldown_s),
+            min(cap_s, 2.0 * cooldown_s),
+            cap_s,
+        ]
 
     def test_a_cap_below_the_base_fails_to_load(self, tmp_path: Path) -> None:
         toml = tmp_path / "claude_runner.toml"
@@ -148,7 +169,20 @@ class TestSettings:
             "[failure_classifier]\ndeferral_recheck_cooldown_s = 1200\n"
             "deferral_recheck_max_cooldown_s = 1200\n"
         )
-        assert load_settings(toml).failure_classifier.deferral_recheck_max_cooldown_s == 1200
+        loaded = load_settings(toml).failure_classifier
+        assert loaded.deferral_recheck_max_cooldown_s == 1200
+        assert loaded.deferral_backoff_cap_s() == 1200
+
+    def test_an_explicit_cap_below_a_day_is_used(self, tmp_path: Path) -> None:
+        toml = tmp_path / "claude_runner.toml"
+        toml.write_text("[failure_classifier]\ndeferral_recheck_max_cooldown_s = 3600\n")
+        loaded = load_settings(toml).failure_classifier
+        assert [deferral_backoff_s(loaded, n) for n in (1, 2, 3, 4)] == [
+            900.0,
+            1800.0,
+            3600.0,
+            3600.0,
+        ]
 
     def test_negative_refill_passes_fail_to_load(self, tmp_path: Path) -> None:
         toml = tmp_path / "claude_runner.toml"

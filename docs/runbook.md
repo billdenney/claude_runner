@@ -629,9 +629,10 @@ task that does not run.
      tries the task again and runs the hook again. The wait doubles with
      each exit 1 in a row (ADR-0042): `[failure_classifier].deferral_recheck_cooldown_s`
      (15 minutes by default) after the first, then 30 minutes, an hour and
-     so on, up to `deferral_recheck_max_cooldown_s` (a day by default). A
-     worker that starts for the task resets it. `queue force-dispatch <id>`
-     runs the hook at once when you know the wait is over.
+     so on, up to `deferral_recheck_max_cooldown_s` (by default a day, or
+     the cooldown when that is longer). A worker that starts for the task
+     resets it. `queue force-dispatch <id>` runs the hook at once when you
+     know the wait is over.
    - `input hold:` — the pre-dispatch hook exited 66: the task is blocked on
      the files the reason lists (ADR-0042), missing or present but bad. The
      supervisor skips the task without running the hook or taking a slot,

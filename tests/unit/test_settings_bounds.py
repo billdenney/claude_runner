@@ -92,12 +92,6 @@ BOUNDED_BY_ANOTHER_SETTING = {
         "[failure_classifier].deferral_recheck_cooldown_s must also be at least "
         "two poll intervals, so a long poll needs a cooldown twice as long."
     ),
-    ("claude_runner.toml", "failure_classifier.deferral_recheck_cooldown_s"): (
-        "[failure_classifier].deferral_recheck_max_cooldown_s, the cap of the "
-        "back-off that starts from this cooldown, must be at least as long, and "
-        "its default is a day, so a longer cooldown needs the cap raised with it "
-        "(test_cooldown_is_bounded_by_the_backoff_cap)."
-    ),
     ("claude_runner.toml", "task_caps.dispatcher_alive_write_interval_s"): (
         "[task_caps].heartbeat_silence_alert_s must be at least two of these "
         "intervals and is itself at most ten years, so an interval over five years "
@@ -163,24 +157,20 @@ class TestEveryDurationIsAtMostTenYears:
         with pytest.raises(ConfigError, match="under two supervisor ticks"):
             load_settings(toml)
         toml.write_text(
-            five_years
-            + f"\n[failure_classifier]\ndeferral_recheck_cooldown_s = {MAX_DURATION_S}\n"
-            + f"deferral_recheck_max_cooldown_s = {MAX_DURATION_S}\n"
+            five_years + f"\n[failure_classifier]\ndeferral_recheck_cooldown_s = {MAX_DURATION_S}\n"
         )
         assert load_settings(toml).usage.poll_interval_s == MAX_DURATION_S // 2
 
-    def test_cooldown_is_bounded_by_the_backoff_cap(self, tmp_path: Path) -> None:
-        """Ten years alone fails the cap rule, as the cap defaults to a day;
-        with the cap at its own ceiling it loads."""
+    def test_cooldown_ceiling_with_an_explicit_cap_below_it_fails(self, tmp_path: Path) -> None:
+        """Left out, the back-off's cap follows the cooldown up
+        (test_the_ceiling_loads); set below it, the cap is refused."""
         toml = tmp_path / "claude_runner.toml"
-        cooldown = f"[failure_classifier]\ndeferral_recheck_cooldown_s = {MAX_DURATION_S}\n"
-        toml.write_text(cooldown)
+        toml.write_text(
+            f"[failure_classifier]\ndeferral_recheck_cooldown_s = {MAX_DURATION_S}\n"
+            "deferral_recheck_max_cooldown_s = 86400\n"
+        )
         with pytest.raises(ConfigError, match="under deferral_recheck_cooldown_s"):
             load_settings(toml)
-        toml.write_text(cooldown + f"deferral_recheck_max_cooldown_s = {MAX_DURATION_S}\n")
-        loaded = load_settings(toml).failure_classifier
-        assert loaded.deferral_recheck_cooldown_s == MAX_DURATION_S
-        assert loaded.deferral_recheck_max_cooldown_s == MAX_DURATION_S
 
     @pytest.mark.parametrize(
         ("interval", "thresholds"),
