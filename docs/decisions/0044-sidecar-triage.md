@@ -1,7 +1,7 @@
 # ADR-0044: A triage step answers the sidecar questions the queue's written policies settle
 
 - **Date:** 2026-12-10
-- **Status:** proposed
+- **Status:** accepted; not yet implemented (revisit by 2027-03-31)
 - **Related:** ADR-0027 (sidecar re-file loop guard), ADR-0031 (openness is
   accounted per question; `sidecar answer` refuses a partial response),
   ADR-0033 (the terminal-close gate, whose row `sidecar ack` reuses), ADR-0043
@@ -734,6 +734,14 @@ Nothing here reuses an API unchanged. The implementation adds or changes:
 
 One accepted design, built in two phases. This is ordering, not a cut.
 
+Until the last phase lands the Status stays `accepted; not yet implemented
+(revisit by …)`. That exempts this ADR, and only this ADR, from the docs gates
+that check every command and config key against the real CLI and schema (see
+`docs/decisions/README.md`); no other document may name the commands or keys it
+describes until they exist. The pull request that builds Phase 2 edits the
+Status to `accepted`, in the ADR and in the index, and the gates then check the
+whole ADR.
+
 - **Phase 1: everything the two propose-only passes need.** The state
   directory and the run-to-proposal binding; the policy index, with its full
   marker rules (`auto`, `applies_to`, `answer`) and the computation of
@@ -773,8 +781,9 @@ queue-specific addendum.
 ### The operator's choices
 
 The operator accepted the first eight on 2026-12-10, with the ADR still
-`proposed`. The last two are defaults this ADR sets, which the operator can
-change.
+`proposed`; merging it accepts the design, and its Status then reads
+`accepted; not yet implemented`. The last two are defaults this ADR sets, which
+the operator can change.
 
 | choice | decided |
 |---|---|

@@ -2,7 +2,30 @@
 
 Append-only log of architectural decisions. Each decision has its own
 numbered file. ADRs are never edited after acceptance, except to mark
-`Status: superseded by ADR-NNNN` when a later ADR replaces them.
+`Status: superseded by ADR-NNNN` when a later ADR replaces them, and to end
+`accepted; not yet implemented` (below).
+
+## Statuses
+
+An ADR normally lands together with its code, as `accepted`. The docs gates
+(`tests/unit/test_docs_cli_refs.py`, `tests/unit/test_docs_config_refs.py`) hold
+every command and config key an ADR names to the real CLI and the real schema.
+
+A design accepted ahead of its code takes the Status
+
+    - **Status:** accepted; not yet implemented (revisit by YYYY-MM-DD)
+
+in its header, and the decisions index shows `accepted; not yet implemented`.
+Only that ADR is exempt from the two gates (the rule is in
+`tests/unit/_planned_adrs.py`). Every other document is still checked in full,
+so the runbook, the cheatsheet, the architecture notes, the skills and a later
+ADR may not name a command or key of the unbuilt interface until it exists.
+
+The exemption ends with the Status. The pull request that builds the last of the
+ADR's surface edits the line to `accepted`, in the ADR and in the index; an ADR
+built in phases keeps the line until its last phase lands. The revisit date is
+required, and `tests/unit/test_planned_adrs.py` fails once it is past: build the
+rest, or move the date and give the reason in the commit message.
 
 ## Index
 
@@ -51,7 +74,7 @@ numbered file. ADRs are never edited after acceptance, except to mark
 | 0041 | `early_pct = 0` confines an account to an end-of-week window | accepted | 2026-11-10 |
 | 0042 | Tasks the pre-dispatch hook turns back no longer starve ready work | accepted | 2026-12-07 |
 | 0043 | The runner takes the queue's register lock to append to the block-list | accepted | 2026-12-10 |
-| 0044 | A triage step answers the sidecar questions the queue's written policies settle | proposed | 2026-12-10 |
+| 0044 | A triage step answers the sidecar questions the queue's written policies settle | accepted; not yet implemented | 2026-12-10 |
 
 ## Template
 
@@ -59,7 +82,8 @@ numbered file. ADRs are never edited after acceptance, except to mark
 # ADR-NNNN: <short title>
 
 - **Date:** YYYY-MM-DD
-- **Status:** proposed | accepted | superseded by ADR-NNNN | deprecated
+- **Status:** proposed | accepted | accepted; not yet implemented (revisit by YYYY-MM-DD) |
+  superseded by ADR-NNNN | deprecated
 
 ## Context
 
