@@ -27,11 +27,13 @@ def _index_numbers(text: str) -> list[str]:
     """ADR numbers from the body rows of the ``## Index`` table, in order.
 
     Fails loud rather than returning less: a missing ``## Index`` section
-    raises (from ``list.index``), and so does a body row whose first cell
-    is not a four-digit number -- a row the parser cannot read must fail
-    the gate, not quietly drop out of it.
+    raises, and so does a body row whose first cell is not a four-digit
+    number -- a row the parser cannot read must fail the gate, not quietly
+    drop out of it.
     """
     lines = text.splitlines()
+    if "## Index" not in lines:
+        raise ValueError("the ADR index has no '## Index' section")
     table: list[str] = []
     for line in lines[lines.index("## Index") + 1 :]:
         if line.startswith("## "):
@@ -87,7 +89,7 @@ class TestIndexParser:
             _index_numbers(_SAMPLE_INDEX.replace("| 0002 |", "| 002 |"))
 
     def test_missing_index_section_fails_loud(self) -> None:
-        with pytest.raises(ValueError, match="## Index"):
+        with pytest.raises(ValueError, match=r"^the ADR index has no '## Index' section$"):
             _index_numbers(_SAMPLE_INDEX.replace("## Index", "## Decisions"))
 
 
