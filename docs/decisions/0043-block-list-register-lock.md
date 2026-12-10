@@ -125,9 +125,8 @@ The terminal gate may wait up to 30 s in `_finalize_state` for a rewrite that
 holds the lock; a holder keeps it well under a second. The wait is a
 parameter of `append_block_row` if a queue needs another bound.
 
-The lock file `<register>.lock` is created in the queue directory the first
-time the runner appends. It belongs in the queue's `.gitignore` if the queue
-is a repository.
+The lock file `<register>.lock` is created in the queue directory by whichever
+side takes the lock first.
 
 ## Reversibility
 
