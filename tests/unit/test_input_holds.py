@@ -119,9 +119,25 @@ def test_a_path_with_a_nul_byte_is_a_stat_error_not_a_crash() -> None:
         inputs=[InputFingerprint(path="/q/a\0b.pdf", exists=False)],
     )
     assert fingerprint("/q/a\0b.pdf") == InputFingerprint(
-        path="/q/a\0b.pdf", exists=False, error="stat: embedded null character in path"
+        path="/q/a\0b.pdf", exists=False, error="path contains a NUL byte"
     )
     assert input_change(hold) == InputChange(["/q/a\0b.pdf changed"], None)
+
+
+def test_a_value_error_other_than_a_nul_byte_keeps_its_own_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only a NUL byte gets the fixed label; any other refusal of a stat is
+    still one hold's error, in the interpreter's words."""
+
+    def refuse(_path: str) -> os.stat_result:
+        raise ValueError("some other refusal")
+
+    monkeypatch.setattr(os, "stat", refuse)
+
+    assert fingerprint("/q/a.pdf") == InputFingerprint(
+        path="/q/a.pdf", exists=False, error="some other refusal"
+    )
 
 
 class TestChangedWhileTheHookRan:

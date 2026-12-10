@@ -739,6 +739,23 @@ def test_api_source_read_raises_network_error_on_500(tmp_path: Path) -> None:
         src.read()
 
 
+@pytest.mark.parametrize(
+    ("code", "raised"),
+    [(401, UsageApiAuthExpired), (403, UsageApiAuthExpired), (500, UsageApiNetworkError)],
+)
+def test_api_source_read_closes_the_response_of_an_http_error(
+    tmp_path: Path, code: int, raised: type[Exception]
+) -> None:
+    """The HTTPError carries the server's response; an unclosed one holds its
+    connection until it is garbage-collected, and 3.14 warns of it then."""
+    src = ApiUsageSource(FakeClock(start=datetime.now(UTC)), config_dir=_make_creds(tmp_path))
+    body = BytesIO(b'{"error": "rejected"}')
+    err = urllib.error.HTTPError(ANTHROPIC_API_URL, code, "Rejected", hdrs=None, fp=body)  # type: ignore[arg-type]
+    with patch("urllib.request.urlopen", side_effect=err), pytest.raises(raised):
+        src.read()
+    assert body.closed
+
+
 def test_api_source_read_raises_network_error_on_url_error(tmp_path: Path) -> None:
     config_dir = _make_creds(tmp_path)
     src = ApiUsageSource(FakeClock(start=datetime.now(UTC)), config_dir=config_dir)

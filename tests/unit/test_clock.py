@@ -11,6 +11,7 @@ from claude_task_runner.clock import (
     FakeClock,
     RealClock,
     TimestampOutOfRange,
+    out_of_range_message,
     utc_from_timestamp,
 )
 
@@ -101,16 +102,40 @@ def test_utc_from_timestamp_known_answers(timestamp: float, expected: datetime) 
 
 
 @pytest.mark.parametrize(
-    ("timestamp", "cause"),
+    ("timestamp", "cause", "message"),
     [
-        pytest.param(253402300800, ValueError, id="year-10000"),
-        pytest.param(-62135596801, ValueError, id="year-0"),
-        pytest.param(float("nan"), ValueError, id="nan"),
-        pytest.param(float("inf"), OverflowError, id="inf"),
-        pytest.param(1e20, OverflowError, id="past-time_t"),
+        pytest.param(
+            253402300800,
+            ValueError,
+            "timestamp 253402300800 is out of range: outside the years 1 to 9999",
+            id="year-10000",
+        ),
+        pytest.param(
+            -62135596801,
+            ValueError,
+            "timestamp -62135596801 is out of range: outside the years 1 to 9999",
+            id="year-0",
+        ),
+        pytest.param(
+            float("nan"), ValueError, "timestamp nan is out of range: not a number", id="nan"
+        ),
+        pytest.param(
+            float("inf"),
+            OverflowError,
+            "timestamp inf is out of range: outside the platform's time_t",
+            id="inf",
+        ),
+        pytest.param(
+            1e20,
+            OverflowError,
+            "timestamp 1e+20 is out of range: outside the platform's time_t",
+            id="past-time_t",
+        ),
         pytest.param(
             2**63 - 1,
             OSError,
+            "timestamp 9223372036854775807 is out of range: "
+            "the C library's gmtime rejects it (errno 75)",
             id="gmtime-errno-75",
             marks=pytest.mark.skipif(
                 not sys.platform.startswith("linux"), reason="glibc gmtime's EOVERFLOW"
@@ -118,11 +143,21 @@ def test_utc_from_timestamp_known_answers(timestamp: float, expected: datetime) 
         ),
     ],
 )
-def test_utc_from_timestamp_fails_one_typed_way(timestamp: float, cause: type) -> None:
+def test_utc_from_timestamp_fails_one_typed_way(
+    timestamp: float, cause: type, message: str
+) -> None:
     """Each way ``fromtimestamp`` fails becomes TimestampOutOfRange, a
-    ValueError, chained to the original, so one ``except`` covers them."""
+    ValueError, chained to the original, so one ``except`` covers them. The
+    message is the package's own, whatever words the interpreter uses."""
     with pytest.raises(TimestampOutOfRange) as exc_info:
         utc_from_timestamp(timestamp)
     assert isinstance(exc_info.value, ValueError)
     assert type(exc_info.value.__cause__) is cause
-    assert str(exc_info.value).startswith(f"timestamp {timestamp!r} is out of range: ")
+    assert str(exc_info.value) == message
+
+
+def test_the_message_for_an_os_error_without_an_errno_leaves_it_out() -> None:
+    assert (
+        out_of_range_message(1.5, OSError("no code"))
+        == "timestamp 1.5 is out of range: the C library's gmtime rejects it"
+    )

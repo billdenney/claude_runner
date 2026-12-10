@@ -5,11 +5,10 @@ every Python version. Python 3.14 also reports it at compile time
 (PEP 765), as a SyntaxWarning that this project's
 ``filterwarnings = ["error"]`` turns into a SyntaxError, so there one such
 jump stops every test module that imports its file from being collected.
-``_supports_symlinks`` in ``cli/install_skills_cmd.py`` had one. CI runs
-3.11 to 3.13, which do not report it (adding 3.14 to CI is planned as
-H89), and ruff's B012, although it is on, does not look inside an
-``except`` handler or an ``else`` branch within the ``finally``, which is
-where that one was.
+``_supports_symlinks`` in ``cli/install_skills_cmd.py`` had one. 3.11 to
+3.13 do not report it, and ruff's B012, although it is on, does not look
+inside an ``except`` handler or an ``else`` branch within the ``finally``,
+which is where that one was.
 
 So this test walks the syntax tree itself. It flags any ``return``, and a
 ``break`` or ``continue`` that is not inside a loop that is itself inside

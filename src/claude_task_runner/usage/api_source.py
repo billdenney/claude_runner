@@ -243,6 +243,10 @@ class ApiUsageSource:
                 # cleanly closed; we don't need the content.
                 resp.read()
         except urllib.error.HTTPError as exc:
+            # The error is also the response: close it so its connection is
+            # released here and not when it is garbage-collected, where Python
+            # 3.14 reports an unclosed one as a ResourceWarning.
+            exc.close()
             if exc.code in (401, 403):
                 raise UsageApiAuthExpired(
                     f"OAuth bearer rejected by {self._api_url} (HTTP {exc.code})"

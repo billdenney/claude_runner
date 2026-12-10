@@ -33,6 +33,7 @@ from typing import get_args
 import pytest
 
 from claude_task_runner.cli.install_skills_cmd import _packaged_skill_dir
+from claude_task_runner.clock import out_of_range_message
 from claude_task_runner.config.loader import (
     PER_ACCOUNT_TOML_NAME,
     ConfigError,
@@ -1331,8 +1332,16 @@ def test_unreadable_supervisor_json(
 @pytest.mark.parametrize(
     ("mtime", "error"),
     [
-        pytest.param(253402300800.0, "year 10000 is out of range", id="year-10000"),
-        pytest.param(1e20, "timestamp out of range for platform time_t", id="past-time_t"),
+        pytest.param(
+            253402300800.0,
+            "timestamp 253402300800.0 is out of range: outside the years 1 to 9999",
+            id="year-10000",
+        ),
+        pytest.param(
+            1e20,
+            "timestamp 1e+20 is out of range: outside the platform's time_t",
+            id="past-time_t",
+        ),
     ],
 )
 def test_a_supervisor_json_mtime_no_datetime_can_hold_leaves_the_record_readable(
@@ -1362,13 +1371,64 @@ def test_a_supervisor_json_mtime_no_datetime_can_hold_leaves_the_record_readable
     assert facts.snapshot == json.loads(path.read_text(encoding="utf-8"))
 
 
-def _fromtimestamp_error(timestamp: float) -> str:
-    """What this interpreter's ``fromtimestamp`` says about ``timestamp``.
-    At 2**63 Python 3.11.1 raises OSError (errno 75); 3.11.15 and 3.12 on
-    raise OverflowError."""
+def _refusal_of_2_pow_63() -> type[Exception]:
+    """How this interpreter's ``fromtimestamp`` refuses 2**63. Python 3.11.1
+    raises OSError (errno 75); 3.11.15 and 3.12 on raise OverflowError."""
     with pytest.raises((ValueError, OverflowError, OSError)) as raised:
-        datetime.fromtimestamp(timestamp, UTC)
-    return str(raised.value)
+        datetime.fromtimestamp(2.0**63, UTC)
+    return type(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("timestamp", "refusal", "message"),
+    [
+        pytest.param(
+            253402300800.0,
+            ValueError("year 10000 is out of range"),
+            "timestamp 253402300800.0 is out of range: outside the years 1 to 9999",
+            id="year",
+        ),
+        pytest.param(
+            float("nan"),
+            ValueError("cannot convert float NaN to integer"),
+            "timestamp nan is out of range: not a number",
+            id="nan",
+        ),
+        pytest.param(
+            1e20,
+            OverflowError("timestamp out of range for platform time_t"),
+            "timestamp 1e+20 is out of range: outside the platform's time_t",
+            id="time_t",
+        ),
+        pytest.param(
+            float("inf"),
+            OverflowError("cannot convert float infinity"),
+            "timestamp inf is out of range: outside the platform's time_t",
+            id="inf",
+        ),
+        pytest.param(
+            2.0**63,
+            OSError(75, "Value too large for defined data type"),
+            "timestamp 9.223372036854776e+18 is out of range: "
+            "the C library's gmtime rejects it (errno 75)",
+            id="gmtime-errno",
+        ),
+        pytest.param(
+            1.5,
+            OSError("no errno"),
+            "timestamp 1.5 is out of range: the C library's gmtime rejects it",
+            id="gmtime-without-errno",
+        ),
+    ],
+)
+def test_the_report_words_an_out_of_range_timestamp_as_the_package_does(
+    timestamp: float, refusal: Exception, message: str
+) -> None:
+    """The report runs under the system python3 and repeats
+    ``clock.out_of_range_message``. Each copy is held to the literal text for
+    every branch, so a change to one of them alone, or to both, fails here."""
+    assert _report_module().out_of_range_message(timestamp, refusal) == message
+    assert out_of_range_message(timestamp, refusal) == message
 
 
 def test_a_real_supervisor_json_mtime_past_time_t_is_reported_as_unknown(
@@ -1390,7 +1450,13 @@ def test_a_real_supervisor_json_mtime_past_time_t_is_reported_as_unknown(
 
     facts = report.gather()
 
-    error = _fromtimestamp_error(path.stat().st_mtime)
+    assert path.stat().st_mtime == 2.0**63
+    error = {
+        OverflowError: "timestamp 9.223372036854776e+18 is out of range: "
+        "outside the platform's time_t",
+        OSError: "timestamp 9.223372036854776e+18 is out of range: "
+        "the C library's gmtime rejects it (errno 75)",
+    }[_refusal_of_2_pow_63()]
     assert (facts.saved_at, facts.saved_at_error) == (None, error)
     assert facts.snapshot == json.loads(path.read_text(encoding="utf-8"))
     summary = report.plain_summary(facts)
