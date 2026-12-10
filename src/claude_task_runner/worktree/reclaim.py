@@ -40,11 +40,9 @@ evidence of anything; the three conditions above decide.
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import logging
 import os
 import subprocess
-import time
 from collections import Counter, defaultdict
 from collections.abc import Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass
@@ -53,6 +51,7 @@ from pathlib import Path
 
 from claude_task_runner.config.paths import TaskPathError, expand_task_path
 from claude_task_runner.config.schema import WorktreeReclaimSettings
+from claude_task_runner.filelock import LockTimeout, flock_exclusive
 from claude_task_runner.queue.store import (
     QueueIOError,
     QueueSchemaError,
@@ -347,35 +346,26 @@ class _LockBusy(Exception):
 def _hook_lock(path: Path | None, timeout_s: float) -> Iterator[None]:
     """Hold the pre-dispatch hook's ``flock`` (a no-op when unconfigured).
 
-    ``fcntl.flock`` and the ``flock(1)`` utility the hook uses are the same
-    ``flock(2)`` lock, so the two exclude each other. Waits at most
-    ``timeout_s``, then raises :class:`_LockBusy`.
+    The lock is taken by :func:`claude_task_runner.filelock.flock_exclusive`,
+    the same ``flock(2)`` lock the hook's ``flock(1)`` takes, so the two
+    exclude each other. Waits at most ``timeout_s``, then raises
+    :class:`_LockBusy`.
     """
     if path is None:
         yield
         return
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        opened = path.open("a")
-    except OSError as exc:
-        # A misconfigured lock_file is a could-not-run error, not a
-        # per-worktree verdict; it fails before the first removal because
-        # the fetch takes the lock first.
-        raise ReclaimError(f"cannot open lock_file {path}: {exc}") from exc
-    with opened as handle:
-        deadline = time.monotonic() + timeout_s
-        while True:
-            try:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise _LockBusy(f"{path} still held after {timeout_s:g}s") from None
-                time.sleep(_LOCK_POLL_S)
+    with contextlib.ExitStack() as stack:
         try:
-            yield
-        finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            stack.enter_context(flock_exclusive(path, timeout_s, poll_s=_LOCK_POLL_S))
+        except LockTimeout as exc:
+            raise _LockBusy(str(exc)) from None
+        except OSError as exc:
+            # A misconfigured lock_file is a could-not-run error, not a
+            # per-worktree verdict; it fails before the first removal because
+            # the fetch takes the lock first.
+            raise ReclaimError(f"cannot open lock_file {path}: {exc}") from exc
+        yield
 
 
 class _ProbeError(Exception):
