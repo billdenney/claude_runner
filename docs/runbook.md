@@ -750,8 +750,10 @@ not paused or throttled.
    the last line is `eligible tasks available again: N` instead, tasks
    were eligible at that tick.
 4. Each count names what holds those tasks:
-   - `block_dispatch` — a `"block_dispatch": true` row for the task in the
-     `[dispatch].dispatch_block_file` (ADR-0029). Remove the row to release it.
+   - `block_dispatch` — a `"block_dispatch": true` row for the task, in `task`
+     or `task_id`, in the `[dispatch].dispatch_block_file` (ADR-0029). Remove
+     the row to release it, under the register's lock (`<file>.lock`, ADR-0043)
+     if a queue script may be writing it.
    - `readiness_missing_file`, `readiness_awaiting_sidecar_response` — an
      unmet `requires` element (ADR-0030); see "A task stays `deferred`". A
      task missing elements of both kinds is counted once, under

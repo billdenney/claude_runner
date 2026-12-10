@@ -1057,13 +1057,14 @@ class DispatchSettings(_StrictModel):
 
     When set (e.g. ``"needs_acquisition.jsonl"``), the orchestrator's
     candidate selector reads this JSONL file each tick and skips any
-    task whose id appears in an entry marked ``"block_dispatch": true``
-    — WITHOUT spawning a dispatch that a pre-dispatch hook would only
-    defer. This makes an operator's known-blocked parking (e.g. a paper
-    awaiting a supplement) visible to the *selector*, not just the hook,
-    so a permanently-blocked task stops burning a dispatch+defer cycle
-    every ``deferral_recheck_cooldown_s`` — which, on a low-concurrency
-    account, briefly re-occupies the only slot each cooldown.
+    task whose id appears (as ``task`` or ``task_id``) in an entry marked
+    ``"block_dispatch": true`` — WITHOUT spawning a dispatch that a
+    pre-dispatch hook would only defer. This makes an operator's
+    known-blocked parking (e.g. a paper awaiting a supplement) visible to
+    the *selector*, not just the hook, so a permanently-blocked task stops
+    burning a dispatch+defer cycle every ``deferral_recheck_cooldown_s`` —
+    which, on a low-concurrency account, briefly re-occupies the only slot
+    each cooldown.
 
     Fail-safe: a missing file, or a malformed / non-matching line, means
     "not blocked" — the task dispatches and the hook enforces the block
@@ -1071,7 +1072,11 @@ class DispatchSettings(_StrictModel):
     default) disables the feature entirely; queues without this
     convention are unaffected. Entries without ``block_dispatch: true``
     (index rows, ``target_path`` re-acquisition rows) are ignored: the
-    selector acts only on the task-keyed, explicitly-flagged block."""
+    selector acts only on the task-keyed, explicitly-flagged block.
+
+    The file belongs to the queue. When the runner appends a row to it
+    (ADR-0033) it holds ``<file>.lock``, the lock the queue's scripts hold
+    while they rewrite it, and waits up to 30 s for it (ADR-0043)."""
 
     affinity_ttl_seconds: float = Field(default=5400.0, ge=0, le=MAX_DURATION_S)
     """Session-affinity TTL, in seconds (default 5400 = 1.5h).
