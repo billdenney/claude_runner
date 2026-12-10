@@ -65,6 +65,8 @@ import typer
 
 from claude_task_runner.cli import app
 
+from ._planned_adrs import is_planned
+
 REPO_ROOT = Path(__file__).parent.parent.parent
 PACKAGE_DIR = REPO_ROOT / "src" / "claude_task_runner"
 PROG = "claude-task-runner"
@@ -579,8 +581,15 @@ def _mentions_in(path: Path) -> list[Mention]:
 
 
 def _rejected(path: Path) -> list[str]:
-    """Report each invocation in ``path`` that the CLI rejects and that is not allowlisted."""
+    """Report each invocation in ``path`` that the CLI rejects and that is not allowlisted.
+
+    An ADR whose Status is "accepted; not yet implemented" reports nothing (see
+    ``_planned_adrs``): it names commands that are planned, and no other file is
+    exempt.
+    """
     rel = _rel(path)
+    if is_planned(rel, REPO_ROOT):
+        return []
     return [
         f"  {rel}:{mention.lineno}: `{PROG} {mention.invocation}` -- {problem}"
         for mention in _mentions_in(path)
@@ -1022,7 +1031,10 @@ class TestDocsMatchCli:
             + "\n".join(bad)
             + "\nFix the docs, or add the command to the CLI. Add "
             "(path, invocation) to DOCUMENTED_AS_ABSENT in this file only "
-            "when the doc says the command is absent or was never built."
+            "when the doc says the command is absent or was never built. "
+            "An ADR for a command that is planned but not built yet takes the "
+            "Status 'accepted; not yet implemented (revisit by YYYY-MM-DD)' "
+            "instead, and no other doc may name the command until it is built."
         )
 
     @pytest.mark.parametrize(("rel", "invocation"), sorted(DOCUMENTED_AS_ABSENT))

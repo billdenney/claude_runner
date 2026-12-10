@@ -15,6 +15,8 @@ from pathlib import Path
 
 import pytest
 
+from ._planned_adrs import NOT_YET_IMPLEMENTED, planned_adrs
+
 REPO_ROOT = Path(__file__).parent.parent.parent
 DECISIONS_DIR = REPO_ROOT / "docs" / "decisions"
 INDEX = DECISIONS_DIR / "README.md"
@@ -23,13 +25,13 @@ _ROW_NUMBER = re.compile(r"^\|\s*(\d{4})\s*\|")
 """The ADR number in an index row's first cell: ``| 0033 | <title> | ...``."""
 
 
-def _index_numbers(text: str) -> list[str]:
-    """ADR numbers from the body rows of the ``## Index`` table, in order.
+def _index_entries(text: str) -> list[tuple[str, str]]:
+    """``(number, status)`` from the body rows of the ``## Index`` table, in order.
 
     Fails loud rather than returning less: a missing ``## Index`` section
     raises, and so does a body row whose first cell is not a four-digit
-    number -- a row the parser cannot read must fail the gate, not quietly
-    drop out of it.
+    number or that lacks the Status cell -- a row the parser cannot read must
+    fail the gate, not quietly drop out of it.
     """
     lines = text.splitlines()
     if "## Index" not in lines:
@@ -40,14 +42,23 @@ def _index_numbers(text: str) -> list[str]:
             break
         if line.startswith("|"):
             table.append(line)
-    numbers: list[str] = []
+    entries: list[tuple[str, str]] = []
     # A GFM table is a header row and a delimiter row, then the body.
     for row in table[2:]:
         match = _ROW_NUMBER.match(row)
         if match is None:
             raise ValueError(f"ADR index row has no four-digit number: {row!r}")
-        numbers.append(match.group(1))
-    return numbers
+        cells = row.split("|")
+        # ["", number, title, status, date, ""]: a title never holds a pipe.
+        if len(cells) != 6:
+            raise ValueError(f"ADR index row does not have four cells: {row!r}")
+        entries.append((match.group(1), cells[3].strip()))
+    return entries
+
+
+def _index_numbers(text: str) -> list[str]:
+    """ADR numbers from the body rows of the ``## Index`` table, in order."""
+    return [number for number, _ in _index_entries(text)]
 
 
 def _adr_files() -> list[Path]:
@@ -67,6 +78,7 @@ _SAMPLE_INDEX = """\
 |---|-------|--------|------|
 | 0001 | First | accepted | 2026-05-03 |
 | 0002 | Second | superseded by ADR-0003 | 2026-05-13 |
+| 0003 | Third | accepted; not yet implemented | 2026-12-10 |
 
 ## Template
 
@@ -82,7 +94,22 @@ class TestIndexParser:
     def test_reads_only_the_body_rows_of_the_index_table(self) -> None:
         # Header and delimiter rows are skipped, and so is the table
         # under the next section.
-        assert _index_numbers(_SAMPLE_INDEX) == ["0001", "0002"]
+        assert _index_numbers(_SAMPLE_INDEX) == ["0001", "0002", "0003"]
+
+    def test_reads_the_status_cell_of_each_row(self) -> None:
+        assert _index_entries(_SAMPLE_INDEX) == [
+            ("0001", "accepted"),
+            ("0002", "superseded by ADR-0003"),
+            ("0003", NOT_YET_IMPLEMENTED),
+        ]
+
+    def test_a_row_without_a_status_cell_fails_loud(self) -> None:
+        with pytest.raises(ValueError, match=r"does not have four cells: '\| 0001 \| First \|'"):
+            _index_entries(
+                _SAMPLE_INDEX.replace(
+                    "| 0001 | First | accepted | 2026-05-03 |", "| 0001 | First |"
+                )
+            )
 
     def test_unreadable_row_fails_loud(self) -> None:
         with pytest.raises(ValueError, match=r"\| 002 \|"):
@@ -127,6 +154,23 @@ class TestIndexMatchesDecisions:
             f"ADR number(s) used twice -- index rows: {twice_rows}; files: "
             f"{twice_files}. Two branches can each claim the next free "
             "number; renumber one of them."
+        )
+
+    def test_the_index_marks_exactly_the_adrs_that_are_not_yet_implemented(self) -> None:
+        # The Status line of the ADR is what exempts it from the docs gates
+        # (see _planned_adrs); the index is what a reader scans, so the two
+        # must agree in both directions.
+        in_index = {
+            number
+            for number, status in _index_entries(INDEX.read_text())
+            if status.startswith(NOT_YET_IMPLEMENTED)
+        }
+        in_adrs = {Path(rel).name[:4] for rel in planned_adrs(REPO_ROOT)}
+        assert in_index == in_adrs, (
+            f"ADR(s) whose Status is '{NOT_YET_IMPLEMENTED} (revisit by ...)' and the rows of "
+            "docs/decisions/README.md that say '"
+            f"{NOT_YET_IMPLEMENTED}' differ: index only {sorted(in_index - in_adrs)}, "
+            f"ADR only {sorted(in_adrs - in_index)}"
         )
 
     def test_every_decision_file_is_numbered(self) -> None:
