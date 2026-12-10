@@ -1,16 +1,29 @@
-"""``runner.block_list.blocked_task_ids``: the task ids the dispatch
-block-list blocks (ADR-0029), read the same way by the selector and the
-terminal-close gate (ADR-0033)."""
+"""``runner.block_list``: the task ids the dispatch block-list blocks
+(ADR-0029), read the same way by the selector and the terminal-close gate
+(ADR-0033), and the locked append of a row to it (ADR-0043)."""
 
 from __future__ import annotations
 
+import contextlib
 import json
+import subprocess
+import sys
+import textwrap
+import threading
+import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
+from claude_task_runner.filelock import LockTimeout
 from claude_task_runner.runner import terminal_gate
-from claude_task_runner.runner.block_list import blocked_task_ids
+from claude_task_runner.runner.block_list import (
+    BLOCK_LOCK_WAIT_S,
+    append_block_row,
+    block_lock_path,
+    blocked_task_ids,
+)
 
 BLOCK_FILE = "needs_acquisition.jsonl"
 LOGGER = "claude_task_runner.runner.block_list"
@@ -156,3 +169,198 @@ def test_the_gate_sees_a_task_id_row_as_a_gate(tmp_path: Path) -> None:
     _write(tmp_path, json.dumps({"task_id": "gated", "block_dispatch": True}).encode())
     assert terminal_gate.already_gated(tmp_path, BLOCK_FILE, "gated")
     assert not terminal_gate.already_gated(tmp_path, BLOCK_FILE, "other")
+
+
+def test_a_row_cut_off_mid_append_blocks_nothing_and_is_read_whole_next_time(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The read takes no lock, so it may see an append part-written. A cut-off
+    object is never JSON: that line blocks nothing, with a WARNING, the rows
+    before it still count, and the whole row blocks on the next read."""
+    whole = _block("cut", note="x" * 40)
+    path = _write(tmp_path, _block("before"))
+    with path.open("ab") as fh:
+        fh.write(whole[:30])
+
+    with caplog.at_level("WARNING", logger=LOGGER):
+        assert blocked_task_ids(tmp_path, BLOCK_FILE) == {"before"}
+    [warning] = _warnings(caplog)
+    assert warning.startswith(f"dispatch block-list {path} line 2 is not JSON (")
+
+    with path.open("ab") as fh:
+        fh.write(whole[30:] + b"\n")
+    assert blocked_task_ids(tmp_path, BLOCK_FILE) == {"before", "cut"}
+
+
+# --- append_block_row: the append, under the register's lock (ADR-0043) -------
+
+
+def _lines(queue_dir: Path) -> list[str]:
+    return (queue_dir / BLOCK_FILE).read_text(encoding="utf-8").split("\n")
+
+
+def test_the_lock_file_is_the_block_files_name_plus_lock(tmp_path: Path) -> None:
+    assert block_lock_path(tmp_path / BLOCK_FILE) == tmp_path / (BLOCK_FILE + ".lock")
+
+
+def test_an_appended_row_is_one_line_and_leaves_the_lock_file_behind(tmp_path: Path) -> None:
+    path = _write(tmp_path, _block("first"))
+    append_block_row(tmp_path, BLOCK_FILE, {"task": "second", "block_dispatch": True, "n": "é"})
+    assert _lines(tmp_path) == [
+        json.dumps({"task": "first", "block_dispatch": True}),
+        json.dumps({"task": "second", "block_dispatch": True, "n": "é"}),
+        "",
+    ]
+    assert blocked_task_ids(tmp_path, BLOCK_FILE) == {"first", "second"}
+    assert block_lock_path(path).exists(), (
+        "the lock file is never deleted: a lock on a gone file is none"
+    )
+
+
+def test_a_missing_register_is_created_by_the_first_append(tmp_path: Path) -> None:
+    append_block_row(tmp_path, BLOCK_FILE, {"task": "t", "block_dispatch": True})
+    assert (tmp_path / BLOCK_FILE).read_text(encoding="utf-8") == (
+        json.dumps({"task": "t", "block_dispatch": True}) + "\n"
+    )
+
+
+def test_a_register_without_a_final_newline_does_not_get_two_rows_on_a_line(
+    tmp_path: Path,
+) -> None:
+    """Two rows run together on a line is a line the queue's readers refuse."""
+    path = tmp_path / BLOCK_FILE
+    path.write_bytes(_block("first"))
+    append_block_row(tmp_path, BLOCK_FILE, {"task": "second", "block_dispatch": True})
+    assert [json.loads(line)["task"] for line in _lines(tmp_path) if line] == ["first", "second"]
+
+
+def test_an_empty_register_gets_no_leading_blank_line(tmp_path: Path) -> None:
+    (tmp_path / BLOCK_FILE).write_bytes(b"")
+    append_block_row(tmp_path, BLOCK_FILE, {"task": "t", "block_dispatch": True})
+    assert _lines(tmp_path)[0] == json.dumps({"task": "t", "block_dispatch": True})
+
+
+def test_a_missing_queue_directory_is_an_os_error(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError):
+        append_block_row(tmp_path / "gone", BLOCK_FILE, {"task": "t", "block_dispatch": True})
+
+
+# The queue's writers (_scripts/acquisition_register.py, update_rows) hold an
+# flock on `<register>.lock` while they read the register, change rows and
+# os.replace it with a temp file. This child does that, slowly, so that a write
+# made meanwhile falls in its window.
+_REWRITER = textwrap.dedent(
+    """
+    import fcntl, json, os, sys, time
+    register, hold = sys.argv[1], float(sys.argv[2])
+    fd = os.open(register + ".lock", os.O_RDWR | os.O_CREAT, 0o664)
+    if sys.argv[3] == "locked":
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    with open(register, "rb") as fh:
+        rows = [json.loads(line) for line in fh.read().splitlines() if line.strip()]
+    print("read", flush=True)
+    time.sleep(hold)
+    for row in rows:
+        row["reviewed"] = True
+    tmp = register + ".tmp"
+    with open(tmp, "w") as fh:
+        fh.write("".join(json.dumps(row) + "\\n" for row in rows))
+    os.replace(tmp, register)
+    """
+)
+
+
+@contextlib.contextmanager
+def _rewriting(
+    queue_dir: Path, hold_s: float, *, locked: bool, finish: bool = True
+) -> Iterator[None]:
+    """A child process is rewriting the register for ``hold_s`` seconds, from
+    its re-read to its replace, holding the lock when ``locked``. At the end of
+    the block it is waited for, so the rewrite is complete (``finish``), or
+    killed, with the register as the block left it."""
+    args = [
+        sys.executable,
+        "-I",
+        "-c",
+        _REWRITER,
+        str(queue_dir / BLOCK_FILE),
+        str(hold_s),
+        "locked" if locked else "unlocked",
+    ]
+    with subprocess.Popen(args, stdout=subprocess.PIPE, text=True) as child:
+        assert child.stdout is not None
+        assert child.stdout.readline().strip() == "read"
+        try:
+            yield
+        finally:
+            if finish:
+                assert child.wait(30) == 0
+            else:
+                child.kill()
+
+
+def _tasks(queue_dir: Path) -> list[str]:
+    return [json.loads(line)["task"] for line in _lines(queue_dir) if line]
+
+
+def test_the_simulated_rewrite_loses_an_unlocked_append(tmp_path: Path) -> None:
+    """The control for the test below: an append that does not take the lock
+    lands in the rewrite's window and is gone once the rewrite replaces the file,
+    so the rewrite is a faithful reproduction of the loss."""
+    _write(tmp_path, _block("old"))
+    with (
+        _rewriting(tmp_path, 0.5, locked=False),
+        (tmp_path / BLOCK_FILE).open("a", encoding="utf-8") as fh,
+    ):
+        fh.write(json.dumps({"task": "lost", "block_dispatch": True}) + "\n")
+    assert _tasks(tmp_path) == ["old"]
+
+
+def test_an_append_made_during_a_rewrite_waits_for_it_and_is_kept(tmp_path: Path) -> None:
+    _write(tmp_path, _block("old"))
+    with _rewriting(tmp_path, 0.5, locked=True):
+        started = time.monotonic()
+        append_block_row(tmp_path, BLOCK_FILE, {"task": "kept", "block_dispatch": True})
+        waited = time.monotonic() - started
+    assert waited > 0.3, "the append went ahead without waiting for the lock"
+    assert _tasks(tmp_path) == ["old", "kept"]
+    assert json.loads(_lines(tmp_path)[0])["reviewed"] is True, "the rewrite itself was kept"
+
+
+def test_appends_made_together_with_a_rewrite_are_all_kept(tmp_path: Path) -> None:
+    _write(tmp_path, _block("old"))
+    errors: list[BaseException] = []
+
+    def append(n: int) -> None:
+        try:
+            append_block_row(tmp_path, BLOCK_FILE, {"task": f"new-{n}", "block_dispatch": True})
+        except Exception as exc:
+            errors.append(exc)
+
+    with _rewriting(tmp_path, 0.4, locked=True):
+        threads = [threading.Thread(target=append, args=(n,)) for n in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+    assert errors == []
+    assert sorted(_tasks(tmp_path)) == sorted(["old", *(f"new-{n}" for n in range(8))])
+
+
+def test_a_lock_held_past_the_wait_raises_and_writes_nothing(tmp_path: Path) -> None:
+    before = _write(tmp_path, _block("old")).read_bytes()
+    with _rewriting(tmp_path, 60.0, locked=True, finish=False):
+        started = time.monotonic()
+        with pytest.raises(LockTimeout) as excinfo:
+            append_block_row(
+                tmp_path, BLOCK_FILE, {"task": "x", "block_dispatch": True}, wait_s=0.3
+            )
+        assert time.monotonic() - started >= 0.3
+        assert (tmp_path / BLOCK_FILE).read_bytes() == before, "the register was written unlocked"
+    lock = block_lock_path(tmp_path / BLOCK_FILE)
+    assert str(excinfo.value) == f"{lock} still held after 0.3s"
+
+
+def test_the_default_wait_is_thirty_seconds() -> None:
+    """The queue's own writers wait this long for the lock (ADR-0043)."""
+    assert BLOCK_LOCK_WAIT_S == 30.0

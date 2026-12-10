@@ -36,6 +36,8 @@ from __future__ import annotations
 
 import json
 import subprocess
+import threading
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -44,6 +46,7 @@ import pytest
 
 from claude_task_runner.config.loader import load_defaults
 from claude_task_runner.config.schema import DispatchSettings
+from claude_task_runner.filelock import flock_exclusive
 from claude_task_runner.queue.schema import RunRecord, Task, TaskState, TokenUsage
 from claude_task_runner.queue.sidecar import list_open_sidecars, sidecar_dir_for, write_response
 from claude_task_runner.queue.store import (
@@ -53,6 +56,7 @@ from claude_task_runner.queue.store import (
     write_task_atomic,
 )
 from claude_task_runner.runner import terminal_gate as terminal_gate_mod
+from claude_task_runner.runner.block_list import append_block_row, block_lock_path
 from claude_task_runner.runner.dispatcher import _apply_open_sidecar, _finalize_state
 from claude_task_runner.runner.orchestrator import _eligible_candidates
 from claude_task_runner.runner.session import ResumeStrategy, SpawnPlan
@@ -247,6 +251,74 @@ class TestTerminalCloseGate:
         monkeypatch.setattr(Path, "open", _boom)
         state, _ = _finalize(worktree, queue_dir, task, pre)
         assert state.status == "completed", "a register problem must not fail a good run"
+
+
+class TestRegisterLock:
+    """The gate appends under the register's lock (ADR-0043)."""
+
+    @staticmethod
+    def _gate(queue_dir: Path) -> bool:
+        return terminal_gate_mod.ensure_terminal_gate(
+            queue_dir=queue_dir,
+            block_file=BLOCK_FILE,
+            task_id="t1",
+            stop_reason="end_turn",
+            deliverable="report.md",
+        )
+
+    def test_waits_for_a_queue_script_that_holds_the_lock_and_then_writes_its_row(
+        self, queue_dir: Path
+    ) -> None:
+        register = queue_dir / BLOCK_FILE
+        register.write_text(json.dumps({"task": "other", "block_dispatch": True}) + "\n")
+        held = threading.Event()
+
+        def rewrite() -> None:
+            # What the queue's update_rows does: lock, re-read, replace.
+            with flock_exclusive(block_lock_path(register), 5.0):
+                held.set()
+                rows = [json.loads(line) for line in register.read_text().splitlines()]
+                time.sleep(0.4)
+                tmp = register.with_name(register.name + ".tmp")
+                tmp.write_text("".join(json.dumps({**r, "seen": True}) + "\n" for r in rows))
+                tmp.replace(register)
+
+        thread = threading.Thread(target=rewrite)
+        thread.start()
+        assert held.wait(5)
+        assert self._gate(queue_dir) is True
+        thread.join(5)
+
+        rows = _rows(queue_dir)
+        assert [r["task"] for r in rows] == ["other", "t1"]
+        assert rows[0]["seen"] is True, "the queue script's rewrite was kept"
+
+    def test_a_lock_held_too_long_leaves_the_task_ungated_with_a_warning(
+        self, queue_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        register = queue_dir / BLOCK_FILE
+        register.write_text(json.dumps({"task": "other", "block_dispatch": True}) + "\n")
+        before = register.read_bytes()
+        lines: list[str] = []
+        monkeypatch.setattr(
+            terminal_gate_mod,
+            "logger",
+            SimpleNamespace(warning=lambda msg, *a: lines.append(msg % a)),
+        )
+        monkeypatch.setattr(
+            terminal_gate_mod,
+            "append_block_row",
+            lambda *args, **kwargs: append_block_row(*args, wait_s=0.2, **kwargs),
+        )
+
+        with flock_exclusive(block_lock_path(register), 1.0):
+            assert self._gate(queue_dir) is False
+
+        assert register.read_bytes() == before, "the row was written without the lock"
+        assert lines == [
+            f"could not auto-gate terminal close for t1 ({block_lock_path(register)} "
+            "still held after 0.2s); task stays ungated"
+        ]
 
 
 class TestAlreadyGated:

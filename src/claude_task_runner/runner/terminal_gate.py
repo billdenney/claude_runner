@@ -34,20 +34,21 @@ close with a deliverable on disk. It is deliberately conservative —
 * it writes ``status: AUTO_GATED`` and records the stop_reason and
   deliverable, so a row it wrote is distinguishable from a curated one and
   can be audited or reversed in bulk;
-* any write failure is swallowed — the gate is an optimisation, and a
-  register problem must never fail a run that genuinely succeeded.
+* it appends under the register's lock (ADR-0043), so a queue script that is
+  rewriting the register cannot drop the row; a lock held too long, like any
+  other write failure, is logged and swallowed — the gate is an optimisation,
+  and a register problem must never fail a run that genuinely succeeded.
 """
 
 from __future__ import annotations
 
-import json
 from datetime import UTC, datetime
 from pathlib import Path
 
 import structlog
 
 from claude_task_runner.queue.sidecar import OpenSidecar, open_sidecars
-from claude_task_runner.runner.block_list import blocked_task_ids
+from claude_task_runner.runner.block_list import append_block_row, blocked_task_ids
 
 logger = structlog.get_logger(__name__)
 
@@ -107,9 +108,12 @@ def ensure_terminal_gate(
 
     No-ops when the feature is off (``block_file`` unset), when the run left
     questions for the operator (:func:`unanswered_asks`), or when a row
-    already exists. The append is a single ``open(..., "a")`` write of one
-    line, which is atomic enough for a JSONL register: concurrent appends
-    interleave by line, never mid-line.
+    already exists. The row is appended with
+    :func:`runner.block_list.append_block_row`, under the register's lock, as
+    one line. When the lock cannot be taken within
+    :data:`runner.block_list.BLOCK_LOCK_WAIT_S`, or the register cannot be
+    written, nothing is written, the failure is logged as a WARNING and the
+    function returns False: the task stays ungated.
     """
     if not block_file or not task_id:
         return False
@@ -154,11 +158,11 @@ def ensure_terminal_gate(
         "detected_at": datetime.now(UTC).isoformat(),
     }
     try:
-        with (queue_dir / block_file).open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(row) + "\n")
+        append_block_row(queue_dir, block_file, row)
     except (OSError, ValueError) as exc:
         # Never fail a run that succeeded because the register could not be
-        # appended to; the task simply stays ungated as it was before.
+        # appended to (a LockTimeout is an OSError); the task simply stays
+        # ungated as it was before.
         logger.warning(
             "could not auto-gate terminal close for %s (%s); task stays ungated",
             task_id,
