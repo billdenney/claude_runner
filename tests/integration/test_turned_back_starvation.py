@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import logging
 import os
-import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -60,16 +59,24 @@ TURN_BACK_EVERYTHING_BUT_READY = (
     '*) echo "DEFERRED: $TASK_ID awaits a trim" >&2; exit 1;; esac'
 )
 
-HELD_UP_S = 0.1
-"""Longer than the fast hook takes to turn a dispatch back, shorter than the slow one."""
 
-TURN_BACK_ODD_ONES_SLOWLY = (
-    'shell:case "$TASK_ID" in ready) exit 0;; '
-    '*[13579]) sleep 0.2; echo "DEFERRED: $TASK_ID awaits a trim" >&2; exit 1;; '
-    '*) echo "DEFERRED: $TASK_ID awaits a trim" >&2; exit 1;; esac'
-)
-"""The same hook, except that the first of each pair of dispatches (the odd
-ids) turns back 0.2 s later than the second."""
+def _is_held(task_id: str) -> bool:
+    """Whether the hold-up hook holds ``task_id``: the first of each pair of
+    dispatches (the odd ids; ``ready`` is not held)."""
+    return task_id != "ready" and task_id[-1] in "13579"
+
+
+def hold_odd_ones_hook(hold_dir: Path) -> str:
+    """The turn-back-everything hook, except that a held task's hook (see
+    :func:`_is_held`) marks that it started and then waits for the file
+    ``release`` in ``hold_dir``."""
+    return (
+        'shell:case "$TASK_ID" in ready) exit 0;; '
+        f'*[13579]) : > "{hold_dir}/$TASK_ID.started"; '
+        f'until [ -e "{hold_dir}/release" ]; do sleep 0.01; done; '
+        'echo "DEFERRED: $TASK_ID awaits a trim" >&2; exit 1;; '
+        '*) echo "DEFERRED: $TASK_ID awaits a trim" >&2; exit 1;; esac'
+    )
 
 
 class _Clock:
@@ -83,10 +90,12 @@ class _Clock:
 class _Supervisor:
     """The tick and the sleep of :func:`daemon.start_daemon`, on a fake clock."""
 
-    def __init__(self, queue_dir: Path, settings: Settings, *, held_up_s: float = 0.0) -> None:
+    def __init__(
+        self, queue_dir: Path, settings: Settings, *, hold_dir: Path | None = None
+    ) -> None:
         self.queue_dir = queue_dir
         self.settings = settings
-        self.held_up_s = held_up_s
+        self.hold_dir = hold_dir
         self.clock = _Clock(START)
         self.slots: dict[str, DispatchSlot] = {}
         self.turn_backs = TurnBackLog(window=10_000)
@@ -103,15 +112,41 @@ class _Supervisor:
     def _join_all(self) -> None:
         for slot in list(self.slots.values()):
             slot.thread.join(timeout=30)
+            assert not slot.thread.is_alive(), "a dispatch thread did not end within 30 s"
+
+    def _hold_up(self, hold_dir: Path) -> None:
+        """The supervisor's thread is held up, as a loaded machine does by
+        chance, at the point where the first of each pair of hooks has ended
+        and the second has not: every hook that is not held ends, and every
+        held one has started and waits. Nothing is timed; the asserts say
+        that this state was reached."""
+        waiting = []
+        for task_id, slot in self.slots.items():
+            if _is_held(task_id) and slot.thread.is_alive():
+                waiting.append(task_id)
+            else:
+                slot.thread.join(timeout=30)
+                assert not slot.thread.is_alive(), f"{task_id} did not end within 30 s"
+        for task_id in waiting:
+            marker = hold_dir / f"{task_id}.started"
+            for _ in range(3000):
+                if marker.exists():
+                    break
+                self.slots[task_id].thread.join(timeout=0.01)
+            assert marker.exists(), f"the hook of {task_id} did not start"
+            assert self.slots[task_id].thread.is_alive(), f"the hook of {task_id} ended unheld"
+        (hold_dir / "release").touch()
 
     def _dispatch_step_done(self) -> None:
-        """After a dispatch step: the supervisor's thread is held up for
-        ``held_up_s`` (a loaded machine does that), and then every dispatch
-        thread ends, so that each one has asked for its refill pass before
-        the sleep looks."""
-        if self.held_up_s:
-            time.sleep(self.held_up_s)
+        """After a dispatch step: with ``hold_dir``, the supervisor's thread
+        is held up first (:meth:`_hold_up`); then every dispatch thread ends,
+        so that each one has asked for its refill pass before the sleep
+        looks."""
+        if self.hold_dir is not None:
+            self._hold_up(self.hold_dir)
         self._join_all()
+        if self.hold_dir is not None:
+            (self.hold_dir / "release").unlink()
 
     def _slice(self, seconds: float) -> None:
         """One slice of the sleep: every dispatch thread ends, then the clock moves."""
@@ -231,13 +266,16 @@ class TestStarvation:
     def test_a_supervisor_held_up_between_the_ends_of_a_pair_changes_nothing(
         self, queue_dir: Path, tmp_path: Path
     ) -> None:
-        """What a loaded machine does by chance, done on purpose: of each pair
-        of dispatches the second hook ends after the first, and the
-        supervisor's thread looks for refill requests in between. The passes,
-        and what each dispatches, are what they are when both end together."""
-        settings = _settings(queue_dir, tmp_path, TURN_BACK_ODD_ONES_SLOWLY, refills=5)
+        """What a loaded machine does by chance, done on purpose: after each
+        dispatch step the supervisor's thread stands still at the point where
+        the first hook of the pair has ended and asked for a refill pass, and
+        the second is held. Then the second is let go. The passes, and what
+        each dispatches, are what they are when both end together."""
+        hold_dir = tmp_path / "hold"
+        hold_dir.mkdir()
+        settings = _settings(queue_dir, tmp_path, hold_odd_ones_hook(hold_dir), refills=5)
         _add(queue_dir, *BOUNCE, "ready")
-        supervisor = _Supervisor(queue_dir, settings, held_up_s=HELD_UP_S)
+        supervisor = _Supervisor(queue_dir, settings, hold_dir=hold_dir)
 
         assert supervisor.tick_until("ready", limit=40) == 3
         assert supervisor.dispatched_by_tick == [
@@ -245,6 +283,9 @@ class TestStarvation:
             BOUNCE[12:24],
             [*BOUNCE[24:35], "ready"],
         ]
+        assert sorted(p.name for p in hold_dir.glob("*.started")) == sorted(
+            f"{task_id}.started" for task_id in BOUNCE if _is_held(task_id)
+        )
 
     def test_without_refills_the_order_alone_dispatches_it_at_tick_18(
         self, queue_dir: Path, tmp_path: Path
