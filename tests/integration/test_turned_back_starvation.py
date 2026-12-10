@@ -9,15 +9,21 @@ ready tasks, which never got a slot.
 
 These tests drive that queue through the supervisor's own tick
 (:func:`orchestrator.tick_dispatch`) and sleep (:func:`daemon.sleep_between_ticks`)
-on a fake clock, with a real hook and the fake ``claude``. Each slice of the
-sleep waits for every dispatch thread to end before the clock moves on, so
-which pass dispatches what is the same on every run.
+on a fake clock, with a real hook and the fake ``claude``. After each dispatch
+step, a tick's or a refill pass's, every dispatch thread is made to end before
+the sleep looks for refill requests, so which pass dispatches what is the same
+on every run. The sleep looks before its first slice, so without that a pass
+could start when only one of a pair of dispatches had asked for it: it waits
+for that one, finds one slot free and dispatches one task, which is the
+supervisor working as designed but leaves how many tasks a tick dispatches to
+how fast the hooks ran.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -54,6 +60,17 @@ TURN_BACK_EVERYTHING_BUT_READY = (
     '*) echo "DEFERRED: $TASK_ID awaits a trim" >&2; exit 1;; esac'
 )
 
+HELD_UP_S = 0.1
+"""Longer than the fast hook takes to turn a dispatch back, shorter than the slow one."""
+
+TURN_BACK_ODD_ONES_SLOWLY = (
+    'shell:case "$TASK_ID" in ready) exit 0;; '
+    '*[13579]) sleep 0.2; echo "DEFERRED: $TASK_ID awaits a trim" >&2; exit 1;; '
+    '*) echo "DEFERRED: $TASK_ID awaits a trim" >&2; exit 1;; esac'
+)
+"""The same hook, except that the first of each pair of dispatches (the odd
+ids) turns back 0.2 s later than the second."""
+
 
 class _Clock:
     def __init__(self, now: datetime) -> None:
@@ -66,9 +83,10 @@ class _Clock:
 class _Supervisor:
     """The tick and the sleep of :func:`daemon.start_daemon`, on a fake clock."""
 
-    def __init__(self, queue_dir: Path, settings: Settings) -> None:
+    def __init__(self, queue_dir: Path, settings: Settings, *, held_up_s: float = 0.0) -> None:
         self.queue_dir = queue_dir
         self.settings = settings
+        self.held_up_s = held_up_s
         self.clock = _Clock(START)
         self.slots: dict[str, DispatchSlot] = {}
         self.turn_backs = TurnBackLog(window=10_000)
@@ -85,6 +103,15 @@ class _Supervisor:
     def _join_all(self) -> None:
         for slot in list(self.slots.values()):
             slot.thread.join(timeout=30)
+
+    def _dispatch_step_done(self) -> None:
+        """After a dispatch step: the supervisor's thread is held up for
+        ``held_up_s`` (a loaded machine does that), and then every dispatch
+        thread ends, so that each one has asked for its refill pass before
+        the sleep looks."""
+        if self.held_up_s:
+            time.sleep(self.held_up_s)
+        self._join_all()
 
     def _slice(self, seconds: float) -> None:
         """One slice of the sleep: every dispatch thread ends, then the clock moves."""
@@ -106,6 +133,7 @@ class _Supervisor:
             claude_executable=self.settings.claude.executable,
             turn_backs=self.turn_backs,
         )
+        self._dispatch_step_done()
         self.snapshot = daemon_mod.sleep_between_ticks(
             wakeup_at=None,
             settings=self.settings,
@@ -127,7 +155,7 @@ class _Supervisor:
 
     def _refill_pass(self, snapshot: SupervisorSnapshot) -> SupervisorSnapshot:
         self.before_each_selection()
-        return daemon_mod.run_refill_pass(
+        snapshot = daemon_mod.run_refill_pass(
             snapshot,
             queue_dir=self.queue_dir,
             settings=self.settings,
@@ -136,6 +164,8 @@ class _Supervisor:
             turn_backs=self.turn_backs,
             state_path=self.state_path,
         )
+        self._dispatch_step_done()
+        return snapshot
 
     def tick_until(self, task_id: str, limit: int) -> int:
         """Tick until ``task_id`` is dispatched; the tick it was, or 0."""
@@ -197,6 +227,24 @@ class TestStarvation:
             [*BOUNCE[24:35], "ready"],
         ]
         assert [d.turned_back for d in supervisor.turn_backs.recent()] == [True] * 35 + [False]
+
+    def test_a_supervisor_held_up_between_the_ends_of_a_pair_changes_nothing(
+        self, queue_dir: Path, tmp_path: Path
+    ) -> None:
+        """What a loaded machine does by chance, done on purpose: of each pair
+        of dispatches the second hook ends after the first, and the
+        supervisor's thread looks for refill requests in between. The passes,
+        and what each dispatches, are what they are when both end together."""
+        settings = _settings(queue_dir, tmp_path, TURN_BACK_ODD_ONES_SLOWLY, refills=5)
+        _add(queue_dir, *BOUNCE, "ready")
+        supervisor = _Supervisor(queue_dir, settings, held_up_s=HELD_UP_S)
+
+        assert supervisor.tick_until("ready", limit=40) == 3
+        assert supervisor.dispatched_by_tick == [
+            BOUNCE[0:12],
+            BOUNCE[12:24],
+            [*BOUNCE[24:35], "ready"],
+        ]
 
     def test_without_refills_the_order_alone_dispatches_it_at_tick_18(
         self, queue_dir: Path, tmp_path: Path
