@@ -1059,11 +1059,12 @@ class DispatchSettings(_StrictModel):
     candidate selector reads this JSONL file each tick and skips any
     task whose id appears (as ``task`` or ``task_id``) in an entry marked
     ``"block_dispatch": true`` — WITHOUT spawning a dispatch that a
-    pre-dispatch hook would only defer. This makes an operator's known-blocked parking (e.g. a paper
-    awaiting a supplement) visible to the *selector*, not just the hook,
-    so a permanently-blocked task stops burning a dispatch+defer cycle
-    every ``deferral_recheck_cooldown_s`` — which, on a low-concurrency
-    account, briefly re-occupies the only slot each cooldown.
+    pre-dispatch hook would only defer. This makes an operator's
+    known-blocked parking (e.g. a paper awaiting a supplement) visible to
+    the *selector*, not just the hook, so a permanently-blocked task stops
+    burning a dispatch+defer cycle every ``deferral_recheck_cooldown_s`` —
+    which, on a low-concurrency account, briefly re-occupies the only slot
+    each cooldown.
 
     Fail-safe: a missing file, or a malformed / non-matching line, means
     "not blocked" — the task dispatches and the hook enforces the block

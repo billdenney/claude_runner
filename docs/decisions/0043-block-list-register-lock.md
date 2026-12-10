@@ -3,7 +3,8 @@
 - **Date:** 2026-12-10
 - **Status:** accepted
 - **Related:** ADR-0029 (the block-list the selector reads), ADR-0033 (the
-  terminal-close gate, the runner's only writer to it)
+  terminal-close gate, the runner's only writer to it; this ADR changes how it
+  appends, and leaves its row and its rules unchanged)
 
 ## Context
 
@@ -76,7 +77,15 @@ The runner has one reader of the register and one writer.
   terminal gate logs a WARNING that names the lock file and leaves the task
   ungated, as it does for every write failure (ADR-0033: a register problem
   must not fail a run that succeeded). The failure is now visible, where a
-  lost row was not.
+  lost row was not. A write that fails part-way, on a full disk for example,
+  can leave a cut-off last line; the newline that the next append puts first
+  keeps the next row on a line of its own. The runner's reader warns about the
+  cut-off line, as for any line that is not JSON; a strict reader, such as the
+  queue's, refuses it until someone repairs it.
+- **`already_gated`**, the check for an existing row before the append, runs
+  without the lock, so two gates for one task that run at the same moment can
+  each append a row. The second row is a duplicate with the same effect, which
+  is harmless; the lock keeps rows from being lost, not from being repeated.
 
 No other runner code opens a register file.
 
