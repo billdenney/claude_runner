@@ -50,6 +50,7 @@ numbered file. ADRs are never edited after acceptance, except to mark
 | 0040 | The TTY capture waits for the complete `/usage` panel, which may have no 5-hour window | accepted | 2026-11-05 |
 | 0041 | `early_pct = 0` confines an account to an end-of-week window | accepted | 2026-11-10 |
 | 0042 | Tasks the pre-dispatch hook turns back no longer starve ready work | accepted | 2026-12-07 |
+| 0043 | The runner takes the queue's register lock to append to the block-list | accepted | 2026-12-10 |
 
 ## Template
 

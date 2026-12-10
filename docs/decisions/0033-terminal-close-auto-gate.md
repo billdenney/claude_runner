@@ -151,3 +151,12 @@ task with the answer it is waiting for.
 `ensure_terminal_gate` restores the earlier gate exactly. The row format and
 the register are unchanged, so rows written before and after this change
 read the same.
+
+## Amendment (2026-12-10) — the row is appended under the register's lock
+
+The row was added with a bare `open(..., "a")`, which a queue script's rewrite
+of the register (read, change, `os.replace`, under its own lock) could drop.
+`ensure_terminal_gate` now appends through `block_list.append_block_row`, under
+the register's `<register>.lock`; see ADR-0043, which also records that the
+selector's reader accepts `task_id` as well as `task`. The row's format, and the
+rule that a write failure never fails a run, are unchanged.

@@ -391,7 +391,10 @@ git_timeout_s         = 300
 # which on a low-`max_concurrency` account briefly re-occupies the only
 # slot each cooldown. Fail-safe: a missing file / malformed line / row
 # without the flag means "not blocked" — the task dispatches and the
-# hook enforces the block, so a broken list never strands work. Unset
+# hook enforces the block, so a broken list never strands work. A row
+# names its task in `task` or `task_id`. The file is the queue's: when the
+# runner appends a row to it (ADR-0033) it holds `<file>.lock`, the lock
+# the queue's own scripts hold while they rewrite it (ADR-0043). Unset
 # (the default) disables the feature; queues without the convention are
 # unaffected.
 # ---------------------------------------------------------------------------
