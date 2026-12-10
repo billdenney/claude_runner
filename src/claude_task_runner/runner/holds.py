@@ -39,6 +39,9 @@ REVIEW_HOLD_PREFIX = "review hold: "
 _HASH_CHUNK = 1 << 20
 """Bytes read at a time while hashing a file."""
 
+_NUL_IN_PATH_ERROR = "path contains a NUL byte"
+"""The error recorded for an input path that has a NUL byte in it."""
+
 
 def _sha256(path: str) -> tuple[str | None, str | None]:
     """``(hex digest, None)`` of ``path``'s contents, or ``(None, why)``."""
@@ -61,10 +64,13 @@ def _stat(path: str) -> tuple[os.stat_result | None, str | None]:
         return None, None
     except OSError as exc:
         return None, exc.strerror or str(exc)
-    except ValueError as exc:
+    except ValueError:
         # A NUL byte in a hand-edited path, which no file has: an error for
-        # this hold, not one that stops the selector for every task.
-        return None, str(exc)
+        # this hold, not one that stops the selector for every task. Python
+        # words the refusal differently by version ("embedded null byte",
+        # "stat: embedded null character in path"), and the recorded error is
+        # compared with the next check's, so the message is fixed here.
+        return None, _NUL_IN_PATH_ERROR
 
 
 CTIME_SLACK_NS = 1_000_000_000

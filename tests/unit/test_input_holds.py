@@ -119,7 +119,7 @@ def test_a_path_with_a_nul_byte_is_a_stat_error_not_a_crash() -> None:
         inputs=[InputFingerprint(path="/q/a\0b.pdf", exists=False)],
     )
     assert fingerprint("/q/a\0b.pdf") == InputFingerprint(
-        path="/q/a\0b.pdf", exists=False, error="stat: embedded null character in path"
+        path="/q/a\0b.pdf", exists=False, error="path contains a NUL byte"
     )
     assert input_change(hold) == InputChange(["/q/a\0b.pdf changed"], None)
 
