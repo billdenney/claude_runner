@@ -58,19 +58,23 @@ def _sha256(path: str) -> tuple[str | None, str | None]:
 def _stat(path: str) -> tuple[os.stat_result | None, str | None]:
     """``(stat, None)``, ``(None, None)`` when ``path`` does not exist, or
     ``(None, why)`` when it cannot be stat'ed for another reason."""
+    if "\0" in path:
+        # A hand-edited path no file can have: an error for this hold, not one
+        # that stops the selector for every task. CPython words the refusal
+        # differently by version ("embedded null byte", "stat: embedded null
+        # character in path") and the recorded error is compared with the next
+        # check's, so the message is fixed here, before the stat.
+        return None, _NUL_IN_PATH_ERROR
     try:
         return os.stat(path), None
     except (FileNotFoundError, NotADirectoryError):
         return None, None
     except OSError as exc:
         return None, exc.strerror or str(exc)
-    except ValueError:
-        # A NUL byte in a hand-edited path, which no file has: an error for
-        # this hold, not one that stops the selector for every task. Python
-        # words the refusal differently by version ("embedded null byte",
-        # "stat: embedded null character in path"), and the recorded error is
-        # compared with the next check's, so the message is fixed here.
-        return None, _NUL_IN_PATH_ERROR
+    except ValueError as exc:
+        # Nothing else is known to make a stat refuse a str, but an error here
+        # must stay one hold's error.
+        return None, str(exc)
 
 
 CTIME_SLACK_NS = 1_000_000_000
