@@ -25,6 +25,8 @@ from pydantic import BaseModel
 from claude_task_runner.config.loader import ConfigError, load_settings
 from claude_task_runner.config.schema import Settings
 
+from ._planned_adrs import is_planned
+
 REPO_ROOT = Path(__file__).parent.parent.parent
 DOCS_DIR = REPO_ROOT / "docs"
 
@@ -189,6 +191,26 @@ def _doc_files() -> list[Path]:
     return sorted(DOCS_DIR.rglob("*.md"))
 
 
+def _unknown_refs(doc: Path) -> list[str]:
+    """Report each config reference in ``doc`` that the schema does not define.
+
+    An ADR whose Status is "accepted; not yet implemented" reports nothing (see
+    ``_planned_adrs``): it names keys that are planned, and no other doc is
+    exempt.
+    """
+    rel = doc.relative_to(REPO_ROOT)
+    if is_planned(rel.as_posix(), REPO_ROOT):
+        return []
+    bad: list[str] = []
+    for lineno, path in _iter_doc_refs(doc.read_text()):
+        if _is_retired(path) or _is_known(path):
+            continue
+        table, _, field = path.partition(".")
+        shown = f"[{table}].{field}" if field else f"[{table}]"
+        bad.append(f"  {rel}:{lineno}: {shown}")
+    return bad
+
+
 class _Leaf(BaseModel):
     depth: int
 
@@ -288,13 +310,7 @@ class TestDocsMatchSchema:
 
     @pytest.mark.parametrize("doc", _doc_files(), ids=lambda p: p.name)
     def test_every_config_reference_exists(self, doc: Path) -> None:
-        bad: list[str] = []
-        for lineno, path in _iter_doc_refs(doc.read_text()):
-            if _is_retired(path) or _is_known(path):
-                continue
-            table, _, field = path.partition(".")
-            shown = f"[{table}].{field}" if field else f"[{table}]"
-            bad.append(f"  {doc.relative_to(REPO_ROOT)}:{lineno}: {shown}")
+        bad = _unknown_refs(doc)
         assert not bad, (
             "Config reference(s) in docs that the schema does not define.\n"
             'Every settings model is extra="forbid", so an operator '
@@ -302,7 +318,10 @@ class TestDocsMatchSchema:
             + "\n".join(bad)
             + "\nFix the docs, add the field to config/schema.py, or -- only "
             "for a key docs describe as retired -- add it to "
-            "RETIRED_KEYS in this file."
+            "RETIRED_KEYS in this file. An ADR for a key that is planned but "
+            "not built yet takes the Status 'accepted; not yet implemented "
+            "(revisit by YYYY-MM-DD)' instead, and no other doc may name the "
+            "key until it is built."
         )
 
 
