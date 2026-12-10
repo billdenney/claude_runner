@@ -557,6 +557,6 @@ def test_a_log_mtime_no_datetime_can_hold_is_no_sign_of_life(
 
     assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == [
         f"{log} has an mtime no datetime can hold (timestamp 1000000000000.0 is out of range: "
-        "year 33658 is out of range); the silent-orphan reaper does not count it as a sign "
+        "outside the years 1 to 9999); the silent-orphan reaper does not count it as a sign "
         "of life for t-log"
     ]

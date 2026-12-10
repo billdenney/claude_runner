@@ -33,6 +33,7 @@ from typing import get_args
 import pytest
 
 from claude_task_runner.cli.install_skills_cmd import _packaged_skill_dir
+from claude_task_runner.clock import out_of_range_message
 from claude_task_runner.config.loader import (
     PER_ACCOUNT_TOML_NAME,
     ConfigError,
@@ -1331,8 +1332,16 @@ def test_unreadable_supervisor_json(
 @pytest.mark.parametrize(
     ("mtime", "error"),
     [
-        pytest.param(253402300800.0, "year 10000 is out of range", id="year-10000"),
-        pytest.param(1e20, "timestamp out of range for platform time_t", id="past-time_t"),
+        pytest.param(
+            253402300800.0,
+            "timestamp 253402300800.0 is out of range: outside the years 1 to 9999",
+            id="year-10000",
+        ),
+        pytest.param(
+            1e20,
+            "timestamp 1e+20 is out of range: outside the platform's time_t",
+            id="past-time_t",
+        ),
     ],
 )
 def test_a_supervisor_json_mtime_no_datetime_can_hold_leaves_the_record_readable(
@@ -1363,12 +1372,39 @@ def test_a_supervisor_json_mtime_no_datetime_can_hold_leaves_the_record_readable
 
 
 def _fromtimestamp_error(timestamp: float) -> str:
-    """What this interpreter's ``fromtimestamp`` says about ``timestamp``.
-    At 2**63 Python 3.11.1 raises OSError (errno 75); 3.11.15 and 3.12 on
-    raise OverflowError."""
+    """The package's words for how this interpreter's ``fromtimestamp`` fails
+    on ``timestamp``. At 2**63 Python 3.11.1 raises OSError (errno 75);
+    3.11.15 and 3.12 on raise OverflowError, so the kind of refusal, and with
+    it the words, come from the interpreter."""
     with pytest.raises((ValueError, OverflowError, OSError)) as raised:
         datetime.fromtimestamp(timestamp, UTC)
-    return str(raised.value)
+    return out_of_range_message(timestamp, raised.value)
+
+
+@pytest.mark.parametrize(
+    ("timestamp", "refusal"),
+    [
+        pytest.param(253402300800.0, ValueError("year 10000 is out of range"), id="year"),
+        pytest.param(float("nan"), ValueError("cannot convert float NaN to integer"), id="nan"),
+        pytest.param(
+            1e20, OverflowError("timestamp out of range for platform time_t"), id="time_t"
+        ),
+        pytest.param(float("inf"), OverflowError("cannot convert float infinity"), id="inf"),
+        pytest.param(
+            2.0**63, OSError(75, "Value too large for defined data type"), id="gmtime-errno"
+        ),
+        pytest.param(1.5, OSError("no errno"), id="gmtime-without-errno"),
+    ],
+)
+def test_the_report_words_an_out_of_range_timestamp_as_the_package_does(
+    timestamp: float, refusal: Exception
+) -> None:
+    """The report runs under the system python3 and repeats
+    ``clock.out_of_range_message``; one case for each of its branches keeps
+    the two equal."""
+    assert _report_module().out_of_range_message(timestamp, refusal) == out_of_range_message(
+        timestamp, refusal
+    )
 
 
 def test_a_real_supervisor_json_mtime_past_time_t_is_reported_as_unknown(

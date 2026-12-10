@@ -723,8 +723,8 @@ def test_last_log_write_at_clamps_to_the_attempt(
 @pytest.mark.parametrize(
     ("timestamp", "reason"),
     [
-        pytest.param(253402300800.0, "year 10000 is out of range", id="year-10000"),
-        pytest.param(1e20, "timestamp out of range for platform time_t", id="past-time_t"),
+        pytest.param(253402300800.0, "outside the years 1 to 9999", id="year-10000"),
+        pytest.param(1e20, "outside the platform's time_t", id="past-time_t"),
     ],
 )
 def test_last_log_write_at_dates_an_out_of_range_mtime_now(
@@ -1635,7 +1635,7 @@ def test_adopt_counts_silence_from_now_for_a_log_mtime_no_datetime_can_hold(
 
     assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == [
         f"{log} has an mtime no datetime can hold (timestamp 253402300800.0 is out of range: "
-        "year 10000 is out of range); counting its silence from now"
+        "outside the years 1 to 9999); counting its silence from now"
     ]
 
 
@@ -1664,5 +1664,5 @@ def test_finalize_exited_dates_a_log_mtime_no_datetime_can_hold_now(
     assert outcome.run_record.finished_at == _RESTART
     assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == [
         f"{log} has an mtime no datetime can hold (timestamp 253402300800.0 is out of range: "
-        "year 10000 is out of range); dating the run that wrote it at now"
+        "outside the years 1 to 9999); dating the run that wrote it at now"
     ]

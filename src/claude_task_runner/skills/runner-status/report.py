@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import glob
 import json
+import math
 import os
 import re
 import sys
@@ -258,6 +259,26 @@ def _read(path: str) -> str:
         return ""
 
 
+def out_of_range_message(timestamp: float, exc: Exception) -> str:
+    """What to say about ``timestamp``, which ``fromtimestamp`` refused with ``exc``.
+
+    The words of ``claude_task_runner.clock.out_of_range_message``, which this
+    script, running under the system python3, cannot import; a test keeps the
+    two equal. The interpreter's own text for the refusal changes between
+    Python versions.
+    """
+    if isinstance(exc, OverflowError):
+        reason = "outside the platform's time_t"
+    elif isinstance(exc, OSError):
+        errno = f" (errno {exc.errno})" if exc.errno is not None else ""
+        reason = f"the C library's gmtime rejects it{errno}"
+    elif math.isnan(timestamp):
+        reason = "not a number"
+    else:
+        reason = "outside the years 1 to 9999"
+    return f"timestamp {timestamp!r} is out of range: {reason}"
+
+
 def _parse_time(text: object) -> datetime | None:
     if not text:
         return None
@@ -392,14 +413,19 @@ def gather() -> Facts:
         # The save time is read on its own, so a modification time no date
         # can hold leaves the record itself readable.
         try:
-            saved_at = datetime.fromtimestamp(sup_json.stat().st_mtime, UTC)
-        except (OSError, ValueError, OverflowError) as exc:
-            # fromtimestamp raises ValueError for a year outside 1..9999,
-            # OverflowError past the platform's time_t, and OSError when
-            # gmtime rejects a value that fits time_t. This script runs
-            # under the system python3 and cannot import the package's
-            # clock.utc_from_timestamp, which turns all three into one error.
+            mtime = sup_json.stat().st_mtime
+        except OSError as exc:
             saved_at_error = str(exc)
+        else:
+            try:
+                saved_at = datetime.fromtimestamp(mtime, UTC)
+            except (OSError, ValueError, OverflowError) as exc:
+                # fromtimestamp raises ValueError for a year outside 1..9999,
+                # OverflowError past the platform's time_t, and OSError when
+                # gmtime rejects a value that fits time_t. This script runs
+                # under the system python3 and cannot import the package's
+                # clock.utc_from_timestamp, which turns all three into one error.
+                saved_at_error = out_of_range_message(mtime, exc)
 
     log_path = runtime / "supervisor.log"
     candidates = [

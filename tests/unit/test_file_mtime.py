@@ -59,9 +59,9 @@ def test_an_mtime_no_datetime_can_hold_is_reported_once(
     assert (first, again, moved) == (None, None, None)
     assert _warnings(caplog) == [
         f"{path} has an mtime no datetime can hold (timestamp 253402300800.0 is out of range: "
-        "year 10000 is out of range); dating the run at now",
+        "outside the years 1 to 9999); dating the run at now",
         f"{path} has an mtime no datetime can hold (timestamp 253402300801.0 is out of range: "
-        "year 10000 is out of range); dating the run at now",
+        "outside the years 1 to 9999); dating the run at now",
     ]
 
 
@@ -80,7 +80,7 @@ def test_an_mtime_past_time_t_is_none_with_a_warning(
 
     assert _warnings(caplog) == [
         f"{path} has an mtime no datetime can hold (timestamp 1e+20 is out of range: "
-        "timestamp out of range for platform time_t); skipping it"
+        "outside the platform's time_t); skipping it"
     ]
 
 
@@ -100,7 +100,7 @@ def test_each_consequence_is_reported_once(
 
     out_of_range = (
         f"{path} has an mtime no datetime can hold (timestamp 1e+20 is out of range: "
-        "timestamp out of range for platform time_t)"
+        "outside the platform's time_t)"
     )
     assert _warnings(caplog) == [
         f"{out_of_range}; not counting it",
