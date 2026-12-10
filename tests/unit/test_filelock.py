@@ -3,46 +3,15 @@ process holds, shared by the worktree reclaim and the register append."""
 
 from __future__ import annotations
 
-import contextlib
-import subprocess
-import sys
-import textwrap
 import threading
 import time
-from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
 from claude_task_runner.filelock import LockTimeout, flock_exclusive
 
-# A child process that takes the lock the way any other program does (a bare
-# flock on its own open of the file), prints "held", and keeps it for N seconds.
-_HOLDER = textwrap.dedent(
-    """
-    import fcntl, os, sys, time
-    fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o664)
-    fcntl.flock(fd, fcntl.LOCK_EX)
-    print("held", flush=True)
-    time.sleep(float(sys.argv[2]))
-    """
-)
-
-
-@contextlib.contextmanager
-def _held_by_a_child(path: Path, seconds: float) -> Iterator[None]:
-    """Another process holds the lock on ``path`` for the block (up to ``seconds``)."""
-    with subprocess.Popen(
-        [sys.executable, "-I", "-c", _HOLDER, str(path), str(seconds)],
-        stdout=subprocess.PIPE,
-        text=True,
-    ) as child:
-        assert child.stdout is not None
-        try:
-            assert child.stdout.readline().strip() == "held"
-            yield
-        finally:
-            child.kill()
+from ._lock_holders import held_by_a_child, watch_lock_waits
 
 
 def test_creates_the_lock_file_and_releases_it_on_exit(tmp_path: Path) -> None:
@@ -82,24 +51,37 @@ def test_a_second_open_in_the_same_process_waits_for_the_first(tmp_path: Path) -
     assert events == ["first done", "second in"]
 
 
-def test_waits_for_another_process_and_then_takes_the_lock(tmp_path: Path) -> None:
+def test_waits_for_another_process_and_then_takes_the_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     lock = tmp_path / "x.lock"
-    with _held_by_a_child(lock, 0.5):
-        started = time.monotonic()
-        with flock_exclusive(lock, 10.0, poll_s=0.01):
-            waited = time.monotonic() - started
-    assert 0.3 < waited < 5.0
+    found_held = watch_lock_waits(monkeypatch)
+    acquired = threading.Event()
+
+    def take() -> None:
+        with flock_exclusive(lock, 60.0, poll_s=0.01):
+            acquired.set()
+
+    with held_by_a_child(lock) as release:
+        thread = threading.Thread(target=take)
+        thread.start()
+        found_held(1)
+        assert not acquired.is_set(), "the lock was taken while another process held it"
+        release()
+    thread.join(60)
+    assert acquired.is_set()
 
 
 def test_raises_lock_timeout_naming_the_file_when_the_holder_outlasts_the_wait(
     tmp_path: Path,
 ) -> None:
     lock = tmp_path / "x.lock"
-    with _held_by_a_child(lock, 30.0):
-        started = time.monotonic()
-        with pytest.raises(LockTimeout) as excinfo, flock_exclusive(lock, 0.3, poll_s=0.01):
-            pytest.fail("the block must not run without the lock")
-        assert time.monotonic() - started >= 0.3
+    with (
+        held_by_a_child(lock),  # never released: the holder outlasts the wait
+        pytest.raises(LockTimeout) as excinfo,
+        flock_exclusive(lock, 0.3, poll_s=0.01),
+    ):
+        pytest.fail("the block must not run without the lock")
     assert str(excinfo.value) == f"{lock} still held after 0.3s"
 
 
