@@ -132,3 +132,27 @@ def test_the_terminal_gate_reads_what_the_selector_reads(tmp_path: Path) -> None
 
     for task_id in ("blocked", "cleared", "damaged", "dam�aged", "absent"):
         assert terminal_gate.already_gated(tmp_path, BLOCK_FILE, task_id) is (task_id in blocked)
+
+
+def test_a_task_id_row_blocks_like_a_task_row(tmp_path: Path) -> None:
+    """The queue's own gate reads ``task_id`` as well as ``task``
+    (``acquisition_gate.blocks_task``); a row with both blocks both ids. A
+    ``task_id`` that is empty, not a string, or on a row that is not flagged
+    with JSON true blocks nothing."""
+    _write(
+        tmp_path,
+        json.dumps({"task_id": "by-task-id", "block_dispatch": True}).encode(),
+        json.dumps({"task": "by-task", "task_id": "by-both", "block_dispatch": True}).encode(),
+        json.dumps({"task_id": "", "block_dispatch": True}).encode(),
+        json.dumps({"task_id": 7, "block_dispatch": True}).encode(),
+        json.dumps({"task_id": "unflagged", "block_dispatch": False}).encode(),
+        json.dumps({"task_id": "string-true", "block_dispatch": "true"}).encode(),
+        json.dumps({"task_id": "no-flag"}).encode(),
+    )
+    assert blocked_task_ids(tmp_path, BLOCK_FILE) == {"by-task-id", "by-task", "by-both"}
+
+
+def test_the_gate_sees_a_task_id_row_as_a_gate(tmp_path: Path) -> None:
+    _write(tmp_path, json.dumps({"task_id": "gated", "block_dispatch": True}).encode())
+    assert terminal_gate.already_gated(tmp_path, BLOCK_FILE, "gated")
+    assert not terminal_gate.already_gated(tmp_path, BLOCK_FILE, "other")

@@ -16,10 +16,15 @@ from claude_task_runner.once import first_time
 
 logger = logging.getLogger(__name__)
 
+# The keys that name the task a row blocks. A queue's own gate honours both
+# (``acquisition_gate.blocks_task``); the runner's terminal gate writes ``task``.
+_TASK_KEYS = ("task", "task_id")
+
 
 def blocked_task_ids(queue_dir: Path, block_file: str | None) -> set[str]:
     """The task ids ``block_file`` blocks: those of its rows that are JSON
-    objects with ``block_dispatch`` true and a non-empty string ``task``.
+    objects with ``block_dispatch`` true and a non-empty string ``task`` or
+    ``task_id``; a row with both blocks both, as the queue's own gate reads it.
 
     ``block_file`` is relative to ``queue_dir``; ``None`` or empty means the
     feature is off, and blocks nothing. Each line is parsed on its own. A
@@ -70,7 +75,8 @@ def blocked_task_ids(queue_dir: Path, block_file: str | None) -> set[str]:
                 )
             continue
         if isinstance(row, dict) and row.get("block_dispatch") is True:
-            task = row.get("task")
-            if isinstance(task, str) and task:
-                blocked.add(task)
+            for key in _TASK_KEYS:
+                task = row.get(key)
+                if isinstance(task, str) and task:
+                    blocked.add(task)
     return blocked

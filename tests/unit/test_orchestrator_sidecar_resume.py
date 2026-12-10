@@ -647,6 +647,23 @@ def test_eligible_candidates_block_file_does_not_skip_other_tasks(queue_dir: Pat
     assert "t-blocked" not in eligible
 
 
+def test_eligible_candidates_skips_a_task_blocked_by_a_task_id_row(queue_dir: Path) -> None:
+    """The queue's own gate reads a block row's ``task_id`` as well as its
+    ``task``; the selector must agree, or a task its gate blocks is dispatched."""
+    blocked = _make_task("t-blocked-by-task-id")
+    ready = _make_task("t-ready")
+    _write_task_yaml(queue_dir, blocked)
+    _write_task_yaml(queue_dir, ready)
+    name = _write_block_file(
+        queue_dir,
+        "needs_acquisition.jsonl",
+        ['{"task_id": "t-blocked-by-task-id", "status": "EXTRACTED", "block_dispatch": true}'],
+    )
+
+    eligible = {t.id for t in _eligible_candidates(queue_dir, {}, set(), now=_NOW, block_file=name)}
+    assert eligible == {"t-ready"}
+
+
 # --- Mechanical readiness gates: `requires` (ADR-0030) -------------------
 #
 # A task waiting on a file is kept OUT of the candidate set by the selector
