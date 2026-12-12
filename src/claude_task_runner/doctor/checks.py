@@ -616,7 +616,7 @@ def check_queue_perms_for_linux_users(settings: Settings, queue_dir: Path) -> Ch
         if target_group is None:
             target_group = st.st_gid
         mode = st.st_mode
-        if not (mode & 0o060):
+        if not mode & 0o020:  # the group's write bit alone: read does not let it create files
             issues.append(
                 f"{path}: not group-writable (mode={oct(mode & 0o777)}). "
                 "Newly-created files will not inherit write access for other "
