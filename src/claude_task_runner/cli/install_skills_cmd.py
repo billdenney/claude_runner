@@ -41,6 +41,7 @@ from claude_task_runner.cli._helpers import (
     CWD_DEFAULT_LABEL,
     literal,
     load_settings_or_exit,
+    require_queue_option,
     resolve_per_queue_config,
     styled,
 )
@@ -117,7 +118,8 @@ def skills_dirs(settings: Settings | None = None) -> list[tuple[str, Path]]:
 
 def _targets_or_exit(console: Console, config: Path | None, queue_dir: Path) -> list[Path]:
     """The skills directories for the queue at ``queue_dir``, or exit 2 naming why."""
-    settings = load_settings_or_exit(resolve_per_queue_config(config, queue_dir), console)
+    queue = require_queue_option(queue_dir, console)
+    settings = load_settings_or_exit(resolve_per_queue_config(config, queue), console)
     try:
         return [path for _label, path in skills_dirs(settings)]
     except ConfigDirError as exc:
