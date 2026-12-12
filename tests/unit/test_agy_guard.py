@@ -1493,6 +1493,17 @@ class TestRoundThreeFindings:
         assert "the guard cannot evaluate the directory this line cd's into ($d)" in reason, reason
         assert "may not write through" not in reason
 
+    @pytest.mark.parametrize("command", ["touch $f", "echo hi > $OUT", "cp a $dst", "mv $f old"])
+    def test_r5_with_the_working_directory_at_the_home_a_written_expansion_is_refused(
+        self, config: GuardConfig, tmp_path: Path, command: str
+    ) -> None:
+        """Nothing keeps a task's ``working_dir`` from being the worker's home (the workspace
+        check asks for a directory the user owns, which the home is), and from there a written
+        expansion starts at the home: refused by design, as the reason says."""
+        reason = protected_reason(command, str(tmp_path / "home"), config)
+        assert reason is not None and "literal path works" in reason, command
+        assert protected_reason(command, "/work", config) is None, command
+
     # --- R6: a comment is not read; each case is near the home, so reverting the skip shows it --
     @pytest.mark.parametrize(
         "command",
