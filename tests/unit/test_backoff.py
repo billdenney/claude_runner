@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -496,6 +497,43 @@ class TestAClockThatSteppedBack:
         out = decide(state=state, supervisor_alive=True, settings=_settings(), clock=clock)
         assert out.verdict is WatchdogVerdict.SKIP
         assert out.new_state.recent_restarts == []
+
+    def test_dropping_future_stamps_is_logged_once_with_their_count_and_the_newest(
+        self, clock: FakeClock, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A clock step is otherwise invisible: the stamps vanish without a trace."""
+        stamps = [
+            clock.now() - timedelta(minutes=5),
+            clock.now() + timedelta(hours=1),
+            clock.now() + timedelta(hours=6),
+            clock.now() + timedelta(hours=2),
+        ]
+        state = WatchdogState(recent_restarts=stamps)
+        with caplog.at_level(logging.DEBUG, logger="claude_task_runner.cron.backoff"):
+            decide(state=state, supervisor_alive=False, settings=_settings(), clock=clock)
+        assert [(r.name, r.levelno, r.getMessage()) for r in caplog.records] == [
+            (
+                "claude_task_runner.cron.backoff",
+                logging.WARNING,
+                f"dropped 3 restart stamp(s) later than now ({clock.now().isoformat()}), "
+                f"the newest {(clock.now() + timedelta(hours=6)).isoformat()}: "
+                "the clock stepped back since they were recorded",
+            )
+        ]
+
+    def test_stamps_that_are_merely_old_or_current_are_not_a_warning(
+        self, clock: FakeClock, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        state = WatchdogState(
+            recent_restarts=[
+                clock.now() - STALE_RESTART_AGE - timedelta(hours=1),
+                clock.now() - timedelta(minutes=5),
+                clock.now(),
+            ]
+        )
+        with caplog.at_level(logging.DEBUG, logger="claude_task_runner.cron.backoff"):
+            decide(state=state, supervisor_alive=False, settings=_settings(), clock=clock)
+        assert caplog.records == []
 
     def test_a_restart_at_this_very_moment_still_counts_and_so_do_the_ones_before_it(
         self, clock: FakeClock

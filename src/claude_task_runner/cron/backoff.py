@@ -42,6 +42,7 @@ maybe restart → write state).
 from __future__ import annotations
 
 import json
+import logging
 import os
 import tempfile
 from dataclasses import dataclass
@@ -54,6 +55,8 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationErro
 from claude_task_runner.clock import Clock
 from claude_task_runner.config.schema import WatchdogSettings
 from claude_task_runner.queue.schema import CURRENT_SCHEMA_VERSION
+
+logger = logging.getLogger(__name__)
 
 WATCHDOG_STATE_FILENAME = "watchdog_state.json"
 
@@ -228,6 +231,15 @@ def _forget_stale(state: WatchdogState, *, now: datetime) -> WatchdogState:
     kept = [t for t in state.recent_restarts if cutoff < t <= now]
     if len(kept) == len(state.recent_restarts):
         return state
+    future = [t for t in state.recent_restarts if t > now]
+    if future:
+        logger.warning(
+            "dropped %d restart stamp(s) later than now (%s), the newest %s: "
+            "the clock stepped back since they were recorded",
+            len(future),
+            now.isoformat(),
+            max(future).isoformat(),
+        )
     return state.model_copy(update={"recent_restarts": kept})
 
 
