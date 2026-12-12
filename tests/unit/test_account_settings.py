@@ -70,6 +70,17 @@ class TestAccountSettings:
     def test_valid_name_accepted(self, name: str) -> None:
         assert AccountSettings(name=name, config_dir="").name == name
 
+    @pytest.mark.parametrize(
+        "user", [" bill ", "a/b", "a b", "bill\n", "\x00", "1abc", "-x", "a" * 33, "a:b"]
+    )
+    def test_a_linux_user_that_is_not_a_user_name_is_rejected(self, user: str) -> None:
+        with pytest.raises(ValueError, match=r"is not a Linux user name|non-empty"):
+            AccountSettings(name="a", config_dir="", linux_user=user)
+
+    @pytest.mark.parametrize("user", ["bill", "bill-work", "agy.worker", "_svc", "u" * 32, "svc$"])
+    def test_a_linux_user_name_is_accepted(self, user: str) -> None:
+        assert AccountSettings(name="a", config_dir="", linux_user=user).linux_user == user
+
     def test_blank_linux_user_rejected(self) -> None:
         with pytest.raises(ValidationError):
             AccountSettings(name="a", config_dir="", linux_user="   ")

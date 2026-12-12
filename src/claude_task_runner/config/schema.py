@@ -73,6 +73,11 @@ MAX_DURATION_MS: Final = MAX_DURATION_S * 1000
 """:data:`MAX_DURATION_S` for the settings counted in milliseconds."""
 
 
+LINUX_USER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.\-]{0,31}\$?")
+"""A Linux user name: what ``useradd`` accepts by default (1 to 32 characters, no
+whitespace, ``/`` or NUL), so a mistyped one fails when the settings load, not at the
+first dispatch as a ``sudo`` the host rejects."""
+
 ACCOUNT_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]{0,63}$")
 """Account names must be filesystem- and CLI-safe.
 
@@ -773,6 +778,12 @@ class AccountSettings(_StrictModel):
             )
         if self.linux_user is not None and not self.linux_user.strip():
             raise ValueError("linux_user must be a non-empty Linux username when set")
+        if self.linux_user is not None and not LINUX_USER_RE.fullmatch(self.linux_user):
+            raise ValueError(
+                f"linux_user {self.linux_user!r} is not a Linux user name: it must match "
+                f"{LINUX_USER_RE.pattern!r} (1 to 32 characters, no spaces, slashes or "
+                "surrounding whitespace)"
+            )
         if self.config_dir:
             try:
                 expand_config_dir(self.config_dir)
