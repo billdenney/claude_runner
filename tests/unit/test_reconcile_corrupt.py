@@ -9,7 +9,7 @@ re-dispatches; a salvageable ``completed`` status is preserved.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -263,6 +263,13 @@ def test_a_rebuilt_state_that_cannot_be_written_reverts_the_task_and_says_so(
     assert len(list((state_dir(qd) / CORRUPT_DIRNAME).glob("t-done.*"))) == 1
 
 
+@pytest.fixture(autouse=True)
+def _nothing_logged_yet(monkeypatch: pytest.MonkeyPatch) -> None:
+    from claude_task_runner.supervisor import reconcile_corrupt as rc
+
+    monkeypatch.setattr(rc, "_STUCK_LOGGED", {})
+
+
 def test_a_failed_look_for_the_worker_keeps_the_file_for_the_next_scan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -351,3 +358,113 @@ def test_the_first_of_two_worker_lines_is_the_one_salvaged() -> None:
 
     got = _salvage_worker("task_id: t\npid: 2000\nattempts: 2\npid: 1000\nattempts: 1\n")
     assert got == {"pid": 2000, "attempts": 2}
+
+
+class TestAFileThatStaysStuckIsLoggedOnceAnHour:
+    """The scan runs every tick: the same reason for the same file is one ERROR, not one per
+    tick, and the file is kept and looked at on every scan all the same."""
+
+    @pytest.fixture
+    def stuck(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> tuple[Path, Path, dict[str, str]]:
+        from claude_task_runner.supervisor import reconcile_corrupt as rc
+
+        qd = _queue(tmp_path)
+        path = _seed_corrupt(qd, "t-bad")
+        why = {"text": "proc is unreadable"}
+
+        def boom(*args: object, **kwargs: object) -> None:
+            raise RuntimeError(why["text"])
+
+        monkeypatch.setattr(rc, "_live_worker_state", boom)
+        return qd, path, why
+
+    @staticmethod
+    def _errors(caplog: pytest.LogCaptureFixture) -> list[str]:
+        return [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+
+    def test_the_same_reason_is_one_error_within_the_hour_and_the_file_is_kept(
+        self,
+        stuck: tuple[Path, Path, dict[str, str]],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        qd, path, _ = stuck
+        original = path.read_bytes()
+        with caplog.at_level("ERROR"):
+            for minutes in (0, 1, 2, 30, 59):
+                when = _NOW + timedelta(minutes=minutes)
+                assert quarantine_corrupt_state_files(qd, now=when) == []
+                assert path.read_bytes() == original
+        assert len(self._errors(caplog)) == 1
+        assert "could not look for t-bad's worker (proc is unreadable)" in self._errors(caplog)[0]
+
+    def test_it_is_logged_again_once_an_hour_later(
+        self, stuck: tuple[Path, Path, dict[str, str]], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        qd, _, _ = stuck
+        with caplog.at_level("ERROR"):
+            for minutes in (0, 59, 60, 61, 119, 120):
+                quarantine_corrupt_state_files(qd, now=_NOW + timedelta(minutes=minutes))
+        assert len(self._errors(caplog)) == 3  # at 0, 60 and 120 minutes
+
+    def test_a_changed_reason_is_logged_at_once(
+        self, stuck: tuple[Path, Path, dict[str, str]], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        qd, _, why = stuck
+        with caplog.at_level("ERROR"):
+            quarantine_corrupt_state_files(qd, now=_NOW)
+            why["text"] = "no such process table"
+            quarantine_corrupt_state_files(qd, now=_NOW + timedelta(minutes=1))
+        errors = self._errors(caplog)
+        assert len(errors) == 2
+        assert "proc is unreadable" in errors[0]
+        assert "no such process table" in errors[1]
+
+    def test_a_file_that_is_dealt_with_and_then_sticks_again_is_logged_as_the_first(
+        self,
+        stuck: tuple[Path, Path, dict[str, str]],
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        from claude_task_runner.supervisor import reconcile_corrupt as rc
+
+        qd, path, _ = stuck
+        failing = rc._live_worker_state  # the fixture's, which raises
+        with caplog.at_level("ERROR"):
+            quarantine_corrupt_state_files(qd, now=_NOW)
+            monkeypatch.setattr(rc, "_live_worker_state", lambda *a, **k: None)
+            quarantine_corrupt_state_files(qd, now=_NOW + timedelta(minutes=1))
+            assert not path.exists()  # dealt with
+            _seed_corrupt(qd, "t-bad")
+            monkeypatch.setattr(rc, "_live_worker_state", failing)
+            quarantine_corrupt_state_files(qd, now=_NOW + timedelta(minutes=2))
+        assert len(self._errors(caplog)) == 2
+
+    def test_two_files_are_throttled_separately(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        from claude_task_runner.supervisor import reconcile_corrupt as rc
+
+        qd = _queue(tmp_path)
+        _seed_corrupt(qd, "t-a")
+        _seed_corrupt(qd, "t-b")
+
+        def boom(*args: object, **kwargs: object) -> None:
+            raise RuntimeError("proc is unreadable")
+
+        monkeypatch.setattr(rc, "_live_worker_state", boom)
+        with caplog.at_level("ERROR"):
+            quarantine_corrupt_state_files(qd, now=_NOW)
+            quarantine_corrupt_state_files(qd, now=_NOW + timedelta(minutes=1))
+        assert sorted(self._errors(caplog)) == sorted(
+            [
+                "corrupt-state quarantine: could not look for t-a's worker (proc is unreadable); "
+                "the file is kept and looked at again on the next scan",
+                "corrupt-state quarantine: could not look for t-b's worker (proc is unreadable); "
+                "the file is kept and looked at again on the next scan",
+            ]
+        )
