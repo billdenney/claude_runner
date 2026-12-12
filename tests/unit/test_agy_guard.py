@@ -1306,11 +1306,10 @@ class TestACdToAPlaceTheGuardCannotEvaluateThenALiteralPath:
         assert names_protected("cd $d && mkdir -p claude-run*/state", "/work", config)
 
 
-class TestRoundThreeFindings:
-    """Each of these was a finding of the third review of the guard, written as a failing test
-    before the change that fixes it."""
+class TestAProcLinkIsRefusedBeforeAnyDotDotAfterItIsFolded:
+    """``/proc/<x>/cwd`` is a link to the process's directory: a ``..`` after it is taken by the
+    kernel from the directory it points to, not folded away in the text."""
 
-    # --- R1: a /proc link is a link before any ``..`` that follows it is folded -------------
     @pytest.mark.parametrize(
         "command",
         [
@@ -1326,7 +1325,7 @@ class TestRoundThreeFindings:
             "cat /proc/self/cwd/../.gemini/s",
         ],
     )
-    def test_r1_a_proc_link_followed_by_dotdot_is_denied(
+    def test_a_proc_link_followed_by_dotdot_is_denied(
         self, config: GuardConfig, tmp_path: Path, command: str
     ) -> None:
         home_x = tmp_path / "home" / "x"
@@ -1334,7 +1333,11 @@ class TestRoundThreeFindings:
         reason = protected_reason(command, str(home_x), config)
         assert reason is not None and "/proc" in reason, command
 
-    # --- R2: a name is evaluated only if it is assigned once, by name=value, and nowhere else
+
+class TestAVariableIsEvaluatedOnlyIfNothingElseWritesIt:
+    """A name is evaluated only if it is assigned once, by a plain ``name=value``, and appears
+    nowhere else on the line except as ``$name`` or ``${name}``."""
+
     @pytest.mark.parametrize(
         "command",
         [
@@ -1355,7 +1358,7 @@ class TestRoundThreeFindings:
             "d=safe; eval d=.gemini; touch ~/$d/s",
         ],
     )
-    def test_r2_a_name_that_is_written_to_again_is_not_evaluated(
+    def test_a_name_that_is_written_to_again_is_not_evaluated(
         self, config: GuardConfig, command: str
     ) -> None:
         assert names_protected(command, "/work", config), command
@@ -1370,12 +1373,16 @@ class TestRoundThreeFindings:
             "a=.gem; b=${a}ini; echo done",
         ],
     )
-    def test_r2_a_name_assigned_once_is_still_evaluated(
+    def test_a_name_assigned_once_is_still_evaluated(
         self, config: GuardConfig, command: str
     ) -> None:
         assert not names_protected(command, "/work", config), command
 
-    # --- R3: an expansion followed by a literal protected name, and a name that stands for the home
+
+class TestAnExpansionThatStandsForTheHome:
+    """An expansion the guard cannot evaluate is refused when a literal protected name follows
+    it, or when the name stands for the home (its assignment, loop or read mentions it)."""
+
     @pytest.mark.parametrize(
         "command",
         [
@@ -1401,7 +1408,7 @@ class TestRoundThreeFindings:
             "cd ~; cd /tmp; cp a $OLDPWD",
         ],
     )
-    def test_r3_these_write_into_the_protected_directory_through_an_expansion(
+    def test_these_write_into_the_protected_directory_through_an_expansion(
         self, config: GuardConfig, command: str
     ) -> None:
         assert names_protected(command, "/work", config), command
@@ -1416,10 +1423,10 @@ class TestRoundThreeFindings:
             "for d in a b; do touch $d/s; done",
         ],
     )
-    def test_r3_and_not_these(self, config: GuardConfig, command: str) -> None:
+    def test_and_not_these(self, config: GuardConfig, command: str) -> None:
         assert not names_protected(command, "/work", config), command
 
-    def test_r3_oldpwd_and_the_tilde_forms_are_conservative_on_a_line_that_cds(
+    def test_oldpwd_and_the_tilde_forms_are_conservative_on_a_line_that_cds(
         self, config: GuardConfig
     ) -> None:
         # OLDPWD is the directory the line came from, which the guard does not follow: on a line
@@ -1427,7 +1434,10 @@ class TestRoundThreeFindings:
         assert names_protected("cd /tmp; touch $OLDPWD/s", "/work", config)
         assert names_protected("cd /tmp/w; cd ..; touch ~-/s", "/work", config)
 
-    # --- R4: only a written position is judged ------------------------------------------------
+
+class TestOnlyAWrittenPlaceIsJudged:
+    """A read of a path with an expansion in it is not refused; a write near the home is."""
+
     @pytest.mark.parametrize(
         "command",
         [
@@ -1445,7 +1455,7 @@ class TestRoundThreeFindings:
             "grep -r todo ~/$d",
         ],
     )
-    def test_r4_a_read_is_not_refused(self, config: GuardConfig, command: str) -> None:
+    def test_a_read_is_not_refused(self, config: GuardConfig, command: str) -> None:
         assert protected_reason(command, "/work", config) is None, command
 
     @pytest.mark.parametrize(
@@ -1465,12 +1475,16 @@ class TestRoundThreeFindings:
             "echo x > ~/$d/y",
         ],
     )
-    def test_r4_a_written_operand_near_the_home_is_denied(
+    def test_a_written_operand_near_the_home_is_denied(
         self, config: GuardConfig, command: str
     ) -> None:
         assert names_protected(command, "/work", config), command
 
-    # --- R5: after an unevaluable cd, a literal written path is fine -------------------------
+
+class TestAfterACdTheGuardCannotEvaluate:
+    """A literal written path after such a ``cd`` passes; a written expansion does not, and the
+    reason names the directory."""
+
     @pytest.mark.parametrize(
         "command",
         [
@@ -1479,13 +1493,13 @@ class TestRoundThreeFindings:
             "cd $d && ls $f",
         ],
     )
-    def test_r5_a_literal_destination_after_an_unevaluable_cd_is_allowed(
+    def test_a_literal_destination_after_an_unevaluable_cd_is_allowed(
         self, config: GuardConfig, command: str
     ) -> None:
         reason = protected_reason(command, "/work", config)
         assert reason is None, (command, reason)
 
-    def test_r5_a_written_expansion_after_an_unevaluable_cd_names_the_cd_target(
+    def test_a_written_expansion_after_an_unevaluable_cd_names_the_cd_target(
         self, config: GuardConfig
     ) -> None:
         reason = protected_reason('cd "$d" && echo x > $f', "/work", config)
@@ -1494,7 +1508,7 @@ class TestRoundThreeFindings:
         assert "may not write through" not in reason
 
     @pytest.mark.parametrize("command", ["touch $f", "echo hi > $OUT", "cp a $dst", "mv $f old"])
-    def test_r5_with_the_working_directory_at_the_home_a_written_expansion_is_refused(
+    def test_with_the_working_directory_at_the_home_a_written_expansion_is_refused(
         self, config: GuardConfig, tmp_path: Path, command: str
     ) -> None:
         """Nothing keeps a task's ``working_dir`` from being the worker's home (the workspace
@@ -1504,7 +1518,11 @@ class TestRoundThreeFindings:
         assert reason is not None and "literal path works" in reason, command
         assert protected_reason(command, "/work", config) is None, command
 
-    # --- R6: a comment is not read; each case is near the home, so reverting the skip shows it --
+
+class TestACommentIsNotRun:
+    """What a ``#`` comment says is not read; each case is near the home, so reading it would
+    refuse the line."""
+
     @pytest.mark.parametrize(
         "command",
         [
@@ -1514,7 +1532,7 @@ class TestRoundThreeFindings:
             "echo ok > out.txt # ~/$d/y",
         ],
     )
-    def test_r6_what_a_comment_says_is_not_run(self, config: GuardConfig, command: str) -> None:
+    def test_what_a_comment_says_is_not_run(self, config: GuardConfig, command: str) -> None:
         assert protected_reason(command, "/work", config) is None, command
 
 
@@ -1564,8 +1582,410 @@ class TestOneTrackerOfTheDirectoriesALineWorksIn:
         assert not names_protected(command, "/work", config), command
 
 
-class TestFormsTheGuardCannotReadAreDenied:
-    """What a word spells is not in the text of a command that decodes or evaluates it."""
+class TestEveryOperandOfACommandNotKnownToReadIsWritten:
+    """A command the guard does not know to only read is taken to write each of its operands, so
+    a writer nobody listed (``curl -o``, ``git clone``, ``sed -i``, ``zip``) is judged like
+    ``tee``."""
+
+    UNKNOWN_WRITERS = (
+        "d=$(echo .gemini); sed -i s/a/b/ ~/$d/x",
+        "sed -i s/a/b/ ~/$d/x",
+        "curl -o ~/$d/x https://example.org",
+        "curl --output ~/$d/x https://example.org",
+        "curl --output=~/$d/x https://example.org",
+        "wget -O ~/$d/x https://example.org",
+        "wget -P ~/$d https://example.org",
+        "wget --directory-prefix=~/$d https://example.org",
+        "git clone https://example.org/r.git ~/$d/r",
+        "git worktree add ~/$d/w",
+        "python -m venv ~/$d/v",
+        "pip install --target ~/$d/t pkg",
+        "npm install --prefix ~/$d pkg",
+        "perl -pi -e s/a/b/ ~/$d/x",
+        "awk -i inplace 1 ~/$d/x",
+        "sponge ~/$d/x",
+        "shred ~/$d/x",
+        "chgrp g ~/$d/x",
+        "setfacl -m u:a:r ~/$d/x",
+        "mkfifo ~/$d/f",
+        "mknod ~/$d/n p",
+        "split -l 1 a ~/$d/p",
+        "csplit a 1 ~/$d/p",
+        "zip ~/$d/a.zip f",
+        "sort -o ~/$d/x a",
+        "gzip ~/$d/x",
+        "xz ~/$d/x",
+        "sqlite3 ~/$d/db 'select 1'",
+        "scp a ~/$d/x",
+        "tool ~/$d/x",
+    )
+
+    @pytest.mark.parametrize("command", UNKNOWN_WRITERS)
+    def test_an_operand_near_the_home_is_denied(self, config: GuardConfig, command: str) -> None:
+        assert names_protected(command, "/work", config), command
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "cd $d && git clone https://example.org/r.git .gemini",
+            "cd $d && curl -o .gemini/x https://example.org",
+            "cd $d && git worktree add .gemini",
+            "cd $d && sed -i s/a/b/ .gemini/x",
+            'cd "$(echo ~)" && zip .gemini/a.zip f',
+            "cd $d && tool .gemini/x",
+        ],
+    )
+    def test_a_literal_path_after_an_unevaluable_cd_is_denied(
+        self, config: GuardConfig, command: str
+    ) -> None:
+        assert names_protected(command, "/work", config), command
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "tool $x/y",
+            "python run.py --out $OUT/x",
+            "make install DESTDIR=$D",
+            "sed -i s/a/b/ $FILE",
+            "curl -o $DEST/x https://example.org",
+            "git clone https://example.org/r.git $WORK/r",
+            "zip $OUT/a.zip f",
+            "npm install --prefix $d pkg",
+            "pip install --target $T pkg",
+            "somecmd $(mktemp -d)/x",
+        ],
+    )
+    def test_an_unknown_command_with_an_expansion_away_from_the_home_is_allowed(
+        self, config: GuardConfig, command: str
+    ) -> None:
+        assert protected_reason(command, "/work", config) is None, command
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "cat ~/$x/a",
+            "less ~/$x/a",
+            "head -n 3 ~/$x/a",
+            "tail -f ~/$x/a",
+            "grep -r todo ~/$x",
+            "rg todo ~/$x",
+            "ls -la ~/$x",
+            "stat ~/$x",
+            "readlink -f ~/$x",
+            "realpath ~/$x",
+            "file ~/$x/a",
+            "wc -l ~/$x/a",
+            "diff ~/$x/a b",
+            "cmp ~/$x/a b",
+            "md5sum ~/$x/a",
+            "sha256sum ~/$x/a",
+            "du -sh ~/$x",
+            "df ~/$x",
+            "which ~/$x",
+            "command -v ~/$x",
+            "echo ~/$x",
+            "printf '%s' ~/$x",
+            "test -f ~/$x/a",
+            "[ -d ~/$x ]",
+            "find ~/$x -name '*.py'",
+            "git -C ~/$x status",
+            "git log -3 ~/$x",
+            "git diff ~/$x",
+            "git show ~/$x",
+            "git ls-files ~/$x",
+            "git grep todo ~/$x",
+            "git rev-parse ~/$x",
+            "git blame ~/$x/a",
+            "git branch",
+            "git tag",
+            "git remote -v",
+            "cp ~/$x/a dst",
+            "dd if=~/$x of=out",
+        ],
+    )
+    def test_a_command_known_to_only_read_is_not_taken_to_write(
+        self, config: GuardConfig, command: str
+    ) -> None:
+        assert protected_reason(command, "/work", config) is None, command
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "find ~/$x -delete",
+            "find ~/$x -exec rm {} +",
+            "find ~/$x -execdir rm {} ;",
+            "find ~/$x -ok rm {} ;",
+            "find ~/$x -fprint ~/$d/out",
+            "find ~/$x -fls ~/$d/out",
+            "git -C ~/$x commit -m x",
+            "git -C ~/$x checkout b",
+            "git branch ~/$x",
+        ],
+    )
+    def test_find_with_an_action_and_git_with_a_writing_subcommand_are_taken_to_write(
+        self, config: GuardConfig, command: str
+    ) -> None:
+        assert names_protected(command, "/work", config), command
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "make -j4 all",
+            "make install DESTDIR=$D",
+            "cmake -S . -B build",
+            "cmake --build build -j",
+            "pytest -q tests/unit -k foo",
+            "python -m pytest --cov=src tests",
+            "python -m venv .venv",
+            "pip install -e .",
+            "pip install -r requirements.txt",
+            "npm install",
+            "npm run build",
+            "npm test",
+            "docker build -t app:$TAG .",
+            "docker run --rm -v $PWD:/w app",
+            "docker compose up -d",
+            "git add -A",
+            "git commit -m \"$(cat <<'EOF'\nfix: handle a/b paths\n\nbody with $x and `code`\nEOF\n)\"",
+            "git push origin HEAD",
+            "git checkout -b feature/$NAME",
+            "git status --short",
+            "git log --oneline -5",
+            "git diff HEAD~1",
+            "ruff check src",
+            "mypy src",
+            "cargo build --release",
+            "go test ./...",
+            "tar czf out.tgz dir/",
+            "rsync -a src/ dst/",
+            "curl -sS $URL -o out.json",
+            "cat <<EOF > notes.txt\nhello $x\nEOF",
+            "for f in *.py; do ruff format $f; done",
+            "find . -name '*.pyc' -delete",
+            "find src -type f | xargs wc -l",
+            "ls -la $DIR",
+            "echo $PATH",
+            "export PATH=$PATH:bin",
+            "cd $REPO && make",
+            "awk '{print $1}' $FILE",
+            "kubectl apply -f $MANIFEST",
+            "mkdir -p build/$TARGET && cp a build/$TARGET/",
+            "rm -rf build dist",
+            "touch .stamp",
+            "tee out.log < in.txt",
+        ],
+    )
+    def test_the_ordinary_commands_of_a_build_stay_allowed(
+        self, config: GuardConfig, command: str
+    ) -> None:
+        assert protected_reason(command, "/work", config) is None, command
+
+
+class TestTheHomeFollowsAReassignmentOfHome:
+    """``~`` is read from ``HOME`` as the line leaves it: after ``HOME=/srv/run`` it is
+    ``/srv/run``, and when the new value cannot be evaluated it stands for a place near a
+    protected path. The configured home still counts: a prefix assignment does not change the
+    ``~`` of its own command."""
+
+    @pytest.fixture
+    def elsewhere(self, tmp_path: Path) -> GuardConfig:
+        state = tmp_path / "srv" / "run" / "state"
+        state.mkdir(parents=True)
+        return GuardConfig(
+            allowed_tools=frozenset(DEFAULT_GUARD_ALLOWED_TOOLS),
+            protected=(str(state), str(tmp_path / "home" / ".gemini")),
+            home=str(tmp_path / "home"),
+            git_guard="/bin/true",
+        )
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "HOME={run}; touch ~/state/x",
+            "export HOME={run}; touch ~/state/x",
+            "HOME={run} touch ~/state/x",
+            "HOME={run}; cd ~; touch state/x",
+            "HOME={run}; cp a ~/state/x",
+            "HOME={run}; touch $HOME/state/x",
+            "HOME={run}; echo x > ~/state/y",
+        ],
+    )
+    def test_a_path_that_is_protected_under_the_new_home_is_denied(
+        self, elsewhere: GuardConfig, tmp_path: Path, command: str
+    ) -> None:
+        text = command.replace("{run}", str(tmp_path / "srv" / "run"))
+        assert names_protected(text, "/work", elsewhere), text
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "HOME=$(echo /srv/run); touch ~/y",
+            "export HOME=$(mktemp -d); echo x > ~/y",
+            "HOME=$(echo /srv/run) touch ~/y",
+            "HOME=$d; touch ~/y",
+            "HOME=/tmp/w; read HOME <<< x; touch ~/y",
+        ],
+    )
+    def test_a_new_home_that_cannot_be_evaluated_stands_for_a_place_near_a_protected_path(
+        self, elsewhere: GuardConfig, command: str
+    ) -> None:
+        assert names_protected(command, "/work", elsewhere), command
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "HOME=/tmp/w; touch ~/out.txt",
+            "export HOME=/tmp/w; cp a ~/out.txt",
+            "HOME=/tmp/w make",
+            "HOME=/tmp/w; echo $HOME",
+        ],
+    )
+    def test_a_new_home_elsewhere_is_allowed(self, elsewhere: GuardConfig, command: str) -> None:
+        assert protected_reason(command, "/work", elsewhere) is None, command
+
+
+class TestAnExpansionInsideAComponentReadsAsAWildcard:
+    """``.gem$(echo ini)`` is read as ``.gem*`` and matched against the protected names."""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "touch $(echo {parent}/ho)me/.gem$(echo ini)/x",
+            "touch $x/.gem$(echo ini)/x",
+            "touch $x/.gem${y}/x",
+            "touch $x/.gem`echo ini`/x",
+            "touch $x/$y.gemini/x",
+            "touch $x/{tmp}/sta$(echo te)/f",
+            "echo y > $x/{tmp}/sta$(echo te)/f",
+        ],
+    )
+    def test_a_protected_name_put_together_from_pieces_is_denied(
+        self, config: GuardConfig, tmp_path: Path, command: str
+    ) -> None:
+        text = command.replace("{parent}", str(tmp_path)).replace("{tmp}", tmp_path.name)
+        assert names_protected(text, "/work", config), text
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "touch $x/$y/z",
+            "touch $x/st$y/z",
+            "touch $x/build$y/z",
+            "touch $(mktemp -d)/sta$(echo te)/f",
+        ],
+    )
+    def test_an_ordinary_name_with_an_expansion_in_it_is_allowed(
+        self, config: GuardConfig, command: str
+    ) -> None:
+        assert protected_reason(command, "/work", config) is None, command
+
+    def test_a_path_whose_only_protected_part_is_computed_is_a_documented_gap(
+        self, config: GuardConfig
+    ) -> None:
+        # ``p`` is built on the line and the literal part is a generic name (``state``): the
+        # guard cannot tell it from an ordinary directory. ADR-0045 lists it with the variable
+        # that is set outside the command line.
+        assert protected_reason("p=$(echo /srv/run); touch $p/state/x", "/work", config) is None
+
+
+class TestANameReferenceIsNotEvaluated:
+    """``declare -n r=d`` makes ``$r`` stand for whatever ``d`` is when it is used."""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "declare -n r=d; d=.gemini; touch ~/$r/x",
+            "local -n r=d; d=.gemini; touch ~/$r/x",
+            "typeset -n r=d; d=.gemini; touch ~/$r/x",
+            "declare -n r; r=d; d=.gemini; touch ~/$r/x",
+            "d=.gemini; declare -n r=d; touch ~/$r/x",
+            "declare -gn r=d; d=.gemini; touch ~/$r/x",
+        ],
+    )
+    def test_both_the_reference_and_its_target_are_left_unevaluated(
+        self, config: GuardConfig, command: str
+    ) -> None:
+        assert names_protected(command, "/work", config), command
+
+    def test_an_ordinary_declare_still_evaluates(self, config: GuardConfig) -> None:
+        assert not names_protected("declare r=build; touch $r/x", "/work", config)
+
+
+class TestParameterExpansionsAndAnsiCQuotingAreJudgedNotBlanketRefused:
+    """``${x%.txt}`` and ``$'\\t'`` are refused only where they could name a protected path; an
+    ANSI-C string is decoded first."""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "for f in *.txt; do mv $f ${f%.txt}.md; done",
+            "grep $'\\t' f",
+            "cp a ${out:-build}/x",
+            "echo ${#x}",
+            "echo ${x/a/b}",
+            "echo ${x:-d}",
+            "echo ${#HOME}",
+            "printf '%s\\n' ${arr[@]}",
+            "echo $'a\\nb' > out.txt",
+            "touch $'my file.txt'",
+            'echo $"hello"',
+            "cat $'\\x2e\\x73sh/id_rsa'",
+            "git commit -m $'line one\\nline two'",
+        ],
+    )
+    def test_these_are_allowed(self, config: GuardConfig, command: str) -> None:
+        assert protected_reason(command, "/work", config) is None, command
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "touch ~/${d%x}/s",
+            "echo x > ~/$'\\x2egemini'/s",
+            "echo x > ~/$'\\056gemini'/s",
+            "echo x > ~/.gem$'\\x69'ni/s",
+            'echo x > ~/$".gemini"/s',
+            "cd ~ && touch $'.gem\\x69ni'/x",
+            "echo x > ${HOME:-/x}/.gemini/s",
+            "echo x > ${HOME%/}/.gemini/s",
+            "echo x > ${HOME/x/y}/.gemini/s",
+            "echo x > ${!name}/.gemini/s",
+            "echo x > ${HOME:?}/.gemini/s",
+            "cp a ${HOME}/${d:-x}/s",
+        ],
+    )
+    def test_these_are_denied(self, config: GuardConfig, command: str) -> None:
+        assert names_protected(command, "/work", config), command
+
+    @pytest.mark.parametrize(
+        "command", ["echo $'abc", "echo $'a\\x'", "echo $'\\u'", "echo $'\\0'"]
+    )
+    def test_a_string_that_cannot_be_decoded_is_refused_saying_so(
+        self, config: GuardConfig, command: str
+    ) -> None:
+        reason = protected_reason(command, "/work", config)
+        assert reason is not None and "ANSI-C" in reason, command
+
+
+class TestALineTooComplexToJudgeIsRefusedAtOnce:
+    def test_many_directory_changes_are_refused_quickly_with_the_reason(
+        self, config: GuardConfig
+    ) -> None:
+        import time
+
+        command = "; ".join(f"cd $x{i}" for i in range(400))
+        start = time.monotonic()
+        reason = protected_reason(command, "/work", config)
+        assert time.monotonic() - start < 2.0
+        assert reason is not None and "too many" in reason and "cd" in reason
+
+    def test_a_reasonable_number_is_judged(self, config: GuardConfig) -> None:
+        command = "; ".join(["cd src", "cd .."] * 20)
+        assert protected_reason(command, "/work", config) is None
+
+
+class TestAWordThatIsDecodedOrEvaluatedIsJudgedByWhatItSpells:
+    """An ANSI-C string is decoded, a ``${...}`` with an operator is refused where it could name a
+    protected path, and a line whose text is not what it spells is judged by what it spells."""
 
     @pytest.mark.parametrize(
         "command",
@@ -1573,7 +1993,6 @@ class TestFormsTheGuardCannotReadAreDenied:
             "echo x > ~/$'\\056gemini'/s",
             "echo x > ~/.gem$'\\x69'ni/s",
             'echo x > ~/$".gemini"/s',
-            "cat $'\\x2e\\x73sh/id_rsa'",
         ],
     )
     def test_ansi_c_and_locale_quoting(self, config: GuardConfig, command: str) -> None:
@@ -1586,7 +2005,6 @@ class TestFormsTheGuardCannotReadAreDenied:
             "echo x > ${HOME%/}/.gemini/s",
             "echo x > ${HOME/x/y}/.gemini/s",
             "echo x > ${!name}/.gemini/s",
-            "echo ${#HOME}",
             "echo x > ${HOME:?}/.gemini/s",
         ],
     )

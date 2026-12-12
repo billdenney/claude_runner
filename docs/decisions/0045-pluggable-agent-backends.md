@@ -488,9 +488,13 @@ said nothing. So:
   a bare name taken from the working directory or from the directory of a `cd` in the
   command (`cd ~ && rm -rf .gemini`) is denied. A command whose brace expressions make more
   than 512 words is denied, since the guard cannot say what it names. So is a command with a
-  word it cannot read: ANSI-C or locale quoting (`$'\056gemini'`, `$"..."`), whose text is
-  not what it spells, and a `${...}` that is not a plain `${name}` (`${HOME:-/x}`,
-  `${HOME%/}`), whose value it cannot evaluate. A `ln` or symbolic `cp` with the home, or
+  ANSI-C string it cannot decode (unterminated, an escape with no digits, a NUL); one it can
+  is decoded and the line judged by what it spells (`~/$'\056gemini'/s` is `~/.gemini/s`,
+  `grep $'\t' f` is a grep), and `$"..."` is read as `"..."`. A `${...}` with an operator
+  (`${x%.txt}`, `${HOME:-/x}`) is an expansion the guard cannot evaluate, judged as below.
+  More than 64 `cd` / `pushd` / `popd` / `-C` on one line is denied at once, and a command
+  too complex to judge within the hook's time budget is denied when the alarm goes off.
+  A `ln` or symbolic `cp` with the home, or
   any directory above a protected path, among its operands is denied, since the link it makes
   names the protected path afterwards (`ln -s ~ /tmp/h && echo x > /tmp/h/.gemini/s`). A
   directory option (`-C`, `--chdir`, `--directory`: `env`, `make`, `git`, `tar`) is read as
@@ -501,8 +505,9 @@ said nothing. So:
   (`task/<id>/` too), in any spelling (`//`, `.`, `..`, a glob, a brace expression), names
   the directory of a process, which the guard cannot know: it is denied the moment the
   link is reached, **before any `..` after it is folded** (`/proc/self/cwd/../.gemini/s` is
-  the parent of the working directory, not `/proc/self/.gemini`), wherever it is read or
-  written, and so is a `cd` into `/proc`. One tracker follows the directories of the line:
+  the parent of the working directory, not `/proc/self/.gemini`), **in any position** (a
+  read such as `readlink /proc/self/cwd` is refused too, not only a written path), and so
+  is a `cd` into `/proc`. One tracker follows the directories of the line:
   the working directory, then each `cd` / `pushd` target in turn from where the one before
   left it (`cd ~/x; cd ..` is the home), the home for a `cd` with no argument, `cd -` or
   `popd`, and the directory of each `-C` / `--chdir` / `--directory`; a `cd` with an
@@ -513,26 +518,38 @@ said nothing. So:
   (or `export` / `declare` / prefix form) and the bare name appears nowhere else on the
   line except as `$name` / `${name}`: `d+=x`, `read d`, `for d in`, `printf -v d`,
   `mapfile`, `getopts`, `unset`, `local`, `let`, `(( ))` and a second assignment leave it
-  unevaluated. **An expansion the guard cannot evaluate** (`$(...)`, backticks, any `$name`
-  or `${name}` that is not `HOME`, `PWD` or an assignment above) **is refused only where a
-  path is written** (the target of a `>`; the written operands of a command that writes:
-  every operand of `tee`, `rm`, `touch`, `mkdir`, `mv` (it changes the directory it moves out
-  of too), `tar`, ..., the last operand or the one after `-t` of `cp`, `install`, `ln`,
-  `rsync`, whose sources are reads, and `of=` of `dd`) **and only when the path starts near
-  a protected one**: at the home or at `/proc`, above a protected path, in a directory the
+  unevaluated; `declare -n r=d` makes both `r` and `d` unevaluated. After `HOME=...` (plain,
+  `export` or prefix) a `~` or `$HOME` is read both as the configured home and as the new
+  value, and a refusal by either reading stands; when the new value cannot be evaluated,
+  `~` stands for a place near a protected path. **An expansion the guard cannot evaluate**
+  (`$(...)`, backticks, any `$name` or `${name}` that is not `HOME`, `PWD` or an assignment
+  above, a `${...}` with an operator) **is refused only where a path is written**: the
+  target of a `>`, and **every operand of a command that is not known to only read** (the
+  readers are `cat`, `grep`, `ls`, `stat`, `readlink`, `realpath`, `file`, `wc`, `diff`,
+  `cmp`, `*sum`, `du`, `df`, `which`, `echo`, `printf`, `test`, `find` without an action
+  that writes, `git` with a reading subcommand, and the shell's own keywords and builtins;
+  `sed -i`, `curl -o`, `git clone`, `zip`, `sort -o` and a command nobody listed write).
+  Of `cp`, `install`, `ln` and `rsync` only the last operand, or the one after `-t`, is
+  written (the others are read), of `dd` only `of=`, of `mv` every operand (it changes the
+  directory it moves out of too), and a `--option=path` or an option with its path attached
+  is an operand. **It is refused only when the path starts near a protected one**: at the
+  home or at `/proc`, above a protected path, in a directory the
   line has changed to that is the home or above one, or in one the guard cannot evaluate;
   or when the expansion stands for the home: it contains `~`, `$HOME`, `/proc` or a
   protected name (`$(echo ~)`), or its name is assigned, read or looped over by a command
   that does (`d=$(echo ~)/.gemini`, `for d in ~`), or it is `$OLDPWD` or `$DIRSTACK` (or
   `~-` / `~+`) on a line that changes directory; or when literal components after it name
-  a protected path (`$x/.gemini/s`, `$x/.gem*/s`), whatever `$x` is. Reads are not
+  a protected path (`$x/.gemini/s`, `$x/.gem*/s`), whatever `$x` is; an expansion inside a
+  component reads as `*` (`.gem$(echo ini)` is `.gem*`). Reads are not
   refused (`cat /proc/$PID/status`, `cat /home/$USER/.bashrc`, `ls /home/$u`, the source of
   a `cp`), and neither are `cp "$src" dst/`, `mkdir -p "$d"`, `rm -rf "$TMPDIR/x"`,
   `touch $f`, `echo hi > $OUT`, `tar -xf x.tar -C $OUTDIR`, `for f in *.py; do echo $f;
   done`, a `#` comment, and a commit message built by `$(cat <<EOF ...)`. After a `cd`,
   `pushd`, `-C`, `--chdir` or `--directory` to a place the guard cannot evaluate
-  (`cd "$(echo ~)"`), a written **literal** relative path whose leading components, read as
-  glob patterns, match the trailing components of a protected path (`.gemini/s`,
+  (`cd "$(echo ~)"`), a written **literal** relative path (an operand of any command not
+  known to only read:
+  `git clone u .gemini`, `curl -o .gemini/x u`) whose leading components, read as glob
+  patterns, match the trailing components of a protected path (`.gemini/s`,
   `.gemin?/s`, or the state directory's last one or more) is refused too; when the last
   component of the protected path is a generic word (`state`, `build`, ...), its last two
   have to match, so that `state/x` or `build/log` is not; a written path that is itself an
@@ -549,7 +566,11 @@ said nothing. So:
   set outside the command line that is the whole of a path or its start (`export
   d=~/.gemini` in an earlier command, then `echo x > $d/s`: the line does not say what
   `$d` is, and a path that starts at the working directory is not near one; `$d` followed
-  by a literal protected name is refused whatever it is); and a command that runs something
+  by a literal protected name is refused whatever it is); a path whose protected part only
+  appears once command substitutions or variables are put together with generic literal
+  names (`p=$(echo /srv/run); touch $p/state/x`: `state` is an ordinary name, and what `$p`
+  is is not known), which sits next to the outside-variable case; and a command that runs
+  something
   it does not read (`find ~ -exec ...`, `find ~/.gemini -delete`, `xargs sh -c ...`,
   `sh -c "$c"`, `python -c ...`, `perl -e`, `eval`, a script written by `printf` and then
   run, `git config alias.x '!...'`), whose effect is in text the guard does not parse. These
