@@ -94,7 +94,8 @@ def skills_dirs(settings: Settings | None = None) -> list[tuple[str, Path]]:
     interactive session reads the operator skills. Then one per account in
     ``settings``, in declaration order: the account's own config directory
     (:func:`config.paths.effective_config_dir`), where its workers read the
-    agent skills. Accounts that share a directory, or one on the default,
+    agent skills. Accounts of another backend than ``claude`` are left out: they
+    do not keep skills in a Claude config directory. Accounts that share a directory, or one on the default,
     appear once, under the first label. Only an install creates a directory.
 
     Raises :class:`ConfigDirError`, naming the account, when an account's
@@ -104,6 +105,8 @@ def skills_dirs(settings: Settings | None = None) -> list[tuple[str, Path]]:
     seen: set[Path] = set()
     wanted: list[tuple[str, str, str | None]] = [(DEFAULT_TARGET, "", None)]
     for acct in settings.accounts if settings is not None else ():
+        if acct.backend != "claude":
+            continue  # another backend loads skills from its own root (ADR-0045)
         wanted.append((f"account {acct.name}", acct.config_dir, acct.linux_user))
     for label, config_dir, linux_user in wanted:
         try:

@@ -654,7 +654,7 @@ supervisor):
    executable = "/usr/local/bin/agy"
    git_guard = "~/src/claude-setup/bin/git-guard.sh"
    state_dir = "/var/lib/claude_task_runner/agy"
-   operator_repos = ["~/gitlab/nlmixr2lib"]
+   operator_repos = ["~/src/my-repo"]
 
    [[accounts]]
    name = "work-agy"
@@ -662,6 +662,13 @@ supervisor):
    config_dir = "/home/agy-worker"    # the user's home: its login lives there
    linux_user = "agy-worker"
    ```
+
+   **The account's throttle policy** (`runner-account.toml`: its `max_concurrency` and
+   `[dispatch_pct.*]` overrides) is read from `<state_dir>/work-agy/runner-account.toml`,
+   one file for the block's two pool accounts, in the directory you own, not from the
+   user's home: that home may be one the supervisor cannot enter, and the worker should not
+   be able to write the policy that throttles it. Without the directory or the file the
+   defaults apply (`max_concurrency` 1).
 
 8. **Change the queue's pre-dispatch hook** to make a clone, not a worktree, for an `agy`
    task. The runner gives the hook the environment `TASK_ID`, `TASK_WORKING_DIR` (where

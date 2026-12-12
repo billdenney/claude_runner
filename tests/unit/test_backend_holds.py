@@ -388,6 +388,27 @@ class TestForceDispatchPicksAnAccountThatServes:
             assert got.account is None
             assert "account 'p' cannot take this task" in got.reason
 
+    def test_a_pin_to_a_refusing_account_is_ignored_while_an_affinity_holds(self) -> None:
+        """ADR-0024: the session's host account wins over the task's pin, so the pin is
+        not what the request is judged by."""
+        from claude_task_runner.config.loader import resolve_accounts
+        from claude_task_runner.runner.force_dispatch import _pick_account
+
+        settings = _settings(accounts=self.TWO)
+        task = Task(id="t1", title="t", prompt="p", account="p")
+        got = _pick_account(task, "native", resolve_accounts(settings), settings=settings)
+        assert got.account is not None and got.account.name == "native"
+
+    def test_an_affinity_to_an_account_that_was_removed_is_dropped_whatever_the_pin(self) -> None:
+        from claude_task_runner.config.loader import resolve_accounts
+        from claude_task_runner.runner.force_dispatch import _pick_account
+
+        settings = _settings(accounts=self.TWO)
+        task = Task(id="t1", title="t", prompt="p", account="p")
+        got = _pick_account(task, "gone", resolve_accounts(settings), settings=settings)
+        assert got.account is None and got.drop is True
+        assert "queue restart-fresh t1" in got.reason
+
     def test_no_account_that_serves_names_each_refusal(self) -> None:
         from claude_task_runner.config.loader import resolve_accounts
         from claude_task_runner.runner.force_dispatch import _pick_account

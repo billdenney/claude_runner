@@ -558,3 +558,58 @@ def test_no_agy_account_has_nothing_to_check(tmp_path: Path) -> None:
     data["accounts"] = [{"name": "c", "config_dir": ""}]
     got = check_agy_isolation(Settings.model_validate(data), run=_Asked({}))
     assert (got.status, got.detail) == (CheckStatus.PASS, "no agy account")
+
+
+class TestThePolicyFileIsTheOperators:
+    """An agy worker's home may be one the supervisor cannot enter, and the worker could
+    write the policy that throttles it: ``runner-account.toml`` is read from below the
+    operator-owned state directory, one file for the pool accounts of a block."""
+
+    def test_the_pool_accounts_of_a_block_read_the_blocks_directory(self, tmp_path: Path) -> None:
+        from claude_task_runner.config.loader import account_policy_dir, resolve_accounts
+
+        settings = _settings(tmp_path)
+        block_dir = tmp_path / "state" / "ag"
+        block_dir.mkdir(parents=True)
+        (block_dir / "runner-account.toml").write_text(
+            "[concurrency]\nmax_concurrency = 3\n", encoding="utf-8"
+        )
+        assert {account_policy_dir(settings, a.name) for a in settings.accounts} == {str(block_dir)}
+        got = resolve_accounts(settings)
+        assert got.broken == ()
+        assert [a.policy.concurrency.max_concurrency for a in got.accounts] == [3, 3]
+
+    def test_the_workers_home_is_not_read(self, tmp_path: Path) -> None:
+        from claude_task_runner.config.loader import resolve_accounts
+
+        settings = _settings(tmp_path)
+        (tmp_path / "agyhome" / "runner-account.toml").write_text(
+            "[concurrency]\nmax_concurrency = 9\n", encoding="utf-8"
+        )
+        assert [
+            a.policy.concurrency.max_concurrency for a in resolve_accounts(settings).accounts
+        ] == [
+            1,
+            1,
+        ]
+
+    def test_no_directory_means_the_defaults_not_a_broken_account(self, tmp_path: Path) -> None:
+        from claude_task_runner.config.loader import resolve_accounts
+
+        got = resolve_accounts(_settings(tmp_path))
+        assert got.broken == ()
+        assert len(got.accounts) == 2
+
+    def test_a_home_the_supervisor_cannot_enter_is_not_a_broken_account(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from claude_task_runner.config.loader import resolve_accounts
+
+        settings = _settings(tmp_path)
+        home = tmp_path / "agyhome"
+        home.chmod(0o000)
+        try:
+            got = resolve_accounts(settings)
+        finally:
+            home.chmod(0o755)
+        assert got.broken == ()

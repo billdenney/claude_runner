@@ -198,8 +198,12 @@ A new service is a package with one such entry. Core code is not edited.
   backend: for `claude` it is `CLAUDE_CONFIG_DIR` (empty is `~/.claude`); for
   `agy` it is the `HOME` the worker runs with (empty is the supervisor's own
   `HOME`). `linux_user` works for every backend.
-- `runner-account.toml` is read from `backend.policy_dir(config_dir)`: the
-  `config_dir` itself for `claude` as today, `<home>/.gemini` for `agy`.
+- `runner-account.toml` is read from the directory the account's backend names
+  (`backend.policy_dir(account, settings)`): the `config_dir` itself for `claude`, as
+  today. A backend whose `config_dir` is its worker's home keeps the file where the
+  operator owns it, since that home may be one the supervisor cannot enter (a mode-0750
+  home turned every load into a transient broken account) and the worker should not write
+  the policy that throttles it: `agy` reads it from below its state directory (part 2).
 - `[claude]` stays and is the `claude` backend's table. Every other backend's
   settings are `[backends.<name>]`, validated by that backend's `settings_model`
   at load, so a misspelt key is an error naming the table. `Settings.backends` is
@@ -290,7 +294,7 @@ and it costs the operator nothing, since the block is still one block.
   `ERROR_DRIFT`); a binary that will not start or a slow run are the existing
   spawn and timeout errors.
 - **Concurrency, pause, affinity.** Each pool account has its own `max_concurrency`
-  (both share the file `<home>/.gemini/runner-account.toml`) and its own pause marker;
+  (both share the file `<state_dir>/<block name>/runner-account.toml`, the operator's, not the worker's home) and its own pause marker;
   `account pause` names a pool account. A session is affined to the pool account that
   made it. Resuming on the other pool of the same login would work (verified: a
   conversation resumes with another model), but the affinity gate does not know that, so
@@ -615,6 +619,20 @@ fail-closed `git-guard.sh`. This was ordering, not a cut.
   pull request is large and mechanical, and the argv pin is its safety net.
 - The snapshot schema version changes, so a supervisor restart discards the old
   snapshot's throttle state as ADR-0007 allows.
+- A worker run through `sudo -n -u <user>` is stopped as that user too. The recorded pid is
+  `sudo`'s, the leader of the worker's process group: the supervisor's own `killpg`
+  reaches `sudo`, but the command is the other user's and only that user can signal it, so
+  a kill that ends `sudo` alone would record the run as finished, and free the slot, with
+  the worker still running. After the supervisor's escalation (a cap or silence kill of an
+  owned or an adopted worker, and the duration cap of a parked one) the recorded group is
+  asked, as that user, whether a member is left (`sudo -n -u <user> kill -0 -- -<pgid>`),
+  killed as that user if so (`kill -s KILL`), and asked again. Nothing else is signalled,
+  and a `sudo` that refuses, a timeout, or a group that survives is a `TerminateFailed`
+  (the task stays held), never a quiet fall back. The silent-orphan reaper does not know
+  a worker's user and still stops only the `sudo` wrapper of such a worker; it reports the
+  kill unconfirmed while the worker lives. An adopted worker that survives its SIGKILL is
+  likewise a `TerminateFailed` (parked `possibly_hung`), not a logged line followed by a
+  run recorded as failed. `CTR_AGY_TEST_USER` runs the real thing in a live test.
 - A state written for a worker of another backend carries `backend:`, which a
   runner from before this change refuses (its schema is strict). **Rolling back
   below this version needs every non-`claude` state cleared first**: remove the

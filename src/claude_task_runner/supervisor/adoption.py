@@ -581,7 +581,9 @@ class ParkedWorkerTracker:
                 violation.observed,
                 violation.cap,
             )
-            if not reconcile_silent.terminate_worker(state.pid):
+            if not reconcile_silent.terminate_worker(
+                state.pid, linux_user=linux_user_of(settings, account)
+            ):
                 with self._lock:
                     self._fail(
                         state.task_id,

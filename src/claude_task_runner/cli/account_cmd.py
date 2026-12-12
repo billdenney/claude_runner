@@ -43,6 +43,7 @@ from claude_task_runner.cli._helpers import (
 )
 from claude_task_runner.config.loader import (
     BrokenAccount,
+    account_policy_dir,
     per_account_toml_shown,
     resolve_accounts,
 )
@@ -163,7 +164,7 @@ def _account_row(
         "config_dir": acct.config_dir,
         "linux_user": acct.linux_user,
         "policy_error": None,
-        "policy_file": per_account_toml_shown(acct.config_dir),
+        "policy_file": per_account_toml_shown(account_policy_dir(settings, acct.name)),
         "max_concurrency": policy.concurrency.max_concurrency,
         "dispatch_pct": {
             "day": {

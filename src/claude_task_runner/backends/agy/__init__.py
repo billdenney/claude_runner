@@ -40,6 +40,7 @@ from claude_task_runner.backends.agy.root import (
     account_dir,
     ensure_root,
     git_guard_script,
+    state_root,
     verify_account,
 )
 from claude_task_runner.backends.agy.settings import AgyModelRow, AgySettings, agy_settings
@@ -282,6 +283,22 @@ class AgyBackend:
     ) -> Iterator[Any]:
         """``agy --output-format=stream-json`` lines, as :func:`agy.stream.parse_lines`."""
         return parse_agy_lines(lines, summary=summary)
+
+    def policy_dir(self, account: AccountSettings, settings: Settings) -> str:
+        """``<state_dir>/<account name>``: the operator's, not the worker's home.
+
+        An ``agy`` account's ``config_dir`` is its worker's home, which the supervisor may
+        not be able to enter and which the worker could write, so the policy that throttles
+        it is not kept there. The pool accounts of one ``[[accounts]]`` block share the
+        block's name and so one file. ``""`` (the defaults) when the directory is not
+        there: nothing has to be created for an account that wants the defaults.
+        """
+        block = account.name.removesuffix(f".{account.pool}") if account.pool else account.name
+        try:
+            directory = state_root(self._cfg(settings)) / block
+            return str(directory) if directory.is_dir() else ""
+        except (RootError, OSError):
+            return ""  # an unusable state_dir is reported by the doctor and by the root build
 
     def session_exists(self, session_id: str, config_dir: str, linux_user: str | None) -> bool:
         """Whether ``<HOME>/.gemini/antigravity-cli/conversations/<id>.db`` exists.

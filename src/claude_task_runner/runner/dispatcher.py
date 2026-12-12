@@ -73,7 +73,7 @@ from claude_task_runner.backends.base import (
     SpawnRequest,
 )
 from claude_task_runner.clock import Clock, utc_from_timestamp
-from claude_task_runner.config.linux_user import SudoUnavailable, sudo_argv
+from claude_task_runner.config.linux_user import SudoUnavailable, needs_sudo, sudo_argv
 from claude_task_runner.config.linux_user import current_username as _resolve_self_user
 from claude_task_runner.config.paths import ConfigDirError, TaskPathError, user_home
 from claude_task_runner.config.schema import (
@@ -1345,7 +1345,70 @@ class TerminateFailed(RuntimeError):
     """
 
 
-def _terminate(process: subprocess.Popen[str]) -> None:
+def _stop_group_as_user(
+    linux_user: str | None, pgid: int, *, sleep_fn: Callable[[float], None], what: str
+) -> None:
+    """Make sure no member of process group ``pgid`` is left that ``linux_user`` runs.
+
+    For a worker started through ``sudo -n -u <linux_user>``. The recorded pid is
+    ``sudo``'s, the leader of the group; ``sudo`` is the supervisor's process, so the
+    supervisor's own ``killpg`` reaches it, but the command belongs to ``linux_user`` and
+    only that user can signal it. A group that is still there after the supervisor's kill
+    is therefore SIGKILLed as that user, and asked again. Anything that leaves it unknown
+    whether the group is gone (``sudo`` refusing, a timeout) or leaves it there is a
+    :class:`TerminateFailed`, never a quiet fall back: the caller keeps the task held.
+    The group is the recorded one and nothing else. A no-op for the supervisor's own user.
+    """
+    if not needs_sudo(linux_user):
+        return
+    assert linux_user is not None
+    try:
+        if not process_signals.group_alive_as_user(linux_user, pgid):
+            return
+        logger.warning(
+            "%s: process group %d still has a member of %r after the supervisor's kill; "
+            "sending SIGKILL as that user",
+            what,
+            pgid,
+            linux_user,
+        )
+        process_signals.signal_group_as_user(linux_user, pgid, signal.SIGKILL)
+        for _ in range(20):
+            sleep_fn(0.1)
+            if not process_signals.group_alive_as_user(linux_user, pgid):
+                return
+    except (process_signals.UserSignalFailed, process_signals.UnsafeSignalTarget) as exc:
+        logger.error("%s: could not stop process group %d as %r: %s", what, pgid, linux_user, exc)
+        raise TerminateFailed(f"{what}: process group {pgid} as {linux_user!r}: {exc}") from exc
+    logger.error(
+        "%s: process group %d survived SIGKILL as %r; its run is not recorded while it "
+        "may still be running",
+        what,
+        pgid,
+        linux_user,
+    )
+    raise TerminateFailed(f"{what}: process group {pgid} survived SIGKILL as {linux_user!r}")
+
+
+def _terminate(
+    process: subprocess.Popen[str],
+    *,
+    linux_user: str | None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> None:
+    """:func:`_terminate_supervisors_group`, then, for a worker run as ``linux_user``, its group.
+
+    ``sudo`` (``process``) is the supervisor's and the worker is the user's, so after the
+    supervisor's escalation the group is checked and, if a member is left, killed as that
+    user (:func:`_stop_group_as_user`). The group is ``process.pid``'s: the worker is
+    spawned ``start_new_session=True``.
+    """
+    pgid = process.pid
+    _terminate_supervisors_group(process)
+    _stop_group_as_user(linux_user, pgid, sleep_fn=sleep_fn, what=f"task pid {pgid}")
+
+
+def _terminate_supervisors_group(process: subprocess.Popen[str]) -> None:
     """SIGTERM the subprocess's process group, escalate to SIGKILL, verify dead.
 
     SIGTERM/SIGKILL go to the PROCESS GROUP (resolved once via
@@ -1655,6 +1718,19 @@ def _terminate_by_pid(
     *,
     alive: Callable[[], bool],
     sleep_fn: Callable[[float], None],
+    linux_user: str | None,
+) -> None:
+    """:func:`_terminate_supervisors_group_by_pid`, then, for a worker run as ``linux_user``,
+    its group (:func:`_stop_group_as_user`). The group is ``pid``'s, the recorded ``sudo``'s."""
+    _terminate_supervisors_group_by_pid(pid, alive=alive, sleep_fn=sleep_fn)
+    _stop_group_as_user(linux_user, pid, sleep_fn=sleep_fn, what=f"worker pid {pid}")
+
+
+def _terminate_supervisors_group_by_pid(
+    pid: int,
+    *,
+    alive: Callable[[], bool],
+    sleep_fn: Callable[[float], None],
 ) -> None:
     """SIGTERM the group led by ``pid``, escalate to SIGKILL, verify.
 
@@ -1702,6 +1778,7 @@ def _terminate_by_pid(
             "the process.",
             pid,
         )
+        raise TerminateFailed(f"adopted worker pid {pid} survived SIGKILL to its group")
 
 
 def _git(
@@ -2629,7 +2706,7 @@ def dispatch(
         lines = pipe_lines = _PipeLines(process.stdout, tick_s=_CAP_TICK_S)
 
     def _terminate_owned() -> None:
-        _terminate(process)
+        _terminate(process, linux_user=linux_user)
 
     summary = StreamSummary()
     cap_kill = _CapKill()
@@ -2854,6 +2931,9 @@ def adopt_worker(
 ) -> DispatchOutcome:
     """Monitor a worker this supervisor did NOT spawn, to completion.
 
+    ``linux_user`` is the account's: a worker run as another user is stopped, when it must
+    be, as that user too (:func:`_stop_group_as_user`).
+
     ``backend`` is the one that wrote the worker's stream log; it reads the log back.
 
     ADR-0025 startup adoption. Given a ``state`` that is ``"running"``
@@ -2987,7 +3067,7 @@ def adopt_worker(
     def _terminate_adopted() -> None:
         # The pid may have passed to another process since the last poll.
         if _alive():
-            _terminate_by_pid(pid, alive=_alive, sleep_fn=sleep_fn)
+            _terminate_by_pid(pid, alive=_alive, sleep_fn=sleep_fn, linux_user=linux_user)
 
     cap_kill = _CapKill()
     loop_error: Exception | None = None

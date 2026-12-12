@@ -25,6 +25,7 @@ from claude_task_runner.backends.routing import model_refusal
 from claude_task_runner.config.linux_user import current_username
 from claude_task_runner.config.loader import (
     ConfigError,
+    account_policy_dir,
     per_account_toml_path,
     resolve_accounts,
 )
@@ -211,6 +212,11 @@ def check_accounts(settings: Settings) -> CheckResult:
     warns: list[str] = []
     oks: list[str] = []
     for acct in settings.accounts:
+        if acct.backend != "claude":
+            # Another backend's account directory is its worker's home, which the
+            # supervisor may not be able to enter; its own doctor checks cover it.
+            oks.append(f"{acct.name} ({acct.backend} backend: checked by its own checks)")
+            continue
         if not acct.config_dir:
             oks.append(f"{acct.name} (default ~/.claude)")
             continue
@@ -338,7 +344,7 @@ def check_account_policies(settings: Settings) -> CheckResult:
     rows: list[str] = []
     for acct in resolution.accounts:
         policy = acct.policy
-        path = per_account_toml_path(acct.config_dir)
+        path = per_account_toml_path(account_policy_dir(settings, acct.name))
         source = "defaults" if path is None or not path.is_file() else str(path)
 
         def _fmt(v: object) -> str:
@@ -397,7 +403,7 @@ def check_dispatch_pct_legacy(settings: Settings, queue_dir: Path) -> CheckResul
         candidates.append(queue_toml)
     for acct in settings.accounts:
         try:
-            path = per_account_toml_path(acct.config_dir)
+            path = per_account_toml_path(account_policy_dir(settings, acct.name))
             present = path is not None and path.is_file()
         except (ConfigError, OSError):
             # No path can be built, or its directory cannot be read;
@@ -1289,6 +1295,8 @@ def check_api_usage_source(settings: Settings) -> CheckResult:
     rows: list[str] = []
     failures: list[str] = []
     for acct in settings.accounts:
+        if acct.backend != "claude":
+            continue  # the API usage source reads a claude account's login
         src = ApiUsageSource(
             RealClock(),
             config_dir=acct.config_dir,
