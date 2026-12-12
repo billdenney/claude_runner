@@ -1057,7 +1057,9 @@ def test_each_header_drift_reads_as_format(change: dict[str, str | None]) -> Non
     assert usage_error_kind(str(exc)) == "format"
 
 
-USAGE_SOURCES = Path(__file__).parents[2] / "src" / "claude_task_runner" / "usage"
+USAGE_SOURCES = Path(__file__).parents[2] / "src" / "claude_task_runner"
+"""Every module of the package: a backend's usage source (``backends/agy/usage.py``) raises
+these errors too, and a new one appears in its own module."""
 NOT_LOGIN_FAILURES = {
     "UsageFormatDrift",
     "UsageApiHeaderMissing",
@@ -1079,7 +1081,7 @@ def _literal_text(node: ast.expr) -> str:
 
 def test_no_other_usage_error_names_a_marker() -> None:
     """A drift or network message that named a marker would read as a login
-    to renew. Scans every ``raise`` of those errors under usage/."""
+    to renew. Scans every ``raise`` of those errors in the package."""
     raised: dict[str, str] = {}
     for path in sorted(USAGE_SOURCES.rglob("*.py")):
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
