@@ -224,6 +224,16 @@ def _user_with_home(monkeypatch: pytest.MonkeyPatch, home: Path, name: str = "ag
     return name
 
 
+def test_a_path_that_cannot_be_looked_at_is_refused_not_raised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A NUL byte in the path makes ``lstat`` raise ``ValueError``, not ``OSError``: the check
+    fails closed by itself instead of relying on a caller to have refused the path."""
+    user = _user_with_home(monkeypatch, tmp_path / "agy-home")
+    got = workspace_problem(Path(str(tmp_path / "w") + "\0x"), user)
+    assert got is not None and "cannot be checked" in got
+
+
 class TestTheWorkspaceIsNotTheUsersOwnPlace:
     """The user owns its own home, so the ownership rule lets it through; but agy keeps its
     sign-in and configuration in ``~/.gemini`` and the runner keeps its hook roots in the state

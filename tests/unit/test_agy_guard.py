@@ -1983,6 +1983,347 @@ class TestALineTooComplexToJudgeIsRefusedAtOnce:
         assert protected_reason(command, "/work", config) is None
 
 
+def _runs_state_config(tmp_path: Path) -> GuardConfig:
+    """A guard whose state directory is ``<tmp>/srv/run/state``."""
+    state = tmp_path / "srv" / "run" / "state"
+    state.mkdir(parents=True)
+    return GuardConfig(
+        allowed_tools=frozenset(DEFAULT_GUARD_ALLOWED_TOOLS),
+        protected=(str(state), str(tmp_path / "home" / ".gemini")),
+        home=str(tmp_path / "home"),
+        git_guard="/bin/true",
+    )
+
+
+class TestTheTextOfAMessageIsNotAPath:
+    """The argument of ``-m`` is text, and a quoted heredoc is literal data: neither makes a
+    command stand for the home because it says ``$HOME`` or ``~``."""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "git commit -m \"$(cat <<'EOF'\nfeat: use $HOME\nEOF\n)\"",
+            "git commit -m \"$(cat <<'EOF'\nfeat: use ~ for x\nEOF\n)\"",
+            "git commit -m \"$(cat <<'EOF'\nfeat: use ~/.config and $HOME/bin\nEOF\n)\"",
+            "git commit -m \"$(cat <<'EOF'\nfeat: use $HOME\nEOF\n)\"",
+            "git commit --message \"$(cat <<'EOF'\nuse $HOME\nEOF\n)\"",
+            "git commit --message=\"$(cat <<'EOF'\nuse $HOME\nEOF\n)\"",
+            "git commit -am \"$(cat <<'EOF'\nuse $HOME\nEOF\n)\"",
+            "git commit -m\"$(cat <<'EOF'\nuse $HOME\nEOF\n)\"",
+            "git tag -a v1 -m \"$(cat <<'EOF'\nrelease: $HOME\nEOF\n)\"",
+            "git merge --no-ff -m \"$(cat <<'EOF'\n$HOME\nEOF\n)\" other",
+            "git notes add -m \"$(cat <<'EOF'\n~ for x\nEOF\n)\"",
+            "git stash push -m \"$(cat <<'EOF'\n$HOME\nEOF\n)\"",
+            "git revert -m 1 HEAD",
+            "git cherry-pick -m 1 abc123",
+            "git commit -F -",
+            'git commit -m "$(echo $HOME)"',
+            "git commit -m $(echo ~)",
+            "cat <<'EOF' > notes.md\nuse $HOME and ~ here\nEOF",
+            'cat <<"EOF" > notes.md\nuse $HOME and ~ here\nEOF',
+            "cat <<\\EOF > notes.md\nuse $HOME and ~ here\nEOF",
+            "cat <<-'EOF' > notes.md\n\tuse $HOME\n\tEOF",
+            "echo \"$(cat <<'EOF'\n$HOME and ~\nEOF\n)\" > out.txt",
+        ],
+    )
+    def test_these_commands_are_allowed(self, config: GuardConfig, command: str) -> None:
+        assert protected_reason(command, "/work", config) is None, command
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "git commit -F $(echo ~)/.gemini/x",
+            "cat <<'EOF' > ~/$d/x\nbody\nEOF",
+            "git commit -m x $(echo ~)/.gemini/y",
+            "git commit -m \"$(cat <<'EOF'\n$HOME\nEOF\n)\" ~/$d/y",
+            "cat <<EOF > ~/$d/x\n$HOME\nEOF",
+        ],
+    )
+    def test_a_real_path_next_to_a_message_is_still_judged(
+        self, config: GuardConfig, command: str
+    ) -> None:
+        assert names_protected(command, "/work", config), command
+
+
+class TestACommandThatRunsAnotherIsJudgedForTheOneItRuns:
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "command touch $(echo ~)/.gemini/x",
+            "command -- touch $(echo ~)/.gemini/x",
+            "builtin cd ~; touch .gemini/x",
+            "exec touch $(echo ~)/.gemini/x",
+            "command cp a ~/$d/x",
+            "flock lock touch ~/$x/y",
+            "chrt -f 10 touch ~/$x/y",
+            "unbuffer touch ~/$x/y",
+            "timeout 5 touch ~/$x/y",
+            "nice -n 5 touch ~/$x/y",
+            "sudo -u bob touch ~/$x/y",
+            "env -C /tmp touch ~/$x/y",
+            "xargs -I {} cp {} ~/$x/y",
+        ],
+    )
+    def test_a_writer_behind_a_wrapper_is_a_writer(self, config: GuardConfig, command: str) -> None:
+        assert names_protected(command, "/work", config), command
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "command -v ~/$x",
+            "command -V $(echo ~)/x",
+            "command -v git",
+            "flock lock cat ~/$x",
+            "flock -w 5 lock cat ~/$x",
+            "chrt -f 10 cat ~/$x",
+            "unbuffer cat ~/$x",
+            "timeout 5 cat ~/$x",
+            "timeout -s KILL 5 grep todo ~/$x",
+            "nice -n 5 cat ~/$x",
+            "sudo -u bob cat ~/$x",
+            "env -C /tmp cat ~/$x",
+            "env FOO=1 ls ~/$x",
+            "xargs -I {} cat ~/$x",
+            "xargs wc -l",
+            "stdbuf -oL cat ~/$x",
+        ],
+    )
+    def test_a_reader_behind_a_wrapper_is_a_reader(self, config: GuardConfig, command: str) -> None:
+        assert protected_reason(command, "/work", config) is None, command
+
+
+class TestAGitReaderThatWritesOrRunsConfiguredText:
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "git diff --output=~/$d/x",
+            "git diff --output ~/$d/x",
+            "git log -o ~/$d/x",
+            "git log --output=$(echo ~)/.gemini/x",
+            "git show --output=~/$d/x HEAD",
+            "git diff --no-index --output=$(echo ~)/.gemini/x a b",
+            "git diff --no-index --output ~/$d/x a b",
+            "git -c core.pager=less log ~/$d",
+            'git -c core.pager="tee $(echo ~)/.gemini/y" log',
+            "git -c core.editor=x log ~/$d",
+            "git --config-env=core.pager=X log ~/$d",
+            "GIT_PAGER=less git log ~/$d",
+            "PAGER=x git log ~/$d",
+            "GIT_EDITOR=x git log ~/$d",
+            "EDITOR=x git log ~/$d",
+            "GIT_EXTERNAL_DIFF=x git diff ~/$d",
+            "export GIT_PAGER=x; git log ~/$d",
+        ],
+    )
+    def test_these_are_denied_near_the_home(self, config: GuardConfig, command: str) -> None:
+        assert names_protected(command, "/work", config), command
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "git log --oneline -5",
+            "git log --output=out.txt",
+            "git diff HEAD~1 -- src",
+            "git diff --output=$OUT/x",
+            "git show HEAD:README.md",
+            "git -C ~/$x status",
+            "git -C ~/$x log --oneline",
+            "git log -3 ~/$x",
+        ],
+    )
+    def test_the_ordinary_reads_stay_allowed(self, config: GuardConfig, command: str) -> None:
+        assert protected_reason(command, "/work", config) is None, command
+
+
+class TestACdTargetThatCouldBeInsideAProtectedPath:
+    """After ``cd "$(echo ~)/.gemini"`` every write of the line lands in a protected directory,
+    whatever it names, so every later write is refused, saying which cd."""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            'cd "$(echo ~)/.gemini" && touch x',
+            "cd $(echo ~)/.gemini && echo hi > x",
+            "cd $H/.gemini && touch x",
+            "cd $H/.gem* && touch x",
+            "cd $H/.gem$(echo ini) && cp a b",
+            "pushd $H/.gemini && touch x",
+            "env -C $H/.gemini touch x",
+            "cd {run}/$(echo state) && touch x",
+            "cd {run}/st$(echo ate) && echo hi > x",
+        ],
+    )
+    def test_a_later_write_is_refused_naming_the_cd(self, tmp_path: Path, command: str) -> None:
+        config = _runs_state_config(tmp_path)
+        text = command.replace("{run}", str(tmp_path / "srv" / "run"))
+        reason = protected_reason(text, "/work", config)
+        assert reason is not None and "cd" in reason, text
+
+    @pytest.mark.parametrize(
+        "command", ["tar -C $H/.gemini -xf a.tar", "cd $(echo ~/.gemini) && touch x"]
+    )
+    def test_a_directory_option_with_a_written_operand_or_a_named_path_is_denied(
+        self, config: GuardConfig, command: str
+    ) -> None:
+        assert names_protected(command, "/work", config), command
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            'cd "$(git rev-parse --show-toplevel)/build" && touch x',
+            'cd "$(git rev-parse --show-toplevel)" && touch out.txt',
+            "cd $(dirname $f) && touch x",
+            'cd "$(mktemp -d)" && touch out.txt',
+            "cd $H/build && touch x",
+            "cd $H/.gemini && ls",
+            'cd "$(echo ~)/.gemini" && cat x',
+        ],
+    )
+    def test_an_ordinary_target_or_no_write_is_allowed(self, tmp_path: Path, command: str) -> None:
+        config = _runs_state_config(tmp_path)
+        text = command.replace("{run}", str(tmp_path / "srv" / "run"))
+        assert protected_reason(text, "/work", config) is None, text
+
+
+class TestWhatASubstitutionDoesIsJudgedAsACommandLine:
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "echo $(cp f $d/.gemini/x)",
+            "echo `cp f $d/.gemini/x`",
+            "echo $(touch $(echo ~)/.gemini/x)",
+            'echo "$(touch $(echo ~)/.gemini/x)"',
+            "echo >(tee $(echo ~)/.gemini/x)",
+            "cat <(touch $(echo ~)/.gemini/x)",
+            "echo $(echo $(touch ~/$d/x))",
+            "x=$(touch ~/$d/x)",
+            "cd ~; echo $(touch $d)",
+            "echo $(cd ~ && touch $d)",
+            "diff <(sort a) >(tee ~/$d/x)",
+        ],
+    )
+    def test_a_write_inside_one_is_refused(self, config: GuardConfig, command: str) -> None:
+        assert names_protected(command, "/work", config), command
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            'echo "$(git rev-parse HEAD)" > out.txt',
+            "echo $(date +%F)",
+            "cat <(sort a) <(sort b)",
+            "diff <(ls a) <(ls b)",
+            "x=$(basename $f); touch $x",
+            "echo \"$(cat <<'EOF'\nbody $HOME\nEOF\n)\"",
+            "echo $(touch out.txt)",
+            "echo $(cp a build/x)",
+            "echo $(( 1 + 2 ))",
+            "n=$(wc -l < $f); echo $n",
+            "tee >(cat > out.txt) < in.txt",
+        ],
+    )
+    def test_the_ordinary_ones_are_allowed(self, config: GuardConfig, command: str) -> None:
+        assert protected_reason(command, "/work", config) is None, command
+
+    def test_nesting_beyond_the_bound_is_refused_with_the_reason(self, config: GuardConfig) -> None:
+        deep = "touch x"
+        for _ in range(8):
+            deep = f"echo $({deep})"
+        reason = protected_reason(deep, "/work", config)
+        assert reason is not None and "nested" in reason
+
+    def test_a_reasonable_nesting_is_judged(self, config: GuardConfig) -> None:
+        assert protected_reason("echo $(echo $(echo $(date)))", "/work", config) is None
+
+
+class TestHomeThatIsAppendedToOrOtherwiseChanged:
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "HOME+=/.gemini; touch ~/x",
+            "export HOME+=/x; cp a ~/x",
+            "read HOME <<< x; touch ~/x",
+            "unset HOME; touch ~/x",
+            "for HOME in a b; do touch ~/x; done",
+            "export HOME; touch ~/x",
+            "declare -x HOME; touch ~/x",
+            "printf -v HOME x; touch ~/x",
+        ],
+    )
+    def test_a_home_that_cannot_be_evaluated_makes_the_tilde_stand_for_the_home(
+        self, config: GuardConfig, command: str
+    ) -> None:
+        assert names_protected(command, "/work", config), command
+
+    def test_a_plain_assignment_elsewhere_still_evaluates(self, config: GuardConfig) -> None:
+        assert protected_reason("HOME=/tmp/w; touch ~/out.txt", "/work", config) is None
+
+
+class TestAnOptionThatTakesAWrittenPath:
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "less -o ~/$d/x f",
+            "less -O ~/$d/x f",
+            "less --log-file=~/$d/x f",
+            "less --LOG-FILE ~/$d/x f",
+            "less --log-file ~/$d/x f",
+            "less -o$(echo ~)/.gemini/x f",
+            "rsync --log-file=~/$d/x a b",
+            "rsync --log-file ~/$d/x a b",
+            "rsync --write-batch=~/$d/x a b",
+            "rsync --only-write-batch ~/$d/x a b",
+            "rsync --backup-dir=~/$d a b",
+            "rsync --partial-dir=~/$d a b",
+            "rsync --temp-dir=~/$d a b",
+            "rsync -a --backup --backup-dir ~/$d src/ dst/",
+        ],
+    )
+    def test_the_value_is_a_written_place(self, config: GuardConfig, command: str) -> None:
+        assert names_protected(command, "/work", config), command
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "less f",
+            "less -N ~/$x",
+            "less -o out.log f",
+            "rsync -a ~/$x/ dst/",
+            "rsync -a --log-file=out.log src/ dst/",
+            "rsync -a --backup-dir=bak src/ dst/",
+        ],
+    )
+    def test_without_the_expansion_near_the_home_it_is_allowed(
+        self, config: GuardConfig, command: str
+    ) -> None:
+        assert protected_reason(command, "/work", config) is None, command
+
+
+class TestTheDocumentationListsWhatTheCodeHas:
+    """The ADR names every reader and every keyword the guard treats as one, as the code has
+    them, so the two cannot drift."""
+
+    @staticmethod
+    def _adr() -> str:
+        path = Path(__file__).parents[2] / "docs" / "decisions" / "0045-pluggable-agent-backends.md"
+        return " ".join(path.read_text(encoding="utf-8").split())  # line breaks are blanks
+
+    def test_the_readers_are_listed(self) -> None:
+        listed = ", ".join(f"`{name}`" for name in sorted(guard_module.READERS))
+        assert listed in self._adr()
+
+    def test_the_keywords_and_builtins_are_listed(self) -> None:
+        listed = ", ".join(f"`{name}`" for name in sorted(guard_module.SYNTAX))
+        assert listed in self._adr()
+
+    def test_the_wrappers_are_listed(self) -> None:
+        listed = ", ".join(f"`{name}`" for name in sorted(guard_module.WRAPPERS))
+        assert listed in self._adr()
+
+    def test_the_git_reading_subcommands_are_listed(self) -> None:
+        listed = ", ".join(f"`{name}`" for name in sorted(guard_module.GIT_READS))
+        assert listed in self._adr()
+
+
 class TestAWordThatIsDecodedOrEvaluatedIsJudgedByWhatItSpells:
     """An ANSI-C string is decoded, a ``${...}`` with an operator is refused where it could name a
     protected path, and a line whose text is not what it spells is judged by what it spells."""

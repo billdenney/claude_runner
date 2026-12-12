@@ -520,18 +520,39 @@ said nothing. So:
   `mapfile`, `getopts`, `unset`, `local`, `let`, `(( ))` and a second assignment leave it
   unevaluated; `declare -n r=d` makes both `r` and `d` unevaluated. After `HOME=...` (plain,
   `export` or prefix) a `~` or `$HOME` is read both as the configured home and as the new
-  value, and a refusal by either reading stands; when the new value cannot be evaluated,
+  value, and a refusal by either reading stands; when the new value cannot be evaluated
+  (`HOME+=x`, `read HOME`, `unset HOME`, `export HOME`, any other mention of the bare name),
   `~` stands for a place near a protected path. **An expansion the guard cannot evaluate**
   (`$(...)`, backticks, any `$name` or `${name}` that is not `HOME`, `PWD` or an assignment
   above, a `${...}` with an operator) **is refused only where a path is written**: the
-  target of a `>`, and **every operand of a command that is not known to only read** (the
-  readers are `cat`, `grep`, `ls`, `stat`, `readlink`, `realpath`, `file`, `wc`, `diff`,
-  `cmp`, `*sum`, `du`, `df`, `which`, `echo`, `printf`, `test`, `find` without an action
-  that writes, `git` with a reading subcommand, and the shell's own keywords and builtins;
-  `sed -i`, `curl -o`, `git clone`, `zip`, `sort -o` and a command nobody listed write).
-  Of `cp`, `install`, `ln` and `rsync` only the last operand, or the one after `-t`, is
-  written (the others are read), of `dd` only `of=`, of `mv` every operand (it changes the
-  directory it moves out of too), and a `--option=path` or an option with its path attached
+  target of a `>`, and **every operand of a command that is not known to only read**. The
+  readers are `[`, `[[`, `cat`, `cmp`, `df`, `diff`, `du`, `echo`, `egrep`, `fgrep`, `file`,
+  `grep`, `head`, `less`, `ls`, `md5sum`, `more`, `printf`, `readlink`, `realpath`, `rg`,
+  `sha1sum`, `sha224sum`, `sha256sum`, `sha384sum`, `sha512sum`, `stat`, `tail`, `test`,
+  `type`, `wc`, `which`; `find` without `-exec`, `-execdir`, `-ok`, `-okdir`, `-delete`,
+  `-fprint*` or `-fls`; `git` with a reading subcommand (`blame`, `cat-file`, `describe`,
+  `diff`, `grep`, `log`, `ls-files`, `ls-tree`, `rev-list`, `rev-parse`, `shortlog`, `show`,
+  `status`, and `branch` or `tag` with no operand, `remote -v`) and no `-c`, `--config-env`
+  or variable that names a program `git` runs (`GIT_PAGER`, `PAGER`, `GIT_EDITOR`, `EDITOR`,
+  `VISUAL`, `GIT_EXTERNAL_DIFF`, `GIT_SSH_COMMAND`, `GIT_ASKPASS`); and the shell's own
+  keywords and builtins `:`, `alias`, `break`, `case`, `cd`, `continue`, `declare`, `done`,
+  `esac`, `exit`, `export`, `false`, `fi`, `for`, `function`, `in`, `let`, `local`, `popd`,
+  `pushd`, `read`, `readonly`, `return`, `select`, `set`, `shift`, `true`, `typeset`,
+  `unalias`, `unset`, `wait`. The command a wrapper runs is the one judged: `builtin`,
+  `chrt`, `command`, `doas`, `env`, `exec`, `flock`, `ionice`, `nice`, `nohup`, `setsid`,
+  `stdbuf`, `sudo`, `time`, `timeout`, `unbuffer`, `xargs`, with their options, the values
+  of those options, and the positional arguments some take (`flock`'s lock file, `timeout`'s
+  duration); `command -v` and `command -V` run nothing. `sed -i`, `curl -o`, `git clone`,
+  `zip`, `sort -o` and any command nobody listed write. A reader that has an option naming a
+  file it writes has that value judged as written (`less -o`, `-O`, `--log-file`,
+  `--LOG-FILE`; `git diff|log|show --output` and `-o`; `rsync --log-file`, `--write-batch`,
+  `--only-write-batch`, `--backup-dir`, `--partial-dir`, `--temp-dir`). The value of `git`'s
+  `-m` / `--message` is text, not a path (the file of `-F` is a path), and the body of a
+  quoted heredoc (`<<'EOF'`, `<<"EOF"`, `<<\EOF`) is data: neither makes a command stand for
+  the home because it says `$HOME` or `~`. Of `cp`, `install`, `ln` and `rsync` only the
+  last operand, or the one after `-t`, is written (the others are read), of `dd` only `of=`,
+  of `mv` every operand (it changes the directory it moves out of too), and a
+  `--option=path` or an option with its path attached
   is an operand. **It is refused only when the path starts near a protected one**: at the
   home or at `/proc`, above a protected path, in a directory the
   line has changed to that is the home or above one, or in one the guard cannot evaluate;
@@ -554,7 +575,16 @@ said nothing. So:
   component of the protected path is a generic word (`state`, `build`, ...), its last two
   have to match, so that `state/x` or `build/log` is not; a written path that is itself an
   expansion after such a `cd` (`cd "$d" && echo x > $f`) is refused saying that the guard
-  cannot evaluate the directory the line cd's into, and `cd "$d" && cp "$a" b` is not. Every
+  cannot evaluate the directory the line cd's into, and `cd "$d" && cp "$a" b` is not. The
+  target of a `cd`, `pushd`, `-C`, `--chdir` or `--directory` is judged like a written path:
+  when it could be inside a protected path (literal components after an expansion name one,
+  `cd $H/.gemini`; an absolute path whose components match a protected path's with an
+  expansion read as `*`, `cd /srv/run/$(echo state)`), every later write on the line is
+  refused, literal or not, saying which `cd`; `cd "$(git rev-parse --show-toplevel)/build"`
+  is not such a target. The text of each `$(...)`, backtick and `<(...)` / `>(...)` is
+  judged as a command line of its own, recursively, from the directory the outer line had
+  reached (`echo $(cp f $d/.gemini/x)`, `>(tee ~/$d/x)`); more than four levels deep is
+  refused at once. Every
   refusal of an expansion names it and says that a literal path (or a literal cd) works.
   The path arguments of a write tool are those whose
   name says a path (`Path`, `TargetFile`, ...) at any depth of the arguments, not the ones
@@ -562,21 +592,24 @@ said nothing. So:
   none of a path, a text or a known value (`Overwrite`, `ReplacementChunks`, ...), as read
   tools already do, one with no argument object or no path in it, and a read or shell tool
   with no argument object, are denied;
-- `protected_reason`, the text check on a shell command, **does not catch**: a variable
-  set outside the command line that is the whole of a path or its start (`export
-  d=~/.gemini` in an earlier command, then `echo x > $d/s`: the line does not say what
-  `$d` is, and a path that starts at the working directory is not near one; `$d` followed
-  by a literal protected name is refused whatever it is); a path whose protected part only
-  appears once command substitutions or variables are put together with generic literal
-  names (`p=$(echo /srv/run); touch $p/state/x`: `state` is an ordinary name, and what `$p`
-  is is not known), which sits next to the outside-variable case; and a command that runs
-  something
-  it does not read (`find ~ -exec ...`, `find ~/.gemini -delete`, `xargs sh -c ...`,
-  `sh -c "$c"`, `python -c ...`, `perl -e`, `eval`, a script written by `printf` and then
-  run, `git config alias.x '!...'`), whose effect is in text the guard does not parse. These
-  are why it is defence in depth and the barrier is the separate user: none of them gives
-  the worker a write to the root, the state directory or the guard's interpreter, which it
+- `protected_reason`, the text check on a shell command, **does not catch**: a variable set
+  outside the command line that is the whole of a path or its start (`export d=~/.gemini` in
+  an earlier command, then `echo x > $d/s`: the line does not say what `$d` is, and a path
+  that starts at the working directory is not near one; `$d` followed by a literal protected
+  name is refused whatever it is); a path whose protected part only appears once command
+  substitutions or variables are put together with generic literal names (`p=$(echo
+  /srv/run); touch $p/state/x`: `state` is an ordinary name, and what `$p` is is not known),
+  which sits next to the outside-variable case; paths a command is given where the guard
+  does not see them (`echo $(echo ~)/.gemini/x | xargs touch` feeds `touch` on its standard
+  input; `flock lock -c 'touch ~/$d/x'` takes a program as text); and a command that runs
+  something it does not read (`find ~ -exec ...`, `find ~/.gemini -delete`, `xargs sh -c
+  ...`, `sh -c "$c"`, `python -c ...`, `perl -e`, `eval`, a script written by `printf` and
+  then run, `git config alias.x '!...'`, `git -c core.pager='tee ~/$d/x' log`, a `GIT_PAGER`
+  or `PAGER` set on the line), whose effect is in text the guard does not parse. These are
+  why it is defence in depth and the barrier is the separate user: none of them gives the
+  worker a write to the root, the state directory or the guard's interpreter, which it
   cannot make as that user;
+
 - after each worker the backend checks **every hook root the account has**, not only
   the current one: a setting changed while the worker ran (a skill edited, the guard
   configuration changed) builds a new root and does not make a false tamper, while a

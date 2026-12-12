@@ -174,7 +174,7 @@ READERS = frozenset(
     {
         "cat", "less", "more", "head", "tail", "grep", "egrep", "fgrep", "rg", "ls", "stat",
         "readlink", "realpath", "file", "wc", "diff", "cmp", "md5sum", "sha1sum", "sha224sum",
-        "sha256sum", "sha384sum", "sha512sum", "du", "df", "which", "type", "command", "echo",
+        "sha256sum", "sha384sum", "sha512sum", "du", "df", "which", "type", "echo",
         "printf", "test", "[", "[[",
     }
 )  # fmt: skip
@@ -201,10 +201,51 @@ STARTERS = frozenset({"then", "do", "else", "elif", "if", "while", "until", "!",
 WRAPPERS = frozenset(
     {
         "env", "sudo", "doas", "time", "nice", "nohup", "exec", "setsid", "stdbuf", "timeout",
-        "ionice", "xargs",
+        "ionice", "xargs", "command", "builtin", "chrt", "flock", "unbuffer",
     }
 )  # fmt: skip
-"""Commands that run another: the program is the first word after them that is not an option."""
+"""Commands that run another: the program is the first word after them that is not an option, an
+option's value, or one of the positional arguments the wrapper takes (``flock``'s lock file,
+``timeout``'s duration). ``command -v`` and ``command -V`` therefore name no program that runs."""
+
+WRAPPER_VALUE_OPTIONS = {
+    "sudo": frozenset({"-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U", "-D", "-R"}),
+    "doas": frozenset({"-u"}),
+    "env": frozenset({"-C", "-u", "-S"}),
+    "nice": frozenset({"-n"}),
+    "ionice": frozenset({"-c", "-n", "-p", "-t"}),
+    "timeout": frozenset({"-s", "-k"}),
+    "xargs": frozenset({"-I", "-n", "-P", "-L", "-d", "-E", "-s", "-a"}),
+    "flock": frozenset({"-w", "-E"}),
+    "exec": frozenset({"-a"}),
+}
+"""The options of each wrapper that take the next word as their value, so that the value is not
+taken for the program (``sudo -u bob cat``)."""
+
+WRAPPER_POSITIONALS = {"flock": 1, "chrt": 1, "timeout": 1}
+"""How many positional arguments a wrapper takes before the command it runs."""
+
+WRITING_OPTIONS = {
+    "less": frozenset({"-o", "-O", "--log-file", "--LOG-FILE"}),
+    "rsync": frozenset(
+        {
+            "--log-file", "--write-batch", "--only-write-batch", "--backup-dir", "--partial-dir",
+            "--temp-dir",
+        }
+    ),
+}  # fmt: skip
+"""Options of a command that otherwise only reads (``less``) or whose last operand is the only
+one written (``rsync``) that take a path they write to; the value counts as written."""
+
+CONFIGURED_TEXT = re.compile(
+    r"(?:GIT_PAGER|PAGER|GIT_EDITOR|EDITOR|VISUAL|GIT_EXTERNAL_DIFF|GIT_SSH_COMMAND|GIT_ASKPASS"
+    r"|SSH_ASKPASS)\+?="
+)
+"""An assignment on the line of a variable that names a program ``git`` runs; with one, a
+``git`` that would only read runs configured text, and is not taken for a reader."""
+
+MAX_SUBSTITUTION_DEPTH = 4
+"""How deep ``$(...)``, backticks and ``<(...)`` nest before a line is refused at once."""
 
 GIT_READS = frozenset(
     {
@@ -587,6 +628,7 @@ _NAMEREF = re.compile(
     r"\b(?:declare|local|typeset)\b(?:[ \t]+-\w+)*[ \t]+-\w*n\w*(?:[ \t]+-\w+)*"
     r"[ \t]+([A-Za-z_]\w*)(?:=([A-Za-z_]\w*))?"
 )
+_HOME_TOUCHED = re.compile(r"(?<![\w$])(?<!\$\{)HOME(?!\w)(?!=)")
 _REASSIGNED_HOME = "$REASSIGNED_HOME"
 """What ``~`` and ``$HOME`` become after ``HOME`` is assigned something the guard cannot
 evaluate: a name that stands for the home (:class:`_Standing`)."""
@@ -609,6 +651,9 @@ class _Assignments:
         self._follow_home = follow_home
         self._home_assigned = False
         self._home_value: str | None = None
+        # Any other bare mention of HOME (``HOME+=x``, ``read HOME``, ``unset HOME``, ``export
+        # HOME``) may change it: from there on it is not evaluable.
+        self._home_marks = [m.start() for m in _HOME_TOUCHED.finditer(command)]
 
     def _lookup(self, name: str) -> str | None:
         """What ``$name`` is replaced by, or ``None`` to leave it. ``HOME`` is left (the
@@ -688,6 +733,9 @@ class _Assignments:
         out: list[str] = []
         i, quote, word_start = 0, "", True
         while i < n:
+            while self._home_marks and i >= self._home_marks[0]:
+                self._home_marks.pop(0)
+                self._home_assigned, self._home_value = True, None
             char = text[i]
             if quote == "'":
                 quote = "" if char == "'" else quote
@@ -853,8 +901,9 @@ def _path_part(literal: str) -> str:
 
 def _program(words: Sequence[_Word], indexes: Sequence[int]) -> int | None:
     """The position, in ``indexes``, of the command a simple command runs: past assignments,
-    ``then`` / ``do`` and the like, and wrappers (``env``, ``sudo``, ``xargs``) with their
-    options; ``None`` when it runs none (a bare assignment)."""
+    ``then`` / ``do`` and the like, and wrappers (``env``, ``sudo``, ``xargs``, ``command``) with
+    their options, the values of those, and the positional arguments they take before the
+    command; ``None`` when it runs none (a bare assignment)."""
     position = 0
     while position < len(indexes):
         literal = words[indexes[position]].literal
@@ -862,23 +911,70 @@ def _program(words: Sequence[_Word], indexes: Sequence[int]) -> int | None:
         if _ASSIGNMENT_WORD.match(literal) or name in STARTERS:
             position += 1
         elif name in WRAPPERS:
+            values = WRAPPER_VALUE_OPTIONS.get(name, frozenset())
+            positionals = WRAPPER_POSITIONALS.get(name, 0)
             position += 1
-            while position < len(indexes) and (
-                words[indexes[position]].literal.startswith("-")
-                or _ASSIGNMENT_WORD.match(words[indexes[position]].literal)
-            ):
-                position += 1
+            while position < len(indexes):
+                option = words[indexes[position]].literal
+                if option.startswith("-"):
+                    position += 2 if option in values else 1
+                elif _ASSIGNMENT_WORD.match(option):
+                    position += 1
+                elif positionals:
+                    positionals -= 1
+                    position += 1
+                else:
+                    break
         else:
             return position
     return None
 
 
-def _git_only_reads(words: Sequence[_Word], tail: Sequence[int]) -> bool:
-    """Whether the ``git`` command whose words after it are ``tail`` only reads."""
+def _option_values(words: Sequence[_Word], tail: Sequence[int], names: frozenset[str]) -> set[int]:
+    """The words of ``tail`` that are the value of one of the options ``names``: the word after
+    ``--name`` or ``-n``, a ``--name=value``, or a short option with its value attached."""
+    found: set[int] = set()
+    for k, index in enumerate(tail):
+        literal = words[index].literal
+        if literal in names:
+            if k + 1 < len(tail):
+                found.add(tail[k + 1])
+        elif any(literal.startswith(f"{n}=") for n in names if n.startswith("--")) or any(
+            literal.startswith(n) and len(literal) > 2 and not n.startswith("--") for n in names
+        ):
+            found.add(index)
+    return found
+
+
+def _message_text(words: Sequence[_Word], tail: Sequence[int]) -> set[int]:
+    """The words of a ``git`` command that are a message, not a place written: the value of
+    ``-m`` / ``--message``, however it is attached (``-am msg``, ``-mmsg``, ``--message=msg``).
+    The file a message is read from (``-F path``) is a path, and is judged as one."""
+    text: set[int] = set()
+    for k, index in enumerate(tail):
+        literal = words[index].literal
+        if literal in ("-m", "--message") or re.fullmatch(r"-[A-Za-z]*m", literal):
+            if k + 1 < len(tail):
+                text.add(tail[k + 1])
+        elif literal.startswith("--message=") or (literal.startswith("-m") and len(literal) > 2):
+            text.add(index)
+    return text
+
+
+def _git_only_reads(
+    words: Sequence[_Word], tail: Sequence[int], runs_configured_text: bool
+) -> bool:
+    """Whether the ``git`` command whose words after it are ``tail`` only reads: a reading
+    subcommand, with no ``-c`` or ``--config-env`` and no variable on the line that names a
+    program ``git`` runs (a pager, an editor, an external diff)."""
+    if runs_configured_text:
+        return False
     operands: list[str] = []
     skip_next = False
     for index in tail:
         literal = words[index].literal
+        if literal == "-c" or literal.startswith("--config-env"):
+            return False
         if skip_next:
             skip_next = False
         elif literal in _GIT_OPTIONS_WITH_A_VALUE:
@@ -898,12 +994,15 @@ def _git_only_reads(words: Sequence[_Word], tail: Sequence[int]) -> bool:
 def _written(words: Sequence[_Word]) -> set[int]:
     """The indexes of the words a line writes to: the target of each ``>``, and the operands of
     each command that is not known to only read (:data:`READERS`, :data:`SYNTAX`, ``find``
-    without an action, ``git`` with a reading subcommand). Of ``cp``, ``install``, ``ln`` and
-    ``rsync`` only the last operand (or the one after ``-t`` / ``--target-directory``) is
-    written, the others are read; of ``dd`` only ``of=``; of every other command, ``mv``
-    included (it changes the directory it moves out of), each operand. A ``--option=path``
-    and an option with its path attached are operands too."""
+    without an action, ``git`` with a reading subcommand and no configured program). Of ``cp``,
+    ``install``, ``ln`` and ``rsync`` only the last operand (or the one after ``-t`` /
+    ``--target-directory``) is written, the others are read; of ``dd`` only ``of=``; of every
+    other command, ``mv`` included (it changes the directory it moves out of), each operand. A
+    ``--option=path`` and an option with its path attached are operands, and so is the value of
+    an option that names a file written (:data:`WRITING_OPTIONS`; ``git diff --output``). The
+    message of a ``git`` command is text."""
     written = {index for index, word in enumerate(words) if word.redirect}
+    runs_configured_text = any(CONFIGURED_TEXT.match(word.literal) for word in words)
     segments: dict[int, list[int]] = {}
     for index, word in enumerate(words):
         segments.setdefault(word.segment, []).append(index)
@@ -913,13 +1012,19 @@ def _written(words: Sequence[_Word]) -> set[int]:
             continue
         name = os.path.basename(words[indexes[position]].literal)
         tail = indexes[position + 1 :]
-        if name in READERS or name in SYNTAX:
+        reads = name in READERS or name in SYNTAX
+        reads = reads or (
+            name == "find" and not any(FIND_ACTIONS.match(words[i].literal) for i in tail)
+        )
+        git_reads = name == "git" and _git_only_reads(words, tail, runs_configured_text)
+        if reads or git_reads:
+            options = WRITING_OPTIONS.get(name, frozenset())
+            written.update(_option_values(words, tail, options))
+            if git_reads:
+                written.update(_option_values(words, tail, frozenset({"--output", "-o"})))
             continue
-        if name == "find" and not any(FIND_ACTIONS.match(words[i].literal) for i in tail):
-            continue
-        if name == "git" and _git_only_reads(words, tail):
-            continue
-        operands = [i for i in tail if _path_part(words[i].literal)]
+        text = _message_text(words, tail) if name == "git" else set()
+        operands = [i for i in tail if i not in text and _path_part(words[i].literal)]
         if name == "dd":
             written.update(i for i in tail if words[i].literal.startswith("of="))
         elif name in _SOURCE_FIRST:
@@ -930,6 +1035,7 @@ def _written(words: Sequence[_Word]) -> set[int]:
             ]
             into += [i for i in tail if words[i].literal.startswith("--target-directory=")]
             written.update(into or operands[-1:])
+            written.update(_option_values(words, tail, WRITING_OPTIONS.get(name, frozenset())))
         else:
             written.update(operands)
     return written
@@ -1053,6 +1159,123 @@ def _near_protected(
     return None
 
 
+_QUOTED_HEREDOC = re.compile(r"(?<!<)<<(-?)[ \t]*(?:'([^'\n]+)'|\"([^\"\n]+)\"|\\([A-Za-z_]\w*))")
+
+
+def _without_quoted_heredocs(text: str) -> str:
+    r"""``text`` without the bodies of its quoted heredocs (``<<'EOF'``, ``<<"EOF"``, ``<<\EOF``):
+    the shell expands nothing in one, so what it says (``$HOME``, ``~``, ``$(...)``) is data. The
+    command line around it, and the delimiter lines, stay; an unterminated one is left as it is.
+    The name checks still read the whole text."""
+    out: list[str] = []
+    last = 0
+    for match in _QUOTED_HEREDOC.finditer(text):
+        if match.start() < last:
+            continue
+        delimiter = match.group(2) or match.group(3) or match.group(4)
+        line_end = text.find("\n", match.end())
+        if line_end < 0:
+            continue
+        indent = "[\t]*" if match.group(1) else ""  # <<- lets the delimiter line start with tabs
+        closing = re.compile("^" + indent + re.escape(delimiter) + "[ \t]*$", re.MULTILINE).search(
+            text, line_end + 1
+        )
+        if closing is None:
+            continue
+        out.append(text[last : line_end + 1])
+        last = closing.start()
+    out.append(text[last:])
+    return "".join(out)
+
+
+def _closing_parenthesis(text: str, start: int) -> int:
+    """The index of the ``)`` that closes the ``(`` just before ``start`` (the end of the text if
+    it is not closed), reading quotes and escapes."""
+    depth, quote, i, n = 1, "", start, len(text)
+    while i < n:
+        char = text[i]
+        if char == "\\" and quote != "'":
+            i += 2
+            continue
+        if quote:
+            quote = "" if char == quote else quote
+        elif char in "'\"":
+            quote = char
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return n
+
+
+def _substitutions(text: str) -> list[tuple[int, str]]:
+    """The command lines inside ``text``'s ``$(...)``, backticks and ``<(...)`` / ``>(...)``, each
+    with where it starts: the outermost ones (the nested ones are found in the body). An
+    arithmetic ``$(( ))`` is not one, and nothing in single quotes is."""
+    found: list[tuple[int, str]] = []
+    i, n, quote = 0, len(text), ""
+    while i < n:
+        char = text[i]
+        if char == "\\" and quote != "'":
+            i += 2
+        elif quote == "'":
+            quote = "" if char == "'" else quote
+            i += 1
+        elif char == "'" and not quote:
+            quote = "'"
+            i += 1
+        elif char == '"':
+            quote = "" if quote == '"' else '"'
+            i += 1
+        elif char == "$" and text[i + 1 : i + 2] == "(":
+            end = _closing_parenthesis(text, i + 2)
+            if text[i + 2 : i + 3] != "(":  # $(( is arithmetic
+                found.append((i, text[i + 2 : end]))
+            i = end + 1
+        elif char == "`":
+            end = i + 1
+            while end < n and text[end] != "`":
+                end += 2 if text[end] == "\\" else 1
+            found.append((i, text[i + 1 : end]))
+            i = end + 1
+        elif char in "<>" and not quote and text[i + 1 : i + 2] == "(":
+            end = _closing_parenthesis(text, i + 2)
+            found.append((i, text[i + 2 : end]))
+            i = end + 1
+        else:
+            i += 1
+    return found
+
+
+def _directory_changes_before(prefix: str) -> str:
+    """The ``cd`` / ``pushd`` / ``popd`` commands of ``prefix`` as a line of their own, so that a
+    command line inside a substitution is judged from the directory the outer line has reached."""
+    changes = [
+        m.group("command") + m.group("rest")
+        for m in _CD_COMMAND.finditer(prefix)
+        if m.end() < len(prefix)  # the ``cd`` whose argument holds the substitution has not run
+    ]
+    return "".join(f"{change.strip()}; " for change in changes)
+
+
+def _target_could_be_protected(literal: str, roots: Sequence[str], dotglob: bool) -> bool:
+    """Whether a directory the guard cannot evaluate (``$H/.gemini``, ``/srv/run/$(echo
+    state)``) could be, or be inside, a protected path: literal components after an expansion
+    name one, or an absolute path whose components, an expansion reading as ``*``, match the
+    protected path's own. ``/srv/run/$(echo other)`` cannot be told from ``/srv/run/$(echo
+    state)``, and a path that starts with an expansion (``$(git rev-parse --show-toplevel)/b``)
+    has no anchor, so only the literal components after it count."""
+    if _literal_after_an_expansion_names_protected(literal, roots, dotglob):
+        return True
+    if not literal.startswith("/"):
+        return False
+    leading_dot = dotglob or any(c.startswith(_UNKNOWN) for c in literal.split("/"))
+    return _glob_names_protected(literal.replace(_UNKNOWN, "*"), "/", roots, leading_dot)
+
+
 def _unevaluable_reason(
     text: str, bases: Sequence[str], roots: Sequence[str], home: str, leaves: Sequence[str]
 ) -> str | None:
@@ -1071,6 +1294,7 @@ def _unevaluable_reason(
     that use it first (:func:`_evaluated`), so ``d=.gemini; echo x > ~/$d/s`` is judged by what
     it writes, not by suspicion.
     """
+    text = _without_quoted_heredocs(text)
     words = _Lexer(text).words()
     written = _written(words)
     dotglob = "dotglob" in text
@@ -1082,8 +1306,16 @@ def _unevaluable_reason(
         bool(_CHANGES_DIRECTORY.search(text)) or any(w.follows_directory_change for w in words),
     )
     unknown_directory = ""  # the directory an earlier word changed to, which cannot be evaluated
+    inside_cd = ""  # such a directory that could be inside a protected path
     for index, word in enumerate(words):
         if index in written:
+            if inside_cd:
+                return (
+                    f"a shell command may not write after cd {inside_cd}: the guard cannot "
+                    "evaluate that directory and it could be inside agy's config or the guard, "
+                    "so no write that follows is judged safe. A literal cd works "
+                    "(cd /the/directory)"
+                )
             if word.unknown:
                 reason = _near_protected(word, bases, roots, standing, dotglob, unknown_directory)
                 if reason:
@@ -1099,6 +1331,10 @@ def _unevaluable_reason(
             word.follows_directory_change or re.match(r"(?:-C|--chdir=|--directory=)", word.literal)
         ):
             unknown_directory = unknown_directory or word.first_unknown
+            if not inside_cd and _target_could_be_protected(
+                _path_part(word.literal), roots, dotglob or "dotglob" in text
+            ):
+                inside_cd = word.first_unknown
     return None
 
 
@@ -1183,7 +1419,8 @@ def _words(flat: str) -> list[str] | None:
 
 _COMMAND_START = r"(?:^|[;&|(\n{]|\b(?:then|do|else|elif|if|while|until)\b)"
 _CD_COMMAND = re.compile(
-    _COMMAND_START + r"[ \t]*(?P<command>cd|pushd|popd)\b(?P<rest>[^;&|()\n]*)"
+    _COMMAND_START
+    + r"[ \t]*(?:(?:builtin|command|exec)[ \t]+)?(?P<command>cd|pushd|popd)\b(?P<rest>[^;&|()\n]*)"
 )
 _DIRECTORY_OPTION = re.compile(
     r"(?<!\S)(?:-C|--chdir|--directory)(?:=|[ \t]+)?(?P<dir>[^\s;&|()<>]+)"
@@ -1345,13 +1582,32 @@ def protected_reason(command: str, cwd: str, config: GuardConfig) -> str | None:
             "directory changes for the guard to follow: split it"
         )
     for text in _evaluated(decoded):
-        if reason := _reason_for(text, cwd, config):
+        if reason := _reason_for(text, cwd, config, 0):
             return reason
     return None
 
 
-def _reason_for(command: str, cwd: str, config: GuardConfig) -> str | None:
-    """:func:`protected_reason` for one reading of the line (its assignments already carried in)."""
+def _reason_for(command: str, cwd: str, config: GuardConfig, depth: int) -> str | None:
+    """:func:`protected_reason` for one reading of the line (its assignments already carried in),
+    and then for the command line inside each of its ``$(...)``, backticks and ``<(...)`` /
+    ``>(...)`` (``depth`` levels down; past :data:`MAX_SUBSTITUTION_DEPTH` the line is refused),
+    judged from the directory the outer line had reached."""
+    if depth > MAX_SUBSTITUTION_DEPTH:
+        return (
+            f"a shell command has command substitutions nested more than {MAX_SUBSTITUTION_DEPTH} "
+            "deep, too many for the guard to follow: split it"
+        )
+    if reason := _reason_of_one_line(command, cwd, config):
+        return reason
+    for start, body in _substitutions(_without_quoted_heredocs(command)):
+        nested = _directory_changes_before(command[:start]) + body
+        if reason := _reason_for(nested, cwd, config, depth + 1):
+            return reason
+    return None
+
+
+def _reason_of_one_line(command: str, cwd: str, config: GuardConfig) -> str | None:
+    """The refusal of the words of one command line, with no look into its substitutions."""
     if _CHANGES_DIRECTORY.search(command):
         # ~+ and ~- are the directories the line has moved to and from: not the working directory.
         command = _LAST_OR_CURRENT_DIRECTORY.sub("$OLDPWD", command)

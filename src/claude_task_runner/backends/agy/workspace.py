@@ -102,7 +102,7 @@ def workspace_problem(
             f"the workspace {workspace} does not exist: the pre-dispatch hook must make "
             f"the clone that {linux_user} owns (docs/runbook.md)"
         )
-    except OSError as exc:
+    except (OSError, ValueError) as exc:  # ValueError: a path with a NUL byte
         return f"the workspace {workspace} cannot be checked: {exc}"
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
         return f"the workspace {workspace} is not a plain directory"
