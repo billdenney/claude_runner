@@ -295,14 +295,19 @@ capability), `unsupported_task_field` (a field the backend cannot honour),
 
 ### 8. Capabilities, and the hard safety gate
 
-A task states what it needs: **`Task.needs`**, a list of `skills` and
-`git_guard`, defaulting to both (every queue task works in a git worktree and
-may commit and push, and the agent skills carry the sidecar protocol). A task
-that needs neither writes `needs: []`. Existing task YAMLs have no field and read
-as both, which `claude` always has.
+A task states what it needs: **`Task.needs_capabilities`**, a list of names from
+the capability registry (`Capability`: `skills` and `git_guard`), defaulting to
+both (every queue task works in a git worktree and may commit and push, and the
+agent skills carry the sidecar protocol). A task that needs neither writes
+`needs_capabilities: []`. Existing task YAMLs have no field and read as both,
+which `claude` always has. The field is not named `needs` because `Task.requires`
+(ADR-0030, the readiness gates) already exists on the same object. A name outside
+the registry is a typed error when the task loads (`UnknownCapability`, which
+lists the registry), never ignored, and a test iterates the registry so that a
+capability added later cannot be left without a backend answer.
 
 A backend reports `Capabilities` per account, and the dispatcher checks the
-task's `needs` against it **before** the spawn. A missing capability is
+task's `needs_capabilities` against it **before** the spawn. A missing capability is
 `Refusal(capability_missing)`; the task is not run degraded, on any backend.
 `Task.allowed_tools` (Claude tool names) has no meaning for another backend and
 is `unsupported_task_field` there; it is never ignored.
@@ -336,11 +341,11 @@ residual risks below, through a per-account guard root passed with `--add-dir`:
   fails the run as `guard_tampered` and stops the account taking tasks until the
   operator clears it.
 - The capability `git_guard` is reported only when `[backends.agy].git_guard` is
-  set and the file exists, `python3` is on `PATH` (the Claude hook allows
-  everything when it is not), and a self-test passes (a synthetic `git push
-  --force` payload is denied, a synthetic `git status` is allowed). **With no
+  set and the file exists and a self-test passes: one synthetic benign command
+  (`git status`) must be allowed and one forbidden command (`git push --force`)
+  must be denied, so a guard broken in either direction fails. **With no
   `git_guard` setting, `agy` refuses every task that needs it, which is every
-  task by default.** The same holds if a self-test fails.
+  task by default.** The same holds if the self-test fails.
 - `skills` is reported when the root can be built: the skills named in
   `[backends.agy].skills` (default `agent-stop-and-ask`, `agent-bash-patterns`)
   are copied, not linked, from `~/.claude/skills`, so the agent cannot edit the
@@ -356,9 +361,12 @@ command that runs a script file the agent wrote (`bash ./x.sh`) is judged by its
 command line, not its contents; the Claude guard has the same limit. A hook that
 is killed by the operating system rather than failing fails open. Whether hooks
 fire inside a subagent is unverified, which is why subagent tools are not on the
-default allow list. `git-guard.sh` allows when its own `python3` is missing; the
-self-test and the doctor check that, and the stricter mode is a change for
-claude-setup, proposed separately, not worked around here.
+default allow list. `git-guard.sh` used to allow a command whenever it could not
+run its checks (no `python3`, an unreadable payload, a crash). That defect is in
+claude-setup, which the operator controls, so it is fixed there (branch
+`fix/git-guard-fail-closed`: the guard asks in each of those cases) and the
+adapter, which turns an ask into a deny, carries no pre-check of its own. The
+`agy` pull request is gated on that change landing.
 
 **Live test.** `tests/live/` holds the first live test of `agy` (the `live`
 marker, `CTR_RUN_LIVE_TESTS=1`, skipped in CI). It sends only fixed trivial
@@ -392,23 +400,28 @@ the operator's, and this ADR deploys nothing.
 - The `usage` command group, `install-skills`, and `[usage].source` remain
   `claude`-specific and are documented as such; an `agy` account is read by its
   backend's source.
-- `ClaudeBackend.session_exists` looks in the account's own `config_dir`. Today
-  it looks only in `~/.claude`, so an account with a non-default `config_dir`
-  never resumes (§ Context). This is a behaviour change for `claude` accounts,
-  and it lands in its own commit with its own test.
+- `ClaudeBackend.session_exists` looks in the account's own `config_dir`. The
+  code looked only in `~/.claude`, so an account with a non-default `config_dir`
+  never resumed (§ Context; in the operator's queue the personal account has
+  resumed 19 of 4118 runs against 1422 of 6446 on the default one). That is a
+  behaviour change for `claude` accounts, so it is its own pull request
+  (`fix/resume-account-config-dir`), which lands first; this work merges it and
+  the backend keeps its behaviour.
 
 ### 11. Order of work
 
-Two pull requests, the second stacked on the first. This is ordering, not a cut.
+Two pull requests, the second stacked on the first, after two changes that land
+in their own pull requests first: the resume lookup above, and claude-setup's
+fail-closed `git-guard.sh`. This is ordering, not a cut.
 
 1. **The interface and the `claude` backend.** The ADR; `backends/` with the
    interface, the registry and the entry points; `ClaudeBackend` over the
    existing code; `[[accounts]].backend`; the dispatcher, the selector and the
-   doctor calling the interface; the argv pin; no change in behaviour for any
-   `claude`-only configuration apart from the resume lookup above.
+   doctor calling the interface; `Task.needs_capabilities`; the argv pin; no
+   change in behaviour for any `claude`-only configuration.
 2. **`agy` and the routing.** `AgyBackend` with its stream parser, usage source,
    model table and guard; lanes and per-lane throttle state; `backend_order`;
-   `Task.needs`; the live test; the runbook. This pull request sets the ADR's
+   the `agy` side of the capability checks; the live test; the runbook. This pull request sets the ADR's
    Status to `accepted`.
 
 ## Alternatives considered
@@ -464,5 +477,5 @@ Medium. Removing `backends/` and calling the old code from the dispatcher
 restores the previous behaviour, since the `claude` backend wraps unchanged
 logic and an account with no `backend` key was always `claude`. The snapshot
 schema bump is the one-way part, and ADR-0007 already treats the snapshot as
-disposable. `Task.needs` and `[[accounts]].backend` are optional keys that older
+disposable. `Task.needs_capabilities` and `[[accounts]].backend` are optional keys that older
 files do not carry.
