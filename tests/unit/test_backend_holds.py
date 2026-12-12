@@ -22,7 +22,7 @@ from claude_task_runner.backends.base import RefusalCode
 from claude_task_runner.backends.claude import ClaudeBackend
 from claude_task_runner.backends.registry import GROUP, BackendLoadError
 from claude_task_runner.backends.routing import (
-    account_server,
+    account_filters,
     combine,
     hold_reason,
     model_refusal,
@@ -181,15 +181,15 @@ class TestAHoldFromTheBackendStaysUntilSomeAccountCanTakeTheTask:
                 {"name": "native", "config_dir": "", "backend": "claude"},
             ]
         )
-        serves = account_server(Task(id="t1", title="t", prompt="p"), settings)
-        assert serves is not None
+        serves, rank = account_filters(Task(id="t1", title="t", prompt="p"), settings)
+        assert serves is not None and rank is not None
         assert serves(ResolvedAccount(name="native", config_dir="")) is None
         refusal = serves(ResolvedAccount(name="p", config_dir=""))
         assert refusal is not None and refusal.code is RefusalCode.CAPABILITY_MISSING
 
     def test_a_queue_of_claude_accounts_gets_no_filter_and_no_servable_check(self) -> None:
         settings = _settings(accounts=[{"name": "a", "config_dir": "", "backend": "claude"}])
-        assert account_server(Task(id="t1", title="t", prompt="p"), settings) is None
+        assert account_filters(Task(id="t1", title="t", prompt="p"), settings) == (None, None)
         assert orch_mod._servable_by(settings) is None
 
 

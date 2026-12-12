@@ -110,6 +110,7 @@ def test_the_argv_is_byte_for_byte_what_it_was(executable: str) -> None:
                     add_dirs=list(add_dirs),
                     model=task.model,
                     effort=task.effort,
+                    config_dir="/home/u/.claude_personal",
                 )
             )
             assert got == want
@@ -271,7 +272,13 @@ class TestSessionsAndStreams:
 
         def request(config_dir: str, task: Task = task) -> SpawnRequest:
             return SpawnRequest(
-                task=task, plan=plan, executable="claude", add_dirs=[], config_dir=config_dir
+                task=task,
+                plan=plan,
+                executable="claude",
+                add_dirs=[],
+                model=task.model,
+                effort=task.effort,
+                config_dir=config_dir,
             )
 
         with patch("claude_task_runner.claude_init.ensure_initialized") as ensure:
