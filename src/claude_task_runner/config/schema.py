@@ -1220,21 +1220,27 @@ class Settings(_StrictModel):
         """
         # Local import: the registry reads entry-point metadata, which a settings
         # model that never names a backend has no need to touch at import.
-        from claude_task_runner.backends.registry import backend_enabled, backend_names
+        from claude_task_runner.backends.registry import backend_enabled, backend_names, clashes
 
         known = backend_names()
+        clashing = clashes()
         listed = ", ".join(known)
         for table in self.backends:
             if table not in known:
                 raise ValueError(
-                    f"[backends.{table}] names no registered backend; the backends are: {listed}"
+                    f"[backends.{table}] names no registered backend (is its package "
+                    f"installed?); the backends are: {listed}"
                 )
+            if table in clashing:
+                raise ValueError(f"[backends.{table}]: {clashing[table]}")
         for acct in self.accounts:
             if acct.backend not in known:
                 raise ValueError(
-                    f"account {acct.name!r}: backend {acct.backend!r} is not registered; "
-                    f"the backends are: {listed}"
+                    f"account {acct.name!r}: backend {acct.backend!r} is not registered "
+                    f"(is its package installed?); the backends are: {listed}"
                 )
+            if acct.backend in clashing:
+                raise ValueError(f"account {acct.name!r}: {clashing[acct.backend]}")
             if not backend_enabled(self.backends, acct.backend):
                 raise ValueError(
                     f"account {acct.name!r} uses backend {acct.backend!r}, which is off: "

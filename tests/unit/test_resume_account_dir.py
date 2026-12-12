@@ -20,7 +20,7 @@ import pytest
 
 from claude_task_runner.clock import RealClock
 from claude_task_runner.config.loader import load_defaults
-from claude_task_runner.config.schema import SessionSettings
+from claude_task_runner.config.schema import AccountSettings, SessionSettings
 from claude_task_runner.queue.schema import Task, TaskState
 from claude_task_runner.queue.store import (
     queue_runtime_dir,
@@ -70,6 +70,11 @@ def _thread_settings() -> Any:
         hooks=SimpleNamespace(),
         failure_classifier=None,
         dispatch=SimpleNamespace(),
+        accounts=[
+            AccountSettings(name="personal", config_dir=""),
+            AccountSettings(name="default", config_dir=""),
+        ],
+        backends={},
     )
 
 

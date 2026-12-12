@@ -108,7 +108,8 @@ def test_the_argv_is_byte_for_byte_what_it_was(executable: str) -> None:
                     plan=plan,
                     executable=executable,
                     add_dirs=list(add_dirs),
-                    config_dir="/home/u/.claude_personal",
+                    model=task.model,
+                    effort=task.effort,
                 )
             )
             assert got == want

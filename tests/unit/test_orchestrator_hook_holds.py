@@ -21,6 +21,7 @@ from unittest.mock import patch
 import pytest
 
 from claude_task_runner.config.loader import load_defaults
+from claude_task_runner.config.schema import AccountSettings
 from claude_task_runner.queue.schema import RunRecord, Task, TaskState
 from claude_task_runner.queue.store import (
     load_state,
@@ -309,6 +310,8 @@ def _settings() -> Any:
         hooks=SimpleNamespace(),
         failure_classifier=None,
         dispatch=SimpleNamespace(),
+        accounts=[AccountSettings(name="default", config_dir="")],
+        backends={},
     )
 
 

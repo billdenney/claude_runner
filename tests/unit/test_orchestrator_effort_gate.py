@@ -24,6 +24,7 @@ import pytest
 
 from claude_task_runner.clock import RealClock
 from claude_task_runner.config.loader import load_defaults
+from claude_task_runner.config.schema import AccountSettings
 from claude_task_runner.queue.schema import (
     RunRecord,
     SidecarAnswer,
@@ -564,6 +565,8 @@ def _settings(levels: dict[str, list[str]]) -> Any:
         hooks=SimpleNamespace(),
         failure_classifier=None,
         dispatch=SimpleNamespace(auto_detect_paths_in_prompt=False),
+        accounts=[AccountSettings(name="default", config_dir="")],
+        backends={},
     )
 
 

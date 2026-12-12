@@ -1,0 +1,224 @@
+"""The claude backend's account environment and preparation against the code they replaced.
+
+``ClaudeBackend.account_env`` and ``prepare`` took over what ``_account_spawn`` and
+``_task_spawn`` did inline before ADR-0045. The two functions below are that code, copied
+from the last commit before the interface, so a claude-only deployment is checked against
+what it ran, not against expectations written beside the new code. (The argv has the
+same oracle in ``test_backend_claude.py``.)
+"""
+
+from __future__ import annotations
+
+import itertools
+import json
+import os
+import shutil
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from claude_task_runner.backends.claude import ClaudeBackend
+from claude_task_runner.claude_init import ensure_initialized
+from claude_task_runner.config.paths import ConfigDirError, TaskPathError, existing_config_dir
+from claude_task_runner.runner import dispatcher as dispatcher_mod
+from claude_task_runner.runner.dispatcher import DispatchError
+from claude_task_runner.usage.oauth_token_file import read_long_lived_token
+
+
+def old_account_spawn(
+    claude_config_dir: str, linux_user: str | None
+) -> tuple[dict[str, str] | None, list[str]]:
+    """``_account_spawn`` as it was before the backend interface."""
+    spawn_env: dict[str, str] | None = None
+    if claude_config_dir:
+        try:
+            config_path = existing_config_dir(claude_config_dir)
+        except ConfigDirError as exc:
+            raise DispatchError(str(exc)) from exc
+        spawn_env = {**os.environ, "CLAUDE_CONFIG_DIR": str(config_path)}
+        long_lived = read_long_lived_token(claude_config_dir)
+        if long_lived is not None:
+            spawn_env["CLAUDE_CODE_OAUTH_TOKEN"] = long_lived
+    prefix: list[str] = []
+    if linux_user and dispatcher_mod._resolve_self_user() != linux_user:
+        sudo_path = shutil.which("sudo")
+        if sudo_path is None:
+            raise DispatchError(f"linux_user={linux_user!r} requested but sudo not on PATH")
+        env_pairs: list[str] = []
+        if spawn_env is not None:
+            env_pairs.append(f"CLAUDE_CONFIG_DIR={spawn_env['CLAUDE_CONFIG_DIR']}")
+            if "CLAUDE_CODE_OAUTH_TOKEN" in spawn_env:
+                env_pairs.append(f"CLAUDE_CODE_OAUTH_TOKEN={spawn_env['CLAUDE_CODE_OAUTH_TOKEN']}")
+        prefix = [sudo_path, "-n", "-u", linux_user]
+        if env_pairs:
+            prefix.extend(["env", *env_pairs])
+        spawn_env = None
+    return spawn_env, prefix
+
+
+def old_prepare(claude_config_dir: str, trust_dir: Path) -> None:
+    """The ``.claude.json`` preparation ``_task_spawn`` did inline."""
+    try:
+        ensure_initialized(claude_config_dir or None, trust_dir)
+    except TaskPathError as exc:
+        raise DispatchError(str(exc)) from exc
+
+
+def _outcome(call: Any, *args: Any) -> tuple[str, Any]:
+    try:
+        return "returned", call(*args)
+    except DispatchError as exc:
+        return "DispatchError", str(exc)
+
+
+@pytest.fixture
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    return home
+
+
+def _config_dirs(tmp_path: Path) -> dict[str, str]:
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    with_token = tmp_path / "with_token"
+    with_token.mkdir()
+    (with_token / "oauth-token").write_text("sk-ant-oat01-abc\n", encoding="utf-8")
+    empty_token = tmp_path / "empty_token"
+    empty_token.mkdir()
+    (empty_token / "oauth-token").write_text("  \n", encoding="utf-8")
+    return {
+        "default": "",
+        "plain": str(plain),
+        "token": str(with_token),
+        "blank token": str(empty_token),
+        "tilde": "~/.claude_personal",
+        "missing": str(tmp_path / "unmounted"),
+        "unexpandable": "~no-such-user-zz9/.claude",
+    }
+
+
+@pytest.mark.parametrize("sudo_on_path", [True, False], ids=["sudo", "no-sudo"])
+def test_the_worker_environment_and_sudo_prefix_are_what_they_were(
+    tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch, sudo_on_path: bool
+) -> None:
+    (home / ".claude_personal").mkdir()
+    monkeypatch.setattr(dispatcher_mod, "_resolve_self_user", lambda: "alice")
+    monkeypatch.setattr(
+        shutil, "which", lambda name, *a, **k: f"/usr/bin/{name}" if sudo_on_path else None
+    )
+    backend = ClaudeBackend()
+    dirs = _config_dirs(tmp_path)
+    users: list[str | None] = [None, "", "alice", "bob"]
+    checked = 0
+    for (label, config_dir), user in itertools.product(dirs.items(), users):
+        got = _outcome(dispatcher_mod._account_spawn, backend, config_dir, user)
+        assert got == _outcome(old_account_spawn, config_dir, user), (label, user)
+        checked += 1
+    assert checked == len(dirs) * len(users)
+
+
+def test_the_supervisors_own_token_no_longer_crosses_the_sudo_boundary(
+    tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The one difference from the code this replaced, and a correction.
+
+    The old code tested ``"CLAUDE_CODE_OAUTH_TOKEN" in spawn_env`` on a copy of the
+    supervisor's whole environment, so a supervisor that had the variable set
+    forwarded its own token to the worker of another Linux user whenever that account
+    had no ``oauth-token`` file of its own: the other user's worker ran on the
+    supervisor's account. The backend returns only what the account adds, so the
+    token crosses ``sudo`` only when the account has one.
+    """
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "the-supervisors-own-token")
+    monkeypatch.setattr(dispatcher_mod, "_resolve_self_user", lambda: "alice")
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: f"/usr/bin/{name}")
+    config = _config_dirs(tmp_path)["plain"]
+    _, old_prefix = old_account_spawn(config, "bob")
+    _, new_prefix = dispatcher_mod._account_spawn(ClaudeBackend(), config, "bob")
+    assert "CLAUDE_CODE_OAUTH_TOKEN=the-supervisors-own-token" in old_prefix
+    assert new_prefix == ["/usr/bin/sudo", "-n", "-u", "bob", "env", f"CLAUDE_CONFIG_DIR={config}"]
+    # Without sudo the worker inherits the supervisor's environment exactly as before.
+    env, _ = dispatcher_mod._account_spawn(ClaudeBackend(), config, None)
+    assert env == old_account_spawn(config, None)[0]
+
+
+def test_an_account_with_a_token_exports_it_in_the_order_sudo_names_it(
+    tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pins the case the grid above reaches: a literal expectation beside the oracle, so a
+    grid that stopped reaching it would show."""
+    monkeypatch.setattr(dispatcher_mod, "_resolve_self_user", lambda: "alice")
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: f"/usr/bin/{name}")
+    config = _config_dirs(tmp_path)["token"]
+    env, prefix = dispatcher_mod._account_spawn(ClaudeBackend(), config, "bob")
+    assert env is None
+    assert prefix == [
+        "/usr/bin/sudo",
+        "-n",
+        "-u",
+        "bob",
+        "env",
+        f"CLAUDE_CONFIG_DIR={config}",
+        "CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-abc",
+    ]
+
+
+STARTING_FILES: dict[str, str | None] = {
+    "absent": None,
+    "empty object": "{}",
+    "not onboarded": json.dumps({"hasCompletedOnboarding": False, "projects": {}}),
+    "onboarded": json.dumps(
+        {
+            "hasCompletedOnboarding": True,
+            "projects": {"/elsewhere": {"hasTrustDialogAccepted": True}},
+            "other": [1, 2],
+        }
+    ),
+    "malformed": "{not json",
+}
+
+
+@pytest.mark.parametrize("starting", sorted(STARTING_FILES))
+def test_preparing_an_account_leaves_what_it_always_left(
+    tmp_path: Path, home: Path, starting: str
+) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    results: list[tuple[str | None, str]] = []
+    for label, call in (("old", old_prepare), ("new", ClaudeBackend().prepare)):
+        config = tmp_path / f"cfg-{label}"
+        config.mkdir()
+        if STARTING_FILES[starting] is not None:
+            (config / ".claude.json").write_text(STARTING_FILES[starting] or "", encoding="utf-8")
+        call(str(config), work)
+        written = config / ".claude.json"
+        results.append((written.read_text(encoding="utf-8") if written.exists() else None, label))
+    # The work directory's own path is in the written file, and the config directories
+    # differ only in name; the files must match exactly.
+    assert results[0][0] == results[1][0]
+
+
+def test_preparing_the_default_account_and_a_bad_working_dir_match_too(
+    tmp_path: Path, home: Path
+) -> None:
+    default = home / ".claude"
+    default.mkdir()
+    (default / ".claude.json").write_text("{}", encoding="utf-8")
+    work = tmp_path / "work"
+    work.mkdir()
+    old_prepare("", work)
+    after_old = (default / ".claude.json").read_text(encoding="utf-8")
+    (default / ".claude.json").write_text("{}", encoding="utf-8")
+    ClaudeBackend().prepare("", work)
+    assert (default / ".claude.json").read_text(encoding="utf-8") == after_old
+    assert json.loads(after_old)["projects"][str(work.resolve())]["hasTrustDialogAccepted"] is True
+    gone = Path("~no-such-user-zz9/wt")
+    with pytest.raises(TaskPathError) as new_error:
+        ClaudeBackend().prepare("", gone)
+    with pytest.raises(DispatchError) as old_error:
+        old_prepare("", gone)
+    assert str(old_error.value) == str(new_error.value)

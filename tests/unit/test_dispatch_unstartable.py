@@ -28,10 +28,12 @@ from unittest.mock import patch
 
 import pytest
 
+from claude_task_runner.backends.base import Backend, ModelResolution
 from claude_task_runner.backends.claude import session_jsonl_exists
 from claude_task_runner.clock import FakeClock
 from claude_task_runner.config.loader import load_defaults, load_settings
 from claude_task_runner.config.schema import (
+    AccountSettings,
     DispatchSettings,
     FailureClassifierSettings,
     HookSettings,
@@ -154,6 +156,9 @@ def _dispatch(
     spawn_gate: SpawnGate | None = None,
     state: TaskState = PRIOR,
     plan: SpawnPlan | None = None,
+    backend: Backend | None = None,
+    executable: str = "claude",
+    resolution: ModelResolution | None = None,
 ) -> dispatcher_mod.DispatchOutcome:
     write_state_atomic(state, state_path_for(queue_dir, task.id))
     return dispatch(
@@ -179,13 +184,15 @@ def _dispatch(
             failure_circuit_breaker_threshold=3, deferral_recheck_cooldown_s=COOLDOWN_S
         ),
         settings_dispatch=DispatchSettings(auto_detect_paths_in_prompt=False),
-        claude_executable="claude",
+        claude_executable=executable,
         claude_config_dir=claude_config_dir,
         linux_user=linux_user,
         account="work",
         persist_state=True,
         adopt_workers=adopt_workers,
         spawn_gate=spawn_gate,
+        backend=backend,
+        resolution=resolution,
     )
 
 
@@ -574,6 +581,7 @@ def test_a_fixed_config_dir_runs_the_task_after_the_cooldown(
     settings = load_settings(None)
     settings = settings.model_copy(
         update={
+            "accounts": [AccountSettings(name="work", config_dir="")],
             "failure_classifier": settings.failure_classifier.model_copy(
                 update={"deferral_recheck_cooldown_s": COOLDOWN_S}
             ),
@@ -639,6 +647,7 @@ def test_a_config_dir_that_cannot_be_expanded_plans_fresh_and_the_dispatch_refus
     settings = load_settings(None)
     settings = settings.model_copy(
         update={
+            "accounts": [AccountSettings(name="work", config_dir="")],
             "hooks": settings.hooks.model_copy(
                 update={"pre_dispatch_command": "", "post_dispatch_command": ""}
             ),

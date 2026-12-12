@@ -22,7 +22,8 @@ import typer
 from rich.console import Console
 
 from claude_task_runner import process_signals
-from claude_task_runner.backends.routing import backend_of
+from claude_task_runner.backends.registry import BackendLoadError
+from claude_task_runner.backends.routing import backend_of, usable_backend
 from claude_task_runner.cli._helpers import (
     CWD_DEFAULT_LABEL,
     broken_accounts_message,
@@ -199,6 +200,16 @@ def start(
     if resolution.broken:
         _say(console, broken_accounts_message(resolution), "bold red")
         raise typer.Exit(code=config_error_exit_status(transient=resolution.only_transient))
+
+    # Each backend an account names loads before the queue is touched, so a plugin that
+    # does not import is a configuration error naming it, not a traceback from the
+    # first dispatch.
+    for backend_name in sorted({a.backend for a in settings.accounts}):
+        try:
+            usable_backend(settings, backend_name)
+        except BackendLoadError as exc:
+            _say(console, f"configuration error: {exc}", "bold red")
+            raise typer.Exit(code=config_error_exit_status(transient=False)) from exc
 
     queue_runtime_dir(queue_path)  # ensure subdirs exist
 

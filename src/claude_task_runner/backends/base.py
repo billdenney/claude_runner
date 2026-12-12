@@ -55,6 +55,13 @@ class RefusalCode(StrEnum):
     CAPABILITY_MISSING = "capability_missing"
     """The task needs a capability the backend cannot give this account."""
 
+    BACKEND_UNAVAILABLE = "backend_unavailable"
+    """The account's backend is off, not installed, or does not load."""
+
+    NO_ACCOUNT_SERVES = "no_account_serves"
+    """Several accounts refuse the task for different reasons; each is named in the
+    detail."""
+
 
 @dataclass(frozen=True)
 class Refusal:
@@ -100,7 +107,10 @@ class SpawnRequest:
     plan: SpawnPlan
     executable: str
     add_dirs: list[Path]
-    config_dir: str
+    model: str
+    """The model the backend is started with: :attr:`ModelResolution.model`."""
+    effort: str
+    """The effort the backend is started with: :attr:`ModelResolution.effort`."""
 
 
 @runtime_checkable

@@ -49,7 +49,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 from claude_task_runner.backends.base import Refusal
-from claude_task_runner.backends.routing import backend_of, capability_refusal
+from claude_task_runner.backends.registry import BackendLoadError
+from claude_task_runner.backends.routing import (
+    account_server,
+    backend_of,
+    capability_refusal,
+    hold_reason,
+)
 from claude_task_runner.once import first_time
 from claude_task_runner.queue.schema import RunRecord, Task, TaskHold, TaskState
 from claude_task_runner.queue.sidecar import list_open_sidecars
@@ -486,6 +492,7 @@ def tick_dispatch(
         now=clock.now(),
         block_file=block_file,
         effort_levels=settings.effort_levels,
+        servable=_servable_by(settings),
         skips=skips,
         on_park=tracker.note_park,
         may_complete_ids=state_ids.may_complete,
@@ -625,6 +632,7 @@ def _route(
     (:func:`preview_selection`).
     """
     affined = _affined_account_for_task(queue_dir, task.id)
+    serves = account_server(task, settings)
     choice = account_dispatch_mod.choose_account(
         task=task,
         accounts=accounts_by_name,
@@ -632,6 +640,7 @@ def _route(
         in_flight=in_flight,
         affined_account=affined,
         broken=broken,
+        serves=serves,
     )
     if choice.account is None and affined is not None:
         ttl = _affinity_ttl_s(settings)
@@ -645,6 +654,7 @@ def _route(
                 in_flight=in_flight,
                 affined_account=None,
                 broken=broken,
+                serves=serves,
             )
             if choice.account is not None and not read_only:
                 logger.info(
@@ -1189,6 +1199,15 @@ def _unpark(
     return new_state
 
 
+def _servable_by(settings: Settings) -> Callable[[Task], str | None] | None:
+    """The selector's check that some account may take a task, as the ``deferred_reason``
+    to park it with (:func:`backends.routing.hold_reason`), or ``None`` for a queue whose
+    accounts all use ``claude``: its ``[effort_levels]`` check is then the whole check."""
+    if all(a.backend == "claude" for a in settings.accounts):
+        return None
+    return lambda task: hold_reason(task, settings)
+
+
 def _effort_hold_reason(task: Task, effort_levels: dict[str, list[str]]) -> str | None:
     """The ``deferred_reason`` to park ``task`` with, or ``None`` if its pair is accepted.
 
@@ -1433,6 +1452,7 @@ def _eligible_candidates(
     block_file: str | None = None,
     *,
     effort_levels: dict[str, list[str]],
+    servable: Callable[[Task], str | None] | None = None,
     skips: Counter[str] | None = None,
     held: dict[str, list[Task]] | None = None,
     read_only: bool = False,
@@ -1533,6 +1553,7 @@ def _eligible_candidates(
             blocked_ids=blocked_ids,
             now=now,
             effort_levels=effort_levels,
+            servable=servable,
             read_only=read_only,
             on_park=on_park,
             dependencies=view,
@@ -1565,6 +1586,7 @@ def _skip_category(
     effort_levels: dict[str, list[str]],
     read_only: bool,
     on_park: ParkCallback | None = None,
+    servable: Callable[[Task], str | None] | None = None,
     dependencies: _DependencyView,
     admitted_states: dict[str, TaskState | None] | None = None,
 ) -> str | None:
@@ -1723,7 +1745,9 @@ def _skip_category(
     # re-parked because [effort_levels] changed under it. It sits BEFORE
     # depends_on so an authoring error surfaces as soon as the task is
     # queued, not only once its dependencies finish.
-    effort_reason = _effort_hold_reason(task, effort_levels)
+    effort_reason = (
+        servable(task) if servable is not None else _effort_hold_reason(task, effort_levels)
+    )
     if effort_reason is not None:
         if not read_only and not _is_parked_with(state, effort_reason):
             # Once per transition, not once per tick.
@@ -2018,6 +2042,7 @@ def preview_selection(
         now=now,
         block_file=getattr(getattr(settings, "dispatch", None), "dispatch_block_file", None),
         effort_levels=settings.effort_levels,
+        servable=_servable_by(settings),
         skips=skips,
         held=held,
         read_only=True,
@@ -2067,6 +2092,7 @@ def preview_selection(
                 in_flight=in_flight,
                 affined_account=None,
                 broken=broken,
+                serves=account_server(task, settings),
             )
             if free.account is not None:
                 affinity_held.append(task.id)
@@ -2171,7 +2197,13 @@ def _dispatch_one_safely(
             _park_live_worker(queue_dir, live, _BACKSTOP_PARK, on_park)
             return
 
-    backend = backend_of(settings, account)
+    try:
+        backend = backend_of(settings, account)
+    except BackendLoadError as exc:
+        reason = effort_levels_mod.NO_BACKEND_HOLD_PREFIX + str(exc)
+        logger.warning("refusing to dispatch task %s: %s", task.id, reason)
+        _park_deferred(queue_dir, task.id, state, reason)
+        return
     if backend.name != "claude":
         # The caller's executable is ``[claude].executable`` (or a test's shim);
         # another backend is started from its own settings.
@@ -2238,6 +2270,7 @@ def _dispatch_one_safely(
             spawn_gate=spawn_gate,
             on_park=on_park,
             backend=backend,
+            resolution=served,
         )
     except Exception:
         logger.exception("dispatch failed for task %s", task.id)

@@ -19,7 +19,9 @@ Two properties keep this safe to deploy:
 * **A bad plugin fails alone.** A backend is imported when an account names it or
   the doctor lists backends. One that cannot be imported, does not implement the
   interface, or declares another ``api_version`` raises :class:`BackendLoadError`
-  naming the distribution; accounts on other backends are unaffected.
+  naming the distribution; accounts on other backends are unaffected. A name that
+  two distributions register to different classes is unusable the same way, and
+  only a queue that names it fails.
 """
 
 from __future__ import annotations
@@ -64,26 +66,40 @@ def reset() -> None:
     _loaded.clear()
 
 
-def specs() -> dict[str, BackendSpec]:
-    """Every registered backend, by name.
+def _scan() -> tuple[dict[str, BackendSpec], dict[str, str]]:
+    """The registered backends and the names that cannot be resolved, with why.
 
-    The entry-point metadata first, then the built-ins it lacks. Two
-    distributions registering one name is a :class:`BackendLoadError` naming both.
+    Two distributions registering one name to different classes is a clash: the
+    name is unusable, and only a configuration that names it fails
+    (:func:`load_backend`, the settings validator). Every other backend, and a
+    queue that does not use the clashing one, are unaffected.
     """
     found: dict[str, BackendSpec] = {}
+    clashes: dict[str, str] = {}
     for entry in metadata.entry_points(group=GROUP):
         dist = entry.dist.name if entry.dist is not None else "<unknown distribution>"
         spec = BackendSpec(name=entry.name, value=entry.value, distribution=dist)
         earlier = found.get(entry.name)
         if earlier is not None and earlier.value != spec.value:
-            raise BackendLoadError(
+            clashes[entry.name] = (
                 f"backend {entry.name!r} is registered twice: {earlier.value} by "
                 f"{earlier.distribution} and {spec.value} by {spec.distribution}"
             )
         found[entry.name] = spec
+    for name in clashes:
+        del found[name]
     for name, value in BUILTIN_SPECS.items():
-        found.setdefault(name, BackendSpec(name=name, value=value, distribution="<built-in table>"))
-    return found
+        if name not in clashes:
+            found.setdefault(
+                name, BackendSpec(name=name, value=value, distribution="<built-in table>")
+            )
+    return found, clashes
+
+
+def clashes() -> dict[str, str]:
+    """The names more than one distribution registers to different classes, each with
+    a message naming both."""
+    return _scan()[1]
 
 
 def stale_builtins() -> list[str]:
@@ -108,26 +124,30 @@ def backend_enabled(table: Mapping[str, Mapping[str, Any]], name: str) -> bool:
 
 
 def backend_names() -> list[str]:
-    """The names of the registered backends, sorted."""
-    return sorted(specs())
+    """The names of the registered backends, sorted. A name that clashes is listed:
+    it is registered, and :func:`load_backend` says what is wrong with it."""
+    found, clashing = _scan()
+    return sorted({*found, *clashing})
 
 
 def load_backend(name: str) -> Backend:
     """The backend registered as ``name``, loaded once.
 
     Raises :class:`BackendLoadError` for a name nothing registers (listing those
-    that are registered), a spec that does not import, and a class that does not
-    implement the interface.
+    that are registered), a name two distributions register to different classes,
+    a spec that does not import, and a class that does not implement the interface.
     """
     cached = _loaded.get(name)
     if cached is not None:
         return cached
-    registered = specs()
+    registered, clashing = _scan()
+    if name in clashing:
+        raise BackendLoadError(clashing[name])
     spec = registered.get(name)
     if spec is None:
         raise BackendLoadError(
             f"no backend named {name!r} is registered; the backends are: "
-            f"{', '.join(sorted(registered))}"
+            f"{', '.join(sorted({*registered, *clashing}))}"
         )
     where = f"{spec.value} ({spec.distribution})"
     module_name, _, attribute = spec.value.partition(":")

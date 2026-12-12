@@ -375,8 +375,17 @@ def load_state(path: Path) -> TaskState:
 
 def _model_to_yaml_dict(model: BaseModel) -> dict[str, Any]:
     """Pydantic-aware YAML dict: dump with mode='json' so datetimes /
-    paths / enums become strings serializable by PyYAML."""
-    return model.model_dump(mode="json", exclude_none=False)
+    paths / enums become strings serializable by PyYAML.
+
+    A field the model lists in ``OMIT_AT_DEFAULT`` is left out while it holds its
+    default, so a file that sets nothing there reads on a runner that predates the
+    field."""
+    data = model.model_dump(mode="json", exclude_none=False)
+    for name in getattr(type(model), "OMIT_AT_DEFAULT", ()):
+        default = type(model).model_fields[name].get_default(call_default_factory=True)
+        if getattr(model, name) == default:
+            data.pop(name, None)
+    return data
 
 
 def write_state_atomic(state: TaskState, path: Path) -> None:

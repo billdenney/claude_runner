@@ -18,8 +18,8 @@ from claude_task_runner.backends.registry import (
     GROUP,
     BackendLoadError,
     backend_names,
+    clashes,
     load_backend,
-    specs,
     stale_builtins,
 )
 from claude_task_runner.config.loader import load_defaults
@@ -94,13 +94,13 @@ class TestStaleMetadata:
     ) -> None:
         _register(monkeypatch)
         assert stale_builtins() == sorted(BUILTIN_SPECS)
-        assert specs()["claude"].distribution == "<built-in table>"
+        assert registry._scan()[0]["claude"].distribution == "<built-in table>"
         assert load_backend("claude").name == "claude"
 
     def test_metadata_wins_over_the_table(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _register(monkeypatch, _builtin_entry())
         assert stale_builtins() == []
-        assert specs()["claude"].distribution == "claude-task-runner"
+        assert registry._scan()[0]["claude"].distribution == "claude-task-runner"
 
 
 class TestPlugins:
@@ -134,7 +134,41 @@ class TestPlugins:
         with pytest.raises(
             BackendLoadError, match=r"registered twice.*claude-task-runner.*rival-dist"
         ):
-            specs()
+            load_backend("claude")
+        # The clash is reported for the name; every other backend and the listing work.
+        assert "claude" not in registry._scan()[0]
+        assert list(clashes()) == ["claude"]
+        assert backend_names() == ["claude"]
+
+    def test_a_clash_fails_only_a_queue_that_names_the_backend(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _register(
+            monkeypatch,
+            _builtin_entry(),
+            fake_entry_point("rec", RecordingBackend, dist="first-dist"),
+            fake_entry_point("rec", ClaudeBackend, dist="second-dist"),
+        )
+        # A claude-only queue loads: the clash is somebody else's.
+        assert _settings(accounts=[{"name": "a", "config_dir": ""}]).accounts[0].backend == "claude"
+        assert load_backend("claude").name == "claude"
+        # One that names it, in an account or a [backends] table, is a typed config error
+        # naming both distributions, not a RuntimeError out of every settings load.
+        for overrides in (
+            {"accounts": [{"name": "a", "config_dir": "", "backend": "rec"}]},
+            {"backends": {"rec": {"enabled": True}}},
+        ):
+            with pytest.raises(
+                ValueError, match=r"'rec' is registered twice.*first-dist.*second-dist"
+            ):
+                _settings(**overrides)
+
+    def test_a_backend_table_whose_plugin_is_not_installed_names_it(self) -> None:
+        with pytest.raises(
+            ValueError,
+            match=r"\[backends.gone\] names no registered backend \(is its package installed\?\)",
+        ):
+            _settings(backends={"gone": {"enabled": True}})
 
     def test_the_same_entry_twice_is_not_a_conflict(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _register(monkeypatch, _builtin_entry(), _builtin_entry())
@@ -217,3 +251,38 @@ class TestSettings:
             _settings(accounts=accounts)
         settings = _settings(accounts=accounts, backends={"recording": {"enabled": True}})
         assert settings.accounts[0].backend == "recording"
+
+
+class TestSupervisorStart:
+    def test_a_backend_that_does_not_load_is_a_configuration_error_naming_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from unittest.mock import patch
+
+        from typer.testing import CliRunner
+
+        from claude_task_runner.cli import app
+
+        _register(
+            monkeypatch,
+            _builtin_entry(),
+            fake_entry_point(
+                "broken", RecordingBackend, dist="bad-plugin", value="no_such_module_zz:X"
+            ),
+        )
+        queue = tmp_path / "q"
+        queue.mkdir()
+        (queue / "claude_runner.toml").write_text(
+            '[backends.broken]\nenabled = true\n\n[[accounts]]\nname = "b"\n'
+            'backend = "broken"\nconfig_dir = ""\n'
+        )
+        with patch(
+            "claude_task_runner.cli.supervisor_cmd.start_daemon",
+            side_effect=AssertionError("start_daemon reached"),
+        ):
+            result = CliRunner().invoke(app, ["supervisor", "start", "--queue", str(queue)])
+        assert result.exit_code == 78
+        assert "configuration error: backend 'broken' from no_such_module_zz:X (bad-plugin)" in (
+            result.stdout
+        )
+        assert not (queue / ".claude_task_runner").exists()

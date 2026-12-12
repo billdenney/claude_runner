@@ -111,6 +111,7 @@ def _multi_account_settings(queue_dir: Path) -> Any:
         effort_levels=load_defaults()["effort_levels"],
         hooks=SimpleNamespace(),
         failure_classifier=None,
+        backends={},
         claude=SimpleNamespace(executable="claude", config_dir=""),
         dispatch=SimpleNamespace(auto_detect_paths_in_prompt=False),
         accounts=[

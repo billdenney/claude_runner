@@ -64,6 +64,7 @@ def _make_settings(*, initial: int = 1, max_c: int = 2) -> Any:
         effort_levels=load_defaults()["effort_levels"],
         hooks=SimpleNamespace(),
         failure_classifier=None,
+        backends={},
         claude=SimpleNamespace(executable="claude", config_dir=""),
         dispatch=SimpleNamespace(auto_detect_paths_in_prompt=False),
         accounts=[AccountSettings(name="default", config_dir="")],
@@ -446,6 +447,7 @@ def _make_multi_account_settings(queue_dir: Path, *, max_c: int = 2) -> Any:
         effort_levels=load_defaults()["effort_levels"],
         hooks=SimpleNamespace(),
         failure_classifier=None,
+        backends={},
         claude=SimpleNamespace(executable="claude", config_dir=""),
         dispatch=SimpleNamespace(auto_detect_paths_in_prompt=False),
         accounts=[
