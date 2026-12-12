@@ -2756,6 +2756,7 @@ def dispatch(
         has_open_sidecar=has_open_sidecar,
         queue_dir=queue_dir,
         settings_dispatch=settings_dispatch,
+        clock=clock,
     )
 
     if has_open_sidecar:
@@ -2888,6 +2889,7 @@ def adopt_worker(
             settings_failure_classifier=settings_failure_classifier,
             settings_dispatch=settings_dispatch,
             settings_hooks=settings_hooks,
+            clock=clock,
         )
 
     logger.info(
@@ -3017,6 +3019,7 @@ def adopt_worker(
         settings_failure_classifier=settings_failure_classifier,
         settings_dispatch=settings_dispatch,
         settings_hooks=settings_hooks,
+        clock=clock,
         loop_error=stopped_for,
     )
 
@@ -3098,6 +3101,7 @@ def finalize_exited_worker(
         settings_failure_classifier=settings_failure_classifier,
         settings_dispatch=settings_dispatch,
         settings_hooks=settings_hooks,
+        clock=clock,
     )
 
 
@@ -3194,6 +3198,7 @@ def _finalize_adopted(
     settings_failure_classifier: FailureClassifierSettings | None,
     settings_dispatch: DispatchSettings,
     settings_hooks: HookSettings,
+    clock: Clock,
     loop_error: Exception | None = None,
 ) -> DispatchOutcome:
     """Build the RunRecord + persist terminal state for an adopted worker.
@@ -3272,6 +3277,7 @@ def _finalize_adopted(
         has_open_sidecar=has_open_sidecar,
         queue_dir=queue_dir,
         settings_dispatch=settings_dispatch if commit_evidence_known else None,
+        clock=clock,
     )
 
     if has_open_sidecar:
@@ -3387,6 +3393,7 @@ def _finalize_state(
     has_open_sidecar: bool = False,
     queue_dir: Path | None = None,
     settings_dispatch: DispatchSettings | None = None,
+    clock: Clock | None = None,
 ) -> tuple[TaskState, RunRecord]:
     """Apply a RunRecord to a TaskState, returning the post-attempt state
     and the (possibly amended) RunRecord.
@@ -3514,6 +3521,7 @@ def _finalize_state(
                 task_id=task.id,
                 stop_reason=run.stop_reason,
                 deliverable=(str(task.deliverable_paths[0]) if task.deliverable_paths else None),
+                clock=clock,
             )
 
     new_runs = [*prior.runs, run]
