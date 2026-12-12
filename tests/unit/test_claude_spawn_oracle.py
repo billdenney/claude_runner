@@ -351,9 +351,10 @@ def test_no_backends_account_spawn_has_a_secret_in_its_command_line(
     tmp_path: Path, home: Path, bob_lives_in: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Every registered backend, with an account that has a secret to give: whatever
-    ``account_env`` returns, nothing secret-looking is an argument of the ``sudo`` command."""
+    ``account_env`` returns, only the names the builder lists are ``NAME=value`` arguments of the
+    ``sudo`` command and the token is in none of them."""
     from claude_task_runner.backends.registry import BUILTIN_SPECS, load_backend
-    from claude_task_runner.config.linux_user import SECRET_ENV_NAME
+    from claude_task_runner.config.linux_user import ENV_PAIR_NAMES
 
     monkeypatch.setattr(dispatcher_mod, "_resolve_self_user", lambda: "alice")
     monkeypatch.setattr(shutil, "which", lambda name, *a, **k: f"/usr/bin/{name}")
@@ -363,7 +364,53 @@ def test_no_backends_account_spawn_has_a_secret_in_its_command_line(
         if getattr(backend, "requires_linux_user", False):
             continue  # exercised in test_agy_isolation with the agy account
         _, prefix, _ = dispatcher_mod._account_spawn(backend, config, "bob", "t1")
-        for element in prefix:
+        pairs: list[str] = []
+        for element in prefix[prefix.index("env") + 1 :]:
             key, sep, _value = element.partition("=")
-            assert not (sep and SECRET_ENV_NAME.search(key)), (name, element)
-            assert "sk-ant-oat01-abc" not in element, (name, element)
+            if not sep:
+                break  # the end of the env wrapper's NAME=value arguments
+            pairs.append(key)
+        assert pairs and set(pairs) <= ENV_PAIR_NAMES, (name, pairs)
+        assert not [e for e in prefix if "sk-ant-oat01-abc" in e], name
+
+
+class _AddsToTheEnvironment(ClaudeBackend):
+    """A backend whose account environment holds whatever a test says."""
+
+    def __init__(self, additions: dict[str, str]) -> None:
+        self.additions = additions
+
+    def account_env(self, config_dir: str) -> dict[str, str]:
+        return dict(self.additions)
+
+
+class TestWhatABackendMayAddForAnotherUsersWorker:
+    """The ``sudo`` command carries an exact list of names as arguments and an exact list as
+    secrets; a backend that returns another name has the task parked with the reason, not the
+    name put on a command line or exported by the user's shell."""
+
+    @pytest.fixture(autouse=True)
+    def _another_user(self, bob_lives_in: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(dispatcher_mod, "_resolve_self_user", lambda: "alice")
+        monkeypatch.setattr(shutil, "which", lambda name, *a, **k: f"/usr/bin/{name}")
+
+    @staticmethod
+    def _spawn(additions: dict[str, str]) -> Any:
+        return dispatcher_mod._account_spawn(_AddsToTheEnvironment(additions), "", "bob", "t1")
+
+    @pytest.mark.parametrize("name", ["MAX_TOKENS", "GITLAB_PAT", "PATH", "LD_PRELOAD"])
+    def test_a_name_that_is_not_listed_parks_the_dispatch_and_says_so(self, name: str) -> None:
+        with pytest.raises(DispatchError, match=rf"{name} may not be given on the command line"):
+            self._spawn({name: "v"})
+
+    def test_the_listed_secret_goes_on_the_input_and_the_rest_is_not_touched(self) -> None:
+        _, prefix, stdin = self._spawn(
+            {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-abc", "CLAUDE_CONFIG_DIR": "/x"}
+        )
+        assert stdin == "sk-ant-oat01-abc\n"
+        assert "CLAUDE_CONFIG_DIR=/x" in prefix
+        assert not [e for e in prefix if "sk-ant-oat01-abc" in e]
+
+    def test_a_secret_that_cannot_be_one_line_parks_the_dispatch(self) -> None:
+        with pytest.raises(DispatchError, match="line break or a NUL"):
+            self._spawn({"CLAUDE_CODE_OAUTH_TOKEN": "a\nb"})
