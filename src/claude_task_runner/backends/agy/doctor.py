@@ -6,6 +6,7 @@ import glob
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 from collections.abc import Callable
@@ -13,7 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from claude_task_runner.backends.agy.root import RootError, account_dir, state_root
-from claude_task_runner.backends.agy.settings import agy_settings
+from claude_task_runner.backends.agy.settings import AgySettings, agy_settings
 from claude_task_runner.config.linux_user import needs_sudo
 from claude_task_runner.config.paths import ConfigDirError, expand_config_dir, expand_task_path
 
@@ -180,32 +181,130 @@ def check_agy_guard(settings: Settings) -> CheckResult:
 
 Runner = Callable[..., "subprocess.CompletedProcess[str]"]
 
+_ANSWER_SCRIPT = 'if test "$1" "$2"; then echo yes; else echo no; fi'
+"""What the user's shell answers: ``yes`` or ``no`` on stdout and exit status 0. A ``test`` that
+exited 1 and a ``sudo`` that failed (it also exits 1) are told apart by that answer."""
+
+_PROBE_TIMEOUT_S = 15
+
 
 def _can(user: str | None, flag: str, path: str, run: Runner) -> bool | None:
-    """Whether ``user`` passes ``test <flag> <path>``; ``None`` when that cannot be asked."""
+    """Whether ``user`` passes ``test <flag> <path>``; ``None`` when that cannot be asked.
+
+    The answer is what ``test`` printed, not an exit status: ``sudo`` exits 1 when it
+    refuses, exactly as ``test`` does when it says no.
+    """
     try:
         done = run(
-            _as_user(user, "test", flag, path),
+            _as_user(user, "sh", "-c", _ANSWER_SCRIPT, "sh", flag, path),
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=_PROBE_TIMEOUT_S,
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    if done.returncode == 0:
-        return True
-    return False if done.returncode == 1 else None
+    if done.returncode != 0:
+        return None
+    return {"yes": True, "no": False}.get(done.stdout.strip())
 
 
-def _expand_all(patterns: list[str]) -> list[str]:
+def _writable_below(user: str | None, directory: str, run: Runner) -> str | bool | None:
+    """The first path under ``directory`` that ``user`` can write, ``False`` if there is
+    none, ``None`` when that cannot be asked.
+
+    ``find -writable`` is run as ``user``, so it is that user's permissions it reports; a
+    subdirectory ``user`` cannot enter is one it cannot write in, and find's complaint
+    about it is not a failure to ask.
+    """
+    try:
+        done = run(
+            _as_user(user, "find", directory, "-writable", "-print", "-quit"),
+            capture_output=True,
+            text=True,
+            timeout=_PROBE_TIMEOUT_S * 4,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    hit = done.stdout.strip()
+    if hit:
+        return hit.splitlines()[0]
+    complaints = [ln for ln in done.stderr.splitlines() if ln.strip()]
+    if done.returncode == 0 or (complaints and all("Permission denied" in ln for ln in complaints)):
+        return False
+    return None
+
+
+def _canary(user: str | None, run: Runner) -> str | None:
+    """Why ``sudo -n -u <user> true`` does not work, or ``None``: no probe means anything
+    until it does."""
+    try:
+        done = run(
+            _as_user(user, "true"),
+            capture_output=True,
+            text=True,
+            timeout=_PROBE_TIMEOUT_S,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return f"sudo -n -u {user} true did not answer in {_PROBE_TIMEOUT_S} s"
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"sudo -n -u {user} true could not run: {exc}"
+    if done.returncode != 0:
+        said = (done.stderr or done.stdout).strip()[:200]
+        return f"sudo -n -u {user} true exited {done.returncode}: {said or '(no message)'}"
+    return None
+
+
+def _expand_all(patterns: list[str]) -> tuple[list[str], list[str]]:
+    """The paths the glob ``patterns`` match, and the patterns that match nothing."""
     found: list[str] = []
+    empty: list[str] = []
     for pattern in patterns:
         try:
             expanded = str(expand_task_path(pattern, "[backends.agy].unreadable_paths"))
         except ValueError:
+            empty.append(pattern)
             continue
-        found.extend(sorted(glob.glob(expanded)))
+        matches = sorted(glob.glob(expanded))
+        if matches:
+            found.extend(matches)
+        else:
+            empty.append(pattern)
+    return found, empty
+
+
+def _ancestors(path: Path) -> list[str]:
+    """``path`` and every directory above it up to ``/``, those a user cannot rename an
+    entry of (a sticky directory, as ``/tmp``) left out except ``path`` itself."""
+    out = [str(path)]
+    for parent in path.parents:
+        try:
+            sticky = bool(parent.stat().st_mode & stat.S_ISVTX)
+        except OSError:
+            sticky = False
+        if not sticky:
+            out.append(str(parent))
+    return out
+
+
+def _what_runs(cfg: AgySettings) -> list[tuple[str, str]]:
+    """The interpreter, the shell and the ``agy`` binary the worker's hook and the worker
+    itself run, each with its resolved path and the directory of both: ``(what, path)``."""
+    found: list[tuple[str, str]] = []
+    exe = shutil.which(cfg.executable)
+    for what, path in (
+        ("the hook's python", cfg.guard_python),
+        ("the guard's bash", cfg.guard_bash),
+        ("the agy binary", exe or ""),
+    ):
+        if not path:
+            continue
+        real = os.path.realpath(path)
+        for candidate in (path, real, os.path.dirname(path), os.path.dirname(real)):
+            if (what, candidate) not in found:
+                found.append((what, candidate))
     return found
 
 
@@ -213,16 +312,22 @@ def check_agy_isolation(settings: Settings, *, run: Runner = subprocess.run) -> 
     """The ``agy`` user cannot reach what the guard cannot protect it from (ADR-0045 §8).
 
     The guard is a hook the worker's own user runs; the barrier is the Unix permissions
-    around it. For each ``agy`` account's user this asks, as that user, whether it can:
+    around it. For each ``agy`` account's user this first checks that ``sudo -n -u <user>
+    true`` works, since no answer means anything before that, then asks, as that user,
+    whether it can:
 
-    * read the state directory that holds the hook roots (it must), and write it, its
-      parent, an account directory or a root in it (it must not);
+    * read the state directory that holds the hook roots (it must), and write it, any
+      directory above it up to ``/``, an account directory or a root in it (it must not);
+    * write the interpreter and shell the hook runs, or the ``agy`` binary, or the
+      directories they are in (it must not), which would let it replace what the guard
+      runs as;
     * read the operator's credentials and keys (``[backends.agy].unreadable_paths``);
-    * write the ``.git``, ``.git/hooks`` or ``.git/config`` of the operator's
-      repositories (``operator_repos``), where a hook would run as the operator.
+    * write anything at all in the operator's repositories (``operator_repos``), whose
+      ``.git`` is where a hook would run as the operator.
 
-    A FAIL names each. A user that cannot be asked (no ``sudo``) is a WARN, and an
-    empty ``operator_repos`` is one too: that check did not run.
+    A FAIL names each. A probe that could not be asked is a FAIL as well: an isolation
+    that was checked in part is not known to hold. So is an empty ``operator_repos``,
+    which leaves the last check without anything to look at.
     """
     from claude_task_runner.doctor.checks import CheckResult, CheckStatus
 
@@ -244,14 +349,26 @@ def check_agy_isolation(settings: Settings, *, run: Runner = subprocess.run) -> 
             detail=str(exc),
             remediation="Set [backends.agy].state_dir to a directory the operator owns.",
         )
-    secrets = _expand_all(cfg.unreadable_paths)
+    secrets, unmatched = _expand_all(cfg.unreadable_paths)
     repos = [str(expand_task_path(r, "[backends.agy].operator_repos")) for r in cfg.operator_repos]
+    if not repos:
+        problems.append(
+            "[backends.agy].operator_repos is empty: no repository was checked, so nothing "
+            "shows the agy user cannot write where a hook would run as the operator"
+        )
+    canaries: dict[str | None, str | None] = {}
     for user, account in users:
         if not needs_sudo(user):
             problems.append(
                 f"account {account}: its linux_user {user!r} is the supervisor's own user, so "
                 "nothing separates the worker from the operator"
             )
+            continue
+        if user not in canaries:
+            canaries[user] = _canary(user, run)
+        broken = canaries[user]
+        if broken is not None:
+            problems.append(f"{user}: {broken}; no isolation check can run")
             continue
 
         def ask(flag: str, path: str, user: str | None = user) -> bool | None:
@@ -263,7 +380,7 @@ def check_agy_isolation(settings: Settings, *, run: Runner = subprocess.run) -> 
                 unchecked.append(f"{user}: could not ask about {path}")
             elif not got:
                 problems.append(f"{user} cannot read {path}, where its hook roots are")
-        watched = [str(state), str(state.parent)]
+        watched = _ancestors(state)
         try:
             accounts_dir = account_dir(cfg, account)
         except RootError:
@@ -277,6 +394,14 @@ def check_agy_isolation(settings: Settings, *, run: Runner = subprocess.run) -> 
                 unchecked.append(f"{user}: could not ask about {path}")
             elif got:
                 problems.append(f"{user} can write {path}, which holds or leads to its guard")
+        for what, path in _what_runs(cfg):
+            if not Path(path).exists():
+                continue
+            got = ask("-w", path)
+            if got is None:
+                unchecked.append(f"{user}: could not ask about {path}")
+            elif got:
+                problems.append(f"{user} can write {path}, which is or holds {what}")
         for path in secrets:
             got = ask("-r", path)
             if got is None:
@@ -284,42 +409,37 @@ def check_agy_isolation(settings: Settings, *, run: Runner = subprocess.run) -> 
             elif got:
                 problems.append(f"{user} can read {path}, a credential of the operator")
         for repo in repos:
-            for sub in (".git", ".git/hooks", ".git/config"):
-                path = str(Path(repo) / sub)
-                if not Path(path).exists():
-                    continue
-                got = ask("-w", path)
-                if got is None:
-                    unchecked.append(f"{user}: could not ask about {path}")
-                elif got:
-                    problems.append(
-                        f"{user} can write {path}: it could plant code that runs as the operator"
-                    )
+            if not Path(repo).is_dir():
+                unchecked.append(f"operator_repos names {repo}, which is not a directory")
+                continue
+            hit = _writable_below(user, repo, run)
+            if hit is None:
+                unchecked.append(f"{user}: could not look for writable paths under {repo}")
+            elif hit:
+                problems.append(
+                    f"{user} can write {hit} in {repo}: it could plant code that runs as the "
+                    "operator"
+                )
     problems = list(dict.fromkeys(problems))
     unchecked = list(dict.fromkeys(unchecked))
-    if problems:
+    if problems or unchecked:
+        lines = problems + [f"not checked: {note}" for note in unchecked]
         return CheckResult(
             name="agy_isolation",
             status=CheckStatus.FAIL,
-            detail=f"{len(problems)} way(s) the agy user reaches the operator's side",
-            remediation="\n".join(problems) + "\nSee docs/runbook.md, Adding an agy account.",
+            detail=(
+                f"{len(problems)} way(s) the agy user reaches the operator's side"
+                + (f", {len(unchecked)} check(s) that could not be made" if unchecked else "")
+            ),
+            remediation="\n".join(lines) + "\nSee docs/runbook.md, Adding an agy account.",
         )
-    notes = unchecked + (
-        [] if repos else ["[backends.agy].operator_repos is empty: no repository was checked"]
+    detail = (
+        f"{', '.join(sorted({str(u) for u, _ in users}))} reads the hook roots, writes none of "
+        "them or of what leads to them, and reads none of the operator's credentials"
     )
-    if notes:
-        return CheckResult(
-            name="agy_isolation",
-            status=CheckStatus.WARN,
-            detail="the isolation of the agy user was checked in part",
-            remediation="\n".join(notes),
-        )
-    return CheckResult(
-        name="agy_isolation",
-        status=CheckStatus.PASS,
-        detail=f"{', '.join(sorted({str(u) for u, _ in users}))} reads the hook roots, writes none of them "
-        "and reads none of the operator's credentials",
-    )
+    if unmatched:
+        detail += "; [backends.agy].unreadable_paths matched nothing for: " + ", ".join(unmatched)
+    return CheckResult(name="agy_isolation", status=CheckStatus.PASS, detail=detail)
 
 
 def agy_checks(settings: Settings) -> list[Callable[[], CheckResult]]:

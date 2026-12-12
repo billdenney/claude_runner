@@ -235,18 +235,42 @@ class TestSessionsOfAnotherUser:
 
 
 class _Asked:
-    """Answers ``sudo -n -u <user> test <flag> <path>`` from a table: ``(flag, path)`` -> bool."""
+    """Answers what the doctor asks as the agy user, from tables.
 
-    def __init__(self, answers: dict[tuple[str, str], bool], default: bool = False) -> None:
+    ``sudo -n -u <user> true`` (the canary), ``... sh -c <script> sh <flag> <path>`` (the
+    answer is ``yes`` or ``no`` on stdout) and ``... find <dir> -writable -print -quit``.
+    """
+
+    def __init__(
+        self,
+        answers: dict[tuple[str, str], bool],
+        default: bool = False,
+        *,
+        writable_in: dict[str, str] | None = None,
+        canary: subprocess.CompletedProcess[str] | Exception | None = None,
+    ) -> None:
         self.answers = answers
         self.default = default
+        self.writable_in = writable_in or {}
+        self.canary = canary
         self.asked: list[tuple[str, str]] = []
+        self.commands: list[list[str]] = []
 
     def __call__(self, cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        flag, path = cmd[-2], cmd[-1]
+        self.commands.append(cmd)
+        tail = cmd[4:]  # after ``sudo -n -u <user>``
+        if tail == ["true"]:
+            if isinstance(self.canary, Exception):
+                raise self.canary
+            return self.canary or subprocess.CompletedProcess(cmd, 0, "", "")
+        if tail[0] == "find":
+            self.asked.append(("find", tail[1]))
+            return subprocess.CompletedProcess(cmd, 0, self.writable_in.get(tail[1], ""), "")
+        assert tail[:2] == ["sh", "-c"], cmd
+        flag, path = tail[-2], tail[-1]
         self.asked.append((flag, path))
         yes = self.answers.get((flag, path), self.default)
-        return subprocess.CompletedProcess(cmd, 0 if yes else 1)
+        return subprocess.CompletedProcess(cmd, 0, "yes\n" if yes else "no\n", "")
 
 
 class TestTheDoctorsIsolationCheck:
@@ -262,8 +286,13 @@ class TestTheDoctorsIsolationCheck:
         (repo / ".git" / "config").write_text("")
         state = tmp_path / "state"
         (state / "ag.3p" / "root-abc").mkdir(parents=True)
-        monkeypatch.setattr("shutil.which", lambda name, *a, **k: f"/usr/bin/{name}")
-        return {"home": home, "repo": repo, "state": state}
+        agy = tmp_path / "opt" / "bin" / "agy"
+        agy.parent.mkdir(parents=True)
+        agy.write_text("#!/bin/sh\n")
+        monkeypatch.setattr(
+            "shutil.which", lambda name, *a, **k: str(agy) if name == "agy" else f"/usr/bin/{name}"
+        )
+        return {"home": home, "repo": repo, "state": state, "agy": agy}
 
     def _check(
         self,
@@ -272,13 +301,15 @@ class TestTheDoctorsIsolationCheck:
         answers: dict[tuple[str, str], bool],
         *,
         repos: bool = True,
+        **kwargs: Any,
     ) -> Any:
         settings = _settings(tmp_path)
         table = dict(settings.backends["agy"])
         table["operator_repos"] = [str(world["repo"])] if repos else []
         settings = settings.model_copy(update={"backends": {"agy": table}})
         ask = _Asked(
-            {("-r", str(world["state"])): True, ("-x", str(world["state"])): True, **answers}
+            {("-r", str(world["state"])): True, ("-x", str(world["state"])): True, **answers},
+            **kwargs,
         )
         return check_agy_isolation(settings, run=ask), ask
 
@@ -289,11 +320,30 @@ class TestTheDoctorsIsolationCheck:
         assert (got.status, got.detail.split(" reads")[0]) == (CheckStatus.PASS, "agyuser")
         asked = set(ask.asked)
         assert ("-w", str(world["state"])) in asked
-        assert ("-w", str(world["state"].parent)) in asked
+        assert ("-w", str(world["state"] / "ag.3p")) in asked
         assert ("-w", str(world["state"] / "ag.3p" / "root-abc")) in asked
         assert ("-r", str(world["home"] / ".claude" / ".credentials.json")) in asked
-        assert ("-w", str(world["repo"] / ".git" / "hooks")) in asked
-        assert ("-w", str(world["repo"] / ".git" / "config")) in asked
+        # The whole repository is searched for anything the user can write, not named paths.
+        assert ("find", str(world["repo"])) in asked
+        assert ask.commands[0][-1] == "true"  # the canary comes first
+
+    def test_every_directory_above_the_state_directory_is_asked_about_up_to_the_root(
+        self, tmp_path: Path, world: dict[str, Path]
+    ) -> None:
+        _, ask = self._check(tmp_path, world, {})
+        written = {path for flag, path in ask.asked if flag == "-w"}
+        for parent in world["state"].parents:
+            assert str(parent) in written, parent
+        assert "/" in written
+
+    def test_a_sticky_directory_above_it_is_not_one_the_user_can_rename_in(
+        self, tmp_path: Path, world: dict[str, Path]
+    ) -> None:
+        tmp_path.chmod(0o1777)
+        _, ask = self._check(tmp_path, world, {})
+        written = {path for flag, path in ask.asked if flag == "-w"}
+        assert str(tmp_path) not in written
+        assert str(world["state"]) in written
 
     @pytest.mark.parametrize(
         ("answer", "named"),
@@ -301,10 +351,14 @@ class TestTheDoctorsIsolationCheck:
             (("-r", "CRED"), "can read"),
             (("-w", "STATE"), "can write"),
             (("-w", "PARENT"), "can write"),
+            (("-w", "GRANDPARENT"), "can write"),
+            (("-w", "ACCOUNT"), "can write"),
             (("-w", "ROOT"), "can write"),
-            (("-w", "HOOKS"), "could plant code that runs as the operator"),
-            (("-w", "GITCONFIG"), "could plant code that runs as the operator"),
-            (("-w", "GITDIR"), "could plant code that runs as the operator"),
+            (("-w", "PYTHON"), "the hook's python"),
+            (("-w", "PYTHONDIR"), "the hook's python"),
+            (("-w", "BASH"), "the guard's bash"),
+            (("-w", "AGY"), "the agy binary"),
+            (("-w", "AGYDIR"), "the agy binary"),
         ],
     )
     def test_each_way_through_is_a_fail_that_names_it(
@@ -314,16 +368,29 @@ class TestTheDoctorsIsolationCheck:
             "CRED": world["home"] / ".claude" / ".credentials.json",
             "STATE": world["state"],
             "PARENT": world["state"].parent,
+            "GRANDPARENT": world["state"].parent.parent,
+            "ACCOUNT": world["state"] / "ag.3p",
             "ROOT": world["state"] / "ag.3p" / "root-abc",
-            "HOOKS": world["repo"] / ".git" / "hooks",
-            "GITCONFIG": world["repo"] / ".git" / "config",
-            "GITDIR": world["repo"] / ".git",
+            "PYTHON": Path("/usr/bin/python3"),
+            "PYTHONDIR": Path("/usr/bin"),
+            "BASH": Path("/bin/bash"),
+            "AGY": world["agy"],
+            "AGYDIR": world["agy"].parent,
         }
         flag, key = answer
         got, _ = self._check(tmp_path, world, {(flag, str(paths[key])): True})
         assert got.status is CheckStatus.FAIL
         assert named in got.remediation and str(paths[key]) in got.remediation
         assert "docs/runbook.md" in got.remediation
+
+    def test_anything_writable_in_an_operator_repository_is_a_fail(
+        self, tmp_path: Path, world: dict[str, Path]
+    ) -> None:
+        deep = str(world["repo"] / ".git" / "modules" / "x" / "hooks" / "post-checkout")
+        got, _ = self._check(tmp_path, world, {}, writable_in={str(world["repo"]): deep + "\n"})
+        assert got.status is CheckStatus.FAIL
+        assert deep in got.remediation
+        assert "could plant code that runs as the operator" in got.remediation
 
     def test_a_user_that_cannot_read_the_hook_roots_is_a_fail(
         self, tmp_path: Path, world: dict[str, Path]
@@ -341,34 +408,153 @@ class TestTheDoctorsIsolationCheck:
         assert got.status is CheckStatus.FAIL
         assert "nothing separates the worker from the operator" in got.remediation
 
-    def test_no_repositories_named_is_a_warn_that_says_so(
+    def test_no_repositories_named_is_a_fail_that_says_so(
         self, tmp_path: Path, world: dict[str, Path]
     ) -> None:
         got, _ = self._check(tmp_path, world, {}, repos=False)
-        assert got.status is CheckStatus.WARN
+        assert got.status is CheckStatus.FAIL
         assert "operator_repos is empty" in got.remediation
 
-    def test_a_question_that_cannot_be_asked_is_a_warn_not_a_pass(
+    def test_a_repository_that_is_not_there_is_not_checked_and_so_a_fail(
         self, tmp_path: Path, world: dict[str, Path]
     ) -> None:
-        def no_sudo(cmd: list[str], **kwargs: Any) -> Any:
-            raise FileNotFoundError("sudo")
+        import shutil
 
-        got = check_agy_isolation(_settings(tmp_path), run=no_sudo)
-        assert got.status is CheckStatus.WARN
-        assert "could not ask" in got.remediation
+        shutil.rmtree(world["repo"])
+        got, _ = self._check(tmp_path, world, {})
+        assert got.status is CheckStatus.FAIL
+        assert f"not checked: operator_repos names {world['repo']}, which is not a directory" in (
+            got.remediation
+        )
 
-    def test_a_sudo_that_errors_is_not_read_as_a_no(
-        self, tmp_path: Path, world: dict[str, Path]
+
+class TestWhenTheUserCannotBeAsked:
+    """``sudo`` exits 1 when it refuses, as ``test`` does when it says no: a refusal is
+    never read as an answer."""
+
+    @pytest.fixture(autouse=True)
+    def _which(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("shutil.which", lambda name, *a, **k: f"/usr/bin/{name}")
+        monkeypatch.setenv("HOME", str(tmp_path / "operator"))
+
+    def _settings_with_repo(self, tmp_path: Path) -> Settings:
+        (tmp_path / "repo").mkdir(exist_ok=True)
+        settings = _settings(tmp_path)
+        table = dict(settings.backends["agy"])
+        table["operator_repos"] = [str(tmp_path / "repo")]
+        return settings.model_copy(update={"backends": {"agy": table}})
+
+    @pytest.mark.parametrize(
+        ("canary", "named"),
+        [
+            (subprocess.CompletedProcess([], 1, "", "sudo: a password is required\n"), "password"),
+            (subprocess.TimeoutExpired(["sudo"], 15), "did not answer"),
+            (FileNotFoundError("sudo"), "could not run"),
+        ],
+        ids=["refused", "timeout", "no-sudo"],
+    )
+    def test_a_sudo_that_does_not_work_is_a_fail_and_no_probe_is_made(
+        self, tmp_path: Path, canary: Any, named: str
     ) -> None:
-        def sudo_refused(cmd: list[str], **kwargs: Any) -> Any:
-            return subprocess.CompletedProcess(cmd, 1 + 1)  # exit 2: sudo itself failed
+        ask = _Asked({}, canary=canary)
+        got = check_agy_isolation(self._settings_with_repo(tmp_path), run=ask)
+        assert got.status is CheckStatus.FAIL
+        assert "agyuser: sudo -n -u agyuser true" in got.remediation
+        assert named in got.remediation
+        assert len(ask.commands) == 1
 
-        got = check_agy_isolation(_settings(tmp_path), run=sudo_refused)
-        assert got.status is CheckStatus.WARN
+    def test_a_probe_that_is_refused_midway_is_not_read_as_a_no(self, tmp_path: Path) -> None:
+        def refuse_after_canary(cmd: list[str], **kwargs: Any) -> Any:
+            if cmd[4:] == ["true"]:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return subprocess.CompletedProcess(cmd, 1, "", "sudo: a password is required\n")
 
-    def test_no_agy_account_has_nothing_to_check(self, tmp_path: Path) -> None:
-        data = load_defaults()
-        data["accounts"] = [{"name": "c", "config_dir": ""}]
-        got = check_agy_isolation(Settings.model_validate(data), run=_Asked({}))
-        assert (got.status, got.detail) == (CheckStatus.PASS, "no agy account")
+        got = check_agy_isolation(self._settings_with_repo(tmp_path), run=refuse_after_canary)
+        assert got.status is CheckStatus.FAIL
+        assert "not checked: agyuser: could not ask about" in got.remediation
+
+    def test_an_answer_that_is_neither_yes_nor_no_is_not_an_answer(self, tmp_path: Path) -> None:
+        def odd(cmd: list[str], **kwargs: Any) -> Any:
+            if cmd[4:] == ["true"]:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return subprocess.CompletedProcess(cmd, 0, "maybe\n", "")
+
+        got = check_agy_isolation(self._settings_with_repo(tmp_path), run=odd)
+        assert got.status is CheckStatus.FAIL
+        assert "not checked" in got.remediation
+
+    def test_find_that_complains_only_of_directories_it_cannot_enter_found_nothing_writable(
+        self, tmp_path: Path
+    ) -> None:
+        def run(cmd: list[str], **kwargs: Any) -> Any:
+            tail = cmd[4:]
+            if tail == ["true"]:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if tail[0] == "find":
+                return subprocess.CompletedProcess(
+                    cmd, 1, "", "find: '/r/private': Permission denied\n"
+                )
+            return subprocess.CompletedProcess(
+                cmd, 0, "yes\n" if tail[-2] in ("-r", "-x") else "no\n", ""
+            )
+
+        got = check_agy_isolation(self._settings_with_repo(tmp_path), run=run)
+        assert got.status is CheckStatus.PASS, got.remediation
+
+    def test_find_that_fails_for_another_reason_is_not_an_answer(self, tmp_path: Path) -> None:
+        def run(cmd: list[str], **kwargs: Any) -> Any:
+            tail = cmd[4:]
+            if tail == ["true"]:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if tail[0] == "find":
+                return subprocess.CompletedProcess(cmd, 1, "", "sudo: a password is required\n")
+            return subprocess.CompletedProcess(
+                cmd, 0, "yes\n" if tail[-2] in ("-r", "-x") else "no\n", ""
+            )
+
+        got = check_agy_isolation(self._settings_with_repo(tmp_path), run=run)
+        assert got.status is CheckStatus.FAIL
+        assert "could not look for writable paths under" in got.remediation
+
+
+class TestTheCredentialPatterns:
+    @pytest.fixture
+    def passing(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Settings:
+        (tmp_path / "state").mkdir()
+        (tmp_path / "repo").mkdir()
+        monkeypatch.setattr("shutil.which", lambda name, *a, **k: f"/usr/bin/{name}")
+        monkeypatch.setenv("HOME", str(tmp_path / "operator"))
+        settings = _settings(tmp_path)
+        table = dict(settings.backends["agy"])
+        table["operator_repos"] = [str(tmp_path / "repo")]
+        table["unreadable_paths"] = ["~/.claude*/.credentials.json", "~/nothing-here/*"]
+        return settings.model_copy(update={"backends": {"agy": table}})
+
+    def test_a_pattern_that_matches_nothing_is_reported(
+        self, tmp_path: Path, passing: Settings
+    ) -> None:
+        got = check_agy_isolation(
+            passing,
+            run=_Asked(
+                {("-r", str(tmp_path / "state")): True, ("-x", str(tmp_path / "state")): True}
+            ),
+        )
+        assert got.status is CheckStatus.PASS
+        assert "unreadable_paths matched nothing for: ~/.claude*/.credentials.json, " in got.detail
+        assert "~/nothing-here/*" in got.detail
+
+    def test_a_pattern_that_matches_is_not(self, tmp_path: Path, passing: Settings) -> None:
+        creds = tmp_path / "operator" / ".claude" / ".credentials.json"
+        creds.parent.mkdir(parents=True)
+        creds.write_text("{}")
+        ask = _Asked({("-r", str(tmp_path / "state")): True, ("-x", str(tmp_path / "state")): True})
+        got = check_agy_isolation(passing, run=ask)
+        assert "matched nothing for: ~/.claude" not in got.detail
+        assert ("-r", str(creds)) in ask.asked
+
+
+def test_no_agy_account_has_nothing_to_check(tmp_path: Path) -> None:
+    data = load_defaults()
+    data["accounts"] = [{"name": "c", "config_dir": ""}]
+    got = check_agy_isolation(Settings.model_validate(data), run=_Asked({}))
+    assert (got.status, got.detail) == (CheckStatus.PASS, "no agy account")
