@@ -240,6 +240,11 @@ class TestHookEntryPoint:
             json.dumps({"decision": "deny", "reason": "the hook payload is not an object"}),
         )
 
+    @pytest.mark.parametrize("text", ["{", "[]", "{}", '{"git_guard": 1}', "9" * 5000])
+    def test_a_config_that_is_not_one_is_a_value_error_naming_it(self, text: str) -> None:
+        with pytest.raises(ValueError, match=r"the guard config is not valid"):
+            GuardConfig.from_json(text)
+
     def test_it_denies_when_its_config_is_missing_or_broken(self, tmp_path: Path) -> None:
         stdin = json.dumps(_shell("git status"))
         assert main([str(tmp_path / "nope.json")], stdin) == DENY_ON_ERROR

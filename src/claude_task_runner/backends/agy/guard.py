@@ -82,13 +82,16 @@ class GuardConfig:
 
     @classmethod
     def from_json(cls, text: str) -> GuardConfig:
-        raw = json.loads(text)
-        return cls(
-            git_guard=str(raw["git_guard"]),
-            allowed_tools=frozenset(raw["allowed_tools"]),
-            protected=tuple(raw["protected"]),
-            timeout_s=float(raw["timeout_s"]),
-        )
+        try:
+            raw = json.loads(text)
+            return cls(
+                git_guard=str(raw["git_guard"]),
+                allowed_tools=frozenset(raw["allowed_tools"]),
+                protected=tuple(raw["protected"]),
+                timeout_s=float(raw["timeout_s"]),
+            )
+        except (ValueError, KeyError, TypeError) as exc:
+            raise ValueError(f"the guard config is not valid: {exc!r}") from exc
 
 
 @dataclass(frozen=True)
