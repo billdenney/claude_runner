@@ -377,7 +377,8 @@ class ClaudeBackend:
         return []
 
     def capabilities(self, config_dir: str, settings: Settings) -> Capabilities:
-        """Everything: the skills load from ``~/.claude/skills`` and the operator's
+        """Everything: the skills load from the account's own ``<config_dir>/skills``
+        (``install-skills`` puts them there, the doctor checks) and the operator's
         ``git-guard.sh`` rides in Claude Code's own ``settings.json``."""
         return Capabilities(provided=frozenset(Capability))
 
