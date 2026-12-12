@@ -2853,6 +2853,7 @@ def dispatch(
         queue_dir=queue_dir,
         settings_dispatch=settings_dispatch,
         git_user=git_user,
+        clock=clock,
     )
 
     if has_open_sidecar:
@@ -2997,6 +2998,7 @@ def adopt_worker(
             linux_user=linux_user,
             claude_config_dir=claude_config_dir,
             backend_settings=backend_settings,
+            clock=clock,
         )
 
     logger.info(
@@ -3130,6 +3132,7 @@ def adopt_worker(
         linux_user=linux_user,
         claude_config_dir=claude_config_dir,
         backend_settings=backend_settings,
+        clock=clock,
         loop_error=stopped_for,
     )
 
@@ -3218,6 +3221,7 @@ def finalize_exited_worker(
         linux_user=linux_user,
         claude_config_dir=claude_config_dir,
         backend_settings=backend_settings,
+        clock=clock,
     )
 
 
@@ -3318,6 +3322,7 @@ def _finalize_adopted(
     linux_user: str | None,
     claude_config_dir: str,
     backend_settings: Settings | None,
+    clock: Clock,
     loop_error: Exception | None = None,
 ) -> DispatchOutcome:
     """Build the RunRecord + persist terminal state for an adopted worker.
@@ -3406,6 +3411,7 @@ def _finalize_adopted(
         queue_dir=queue_dir,
         settings_dispatch=settings_dispatch if commit_evidence_known else None,
         git_user=_git_user(backend, linux_user),
+        clock=clock,
     )
 
     if has_open_sidecar:
@@ -3528,6 +3534,7 @@ def _finalize_state(
     queue_dir: Path | None = None,
     settings_dispatch: DispatchSettings | None = None,
     git_user: str | None = None,
+    clock: Clock | None = None,
 ) -> tuple[TaskState, RunRecord]:
     """Apply a RunRecord to a TaskState, returning the post-attempt state
     and the (possibly amended) RunRecord.
@@ -3667,6 +3674,7 @@ def _finalize_state(
                 task_id=task.id,
                 stop_reason=run.stop_reason,
                 deliverable=(str(task.deliverable_paths[0]) if task.deliverable_paths else None),
+                clock=clock,
             )
 
     new_runs = [*prior.runs, run]

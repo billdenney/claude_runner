@@ -19,15 +19,34 @@ aren't directories).
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from claude_task_runner.queue.schema import Task
+from claude_task_runner.runner import add_dirs as add_dirs_mod
 from claude_task_runner.runner.add_dirs import (
     _detect_paths_in_prompt,
+    _home_directories,
+    _is_a_home_directory,
     resolve_add_dirs,
 )
+
+
+@pytest.fixture(autouse=True)
+def _fresh_home_directories() -> Iterator[None]:
+    """The home directories are read once per process; each test reads them anew."""
+    _home_directories.cache_clear()
+    yield
+    _home_directories.cache_clear()
+
+
+def _accounts(monkeypatch: pytest.MonkeyPatch, *homes: Path | str) -> None:
+    """Make the system list one account per ``homes`` entry."""
+    entries = [SimpleNamespace(pw_dir=str(home)) for home in homes]
+    monkeypatch.setattr(add_dirs_mod.pwd, "getpwall", lambda: entries)
 
 
 def _task(
@@ -195,6 +214,149 @@ class TestResolveAddDirs:
         # bottom out without ever finding an ancestor we'd allow.
         assert queue.resolve() in result
         assert existing.resolve() in result
+
+    def test_auto_detect_does_not_climb_past_a_missing_directory(self, tmp_path: Path) -> None:
+        """A path under a directory that does not exist yet names nothing: it must not widen
+        ``--add-dir`` to whichever ancestor does exist (the home directory, say)."""
+        queue = tmp_path / "queue"
+        queue.mkdir()
+        home = tmp_path / "home" / "user"
+        home.mkdir(parents=True)
+
+        prompt = f"Write {home}/new_output/report.md and {home}/a/b/c/d.txt."
+        result = resolve_add_dirs(_task(prompt=prompt), queue, auto_detect=True)
+
+        assert result == [queue.resolve()]
+
+    def test_auto_detect_adds_the_directory_holding_a_file_that_is_not_there_yet(
+        self, tmp_path: Path
+    ) -> None:
+        """One level is still fine: a new file in an existing directory."""
+        queue = tmp_path / "queue"
+        queue.mkdir()
+        reports = tmp_path / "work" / "reports"
+        reports.mkdir(parents=True)
+
+        result = resolve_add_dirs(
+            _task(prompt=f"Write {reports}/summary.md"), queue, auto_detect=True
+        )
+
+        assert result == [queue.resolve(), reports.resolve()]
+
+    def test_auto_detect_skips_a_missing_path_that_does_not_look_like_a_file(
+        self, tmp_path: Path
+    ) -> None:
+        """``/work/new_dir`` may be a directory the task will create; its parent is not offered."""
+        queue = tmp_path / "queue"
+        queue.mkdir()
+        work = tmp_path / "work"
+        work.mkdir()
+
+        result = resolve_add_dirs(_task(prompt=f"Create {work}/new_dir"), queue, auto_detect=True)
+
+        assert result == [queue.resolve()]
+
+    def test_auto_detect_adds_the_directory_of_an_existing_file_without_a_suffix(
+        self, tmp_path: Path
+    ) -> None:
+        queue = tmp_path / "queue"
+        queue.mkdir()
+        project = tmp_path / "work" / "project"
+        project.mkdir(parents=True)
+        (project / "Makefile").write_text("all:\n")
+
+        result = resolve_add_dirs(_task(prompt=f"Read {project}/Makefile"), queue, auto_detect=True)
+
+        assert result == [queue.resolve(), project.resolve()]
+
+    def test_auto_detect_never_adds_a_home_directory(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The home directory holds credentials and the agent's configuration: not through a
+        path to it, to a file in it, or to a directory the task has yet to create in it."""
+        queue = tmp_path / "queue"
+        queue.mkdir()
+        home = tmp_path / "homedir"
+        (home / "projects").mkdir(parents=True)
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+
+        prompt = (
+            f"See {home} and {home}/notes.txt and {home}/new_dir, then write {home}/projects/out.md"
+        )
+        result = resolve_add_dirs(_task(prompt=prompt), queue, auto_detect=True)
+
+        assert result == [queue.resolve(), (home / "projects").resolve()]
+
+    @pytest.mark.parametrize(
+        ("path", "expected"),
+        [
+            ("/home/u", True),
+            ("/Users/u", True),
+            ("/root", True),
+            ("/home/u/projects", False),
+            ("/srv/data", False),
+            ("/var/lib/x", False),
+        ],
+    )
+    def test_is_a_home_directory(self, path: str, expected: bool) -> None:
+        assert _is_a_home_directory(Path(path)) is expected
+
+    @pytest.mark.parametrize("home", ["/srv/users/bob", "/export/home/u", "/data/people/ann"])
+    def test_a_home_an_account_lists_is_one_wherever_it_is(
+        self, monkeypatch: pytest.MonkeyPatch, home: str
+    ) -> None:
+        _accounts(monkeypatch, home)
+        assert _is_a_home_directory(Path(home)) is True
+        assert _is_a_home_directory(Path(home) / "projects") is False
+        assert _is_a_home_directory(Path("/srv/users/carol")) is False
+
+    def test_a_home_directory_reached_through_a_symlink_is_one(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        real = tmp_path / "srv" / "users" / "bob"
+        real.mkdir(parents=True)
+        link = tmp_path / "home-link"
+        link.symlink_to(real)
+        _accounts(monkeypatch, link)
+        assert _is_a_home_directory(real) is True
+        assert _is_a_home_directory(link) is True
+
+    def test_the_running_users_home_counts_when_no_account_list_exists(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def broken() -> list[object]:
+            raise OSError("no account database")
+
+        monkeypatch.setattr(add_dirs_mod.pwd, "getpwall", broken)
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "me"))
+        assert _is_a_home_directory(tmp_path / "me") is True
+        assert _is_a_home_directory(tmp_path / "other") is False
+
+    def test_auto_detect_never_adds_a_home_directory_an_account_lists(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A home outside ``/home`` is still a home: not through a path to it, to a file in
+        it, or to a directory in it that does not exist yet."""
+        queue = tmp_path / "queue"
+        queue.mkdir()
+        bob = tmp_path / "srv" / "users" / "bob"
+        (bob / "work").mkdir(parents=True)
+        _accounts(monkeypatch, bob)
+
+        prompt = f"See {bob}/notes.txt and {bob} and {bob}/new_dir, then write {bob}/work/out.md"
+        result = resolve_add_dirs(_task(prompt=prompt), queue, auto_detect=True)
+
+        assert result == [queue.resolve(), (bob / "work").resolve()]
+
+    def test_auto_detect_adds_a_named_directory_itself(self, tmp_path: Path) -> None:
+        queue = tmp_path / "queue"
+        queue.mkdir()
+        papers = tmp_path / "work" / "papers"
+        papers.mkdir(parents=True)
+
+        result = resolve_add_dirs(_task(prompt=f"See {papers}"), queue, auto_detect=True)
+
+        assert result == [queue.resolve(), papers.resolve()]
 
     def test_auto_detect_walks_to_containing_dir(self, tmp_path: Path) -> None:
         """A prompt that names a file should add the containing

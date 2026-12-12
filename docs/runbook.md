@@ -827,7 +827,8 @@ task that does not run.
 1. Read the `deferred_reason` line printed under the task.
    `claude-task-runner queue show <task_id>` prints it for one task.
 2. The start of the reason says what parked the task:
-   - `readiness hold:` — a `requires` element is missing (ADR-0030). The
+   - `readiness hold:` — a `requires` element is missing, or a required
+     file cannot be checked (ADR-0030). The
      task goes back to `pending` on the first tick after it appears.
      `queue show` also lists the unmet elements, checked live.
    - `invalid effort:` — the queue's `[effort_levels]` does not accept the
@@ -1003,10 +1004,15 @@ not paused or throttled.
      or `task_id`, in the `[dispatch].dispatch_block_file` (ADR-0029). Remove
      the row to release it, under the register's lock (`<file>.lock`, ADR-0043)
      if a queue script may be writing it.
-   - `readiness_missing_file`, `readiness_awaiting_sidecar_response` — an
-     unmet `requires` element (ADR-0030); see "A task stays `deferred`". A
-     task missing elements of both kinds is counted once, under
-     `readiness_awaiting_sidecar_response+missing_file`.
+   - `readiness_missing_file`, `readiness_unreadable_file`,
+     `readiness_awaiting_sidecar_response` — an unmet `requires` element
+     (ADR-0030); see "A task stays `deferred`". `unreadable_file` is a
+     required file whose existence could not be checked (a directory
+     without search permission, a path that is too long, a stale network
+     mount): it may well exist. The supervisor log has a WARNING with the
+     error, once per task and path. A task with unmet elements of more than
+     one kind is counted once, under their kinds sorted and joined by `+`,
+     as `readiness_awaiting_sidecar_response+missing_file`.
    - `unanswered_sidecar` — see "Sidecars piling up".
    - `depends_on` — a task named in `depends_on` has not completed. It
      exists: it has a task file in `todo/`, or its state is `running` or
