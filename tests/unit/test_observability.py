@@ -20,8 +20,10 @@ import io
 import json
 import logging
 
+import pytest
 import structlog
 
+from claude_task_runner import observability
 from claude_task_runner.observability import (
     LogFormat,
     _reset_for_tests,
@@ -38,9 +40,62 @@ def _capture_stderr(monkeypatch) -> io.StringIO:
     return buf
 
 
-def setup_function(_func) -> None:
-    """Reset the module-level cache before each test."""
+_CAPPED_LOGGERS = ("pexpect", "httpx", "httpcore", "urllib3")
+
+
+def _snapshot_logging() -> dict:
+    """The logging state ``configure_logging`` changes: the root logger's handlers and level,
+    the level of each logger it caps, structlog's configuration and the module's cache."""
+    return {
+        "handlers": list(logging.getLogger().handlers),
+        "level": logging.getLogger().level,
+        "capped": {name: logging.getLogger(name).level for name in _CAPPED_LOGGERS},
+        "structlog": structlog.get_config() if structlog.is_configured() else None,
+        "cache": observability._last_applied,
+    }
+
+
+def _restore_logging(saved: dict) -> None:
+    root = logging.getLogger()
+    for handler in list(root.handlers):
+        root.removeHandler(handler)
+    for handler in saved["handlers"]:
+        root.addHandler(handler)
+    root.setLevel(saved["level"])
+    for name, level in saved["capped"].items():
+        logging.getLogger(name).setLevel(level)
+    if saved["structlog"] is None:
+        structlog.reset_defaults()
+    else:
+        structlog.configure(**saved["structlog"])
+    observability._last_applied = saved["cache"]
+
+
+@pytest.fixture(autouse=True)
+def _leave_logging_as_it_was():
+    """Give every test a clean module cache, and put the process's logging back afterwards.
+
+    ``configure_logging`` replaces the root handlers and level, caps four loggers and
+    configures structlog; left that way it changes how a later test's structlog logger routes
+    and what ``caplog`` and ``capsys`` see."""
+    saved = _snapshot_logging()
     _reset_for_tests()
+    try:
+        yield
+    finally:
+        _restore_logging(saved)
+
+
+def test_the_logging_state_is_put_back_after_configuring_it() -> None:
+    saved = _snapshot_logging()
+    configure_logging(level="DEBUG", fmt="json")
+    changed = _snapshot_logging()
+    assert changed["level"] != saved["level"] or changed["handlers"] != saved["handlers"]
+    assert changed["structlog"] is not None
+    _restore_logging(saved)
+    assert _snapshot_logging() == saved
+    # A structlog logger obtained now routes as it did before this module ran.
+    assert structlog.is_configured() is (saved["structlog"] is not None)
 
 
 def test_installs_exactly_one_stderr_handler() -> None:

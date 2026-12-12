@@ -14,6 +14,7 @@ keep report.py's words in step with the runner's categories and states.
 
 from __future__ import annotations
 
+import builtins
 import importlib.util
 import io
 import json
@@ -22,13 +23,12 @@ import re
 import shlex
 import subprocess
 import sys
-import time
 from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import get_args
+from typing import Any, get_args
 
 import pytest
 
@@ -2229,10 +2229,53 @@ def test_no_log_to_read_raises_nothing(
     assert _summary(queue, bin_dir).endswith(NORMAL)
 
 
-def test_large_log_is_read_from_its_end(tmp_path: Path) -> None:
-    """Only the tail is read: a 70 MB log is searched quickly, a line that
-    straddles a block boundary is found whole, and a line beyond the window
-    is not looked for."""
+class _CountedRead:
+    """A binary file whose ``read`` adds the bytes it returns to ``total[0]``."""
+
+    def __init__(self, handle: Any, total: list[int]) -> None:
+        self._handle = handle
+        self._total = total
+
+    def read(self, *args: Any) -> bytes:
+        data: bytes = self._handle.read(*args)
+        self._total[0] += len(data)
+        return data
+
+    def __enter__(self) -> _CountedRead:
+        self._handle.__enter__()
+        return self
+
+    def __exit__(self, *exc: Any) -> Any:
+        return self._handle.__exit__(*exc)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._handle, name)
+
+
+@pytest.fixture
+def bytes_read_from_logs(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """The bytes read from any ``supervisor.log`` opened for binary reading, as ``[total]``.
+
+    Counted at ``open`` (the builtin and ``io.open``, which ``Path.open`` and ``read_bytes`` use),
+    so reading the whole file by any route shows in the total."""
+    total = [0]
+    real_open = io.open
+
+    def counting_open(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        handle = real_open(file, mode, *args, **kwargs)
+        if "b" in mode and "r" in mode and str(file).endswith("supervisor.log"):
+            return _CountedRead(handle, total)
+        return handle
+
+    monkeypatch.setattr(builtins, "open", counting_open)
+    monkeypatch.setattr(io, "open", counting_open)
+    return total
+
+
+def test_large_log_is_read_from_its_end(tmp_path: Path, bytes_read_from_logs: list[int]) -> None:
+    """Only the tail is read: of a 70 MB log the two 1 MiB blocks that hold the newest idle line
+    are read and no more, a line that straddles a block boundary is found whole, and a line
+    beyond the window is not looked for."""
     report = _report_module()
     log = tmp_path / "supervisor.log"
     filler = b"x" * 120 + b"\n"
@@ -2244,15 +2287,22 @@ def test_large_log_is_read_from_its_end(tmp_path: Path) -> None:
         fh.write(new.encode() + b"\n")
         # Puts the new line across the boundary 1 MiB back from the end.
         fh.write(b"y" * (1024 * 1024 - 40) + b"\n")
-    started = time.monotonic()
+    bytes_read_from_logs[0] = 0
     found = report.newest_idle_line_in(log)
-    assert time.monotonic() - started < 2.0
     assert found is not None and found.message == "eligible tasks available again: 2"
+    assert bytes_read_from_logs[0] == 2 * 1024 * 1024
+    bytes_read_from_logs[0] = 0
     assert report.newest_idle_line_in(log, max_bytes=10) is None
+    assert bytes_read_from_logs[0] == 10
 
     log.write_bytes(old.encode() + b"\n" + filler * 100)
-    assert report.newest_idle_line_in(log).message == "eligible tasks available again: 1"
+    bytes_read_from_logs[0] = 0
+    found = report.newest_idle_line_in(log)
+    assert found is not None and found.message == "eligible tasks available again: 1"
+    assert bytes_read_from_logs[0] == log.stat().st_size
+    bytes_read_from_logs[0] = 0
     assert report.newest_idle_line_in(log, max_bytes=len(filler) * 50) is None
+    assert bytes_read_from_logs[0] == len(filler) * 50
 
 
 # ---------------------------------------------------------------------------

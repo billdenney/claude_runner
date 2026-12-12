@@ -24,6 +24,8 @@ from pathlib import Path
 
 import pytest
 
+from ._git_world import isolate_git
+
 SCRIPT = (
     Path(__file__).resolve().parents[2]
     / "src/claude_task_runner/skills/runner-merge-claude-branches/restore_dropped_sections.py"
@@ -49,8 +51,22 @@ def commit(repo: Path, msg: str) -> None:
     git(repo, "commit", "-q", "--allow-empty", "-m", msg)
 
 
+@pytest.fixture(autouse=True)
+def _developer_git_config_that_would_break_a_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A developer's global git config that signs every commit with a program that fails.
+
+    It is in place before the ``repo`` fixture runs, which must therefore isolate itself from it.
+    """
+    hostile = tmp_path / "developer-gitconfig"
+    hostile.write_text("[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = /bin/false\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(hostile))
+
+
 @pytest.fixture()
-def repo(tmp_path: Path) -> Path:
+def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    isolate_git(tmp_path, monkeypatch)
     r = tmp_path / "repo"
     r.mkdir()
     git(r, "init", "-q", "-b", "main")
