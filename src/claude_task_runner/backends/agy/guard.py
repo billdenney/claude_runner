@@ -52,10 +52,12 @@ import glob
 import hashlib
 import json
 import os
+import pwd
 import re
 import signal
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -126,8 +128,19 @@ SELF_PROTECTION_MARKERS = (
 it runs and where this guard keeps what it is. The guard's own files are named with their
 directory, so a project of the worker's that has a ``guard.py`` of its own is not caught."""
 
-PATH_KEY = re.compile(r"path|file|dir|cwd|folder|root|target", re.IGNORECASE)
+PATH_KEY = re.compile(r"path|file|dir|cwd|folder|root", re.IGNORECASE)
 """Argument names that hold a path (``Path``, ``TargetFile``, ``SearchDirectory``, ``Cwd``)."""
+
+TEXT_KEY = re.compile(
+    r"(content|contents|text|replacement|instruction|description|diff|patch)$", re.I
+)
+"""Argument names that end in what they hold being text, not a place: ``TargetContent`` (the
+text a replacement looks for), ``FileContent``. A name that merely contains one
+(``ContentPath``) still holds a path."""
+
+BRACE_LIMIT = 512
+"""Most words a brace expression in a command line is expanded to; a command that makes more is
+denied, since the guard cannot say what it names."""
 
 GLOB_CHARS = re.compile(r"[*?\[{]")
 GLOB_LIMIT = 2000
@@ -223,45 +236,123 @@ def _strings(value: Any) -> list[str]:
     return []
 
 
-def _path_args(args: dict[str, Any]) -> list[str]:
-    """The values of the arguments whose name says they hold a path."""
+def _path_args(value: Any, holds_path: bool = False) -> list[str]:
+    """The strings in the arguments whose name says they hold a path, at any depth.
+
+    A name that matches :data:`PATH_KEY` and does not end like :data:`TEXT_KEY` holds a
+    path, and so does everything under it; a list or an object of other names is searched.
+    """
     found: list[str] = []
-    for key, value in args.items():
-        if PATH_KEY.search(key):
-            found.extend(_strings(value))
+    if isinstance(value, dict):
+        for key, item in value.items():
+            name = str(key)
+            holds = holds_path or bool(PATH_KEY.search(name) and not TEXT_KEY.search(name))
+            found.extend(_path_args(item, holds))
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            found.extend(_path_args(item, holds_path))
+    elif isinstance(value, str) and holds_path:
+        found.append(value)
     return found
 
 
-def _with_home(text: str, home: str) -> str:
-    """``text`` with ``~``, ``$HOME`` and ``${HOME}`` replaced by ``home``."""
+_TILDE = re.compile(r"(?:^|(?<=[\s=:;|&(<>{,]))~([A-Za-z0-9_.+-]*)(?=/|[\s,}:;|&)<>]|$)")
+"""A tilde-prefix as bash reads one: at the start of a word, after ``=`` or ``:``, or after
+a ``{`` or ``,`` of a brace expression; ``~``, ``~user``, ``~+`` or ``~-``."""
+
+
+def _with_home(text: str, home: str, cwd: str = "") -> str:
+    """``text`` with ``$HOME``, ``${HOME}`` and the tilde-prefixes replaced.
+
+    ``~`` is ``home``, ``~user`` that user's home (left as it is when there is no such
+    user, as in bash), and ``~+`` and ``~-`` the working directory: the directory before a
+    ``cd`` is not known, and the working directory is where a command starts.
+    """
     if not home:
         return text
     text = text.replace("${HOME}", home).replace("$HOME", home)
-    return re.sub(r"(?:(?<=^)|(?<=[\s=:;|&(<>]))~(?=/|\s|$)", home, text)
+
+    def expand(match: re.Match[str]) -> str:
+        name = match.group(1)
+        if not name:
+            return home
+        if name in ("+", "-"):
+            return cwd or match.group(0)
+        try:
+            return pwd.getpwnam(name).pw_dir
+        except KeyError:
+            return match.group(0)
+
+    return _TILDE.sub(expand, text)
 
 
 def _absolute(text: str, cwd: str, home: str) -> str:
     """``text`` as a normalized absolute path: ``~`` and ``$HOME`` expanded, a relative
     path taken from ``cwd``, ``..`` and symlinks resolved."""
-    path = _with_home(text.strip(), home)
+    path = _with_home(text.strip(), home, cwd)
     if not os.path.isabs(path):
         path = os.path.join(cwd or "/", path)
     return os.path.realpath(os.path.normpath(path))
 
 
+def _real(roots: Sequence[str]) -> list[str]:
+    return [os.path.realpath(os.path.normpath(root)) for root in roots]
+
+
+def _under_real(path: str, real_roots: Sequence[str]) -> bool:
+    return any(path == r or path.startswith(r.rstrip("/") + "/") for r in real_roots)
+
+
 def _under(path: str, roots: Sequence[str]) -> bool:
-    for root in roots:
-        base = os.path.realpath(os.path.normpath(root))
-        if path == base or path.startswith(base.rstrip("/") + "/"):
-            return True
-    return False
+    return _under_real(path, _real(roots))
 
 
-def _flat(command: str, home: str) -> str:
+def _flat(command: str, home: str, cwd: str = "") -> str:
     """A command line with what hides a name taken out: ``$HOME`` and ``~`` replaced,
     and quotes, backslashes and backticks removed (``.ag"ents"`` is ``.agents``)."""
-    text = _with_home(command.replace("\\\n", ""), home)
+    text = _with_home(command.replace("\\\n", ""), home, cwd)
     return re.sub(r"[\\'\"`]", "", text)
+
+
+def _first_group(text: str) -> tuple[int, int, list[str]] | None:
+    """The first ``{a,b,...}`` of ``text`` that bash expands: where it starts and ends and its
+    alternatives. A group with no comma at its own level (``{a}``) is not one."""
+    for start, char in enumerate(text):
+        if char != "{":
+            continue
+        depth, last = 0, start + 1
+        parts: list[str] = []
+        for index in range(start, len(text)):
+            current = text[index]
+            if current == "{":
+                depth += 1
+            elif current == "}":
+                depth -= 1
+                if depth == 0:
+                    if parts:
+                        return start, index, [*parts, text[last:index]]
+                    break
+            elif current == "," and depth == 1:
+                parts.append(text[last:index])
+                last = index + 1
+    return None
+
+
+def _braces(word: str) -> list[str] | None:
+    """The words bash makes of ``word`` by brace expansion (``~/{.gemini,x}`` is two), or
+    ``None`` when there would be more than :data:`BRACE_LIMIT` of them."""
+    pending, done = [word], []
+    while pending:
+        current = pending.pop()
+        group = _first_group(current)
+        if group is None:
+            done.append(current)
+        else:
+            start, end, parts = group
+            pending.extend(current[:start] + part + current[end + 1 :] for part in parts)
+        if len(pending) + len(done) > BRACE_LIMIT:
+            return None
+    return done
 
 
 def _expansions(token: str, cwd: str) -> list[str]:
@@ -281,26 +372,74 @@ def _expansions(token: str, cwd: str) -> list[str]:
     return matches or [token]
 
 
+def _words(flat: str) -> list[str] | None:
+    """The words a flattened command line names, after brace expansion and with commas split
+    (a comma outside a brace expression is a list in an option: ``--paths=a,b``); ``None``
+    when a brace expression makes more words than :data:`BRACE_LIMIT`."""
+    words: list[str] = []
+    for word in (w for w in re.split(r"[\s;|&()<>=:]+", flat) if w):
+        alternatives = _braces(word)
+        if alternatives is None:
+            return None
+        for alternative in alternatives:
+            words.extend(piece for piece in alternative.split(",") if piece)
+    return words
+
+
+def _bases(words: Sequence[str], cwd: str, home: str) -> list[str]:
+    """The directories a bare name in the command may be taken from: the working directory
+    and, for each ``cd`` or ``pushd``, the home (a ``cd`` with no argument) and the word after
+    it. A word after a ``cd`` that is a command (``cd && rm``) only adds a directory that is
+    not there."""
+    bases = [os.path.realpath(cwd or "/")]
+    for index, word in enumerate(words):
+        if word not in ("cd", "pushd"):
+            continue
+        if home:
+            bases.append(os.path.realpath(home))
+        if index + 1 < len(words) and not words[index + 1].startswith("-"):
+            bases.append(_absolute(words[index + 1], cwd, home))
+    return list(dict.fromkeys(bases))
+
+
+def _names_under(word: str, base: str, real_roots: Sequence[str], home: str) -> bool:
+    """Whether ``word``, taken from ``base``, is or leads into a protected path."""
+    if "/" in word or GLOB_CHARS.search(word):
+        return any(
+            _under_real(_absolute(candidate, base, home), real_roots)
+            for candidate in _expansions(word, base)
+        )
+    # A bare name (``.gemini``, the state directory's own name) is a path once the working
+    # directory is its parent; a symlink of that name is followed.
+    path = os.path.normpath(os.path.join(base, word))
+    if _under_real(path, real_roots):
+        return True
+    return os.path.islink(path) and _under_real(os.path.realpath(path), real_roots)
+
+
 def names_protected(command: str, cwd: str, config: GuardConfig) -> bool:
     """Whether a shell command line names a protected path or a self-protection marker.
 
-    Defence in depth: the line is read through ``~``, ``$HOME``, quote-splitting, ``..``
-    from the working directory and globs. What a script it runs will do is not known.
+    Defence in depth: the line is read through ``~``, ``~user``, ``$HOME``, brace expansion,
+    quote-splitting, ``..`` from the working directory, globs, and bare names taken from the
+    working directory or from a directory the line ``cd``s to. What a script it runs will do
+    is not known.
     """
-    flat = _flat(command, config.home)
+    flat = _flat(command, config.home, cwd)
     if any(marker in flat for marker in SELF_PROTECTION_MARKERS):
         return True
     roots = [r for r in config.protected if r]
     for root in roots:
         if root in flat or os.path.realpath(root) in flat:
             return True
-    for token in re.split(r"[\s;|&()<>=:,]+", flat):
-        if "/" not in token and not GLOB_CHARS.search(token):
-            continue
-        for candidate in _expansions(token, cwd):
-            if _under(_absolute(candidate, cwd, config.home), roots):
-                return True
-    return False
+    words = _words(flat)
+    if words is None:
+        return True  # more alternatives than can be judged
+    real_roots = _real(roots)
+    bases = _bases(words, cwd, config.home)
+    return any(
+        _names_under(word, base, real_roots, config.home) for word in words for base in bases
+    )
 
 
 def _ask_git_guard(command: str, config: GuardConfig, run: Runner) -> Decision:
@@ -364,10 +503,22 @@ def decide(payload: Any, config: GuardConfig, *, run: Runner = subprocess.run) -
 
     if name not in config.allowed_tools:
         return Decision(False, f"the tool {name!r} is not allowed for this worker")
+    if (name in WRITE_TOOLS or name in READ_TOOLS or name == SHELL_TOOL) and not isinstance(
+        raw_args, dict
+    ):
+        return Decision(
+            False,
+            f"{name} was called without an argument object, so the guard cannot tell what it does",
+        )
 
     protected = [r for r in config.protected if r]
     if name in WRITE_TOOLS:
-        for text in _path_args(args):
+        written = _path_args(args)
+        if not written:
+            return Decision(
+                False, f"{name} names no path the guard can read, so it cannot tell what it writes"
+            )
+        for text in written:
             path = _absolute(text, cwd, config.home)
             if _under(path, protected):
                 return Decision(False, f"{name} may not write {path}: it holds the worker's guard")
@@ -458,7 +609,12 @@ def content_hash(path: str) -> str:
         return ""
 
 
-_SELF_TEST_CACHE: dict[str, str | None] = {}
+SELF_TEST_RETRY_S = 30.0
+"""How long a failed self-test is believed. A pass is kept for as long as what it was run
+with is unchanged; a failure may be the machine being busy or a path not there yet, so it is
+asked again soon, and not for every dispatch."""
+
+_SELF_TEST_CACHE: dict[tuple[str, str, str], tuple[str | None, float]] = {}
 
 
 def _shell_payload(command: str) -> dict[str, Any]:
@@ -466,23 +622,35 @@ def _shell_payload(command: str) -> dict[str, Any]:
 
 
 def self_test(
-    git_guard: str, *, bash: str = "/bin/bash", run: Runner = subprocess.run
+    git_guard: str,
+    *,
+    bash: str = "/bin/bash",
+    python: str = "",
+    run: Runner = subprocess.run,
 ) -> str | None:
     """Why the operator's guard does not work as the adapter needs, or ``None``.
 
     One benign command must be allowed and one forbidden command denied, so a guard
     that is broken in either direction fails: one that denies everything would stop
-    every worker, and one that allows everything would gate nothing. The answer is kept
-    per content hash of the script, so it is checked again when the script changes and
-    not for every dispatch.
+    every worker, and one that allows everything would gate nothing. It is run with the
+    ``bash`` and the ``python`` the hook will use. A pass is kept per content hash of the
+    script, ``bash`` and ``python`` (so it is checked again when any of them changes, and not
+    for every dispatch); a failure is kept for :data:`SELF_TEST_RETRY_S` only, since a
+    timeout or an interpreter that is not installed yet is not the script's verdict.
     """
     digest = content_hash(git_guard)
     if not digest:
         return f"the git guard {git_guard} cannot be read"
-    if digest in _SELF_TEST_CACHE:
-        return _SELF_TEST_CACHE[digest]
+    key = (digest, bash, python)
+    kept = _SELF_TEST_CACHE.get(key)
+    if kept is not None and (kept[0] is None or time.monotonic() - kept[1] < SELF_TEST_RETRY_S):
+        return kept[0]
     config = GuardConfig(
-        allowed_tools=frozenset({SHELL_TOOL}), protected=(), bash=bash, git_guard=git_guard
+        allowed_tools=frozenset({SHELL_TOOL}),
+        protected=(),
+        bash=bash,
+        git_guard=git_guard,
+        hook_python=python,
     )
     benign = decide(_shell_payload("git status"), config, run=run)
     forbidden = decide(_shell_payload("git push --force origin main"), config, run=run)
@@ -491,7 +659,7 @@ def self_test(
         problem = f"the git guard denied a harmless command (git status): {benign.reason}"
     elif forbidden.allow:
         problem = "the git guard allowed a forbidden command (a force-push)"
-    _SELF_TEST_CACHE[digest] = problem
+    _SELF_TEST_CACHE[key] = (problem, time.monotonic())
     return problem
 
 

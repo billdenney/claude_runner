@@ -609,3 +609,257 @@ class TestTheHookBudget:
         main([self._config_file(config, tmp_path)], "not json")  # an error path as well
         assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
         assert signal.getsignal(signal.SIGALRM) == before
+
+
+class TestTildesBracesAndBareNames:
+    """What a command line names once bash has read it (the text layer; the barrier is the user)."""
+
+    @pytest.fixture(autouse=True)
+    def a_second_user(self, config: GuardConfig, monkeypatch: pytest.MonkeyPatch) -> None:
+        homes = {"agy": config.home, "other": "/home/other"}
+
+        def getpwnam(name: str) -> Any:
+            if name not in homes:
+                raise KeyError(name)
+            return type("Pw", (), {"pw_dir": homes[name]})()
+
+        monkeypatch.setattr(guard_module.pwd, "getpwnam", getpwnam)
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "rm -rf ~/.gemini",
+            "rm -rf ~agy/.gemini",
+            "rm -rf {a,~/.gemini}",
+            "rm -rf {~/.gemini,a}",
+            "rm -rf ~/{.gemini,x}",
+            "rm -rf ~agy/{x,.gemini}",
+            "rm -rf {a,{b,~/.gemini}}",
+            "echo x > ~agy/.gemini/config/hooks.json",
+        ],
+    )
+    def test_a_tilde_or_a_brace_that_reaches_a_protected_path_is_denied(
+        self, config: GuardConfig, command: str
+    ) -> None:
+        assert decide(_shell(command), config).allow is False, command
+
+    def test_a_user_with_no_such_account_is_left_as_it_is(self, config: GuardConfig) -> None:
+        assert decide(_shell("ls ~nobody/.gemini"), config).allow is True
+
+    def test_another_users_tilde_is_that_users_home(
+        self, config: GuardConfig, tmp_path: Path
+    ) -> None:
+        elsewhere = GuardConfig(
+            allowed_tools=config.allowed_tools,
+            protected=("/home/other/.gemini",),
+            home=config.home,
+            git_guard=config.git_guard,
+        )
+        assert decide(_shell("rm -rf ~other/.gemini"), elsewhere).allow is False
+        assert decide(_shell("rm -rf ~agy/.gemini"), elsewhere).allow is True
+
+    @pytest.mark.parametrize("tilde", ["~+", "~-"])
+    def test_the_working_directory_forms_are_the_working_directory(
+        self, config: GuardConfig, tmp_path: Path, tilde: str
+    ) -> None:
+        home = tmp_path / "home"
+        home.mkdir()
+        payload = _shell(f"rm -rf {tilde}/.gemini", cwd=str(home))
+        assert decide(payload, config).allow is False
+
+    @pytest.mark.parametrize(
+        ("command", "where"),
+        [
+            ("rm -rf .gemini", "home"),
+            ("rm -rf .gemini/config", "home"),
+            ("cd ~ && rm -rf .gemini", "work"),
+            ("cd && rm -rf .gemini", "work"),
+            ("cd ../home && rm -rf .gemini", "work"),
+            ("(pushd ~; rm -rf .gemini)", "work"),
+            ("rm -rf state", "root"),
+            ("rm -rf {state,other}", "root"),
+        ],
+    )
+    def test_a_bare_name_is_a_path_from_the_directory_it_is_taken_from(
+        self, config: GuardConfig, tmp_path: Path, command: str, where: str
+    ) -> None:
+        (tmp_path / "home").mkdir(exist_ok=True)
+        (tmp_path / "work").mkdir(exist_ok=True)
+        cwd = {"home": tmp_path / "home", "work": tmp_path / "work", "root": tmp_path}[where]
+        assert decide(_shell(command, cwd=str(cwd)), config).allow is False, command
+
+    def test_a_bare_name_that_is_a_symlink_into_the_protected_tree_is_followed(
+        self, config: GuardConfig, tmp_path: Path
+    ) -> None:
+        work = tmp_path / "work"
+        work.mkdir()
+        (work / "shortcut").symlink_to(tmp_path / "state")
+        assert decide(_shell("rm -rf shortcut", cwd=str(work)), config).allow is False
+
+    @pytest.mark.parametrize(
+        "command", ["git status", "ls -la", "rm -rf build", "cd src && make all", "echo {a,b}"]
+    )
+    def test_ordinary_commands_still_reach_the_operators_guard(
+        self, config: GuardConfig, tmp_path: Path, command: str
+    ) -> None:
+        work = tmp_path / "work"
+        work.mkdir()
+        assert decide(_shell(command, cwd=str(work)), config).allow is True, command
+
+    def test_more_alternatives_than_can_be_judged_is_a_deny(self, config: GuardConfig) -> None:
+        many = ",".join(f"f{n}" for n in range(guard_module.BRACE_LIMIT + 1))
+        got = decide(_shell("touch {" + many + "}"), config)
+        assert got.allow is False
+
+    def test_the_brace_expansion_is_bashs(self) -> None:
+        from claude_task_runner.backends.agy.guard import _braces
+
+        assert sorted(_braces("a{b,c}d") or []) == ["abd", "acd"]
+        assert sorted(_braces("{a,{b,c}}") or []) == ["a", "b", "c"]
+        assert _braces("{a}") == ["{a}"]  # no comma: not an expansion
+        assert _braces("{a,b") == ["{a,b"]  # unclosed
+        assert _braces("plain") == ["plain"]
+
+
+class TestAnArgumentTheGuardCannotReadIsADeny:
+    @pytest.mark.parametrize("tool", ["write_file", "edit_file", "read_file", "run_command"])
+    @pytest.mark.parametrize("shape", ["missing", "string", "list", "input_instead_of_args"])
+    def test_a_tool_that_writes_reads_or_runs_with_no_argument_object(
+        self, config: GuardConfig, tool: str, shape: str
+    ) -> None:
+        call: dict[str, Any] = {"id": "t", "name": tool}
+        if shape == "string":
+            call["args"] = json.dumps({"Path": "/etc/passwd"})
+        elif shape == "list":
+            call["args"] = ["/etc/passwd"]
+        elif shape == "input_instead_of_args":
+            call["input"] = {"Path": "/etc/passwd"}
+        got = decide({"toolCall": call}, config)
+        assert got.allow is False
+        assert "argument object" in got.reason
+
+    def test_a_tool_with_nothing_to_judge_is_still_allowed_without_arguments(
+        self, config: GuardConfig
+    ) -> None:
+        assert decide({"toolCall": {"id": "t", "name": "finish"}}, config).allow is True
+
+    def test_a_write_that_names_no_path_is_a_deny(self, config: GuardConfig) -> None:
+        got = decide(_call("write_file", Content="hello"), config)
+        assert got.allow is False
+        assert "names no path" in got.reason
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            {"edits": [{"path": "STATE/x/.agents/hooks.json", "new": "x"}]},
+            {"changes": {"File": "~/.gemini/config.json"}},
+            {"Files": ["ok.txt", "STATE/x"]},
+        ],
+    )
+    def test_a_path_nested_in_the_arguments_is_judged(
+        self, config: GuardConfig, tmp_path: Path, args: dict[str, Any]
+    ) -> None:
+        text = json.dumps(args).replace("STATE", str(tmp_path / "state"))
+        got = decide(_call("multi_replace_file_content", **json.loads(text)), config)
+        assert got.allow is False
+
+
+class TestOnlyThePathArgumentsAreJudged:
+    """The name of an argument decides whether its text is a path (``PATH_KEY``, ``TEXT_KEY``)."""
+
+    def test_the_text_a_replacement_looks_for_is_not_a_path(
+        self, config: GuardConfig, tmp_path: Path
+    ) -> None:
+        got = decide(
+            _call(
+                "replace_file_content",
+                TargetFile=str(tmp_path / "work" / "docs.md"),
+                TargetContent=str(tmp_path / "state"),
+                ReplacementContent="~/.gemini/config.json",
+                Target=".agents/hooks.json",
+            ),
+            config,
+        )
+        assert got.allow is True, got.reason
+
+    def test_the_file_that_is_written_still_is(self, config: GuardConfig, tmp_path: Path) -> None:
+        got = decide(
+            _call(
+                "replace_file_content", TargetFile=str(tmp_path / "state" / "x"), TargetContent="a"
+            ),
+            config,
+        )
+        assert got.allow is False
+
+    @pytest.mark.parametrize(
+        ("key", "allowed"),
+        [
+            ("FileContent", True),
+            ("FileText", True),
+            ("Content", True),
+            ("ContentPath", False),
+            ("TextFile", False),
+            ("TargetFile", False),
+            ("NewFilePath", False),
+        ],
+    )
+    def test_a_name_that_ends_as_a_text_is_text_and_any_other_is_a_path(
+        self, config: GuardConfig, tmp_path: Path, key: str, allowed: bool
+    ) -> None:
+        # A second argument that is a path names the workspace, so a key that is text leaves a
+        # write with a path to judge, and one that is a path is judged on its own.
+        args = {"Path": str(tmp_path / "work" / "a.txt"), key: str(tmp_path / "state" / "x")}
+        assert decide(_call("write_file", **args), config).allow is allowed
+
+
+class TestTheSelfTestIsKeptWithWhatItWasRunWith:
+    @pytest.fixture(autouse=True)
+    def a_fresh_cache(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(guard_module, "_SELF_TEST_CACHE", {})
+
+    @staticmethod
+    def _guard(tmp_path: Path) -> str:
+        guard = tmp_path / "git-guard.sh"
+        guard.write_text(STUB_GUARD)
+        return str(guard)
+
+    def test_a_timeout_is_not_kept_as_the_scripts_verdict(self, tmp_path: Path) -> None:
+        guard = self._guard(tmp_path)
+
+        def hangs(*args: Any, **kwargs: Any) -> Any:
+            raise subprocess.TimeoutExpired("bash", 1)
+
+        assert "denied a harmless command" in (self_test(guard, run=hangs) or "")
+        # Within the retry window the failure is believed (not one subprocess per dispatch) ...
+        assert self_test(guard) is not None
+        # ... and after it the guard is asked again, and the answer is the script's.
+        clock = {"now": time.monotonic() + guard_module.SELF_TEST_RETRY_S + 1}
+        guard_module.time = type("T", (), {"monotonic": staticmethod(lambda: clock["now"])})()
+        try:
+            assert self_test(guard) is None
+        finally:
+            guard_module.time = time
+
+    def test_a_pass_is_kept(self, tmp_path: Path) -> None:
+        guard = self._guard(tmp_path)
+        assert self_test(guard) is None
+
+        def must_not_run(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("the guard was run again")
+
+        assert self_test(guard, run=must_not_run) is None
+
+    def test_it_is_asked_again_for_another_bash_or_python(self, tmp_path: Path) -> None:
+        guard = self._guard(tmp_path)
+        assert self_test(guard) is None
+        gone = self_test(guard, bash="/nonexistent/bash")
+        assert gone is not None and "denied a harmless command" in gone
+        # A third combination is a third question: the interpreter is the guard's own.
+        seen: list[str] = []
+
+        def spy(cmd: list[str], **kwargs: Any) -> Any:
+            seen.append(kwargs["env"]["GIT_GUARD_PYTHON"])
+            return subprocess.run(cmd, **kwargs)
+
+        assert self_test(guard, python="/usr/bin/python3", run=spy) is None
+        assert set(seen) == {"/usr/bin/python3"}
