@@ -3,7 +3,7 @@
 A worker of an account with a ``linux_user`` runs as that user, and its files (its login,
 its sessions, its ``.claude.json``) are the user's, in a home the supervisor may not be able
 to enter. Everything the supervisor does there it does as that user through ``sudo -n``
-(:func:`config.linux_user.sudo_argv`, the one command-line builder), with a working directory
+(:func:`config.linux_user.sudo_command`, the one command-line builder), with a working directory
 of ``/`` and nothing of the supervisor's environment but ``PATH``.
 
 ``sudo`` exits 1 when it refuses, as ``test`` does when it says no, so an exit status is not

@@ -43,6 +43,7 @@ ProcessPoolExecutor) when ``target_concurrency > 1``.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import io
 import json
@@ -2279,7 +2280,9 @@ def dispatch(
     # The account's checks run before the pre-dispatch hook, so an account
     # that cannot start a worker does not run the hook for every task.
     try:
-        spawn_env, sudo_prefix, secret_stdin = _account_spawn(claude_config_dir, linux_user)
+        spawn_env, sudo_prefix, secret_stdin = _account_spawn(
+            claude_config_dir, linux_user, task.id
+        )
     except Exception as exc:
         return _defer_unstartable(unstartable, exc)
 
@@ -3584,8 +3587,10 @@ def _hand_over_secrets(process: subprocess.Popen[str], text: str) -> None:
     """Write ``text`` to the worker's standard input and close it.
 
     The worker's ``sh`` reads the secrets and then ``exec``s the command, so the pipe is closed
-    at once and the command runs with an empty standard input. A worker that has already gone
-    (the pipe is broken) is reaped as any other exit, with the reason in its own log.
+    at once and the command runs with an empty standard input. ``process.stdin`` is dropped
+    with it: ``communicate`` flushes a standard input it still holds, which is an error once it
+    is closed. A worker that has already gone (the pipe is broken) is reaped as any other exit,
+    with the reason in its own log.
     """
     stdin = process.stdin
     if stdin is None:  # pragma: no cover - Popen was given a pipe
@@ -3597,14 +3602,22 @@ def _hand_over_secrets(process: subprocess.Popen[str], text: str) -> None:
         logger.warning(
             "could not hand the account's secrets to the worker (pid %s): %s", process.pid, exc
         )
+        with contextlib.suppress(OSError, ValueError):
+            stdin.close()
+    process.stdin = None
 
 
 def _account_spawn(
-    claude_config_dir: str, linux_user: str | None
+    claude_config_dir: str, linux_user: str | None, task_id: str
 ) -> tuple[dict[str, str] | None, list[str], str | None]:
-    """The worker's environment (``None``: the supervisor's), the ``sudo`` prefix of its
-    command line (empty: none), and what goes on its standard input (``None``: nothing), for
-    its account.
+    """The worker's environment (``None``: the one ``sudo`` builds), the ``sudo`` prefix of
+    its command line (empty: none), and what goes on its standard input (``None``: nothing),
+    for its account and task.
+
+    The worker's own environment is the supervisor's plus ``TASK_ID`` (the ``agent-stop-and-ask``
+    skill needs it to know it runs under the runner, and for the sidecar request's task id),
+    ``CLAUDE_CONFIG_DIR`` of an account that has one and its token. For a worker run as another
+    user it is the ``env`` pairs of the ``sudo`` command, which is all that crosses.
 
     The long-lived OAuth token of an account run as another user is the standard input: a
     ``sudo`` wrapper that carries it in its arguments shows it to every local user in
@@ -3635,20 +3648,22 @@ def _account_spawn(
     # is shared with `ApiUsageSource` (PR 14) so the supervisor's
     # usage capture and the dispatched subprocess always agree on which
     # token is in use for an account.
-    spawn_env: dict[str, str] | None = None
+    worker_env: dict[str, str] = {"TASK_ID": task_id}
+    secrets: dict[str, str] = {}
     if claude_config_dir:
         try:
             config_path = existing_config_dir(claude_config_dir)
         except ConfigDirError as exc:
             raise DispatchError(str(exc)) from exc
-        spawn_env = {**os.environ, "CLAUDE_CONFIG_DIR": str(config_path)}
+        worker_env["CLAUDE_CONFIG_DIR"] = str(config_path)
         # Local import — keeps `oauth_token_file` out of the dispatcher's
         # cold-start path for single-account / pre-PR-14 deployments.
         from claude_task_runner.usage.oauth_token_file import read_long_lived_token
 
         long_lived = read_long_lived_token(claude_config_dir)
         if long_lived is not None:
-            spawn_env["CLAUDE_CODE_OAUTH_TOKEN"] = long_lived
+            secrets["CLAUDE_CODE_OAUTH_TOKEN"] = long_lived
+    spawn_env: dict[str, str] | None = {**os.environ, **worker_env, **secrets}
 
     # Multi-Linux-user dispatch: when the resolved account has a
     # `linux_user` set and it differs from the supervisor's own user,
@@ -3672,20 +3687,10 @@ def _account_spawn(
             worker_home = user_home(linux_user)
         except ConfigDirError as exc:
             raise DispatchError(str(exc)) from exc
-        env_pairs: dict[str, str] = {}
-        secrets: dict[str, str] = {}
-        if spawn_env is not None:
-            env_pairs["CLAUDE_CONFIG_DIR"] = spawn_env["CLAUDE_CONFIG_DIR"]
-            # PR 14: propagate the long-lived OAuth token across the
-            # sudo boundary too — sudo's default env_reset would strip
-            # CLAUDE_CODE_OAUTH_TOKEN. Without this the per-account
-            # token would only affect the supervisor's own dispatches,
-            # not the multi-Linux-user spawn (PR 3) target shells. It goes on
-            # the worker's stdin, never in the command line.
-            if "CLAUDE_CODE_OAUTH_TOKEN" in spawn_env:
-                secrets["CLAUDE_CODE_OAUTH_TOKEN"] = spawn_env["CLAUDE_CODE_OAUTH_TOKEN"]
-        # Propagate explicit env via `env` so sudo's default
-        # env_reset behaviour doesn't drop CLAUDE_CONFIG_DIR.
+        # The token, a secret, goes on the worker's stdin, never in the command line
+        # (PR 14: sudo's env_reset would otherwise strip it, and the per-account token
+        # would only reach the supervisor's own dispatches).
+        env_pairs = dict(worker_env)
         try:
             command = sudo_command(
                 linux_user, [], home=str(worker_home), env=env_pairs, secrets=secrets

@@ -14,6 +14,7 @@ real subprocesses.
 
 from __future__ import annotations
 
+import os
 import pwd
 import shutil
 import subprocess
@@ -295,16 +296,17 @@ def test_linux_user_different_wraps_with_sudo(
     cfg_dir = tmp_path / "claude_other"
     cfg_dir.mkdir()
     argv = _dispatch_as_bill_work(queue_dir, task, task_state, settings_kwargs, str(cfg_dir))
-    assert argv[:7] == [
+    assert argv[:8] == [
         "/usr/bin/sudo",
         "-n",
         "-u",
         "bill-work",
         "env",
         f"HOME={worker_home}",
+        "TASK_ID=t1",
         f"CLAUDE_CONFIG_DIR={cfg_dir}",
     ]
-    assert "claude" in argv[7]
+    assert "claude" in argv[8]
 
 
 def test_the_oauth_token_of_an_account_run_as_another_user_is_not_in_any_command_line(
@@ -326,11 +328,11 @@ def test_the_oauth_token_of_an_account_run_as_another_user_is_not_in_any_command
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in " ".join(argv).replace(
         "IFS= read -r CLAUDE_CODE_OAUTH_TOKEN && export CLAUDE_CODE_OAUTH_TOKEN", ""
     )
-    assert argv[:8] == [
-        "/usr/bin/sudo", "-n", "-u", "bill-work", "env", f"HOME={worker_home}",
+    assert argv[:9] == [
+        "/usr/bin/sudo", "-n", "-u", "bill-work", "env", f"HOME={worker_home}", "TASK_ID=t1",
         f"CLAUDE_CONFIG_DIR={cfg_dir}", "sh",
     ]  # fmt: skip
-    assert argv[8] == "-c" and argv[10] == "sh" and "claude" in argv[11]
+    assert argv[9] == "-c" and argv[11] == "sh" and "claude" in argv[12]
     # The supervisor's environment is not given to the wrapper, and the pipe carries the token.
     assert _FakePopen.captured_env == [None]
     assert _FakePopen.captured_stdin == [subprocess.PIPE]
@@ -363,8 +365,10 @@ def test_linux_user_with_the_default_config_dir_pins_home_and_nothing_else(
     """An empty config_dir exports no CLAUDE_CONFIG_DIR: the worker's claude uses
     $HOME/.claude, which is the pinned home's (what the planner and the readers resolve)."""
     argv = _dispatch_as_bill_work(queue_dir, task, task_state, settings_kwargs, "")
-    assert argv[:6] == ["/usr/bin/sudo", "-n", "-u", "bill-work", "env", f"HOME={worker_home}"]
-    assert argv[6] == "claude"
+    assert argv[:7] == [
+        "/usr/bin/sudo", "-n", "-u", "bill-work", "env", f"HOME={worker_home}", "TASK_ID=t1",
+    ]  # fmt: skip
+    assert argv[7] == "claude"
 
 
 def test_a_linux_user_the_host_does_not_have_is_parked(
@@ -591,3 +595,166 @@ def test_a_working_dir_whose_user_is_gone_parks_the_task(
         "expanded: Could not determine home directory."
     )
     assert _FakePopen.captured_argv == []
+
+
+class TestTheWorkerKnowsItsTask:
+    """The ``agent-stop-and-ask`` skill runs only when ``$TASK_ID`` is set and writes the
+    sidecar request for that task, so the worker's own environment carries it, directly and
+    through the ``sudo`` wrapper of another user. A fake ``claude`` prints what it received."""
+
+    @staticmethod
+    def _fake_claude(tmp_path: Path) -> tuple[Path, Path]:
+        out = tmp_path / "claude-saw.env"
+        script = tmp_path / "fake-claude"
+        script.write_text(f"#!/bin/sh\nenv > '{out}'\n")
+        script.chmod(0o755)
+        return script, out
+
+    @staticmethod
+    def _fake_sudo(tmp_path: Path) -> Path:
+        """A ``sudo`` that drops ``-n -u <user>`` and runs the rest as the test's own user."""
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        sudo = bin_dir / "sudo"
+        sudo.write_text(
+            '#!/bin/sh\n[ "$1" = -n ] && shift\n[ "$1" = -u ] && shift 2\n'
+            'exec env -i PATH="$PATH" "$@"\n'  # env_reset: only what the wrapper names crosses
+        )
+        sudo.chmod(0o755)
+        return bin_dir
+
+    @staticmethod
+    def _env_of(out: Path) -> dict[str, str]:
+        return dict(line.split("=", 1) for line in out.read_text().splitlines() if "=" in line)
+
+    def _run(
+        self,
+        queue_dir: Path,
+        task: Task,
+        task_state: TaskState,
+        settings_kwargs: dict[str, object],
+        claude: Path,
+        config_dir: str,
+        linux_user: str | None,
+    ) -> None:
+        dispatch(
+            task=task,
+            state=task_state,
+            plan=_plan(),
+            queue_dir=queue_dir,
+            clock=_FrozenClock(),
+            claude_executable=str(claude),
+            claude_config_dir=config_dir,
+            linux_user=linux_user,
+            account="work",
+            persist_state=False,
+            **settings_kwargs,
+        )
+
+    @pytest.mark.parametrize("with_config_dir", [False, True], ids=["no-config-dir", "config-dir"])
+    def test_a_worker_run_directly_sees_task_id(
+        self,
+        queue_dir: Path,
+        task: Task,
+        task_state: TaskState,
+        settings_kwargs: dict[str, object],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        with_config_dir: bool,
+    ) -> None:
+        claude, out = self._fake_claude(tmp_path)
+        cfg = tmp_path / "claude_other"
+        cfg.mkdir()
+        (cfg / "oauth-token").write_text("sk-ant-oat01-DIRECT\n")
+        monkeypatch.setenv("SUPERVISORS_OWN", "kept")
+        with patch("claude_task_runner.claude_init.ensure_initialized"):
+            self._run(
+                queue_dir, task, task_state, settings_kwargs, claude,
+                str(cfg) if with_config_dir else "", None,
+            )  # fmt: skip
+        seen = self._env_of(out)
+        assert seen["TASK_ID"] == task.id
+        assert seen["SUPERVISORS_OWN"] == "kept"  # the supervisor's environment, as before
+        if with_config_dir:
+            assert seen["CLAUDE_CONFIG_DIR"] == str(cfg)
+            assert seen["CLAUDE_CODE_OAUTH_TOKEN"] == "sk-ant-oat01-DIRECT"
+        else:
+            assert "CLAUDE_CONFIG_DIR" not in seen
+
+    @pytest.mark.parametrize("with_config_dir", [False, True], ids=["no-config-dir", "config-dir"])
+    def test_a_worker_run_as_another_user_sees_task_id_and_its_token(
+        self,
+        queue_dir: Path,
+        task: Task,
+        task_state: TaskState,
+        settings_kwargs: dict[str, object],
+        tmp_path: Path,
+        worker_home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        with_config_dir: bool,
+    ) -> None:
+        claude, out = self._fake_claude(tmp_path)
+        cfg = tmp_path / "claude_other"
+        cfg.mkdir()
+        (cfg / "oauth-token").write_text("sk-ant-oat01-THROUGH-SUDO\n")
+        monkeypatch.setenv("PATH", f"{self._fake_sudo(tmp_path)}:{os.environ['PATH']}")
+        monkeypatch.setenv("SUPERVISORS_OWN", "not-crossing")
+        with (
+            patch("claude_task_runner.runner.dispatcher._resolve_self_user", return_value="bill"),
+            patch("claude_task_runner.claude_init.ensure_initialized"),
+        ):
+            self._run(
+                queue_dir, task, task_state, settings_kwargs, claude,
+                str(cfg) if with_config_dir else "", "bill-work",
+            )  # fmt: skip
+        seen = self._env_of(out)
+        assert seen["TASK_ID"] == task.id
+        assert seen["HOME"] == str(worker_home)
+        # What sudo's env wrapper gave is all there is: not the supervisor's environment.
+        assert "SUPERVISORS_OWN" not in seen
+        if with_config_dir:
+            assert seen["CLAUDE_CONFIG_DIR"] == str(cfg)
+            assert seen["CLAUDE_CODE_OAUTH_TOKEN"] == "sk-ant-oat01-THROUGH-SUDO"
+        else:
+            assert "CLAUDE_CODE_OAUTH_TOKEN" not in seen
+
+
+class TestHandingOverTheSecrets:
+    def test_the_pipe_is_closed_and_dropped_so_communicate_has_nothing_to_flush(self) -> None:
+        from claude_task_runner.runner.dispatcher import _hand_over_secrets
+
+        sent: list[str] = []
+
+        class Pipe:
+            closed = False
+
+            def write(self, text: str) -> int:
+                sent.append(text)
+                return len(text)
+
+            def close(self) -> None:
+                self.closed = True
+
+        pipe = Pipe()
+        process = SimpleNamespace(stdin=pipe, pid=7)
+        _hand_over_secrets(process, "tok\n")  # type: ignore[arg-type]
+        assert sent == ["tok\n"] and pipe.closed and process.stdin is None
+
+    def test_a_worker_that_is_already_gone_is_logged_not_raised(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from claude_task_runner.runner.dispatcher import _hand_over_secrets
+
+        class Broken:
+            def write(self, text: str) -> int:
+                raise BrokenPipeError(32, "Broken pipe")
+
+            def close(self) -> None:
+                raise BrokenPipeError(32, "Broken pipe")
+
+        process = SimpleNamespace(stdin=Broken(), pid=7)
+        with caplog.at_level("WARNING"):
+            _hand_over_secrets(process, "tok\n")  # type: ignore[arg-type]
+        assert process.stdin is None
+        assert "could not hand the account's secrets to the worker (pid 7)" in caplog.text
+        assert "tok" not in caplog.text
