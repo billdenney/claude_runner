@@ -499,11 +499,12 @@ fail-closed `git-guard.sh`. This is ordering, not a cut.
   reaches the wrapper and, for another user, not the command (which is why the kill as that
   user follows). A test starts `sudo -n -u <the supervisor> sleep`, kills the wrapper alone
   and checks, as the user, that the group still has a member and that a kill as the user
-  ends it, so a `sudo` that moved the command to a group of its own fails it. The silent-orphan reaper does not know
-  a worker's user and still stops only the `sudo` wrapper of such a worker; it reports the
-  kill unconfirmed while the worker lives. An adopted worker that survives its SIGKILL is
-  likewise a `TerminateFailed` (parked `possibly_hung`), not a logged line followed by a
-  run recorded as failed. `CTR_AGY_TEST_USER` runs the real thing in a live test.
+  ends it, so a `sudo` that moved the command to a group of its own fails it. The
+  silent-orphan reaper does not know a worker's user and still stops only the `sudo` wrapper
+  of such a worker; it reports the kill unconfirmed while the worker lives. An adopted
+  worker that survives its SIGKILL is likewise a `TerminateFailed` (parked `possibly_hung`),
+  not a logged line followed by a run recorded as failed. `CTR_AGY_TEST_USER` runs the real
+  thing in a live test.
   **This needs `sudo` to let the supervisor's user run `kill` (and `sh`, for the questions
   it asks of the user's files) as that user.** A rule that lists commands and lacks `kill`
   makes every cap kill a `TerminateFailed`; the doctor's `account_sudo` check runs `kill -l`
