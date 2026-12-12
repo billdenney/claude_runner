@@ -377,31 +377,11 @@ def step(
     # wakeup this reading calls for: 0 if the reading is throttled. It
     # sends no notice and schedules nothing, since no task is waiting on
     # it; entering it emits the usual ``state_transition``.
-    if inp.pending_count == 0 and inp.in_flight_count == 0:
-        new_snap = _entry(
-            SupervisorState.IDLE,
-            snapshot=snapshot,
-            clock=clock,
-            reading=reading,
-            target_concurrency=decision.target_concurrency,
-            consecutive_clean_polls=0,
-            last_drift_message="",
-            scheduled_wakeup_at=decision.wakeup_at,
-        )
-        actions.append(MonitorInFlight())
-        if snapshot.state is not SupervisorState.IDLE:
-            actions.append(
-                _state_transition(
-                    snapshot.state,
-                    SupervisorState.IDLE,
-                    five_hour_util=reading.five_hour_util_pct,
-                    weekly_util=reading.seven_day.utilization_pct,
-                )
-            )
-        return new_snap, actions
+    idle = inp.pending_count == 0 and inp.in_flight_count == 0
+    new_state = SupervisorState.IDLE if idle else decision.state
 
     new_snap = _entry(
-        decision.state,
+        new_state,
         snapshot=snapshot,
         clock=clock,
         reading=reading,
@@ -411,26 +391,27 @@ def step(
         scheduled_wakeup_at=decision.wakeup_at,
     )
 
-    _emit_state_specific_events(
-        decision,
-        previous_state=snapshot.state,
-        previous_target=snapshot.target_concurrency,
-        actions=actions,
-    )
+    if not idle:
+        _emit_state_specific_events(
+            decision,
+            previous_state=snapshot.state,
+            previous_target=snapshot.target_concurrency,
+            actions=actions,
+        )
 
-    if decision.wakeup_at is not None:
-        actions.append(ScheduleWakeupAt(when=decision.wakeup_at))
+        if decision.wakeup_at is not None:
+            actions.append(ScheduleWakeupAt(when=decision.wakeup_at))
 
-    if decision.state in (SupervisorState.THROTTLED_5H, SupervisorState.THROTTLED_WEEKLY):
-        actions.append(StopDispatch())
+        if decision.state in (SupervisorState.THROTTLED_5H, SupervisorState.THROTTLED_WEEKLY):
+            actions.append(StopDispatch())
 
     actions.append(MonitorInFlight())
 
-    if snapshot.state is not decision.state:
+    if snapshot.state is not new_state:
         actions.append(
             _state_transition(
                 snapshot.state,
-                decision.state,
+                new_state,
                 five_hour_util=reading.five_hour_util_pct,
                 weekly_util=reading.seven_day.utilization_pct,
             )
