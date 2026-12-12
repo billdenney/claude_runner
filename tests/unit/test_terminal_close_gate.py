@@ -120,6 +120,7 @@ def _finalize(
     task: Task,
     pre_sha: str | None,
     settings: DispatchSettings | None = None,
+    clock: _CountingClock | None = None,
 ) -> tuple[TaskState, RunRecord]:
     # ``has_open_sidecar`` is computed exactly as the dispatcher's finalize
     # call sites compute it.
@@ -136,6 +137,7 @@ def _finalize(
         settings_dispatch=(
             settings if settings is not None else DispatchSettings(dispatch_block_file=BLOCK_FILE)
         ),
+        clock=clock,
     )
 
 
@@ -209,6 +211,51 @@ class TestTheRowIsStampedFromTheClock:
         stamped = datetime.fromisoformat(row["detected_at"])
         assert before <= stamped <= datetime.now(UTC)
         assert row["added"] == stamped.date().isoformat()
+
+
+class TestTheDispatchersClockStampsTheRow:
+    """The dispatcher's finalize path hands the gate its own clock, so a test of it can fix the
+    time (ADR-0009) and the row is stamped from one reading of it."""
+
+    def test_the_finalize_path_stamps_the_row_from_the_dispatchers_clock(
+        self, worktree: Path, queue_dir: Path
+    ) -> None:
+        clock = _CountingClock(datetime(2031, 5, 6, 7, 8, 9, tzinfo=UTC))
+        pre = _git(worktree, "rev-parse", "HEAD")
+        state, _ = _finalize(worktree, queue_dir, _skip_task(worktree), pre, clock=clock)
+        assert state.status == "completed"
+        (row,) = _rows(queue_dir)
+        assert (row["added"], row["detected_at"]) == ("2031-05-06", "2031-05-06T07:08:09+00:00")
+        assert clock.readings == 1
+
+    def test_the_owned_dispatch_passes_the_clock_it_was_given(
+        self, worktree: Path, queue_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``dispatch()`` and the adoption entry points all hand their own ``clock`` down."""
+        import inspect
+
+        from claude_task_runner.runner import dispatcher as dispatcher_mod
+
+        seen: list[object] = []
+        real = dispatcher_mod.terminal_gate_mod.ensure_terminal_gate
+
+        def spy(**kwargs: object) -> bool:
+            seen.append(kwargs.get("clock"))
+            return real(**kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(dispatcher_mod.terminal_gate_mod, "ensure_terminal_gate", spy)
+        clock = _CountingClock(datetime(2031, 5, 6, 7, 8, 9, tzinfo=UTC))
+        pre = _git(worktree, "rev-parse", "HEAD")
+        _finalize(worktree, queue_dir, _skip_task(worktree), pre, clock=clock)
+        assert seen == [clock]
+        # And every caller of the finalize path has a clock to give: they all take one.
+        for entry in (
+            dispatcher_mod.dispatch,
+            dispatcher_mod.adopt_worker,
+            dispatcher_mod.finalize_exited_worker,
+            dispatcher_mod._finalize_adopted,
+        ):
+            assert "clock" in inspect.signature(entry).parameters, entry.__name__
 
 
 class TestTerminalCloseGate:
