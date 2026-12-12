@@ -408,8 +408,8 @@ class _Word:
     """The text of the first such expansion, as written (``$(echo /home/a)``); empty when none."""
     redirect: bool
     """It is the target of a ``>`` redirection."""
-    after_writer: bool
-    """A word of :data:`WRITERS` comes before it in the same simple command."""
+    segment: int
+    """The simple command it belongs to: the words between two ``;``, ``|``, ``&`` or newlines."""
     follows_directory_change: bool
     """It is the word after one of :data:`DIRECTORY_CHANGES` (past options such as ``cd -P``): it
     names the directory the rest of the line works from."""
@@ -437,7 +437,7 @@ class _Lexer:
         self._open = False
         self._redirect_next = False
         self._redirect_this = False
-        self._writer_in_segment = False
+        self._segment = 0
         self._directory_pending = False
 
     def _unknown_expansion(self, start: int, end: int) -> int:
@@ -491,12 +491,10 @@ class _Lexer:
                 self._unknown,
                 self._first_unknown,
                 self._redirect_this,
-                self._writer_in_segment,
+                self._segment,
                 names_the_directory,
             )
         )
-        if os.path.basename(literal) in WRITERS:
-            self._writer_in_segment = True
         # The word after cd, pushd, -C, --chdir or --directory (past options such as ``cd -P``).
         self._directory_pending = (
             self._directory_pending and not names_the_directory
@@ -535,7 +533,7 @@ class _Lexer:
             elif char.isspace() or char in _SEPARATORS or char in _REDIRECTS_AND_GROUPS:
                 self._end_word()
                 if char in _SEPARATORS:
-                    self._writer_in_segment = False
+                    self._segment += 1
                     self._directory_pending = False
                 if char == ">":
                     self._redirect_next = True
@@ -596,11 +594,20 @@ class _Assignments:
             i += 1
         return min(i, n)
 
+    def _bare_uses(self, name: str) -> int:
+        """How often ``name`` stands in the line other than as ``$name`` or ``${name}``: the
+        assignment itself, and every other way of writing to it (``d+=x``, ``read d``,
+        ``for d in``, ``printf -v d``, ``unset d``, ``declare d``, ``(( d=1 ))``), or merely
+        naming it."""
+        return len(re.findall(rf"(?<![\w$])(?<!\$\{{){re.escape(name)}(?!\w)", self._text))
+
     def _record(self, name: str, raw: str) -> str:
-        """Note ``name = raw`` and return ``raw`` with the variables it uses replaced."""
+        """Note ``name = raw`` and return ``raw`` with the variables it uses replaced. A name is
+        evaluated only if it is assigned by this one ``name=value`` and appears nowhere else in
+        the line other than as ``$name``: anything else may change it, and is left unevaluated."""
         replaced = self._substituted(raw)
         plain = re.sub(r"[\\'\"]", "", replaced)
-        if name in self._values or _UNEVALUATED.search(plain):
+        if name in self._values or self._bare_uses(name) != 1 or _UNEVALUATED.search(plain):
             self._values[name] = None
         else:
             self._values[name] = plain
@@ -685,23 +692,38 @@ def _glob_names_protected(word: str, base: str, roots: Sequence[str], dotglob: b
     return False
 
 
-def _names_a_proc_directory(word: str) -> bool:
-    """Whether ``word`` is, once ``//``, ``.`` and ``..`` are folded and each component is read
-    as a glob pattern, ``/proc/<x>/cwd``, ``/proc/<x>/root`` or the ``task/<y>/`` form of one:
-    the directory of a process, which the guard cannot know."""
+def _stands_for_a_process_directory(name: str) -> bool:
+    return any(fnmatch.fnmatchcase(target, name) for target in ("cwd", "root"))
+
+
+def _names_a_proc_link(word: str) -> bool:
+    """Whether ``word`` names ``/proc/<x>/cwd``, ``/proc/<x>/root`` or the ``task/<y>/`` form of
+    one, each component read as a glob pattern. The components are folded **in order and the
+    word is refused the moment the link is reached**: a ``..`` after it is taken by the kernel
+    from the directory the link points to (``/proc/self/cwd/../.gemini`` is the parent of the
+    working directory), not folded away lexically. A ``..`` before it is folded
+    (``/proc/self/fd/../cwd``). The directory of a process is not one the guard can know."""
     if not word.startswith("/"):
         return False
-    parts = [p for p in os.path.normpath(word).split("/") if p]
-    if len(parts) < 3 or not fnmatch.fnmatchcase("proc", parts[0]):
-        return False
-    rest = parts[2:]
-
-    def stands_for(name: str) -> bool:
-        return any(fnmatch.fnmatchcase(target, name) for target in ("cwd", "root"))
-
-    if stands_for(rest[0]):
-        return True
-    return len(rest) >= 3 and fnmatch.fnmatchcase("task", rest[0]) and stands_for(rest[2])
+    stack: list[str] = []
+    for part in word.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if stack:
+                stack.pop()
+            continue
+        stack.append(part)
+        if len(stack) >= 3 and fnmatch.fnmatchcase("proc", stack[0]):
+            if len(stack) == 3 and _stands_for_a_process_directory(stack[2]):
+                return True
+            if (
+                len(stack) == 5
+                and fnmatch.fnmatchcase("task", stack[2])
+                and _stands_for_a_process_directory(stack[4])
+            ):
+                return True
+    return False
 
 
 def _could_be_inside(literal: str, roots: Sequence[str], dotglob: bool) -> bool:
@@ -728,25 +750,145 @@ def _could_be_inside(literal: str, roots: Sequence[str], dotglob: bool) -> bool:
     return False
 
 
-def _starts_near_protected(
-    word: _Word, bases: Sequence[str], roots: Sequence[str], home: str, unknown_directory: bool
+_SOURCE_FIRST = frozenset({"cp", "install", "ln", "rsync"})
+_TARGET_DIRECTORY_OPTION = re.compile(r"-[A-Za-z]*t|--target-directory")
+
+
+def _written(words: Sequence[_Word]) -> set[int]:
+    """The indexes of the words a line writes to: the target of each ``>``, and the operands of
+    a writer that are written. Of ``cp``, ``install``, ``ln`` and ``rsync`` that is the last
+    operand (or the one after ``-t`` / ``--target-directory``): the others are read. Of ``dd``
+    it is ``of=``. Of ``mv``, ``tee``, ``rm``, ``touch``, ``mkdir`` and the rest it is every
+    operand, since ``mv`` changes the directory it moves out of as well."""
+    written = {index for index, word in enumerate(words) if word.redirect}
+    segments: dict[int, list[int]] = {}
+    for index, word in enumerate(words):
+        segments.setdefault(word.segment, []).append(index)
+    for indexes in segments.values():
+        writer = next((i for i in indexes if os.path.basename(words[i].literal) in WRITERS), None)
+        if writer is None:
+            continue
+        name = os.path.basename(words[writer].literal)
+        after = [i for i in indexes if i > writer]
+        operands = [i for i in after if not words[i].literal.startswith("-")]
+        if name == "dd":
+            written.update(i for i in after if words[i].literal.startswith("of="))
+        elif name in _SOURCE_FIRST:
+            into = [
+                after[k + 1]
+                for k, i in enumerate(after[:-1])
+                if _TARGET_DIRECTORY_OPTION.fullmatch(words[i].literal)
+            ]
+            into += [i for i in after if words[i].literal.startswith("--target-directory=")]
+            written.update(into or operands[-1:])
+        else:
+            written.update(operands)
+    return written
+
+
+def _literal_after_an_expansion_names_protected(
+    literal: str, roots: Sequence[str], dotglob: bool
 ) -> bool:
-    """Whether the path ``word`` writes could start in or beside a protected path: it begins at
-    the home, at ``/proc``, in an enclosing directory of one, or (when it is relative) in a
-    directory the line is in, or has changed to, that is the home, above a protected path, or one
-    the guard cannot evaluate; or the expansion in it stands for the home."""
+    """Whether a path that has an expansion the guard cannot evaluate is followed, in its own
+    text, by components that name a protected path (``$x/.gemini/s``, ``$x/.gem*/s``): whatever
+    ``$x`` is, the path lands in one."""
+    parts = literal.split("/")
+    seen_unknown = False
+    for index, part in enumerate(parts):
+        if _UNKNOWN in part:
+            seen_unknown = True
+            continue
+        if not seen_unknown:
+            continue
+        end = next((j for j in range(index, len(parts)) if _UNKNOWN in parts[j]), len(parts))
+        if _could_be_inside("/".join(parts[index:end]), roots, dotglob):
+            return True
+    return False
+
+
+_CHANGES_DIRECTORY = re.compile(r"(?:^|[;&|(\n{]|\b(?:then|do|else)\b)[ \t]*(?:cd|pushd|popd)\b")
+_LAST_OR_CURRENT_DIRECTORY = re.compile(r"(?:(?<=\s)|^)~[+-](?=/|\s|$|[;&|)])")
+_NAMES_THE_DIRECTORY_BEFORE = frozenset({"OLDPWD", "DIRSTACK"})
+
+
+class _Standing:
+    """What a variable the guard cannot evaluate may stand for: the home. A name does when the
+    simple command that assigns, reads or loops over it (any bare use of the name) mentions the
+    home (``~``, ``$HOME``, its path), ``/proc`` or a protected name (a pattern that matches one:
+    ``.gemini``, ``.gem*``); so does ``$OLDPWD`` or ``$DIRSTACK`` on a line that changes
+    directory. ``d=$(echo ~)/.gemini; touch $d/s`` and ``for d in ~; do touch $d/x; done`` are
+    paths from the home, whatever the value turns out to be."""
+
+    def __init__(
+        self, text: str, home: str, leaves: Sequence[str], dotglob: bool, changes_directory: bool
+    ) -> None:
+        self._segments = re.split(r"[;&|\n]+|\b(?:do|then)\b", text)
+        self._home, self._leaves, self._dotglob = home, leaves, dotglob
+        self._changes_directory = changes_directory
+
+    def mentions_the_home(self, segment: str) -> bool:
+        if (self._home and self._home in segment) or any(
+            sign in segment for sign in ("~", "$HOME", "${HOME}", "/proc")
+        ):
+            return True
+        tokens = re.findall(r"[^\s/'\"=:;&|()<>$`,{}]+", segment)
+        return any(
+            _glob_matches_name(token, leaf, self._dotglob)
+            for token in tokens
+            for leaf in self._leaves
+        )
+
+    def stands_for_the_home(self, first_unknown: str) -> bool:
+        if self.mentions_the_home(first_unknown):
+            return True
+        named = re.match(r"\$\{?([A-Za-z_]\w*)", first_unknown)
+        if not named:
+            return False
+        name = named.group(1)
+        if name in _NAMES_THE_DIRECTORY_BEFORE and self._changes_directory:
+            return True
+        bare = re.compile(rf"(?<![\w$])(?<!\$\{{){re.escape(name)}(?!\w)")
+        return any(bare.search(seg) and self.mentions_the_home(seg) for seg in self._segments)
+
+
+def _near_protected(
+    word: _Word,
+    bases: Sequence[str],
+    roots: Sequence[str],
+    standing: _Standing,
+    dotglob: bool,
+    unknown_directory: str,
+) -> str | None:
+    """Why the path ``word`` writes, which has an expansion the guard cannot evaluate, could land
+    in or beside a protected path, or ``None``. It does when the expansion stands for the home
+    (:class:`_Standing`), when literal components after it name a protected path
+    (``$x/.gemini/s``), when it begins at ``/proc`` or in a directory above a protected one, and,
+    for a relative path, when it begins in the home or above a protected path or in a directory
+    the line changed to that the guard cannot evaluate."""
     first = word.first_unknown
-    if any(sign in first for sign in ("~", "$HOME", "${HOME}", "/proc")) or bool(
-        home and home in first
-    ):
-        return True
-    prefix = word.literal.split(_UNKNOWN, 1)[0]
+    literal = word.literal.removeprefix("of=").removeprefix("--target-directory=")
+    where = (
+        f"a shell command may not write through {first}: the guard cannot evaluate it, and the "
+        "path it makes starts at the home, /proc or a directory above agy's config or the "
+        "guard. Name the path literally (a literal path works), or set the variable on the "
+        "same line (d=...; ... $d)"
+    )
+    if standing.stands_for_the_home(first):
+        return where
+    if _literal_after_an_expansion_names_protected(literal, roots, dotglob):
+        return where
+    prefix = literal.split(_UNKNOWN, 1)[0]
     if prefix.startswith("/"):
-        return prefix.startswith("/proc") or any(
+        near = prefix.startswith("/proc") or any(
             root.startswith(prefix) or prefix.startswith(root.rstrip("/") + "/") for root in roots
         )
+        return where if near else None
     if unknown_directory:
-        return True
+        return (
+            f"a shell command may not write {first}: the guard cannot evaluate the directory "
+            f"this line cd's into ({unknown_directory}), so it cannot tell where the path "
+            "lands. A literal cd works (cd /the/directory)"
+        )
     for base in bases:
         if base == "/":
             continue
@@ -756,59 +898,57 @@ def _starts_near_protected(
             inside = start.startswith(root.rstrip("/") + "/") or start == root
             above = root.startswith(start if partial else start.rstrip("/") + "/")
             if inside or above:
-                return True
-    return False
+                return where
+    return None
 
 
 def _unevaluable_reason(
-    text: str, bases: Sequence[str], roots: Sequence[str], home: str
+    text: str, bases: Sequence[str], roots: Sequence[str], home: str, leaves: Sequence[str]
 ) -> str | None:
     """Why ``text`` writes through an expansion the guard cannot evaluate, or ``None``.
 
     ``echo x > $(echo ~)/.gemini/s`` names a protected path only once the shell has expanded
-    it, which the guard does not do. Where a path is written (the target of a ``>``, a word that
-    is a path: it starts with ``/``, ``.``, ``~`` or the expansion itself, has a ``/`` and no
-    blank, or an argument of a command in :data:`WRITERS`), an expansion it cannot evaluate is a
-    deny only when the path **starts near a protected one** (:func:`_starts_near_protected`): at
-    the home or ``/proc``, in a directory the line is in or has changed to that is the home or
-    above a protected path or cannot be evaluated, or an expansion that itself stands for the
-    home. ``cp "$src" dst/``, ``rm -f "$tmp"``, ``echo hi > $OUT`` and ``touch $f`` from the
-    workspace are not near one and pass, as does the same expansion as text. A simple assignment
-    earlier on the line is carried into the words that use it first (:func:`_evaluated`), so
-    ``d=.gemini; echo x > ~/$d/s`` is judged by what it writes, not by suspicion.
+    it, which the guard does not do. Only a **written** place is judged (:func:`_written`: the
+    target of a ``>``, the operands of a writer that are written; a read such as
+    ``cat /proc/$PID/status`` or the source of a ``cp`` is not), and an expansion it cannot
+    evaluate there is a deny only when the path **starts near a protected one**
+    (:func:`_near_protected`). ``cp "$src" dst/``, ``rm -f "$tmp"``, ``echo hi > $OUT`` and
+    ``touch $f`` from the workspace pass, as does the same expansion as text. After a ``cd`` (or
+    ``-C`` / ``--chdir``) to a place the guard cannot evaluate, a written **literal** relative
+    path that could lie inside a protected directory is refused too
+    (:func:`_could_be_inside`). A simple assignment earlier on the line is carried into the words
+    that use it first (:func:`_evaluated`), so ``d=.gemini; echo x > ~/$d/s`` is judged by what
+    it writes, not by suspicion.
     """
-    unknown_directory = ""  # the directory an earlier word changed to, which cannot be evaluated
+    words = _Lexer(text).words()
+    written = _written(words)
     dotglob = "dotglob" in text
-    for word in _Lexer(text).words():
-        if not word.unknown:
-            if (
-                unknown_directory
-                and (word.redirect or word.after_writer)
-                and _could_be_inside(word.literal, roots, dotglob)
+    standing = _Standing(
+        text,
+        home,
+        leaves,
+        dotglob,
+        bool(_CHANGES_DIRECTORY.search(text)) or any(w.follows_directory_change for w in words),
+    )
+    unknown_directory = ""  # the directory an earlier word changed to, which cannot be evaluated
+    for index, word in enumerate(words):
+        if index in written:
+            if word.unknown:
+                reason = _near_protected(word, bases, roots, standing, dotglob, unknown_directory)
+                if reason:
+                    return reason
+            elif unknown_directory and _could_be_inside(
+                word.literal.removeprefix("of="), roots, dotglob
             ):
                 return (
-                    f"a shell command may not write {word.literal}: it follows a cd to "
-                    f"{unknown_directory}, which the guard cannot evaluate, and a path that starts "
-                    "so could be inside agy's config or the guard. A literal cd works "
+                    f"a shell command may not write {word.literal}: the guard cannot evaluate "
+                    f"the directory this line cd's into ({unknown_directory}), and a path that "
+                    "starts so could be inside agy's config or the guard. A literal cd works "
                     "(cd /the/directory)"
                 )
-            continue
-        literal = word.literal
-        is_path = (
-            "/" in literal
-            and not any(c.isspace() for c in literal)
-            and literal[0] in f"/.~{_UNKNOWN}"
-        )
-        if (word.redirect or word.after_writer or is_path) and _starts_near_protected(
-            word, bases, roots, home, bool(unknown_directory)
+        if word.unknown and (
+            word.follows_directory_change or re.match(r"(?:-C|--chdir=|--directory=)", word.literal)
         ):
-            return (
-                f"a shell command may not write through {word.first_unknown}: the guard cannot "
-                "evaluate it, and the path it makes starts at the home, /proc or a directory "
-                "above agy's config or the guard. Name the path literally (a literal path "
-                "works), or set the variable on the same line (d=...; ... $d)"
-            )
-        if word.follows_directory_change or re.match(r"(?:-C|--chdir=|--directory=)", literal):
             unknown_directory = unknown_directory or word.first_unknown
     return None
 
@@ -892,48 +1032,40 @@ def _words(flat: str) -> list[str] | None:
     return words
 
 
-def _bases(words: Sequence[str], cwd: str, home: str) -> list[str]:
-    """The directories a bare name in the command may be taken from: the working directory
-    and, for each ``cd`` or ``pushd``, the home (a ``cd`` with no argument) and the word after
-    it. A word after a ``cd`` that is a command (``cd && rm``) only adds a directory that is
-    not there. ``-C <dir>``, ``--chdir <dir>`` and ``--directory <dir>`` (``env``, ``make``,
-    ``git``, ``tar``) are read as a ``cd <dir>``."""
-    bases = [os.path.realpath(cwd or "/")]
-    for index, word in enumerate(words):
-        if word.startswith("-C") and not word.startswith("--") and len(word) > 2:
-            bases.append(_absolute(word[2:], cwd, home))  # -C/tmp, as a ``cd /tmp``
-        elif word in ("-C", "--chdir", "--directory") and index + 1 < len(words):
-            bases.append(_absolute(words[index + 1], cwd, home))
-        if word not in ("cd", "pushd"):
-            continue
-        if home:
-            bases.append(os.path.realpath(home))
-        if index + 1 < len(words) and not words[index + 1].startswith("-"):
-            bases.append(_absolute(words[index + 1], cwd, home))
-    return list(dict.fromkeys(bases))
-
-
-_CD_COMMAND = re.compile(r"(?:^|[;&|(\n{])[ \t]*(?:cd|pushd)(?P<rest>[^;&|()\n]*)")
+_COMMAND_START = r"(?:^|[;&|(\n{]|\b(?:then|do|else|elif|if|while|until)\b)"
+_CD_COMMAND = re.compile(
+    _COMMAND_START + r"[ \t]*(?P<command>cd|pushd|popd)\b(?P<rest>[^;&|()\n]*)"
+)
 _DIRECTORY_OPTION = re.compile(
     r"(?<!\S)(?:-C|--chdir|--directory)(?:=|[ \t]+)?(?P<dir>[^\s;&|()<>]+)"
 )
 
 
 def _directories(text: str, cwd: str, home: str) -> list[str]:
-    """The directories a relative path of the line is taken from, as exactly as it can be said:
-    the working directory, the target of each ``cd`` / ``pushd`` (the home for one with no
-    argument), and of each ``-C`` / ``--chdir`` / ``--directory``. Unlike :func:`_bases`, a
-    ``cd build`` does not also add the home, which a path that only has to start near a
-    protected one (:func:`_starts_near_protected`) needs to know."""
-    found = [os.path.realpath(cwd or "/")]
-    for match in _CD_COMMAND.finditer(text):
-        arguments = [a for a in match.group("rest").split() if not a.startswith("-")]
-        if arguments:
-            found.append(_absolute(arguments[0].strip("'\""), cwd, home))
-        elif home:
-            found.append(os.path.realpath(home))
-    for match in _DIRECTORY_OPTION.finditer(text):
-        found.append(_absolute(match.group("dir").strip("'\""), cwd, home))
+    """The one tracker of the directories a relative path in the line is taken from: the working
+    directory, then each ``cd`` / ``pushd`` target in turn **from the directory the one before
+    it left** (``cd ~/x; cd ..`` is the home), the home for a ``cd`` with no argument, ``cd -`` or
+    ``popd`` (where the previous directory is not known), and the directory of each ``-C``,
+    ``--chdir`` or ``--directory`` option, which applies to its command and does not move on.
+    A target the guard cannot evaluate is not a directory here: the checks that need one
+    (:func:`_could_be_inside`) read the line's words instead."""
+    current = os.path.realpath(cwd or "/")
+    found = [current]
+    events = sorted(
+        [*_CD_COMMAND.finditer(text), *_DIRECTORY_OPTION.finditer(text)], key=lambda m: m.start()
+    )
+    for match in events:
+        if match.re is _DIRECTORY_OPTION:
+            found.append(_absolute(match.group("dir").strip("'\""), current, home))
+            continue
+        arguments = [a for a in match.group("rest").split() if a == "-" or not a.startswith("-")]
+        if match.group("command") == "popd" or not arguments or arguments[0] == "-":
+            if home:
+                current = os.path.realpath(home)
+                found.append(current)
+        else:
+            current = _absolute(arguments[0].strip("'\""), current, home)
+            found.append(current)
     return list(dict.fromkeys(found))
 
 
@@ -978,6 +1110,9 @@ def protected_reason(command: str, cwd: str, config: GuardConfig) -> str | None:
             "the guard cannot evaluate it. A literal path works"
         )
     command = _evaluated(command)
+    if _CHANGES_DIRECTORY.search(command):
+        # ~+ and ~- are the directories the line has moved to and from: not the working directory.
+        command = _LAST_OR_CURRENT_DIRECTORY.sub("$OLDPWD", command)
     flat = _flat(command, config.home, cwd)
     if any(marker in flat for marker in SELF_PROTECTION_MARKERS):
         return NAMES_REASON
@@ -989,9 +1124,9 @@ def protected_reason(command: str, cwd: str, config: GuardConfig) -> str | None:
     if words is None:
         return "a shell command's brace expressions make more words than the guard can judge"
     real_roots = _real(roots)
-    bases = _bases(words, cwd, config.home)
+    bases = _directories(flat, cwd, config.home)
     for word in words:
-        if _names_a_proc_directory(os.path.normpath(word) if word.startswith("/") else word):
+        if _names_a_proc_link(word):
             return (
                 f"a shell command may not name {word}: a /proc/<pid>/cwd or root path stands for "
                 "a directory the guard cannot know. A literal path works"
@@ -1002,11 +1137,13 @@ def protected_reason(command: str, cwd: str, config: GuardConfig) -> str | None:
     ):
         return "a shell command may not change directory into /proc: a literal path works"
     all_roots = [*roots, *real_roots]
+    leaves = [r.rstrip("/").rsplit("/", 1)[-1] for r in roots]
+    leaves = [name for name in leaves if name and name not in GENERIC_NAMES]
     homed = _with_home(command, config.home, cwd)
     for base in bases if "$PWD" in homed or "${PWD}" in homed else [""]:
         text = homed.replace("${PWD}", base).replace("$PWD", base) if base else homed
         if reason := _unevaluable_reason(
-            text, _directories(text, cwd, config.home), all_roots, config.home
+            text, _directories(text, cwd, config.home), all_roots, config.home, leaves
         ):
             return reason  # before the names: it says what could not be evaluated
     # $PWD is the working directory, or the directory of a ``cd``: read once for each.

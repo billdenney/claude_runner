@@ -492,46 +492,61 @@ said nothing. So:
   component by component, against the protected names, so it names a file that does not
   exist yet (`touch ~/.gemin?/s`, `cp a ~/.g[e]mini/s`); a wildcard does not match a leading
   dot unless `dotglob` is set on the line. A `/proc/<pid or self>/cwd` or `root` path
-  (`task/<id>/` too) in any spelling (`//`, `.`, `..`, a glob, a brace expression) names the
-  directory of a process, which the guard cannot know, and so does a `cd` into `/proc`:
-  both are denied. **A simple assignment earlier on the line is carried into the words that
-  use it** (`d=.gemini; echo x > ~/$d/s`, `x=.gem; ... ${x}ini`, `export d=...`, through
-  `;`, `&&` and a `cd`), so what the guard judges is what the line writes; a name assigned
-  twice, or to something it cannot evaluate (`d=$(pwd)`), is left as it is. **An expansion
-  it still cannot evaluate** (`$(...)`, backticks, any `$name` or `${name}` that is not
-  `HOME`, `PWD` or an assignment above) **is refused only where a path is written and the
-  path starts near a protected one**: the target of a `>`, a word that is a path (it starts
-  with `/`, `.`, `~` or the expansion and has a `/`) or an argument of a command that
-  writes (`tee`, `cp`, `mv`, `rm`, `touch`, ...), and it starts at the home or at `/proc`,
-  above a protected path, in a directory the line has changed to that is the home or above
-  one, or in a directory the line changed to that the guard cannot evaluate, or the
-  expansion itself stands for the home (`$(echo ~)`). `cp "$src" dst/`, `mkdir -p "$d"`,
-  `rm -rf "$TMPDIR/x"`, `touch $f`, `echo hi > $OUT`, `tar -xf x.tar -C $OUTDIR`,
-  `for f in *.py; do echo $f; done`, a `#` comment, and a commit message built by
-  `$(cat <<EOF ...)` are not near one and pass. After a `cd`, `pushd`, `-C`, `--chdir` or
-  `--directory` to a place the guard cannot evaluate (`cd "$(echo ~)"`), a written **literal**
-  relative path whose leading components, read as glob patterns, match the trailing components
-  of a protected path (`.gemini/s`, `.gemin?/s`, or the state directory's last one or more) is
-  refused too; when the last component of the protected path is a generic word (`state`,
-  `build`, ...), its last two have to match, so that `state/x` or `build/log` is not. Every
-  such refusal names the expansion and says that a literal path (or a literal cd) works. The
-  path arguments of a write tool are those whose
+  (`task/<id>/` too), in any spelling (`//`, `.`, `..`, a glob, a brace expression), names
+  the directory of a process, which the guard cannot know: it is denied the moment the
+  link is reached, **before any `..` after it is folded** (`/proc/self/cwd/../.gemini/s` is
+  the parent of the working directory, not `/proc/self/.gemini`), wherever it is read or
+  written, and so is a `cd` into `/proc`. One tracker follows the directories of the line:
+  the working directory, then each `cd` / `pushd` target in turn from where the one before
+  left it (`cd ~/x; cd ..` is the home), the home for a `cd` with no argument, `cd -` or
+  `popd`, and the directory of each `-C` / `--chdir` / `--directory`; a `cd` with an
+  argument is not also the home. **A simple assignment earlier on the line is carried into
+  the words that use it** (`d=.gemini; echo x > ~/$d/s`, `x=.gem; ... ${x}ini`,
+  `export d=...`, through `;`, `&&` and a `cd`), so what the guard judges is what the line
+  writes. A name is evaluated only if it is assigned exactly once by a plain `name=value`
+  (or `export` / `declare` / prefix form) and the bare name appears nowhere else on the
+  line except as `$name` / `${name}`: `d+=x`, `read d`, `for d in`, `printf -v d`,
+  `mapfile`, `getopts`, `unset`, `local`, `let`, `(( ))` and a second assignment leave it
+  unevaluated. **An expansion the guard cannot evaluate** (`$(...)`, backticks, any `$name`
+  or `${name}` that is not `HOME`, `PWD` or an assignment above) **is refused only where a
+  path is written** (the target of a `>`; the written operands of a command that writes:
+  every operand of `tee`, `rm`, `touch`, `mkdir`, `mv` (it changes the directory it moves out
+  of too), `tar`, ..., the last operand or the one after `-t` of `cp`, `install`, `ln`,
+  `rsync`, whose sources are reads, and `of=` of `dd`) **and only when the path starts near
+  a protected one**: at the home or at `/proc`, above a protected path, in a directory the
+  line has changed to that is the home or above one, or in one the guard cannot evaluate;
+  or when the expansion stands for the home: it contains `~`, `$HOME`, `/proc` or a
+  protected name (`$(echo ~)`), or its name is assigned, read or looped over by a command
+  that does (`d=$(echo ~)/.gemini`, `for d in ~`), or it is `$OLDPWD` or `$DIRSTACK` (or
+  `~-` / `~+`) on a line that changes directory; or when literal components after it name
+  a protected path (`$x/.gemini/s`, `$x/.gem*/s`), whatever `$x` is. Reads are not
+  refused (`cat /proc/$PID/status`, `cat /home/$USER/.bashrc`, `ls /home/$u`, the source of
+  a `cp`), and neither are `cp "$src" dst/`, `mkdir -p "$d"`, `rm -rf "$TMPDIR/x"`,
+  `touch $f`, `echo hi > $OUT`, `tar -xf x.tar -C $OUTDIR`, `for f in *.py; do echo $f;
+  done`, a `#` comment, and a commit message built by `$(cat <<EOF ...)`. After a `cd`,
+  `pushd`, `-C`, `--chdir` or `--directory` to a place the guard cannot evaluate
+  (`cd "$(echo ~)"`), a written **literal** relative path whose leading components, read as
+  glob patterns, match the trailing components of a protected path (`.gemini/s`,
+  `.gemin?/s`, or the state directory's last one or more) is refused too; when the last
+  component of the protected path is a generic word (`state`, `build`, ...), its last two
+  have to match, so that `state/x` or `build/log` is not; a written path that is itself an
+  expansion after such a `cd` (`cd "$d" && echo x > $f`) is refused saying that the guard
+  cannot evaluate the directory the line cd's into, and `cd "$d" && cp "$a" b` is not. Every
+  refusal of an expansion names it and says that a literal path (or a literal cd) works.
+  The path arguments of a write tool are those whose
   name says a path (`Path`, `TargetFile`, ...) at any depth of the arguments, not the ones
   that end as a text (`TargetContent`, `FileContent`); a write tool with an argument that is
   none of a path, a text or a known value (`Overwrite`, `ReplacementChunks`, ...), as read
   tools already do, one with no argument object or no path in it, and a read or shell tool
   with no argument object, are denied;
-- `protected_reason`, the text check on a shell command, **does not catch**: a chain of
-  relative `cd`s (each target is resolved from the starting directory, not from the one
-  before it) and a relative path from there that never names the protected directory
-  whole; `~-` (it is read as the working directory, since the directory before a `cd` is
-  not known); a variable set outside the command line that points at a protected path
-  (`export d=~/.gemini` in an earlier command, then `echo x > $d/s`: the line does not say
-  what `$d` is, and a path that starts at the working directory is not near one); a command
-  that runs something it does not read
-  (`find ~ -exec ...`, `find ~/.gemini -delete`, `xargs sh -c ...`, `sh -c "$c"`,
-  `python -c ...`, `perl -e`, `eval`, a script written by `printf` and then run,
-  `git config alias.x '!...'`), whose effect is in text the guard does not parse. These
+- `protected_reason`, the text check on a shell command, **does not catch**: a variable
+  set outside the command line that is the whole of a path or its start (`export
+  d=~/.gemini` in an earlier command, then `echo x > $d/s`: the line does not say what
+  `$d` is, and a path that starts at the working directory is not near one; `$d` followed
+  by a literal protected name is refused whatever it is); and a command that runs something
+  it does not read (`find ~ -exec ...`, `find ~/.gemini -delete`, `xargs sh -c ...`,
+  `sh -c "$c"`, `python -c ...`, `perl -e`, `eval`, a script written by `printf` and then
+  run, `git config alias.x '!...'`), whose effect is in text the guard does not parse. These
   are why it is defence in depth and the barrier is the separate user: none of them gives
   the worker a write to the root, the state directory or the guard's interpreter, which it
   cannot make as that user;

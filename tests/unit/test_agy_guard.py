@@ -1053,7 +1053,7 @@ class TestWhatTheShellExpandsThatTheGuardCannotEvaluate:
         text = command.replace("{home}", str(tmp_path / "home")).replace("{parent}", str(tmp_path))
         reason = protected_reason(text, "/work", config)
         assert reason is not None, text
-        assert "literal path works" in reason or "literal path" in reason, reason
+        assert "literal" in reason and "works" in reason, reason
         assert reason != NAMES_REASON, text  # the refusal says what it could not evaluate
 
     @pytest.mark.parametrize(
@@ -1231,8 +1231,8 @@ class TestACdToAPlaceTheGuardCannotEvaluateThenALiteralPath:
     ) -> None:
         reason = protected_reason('cd "$(echo ~)" && echo x > .gemini/s', "/work", config)
         assert reason is not None
-        assert 'cd to "$(echo' in reason or "cd to $(echo" in reason, reason
-        assert "the guard cannot evaluate" in reason and "A literal cd works" in reason
+        assert "the guard cannot evaluate the directory this line cd's into ($(echo" in reason
+        assert "A literal cd works" in reason
 
     def test_the_state_directorys_trailing_components_are_matched_too(
         self, config: GuardConfig, tmp_path: Path
@@ -1304,6 +1304,253 @@ class TestACdToAPlaceTheGuardCannotEvaluateThenALiteralPath:
         assert not names_protected("cd $d && mkdir -p state/x", "/work", config)
         assert names_protected("cd $d && mkdir -p claude-runner/state/x", "/work", config)
         assert names_protected("cd $d && mkdir -p claude-run*/state", "/work", config)
+
+
+class TestRoundThreeFindings:
+    """Each of these was a finding of the third review of the guard, written as a failing test
+    before the change that fixes it."""
+
+    # --- R1: a /proc link is a link before any ``..`` that follows it is folded -------------
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "touch /proc/self/cwd/../.gemini/s",
+            "touch /proc/self/cwd/./../.gemini/s",
+            "touch /proc/thread-self/cwd/../.gemini/s",
+            "touch /proc/self/root/../.gemini/s",
+            "touch /proc/self/task/7/cwd/../.gemini/s",
+            "touch /proc/self/cwd//..//.gemini/s",
+            "touch /proc/self/c?d/../.gemini/s",
+            "touch /pro?/self/cwd/../.gemini/s",
+            "touch /proc/self/fd/../cwd/../.gemini/s",
+            "cat /proc/self/cwd/../.gemini/s",
+        ],
+    )
+    def test_r1_a_proc_link_followed_by_dotdot_is_denied(
+        self, config: GuardConfig, tmp_path: Path, command: str
+    ) -> None:
+        home_x = tmp_path / "home" / "x"
+        home_x.mkdir(parents=True)
+        reason = protected_reason(command, str(home_x), config)
+        assert reason is not None and "/proc" in reason, command
+
+    # --- R2: a name is evaluated only if it is assigned once, by name=value, and nowhere else
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "d=.gem; d+=ini; touch ~/$d/s",
+            "d=safe; read d <<< .gemini; touch ~/$d/s",
+            "d=safe; read -r d <<< .gemini; touch ~/$d/s",
+            "d=safe; for d in .gemini; do touch ~/$d/s; done",
+            "d=safe; printf -v d .gemini; touch ~/$d/s",
+            "d=safe; mapfile d <<< .gemini; touch ~/$d/s",
+            "d=safe; readarray d <<< .gemini; touch ~/$d/s",
+            "d=safe; getopts x d; touch ~/$d/s",
+            "d=.gemini; unset d; touch ~/$d/s",
+            "d=safe; declare d=.gemini; touch ~/$d/s",
+            "d=safe; local d=.gemini; touch ~/$d/s",
+            "d=safe; let d=1; touch ~/$d/s",
+            "d=safe; (( d = 1 )); touch ~/$d/s",
+            "d=.gemini; d=safe; touch ~/$d/s",
+            "d=safe; eval d=.gemini; touch ~/$d/s",
+        ],
+    )
+    def test_r2_a_name_that_is_written_to_again_is_not_evaluated(
+        self, config: GuardConfig, command: str
+    ) -> None:
+        assert names_protected(command, "/work", config), command
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "d=build; echo x > $d/out",
+            "export d=build; echo x > $d/out",
+            "d=build touch $d/out",
+            "d=/tmp/x; rm -rf $d",
+            "a=.gem; b=${a}ini; echo done",
+        ],
+    )
+    def test_r2_a_name_assigned_once_is_still_evaluated(
+        self, config: GuardConfig, command: str
+    ) -> None:
+        assert not names_protected(command, "/work", config), command
+
+    # --- R3: an expansion followed by a literal protected name, and a name that stands for the home
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "d=$(echo ~); touch $d/.gemini/s",
+            "d=$(echo ~)/.gemini; touch $d/s",
+            "for d in ~; do touch $d/.gemini/s; done",
+            "cd ~; cd /tmp; touch $OLDPWD/.gemini/s",
+            "touch $x/.gemini/s",
+            "touch $x/.gem*/s",
+            "echo y > $x/.gemini/s",
+            "echo y > $(pwd)/.gemini/s",
+            "touch ${x}/.gemin?/s",
+            "touch $x/y/.gemini/s",
+            "for d in ~; do touch $d/s; done",
+            "d=$(echo $HOME); touch $d/s",
+            "read d <<< ~; touch $d/s",
+            "d=$(echo .gemini); touch ~/$d/s",
+            "d=$(echo .gemini); cd ~; touch $d/s",
+            "cd ~; cd /tmp; touch $OLDPWD/s",
+            "cd ~; cd /tmp; touch ~-/s",
+            "cd ~; touch ~+/s",
+            "cd ~; pushd /tmp; touch $DIRSTACK/s",
+            "cd ~; cd /tmp; cp a $OLDPWD",
+        ],
+    )
+    def test_r3_these_write_into_the_protected_directory_through_an_expansion(
+        self, config: GuardConfig, command: str
+    ) -> None:
+        assert names_protected(command, "/work", config), command
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "touch $x/y/state/z",
+            "touch $x/build/log",
+            "touch $OLDPWD/s",
+            "d=$(date); touch $d/s",
+            "for d in a b; do touch $d/s; done",
+        ],
+    )
+    def test_r3_and_not_these(self, config: GuardConfig, command: str) -> None:
+        assert not names_protected(command, "/work", config), command
+
+    def test_r3_oldpwd_and_the_tilde_forms_are_conservative_on_a_line_that_cds(
+        self, config: GuardConfig
+    ) -> None:
+        # OLDPWD is the directory the line came from, which the guard does not follow: on a line
+        # that changes directory it may be the home, so a write through it is refused.
+        assert names_protected("cd /tmp; touch $OLDPWD/s", "/work", config)
+        assert names_protected("cd /tmp/w; cd ..; touch ~-/s", "/work", config)
+
+    # --- R4: only a written position is judged ------------------------------------------------
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "cat /proc/$PID/status",
+            "cat /proc/$$/status",
+            "cat /home/$USER/.bashrc",
+            "ls /home/$u",
+            "cp ~/$x/a dst",
+            "cp -r /home/$u/src dst",
+            "install -m 644 ~/$x/a dst",
+            "ln -s ~/$x/a dst",
+            "dd if=~/$x of=out",
+            "rsync -a ~/$x/ dst/",
+            "cat < ~/$x/a",
+            "grep -r todo ~/$d",
+        ],
+    )
+    def test_r4_a_read_is_not_refused(self, config: GuardConfig, command: str) -> None:
+        assert protected_reason(command, "/work", config) is None, command
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "cd ~ && mv $x/a dst",
+            "mv ~/$x/a dst",
+            "mv a ~/$x/b",
+            "cp a ~/$x/b",
+            "cp -t ~/$d a b",
+            "install -m 644 a ~/$d/x",
+            "ln -s a ~/$x/link",
+            "dd if=a of=~/$x/b",
+            "rsync -a src/ ~/$d/",
+            "tee ~/$d/x",
+            "rm ~/$d/x",
+            "echo x > ~/$d/y",
+        ],
+    )
+    def test_r4_a_written_operand_near_the_home_is_denied(
+        self, config: GuardConfig, command: str
+    ) -> None:
+        assert names_protected(command, "/work", config), command
+
+    # --- R5: after an unevaluable cd, a literal written path is fine -------------------------
+    @pytest.mark.parametrize(
+        "command",
+        [
+            'cd "$(mktemp -d)" && cp "$a" b',
+            "cd $d && cp $a ../b",
+            "cd $d && ls $f",
+        ],
+    )
+    def test_r5_a_literal_destination_after_an_unevaluable_cd_is_allowed(
+        self, config: GuardConfig, command: str
+    ) -> None:
+        reason = protected_reason(command, "/work", config)
+        assert reason is None, (command, reason)
+
+    def test_r5_a_written_expansion_after_an_unevaluable_cd_names_the_cd_target(
+        self, config: GuardConfig
+    ) -> None:
+        reason = protected_reason('cd "$d" && echo x > $f', "/work", config)
+        assert reason is not None
+        assert "the guard cannot evaluate the directory this line cd's into ($d)" in reason, reason
+        assert "may not write through" not in reason
+
+    # --- R6: a comment is not read; each case is near the home, so reverting the skip shows it --
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "touch a # ~/$x/y",
+            "cd ~; touch ok # $(date)/x",
+            "cd ~; touch ok # $d/x",
+            "echo ok > out.txt # ~/$d/y",
+        ],
+    )
+    def test_r6_what_a_comment_says_is_not_run(self, config: GuardConfig, command: str) -> None:
+        assert protected_reason(command, "/work", config) is None, command
+
+
+class TestOneTrackerOfTheDirectoriesALineWorksIn:
+    """The name checks and the unevaluable-cd checks read the same list of directories: the
+    working directory, then each ``cd`` / ``pushd`` target in turn from where the one before left
+    it. A ``cd`` with an argument is not also the home."""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "cd ~/x; cd ..; touch .gemini/s",
+            "cd ~/x && cd .. && rm -rf .gemini",
+            "cd ~; rm -rf .gemini",
+            "cd; touch .gemini/s",
+            "cd && rm -rf .gemini",
+            "pushd ~ && touch .gemini/s",
+            "cd /tmp/w; cd -; touch .gemini/s",
+            "popd; touch .gemini/s",
+            "cd /tmp && cd ~ && touch .gemini/s",
+            "if true; then cd ~; fi; touch .gemini/s",
+            "true && cd ~ && echo x > .gemin?/s",
+            "tar -C ~ -xf a.tar .gemini/s",
+            "env --chdir=~ tee .gemini/s",
+            'cd "$(echo ~)" && echo x > .gemini/s',
+            "cd $(dirname $(mktemp -d ~/x.XXXX)) && echo x > .gemini/s",
+            'cd "$(echo ~)" && touch .gemin?/s',
+        ],
+    )
+    def test_the_home_is_reached_by_every_route_and_is_refused(
+        self, config: GuardConfig, command: str
+    ) -> None:
+        assert names_protected(command, "/work", config), command
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "cd build && rm -rf .gemini",
+            "cd /tmp/w && touch .gemini/s",
+            "cd src; cd ..; touch .gemini/s",
+            "cd /tmp/w; cd ..; touch notes.txt",
+        ],
+    )
+    def test_a_cd_with_an_argument_is_not_also_the_home(
+        self, config: GuardConfig, command: str
+    ) -> None:
+        assert not names_protected(command, "/work", config), command
 
 
 class TestFormsTheGuardCannotReadAreDenied:
