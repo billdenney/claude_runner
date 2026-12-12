@@ -125,6 +125,7 @@ class ClaudeBackend:
     api_version: ClassVar[int] = API_VERSION
     name: ClassVar[str] = "claude"
     data_egress: ClassVar[str] = "anthropic"
+    requires_linux_user: ClassVar[bool] = False
     settings_model: ClassVar[type[BaseModel] | None] = None
 
     def default_executable(self, settings: Settings) -> str:

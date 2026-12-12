@@ -144,6 +144,12 @@ class Backend(Protocol):
     data_egress: ClassVar[str]
     """Who receives the prompts and the files the worker reads, for the operator's
     ``account list``: ``"anthropic"``, ``"google"``."""
+    requires_linux_user: ClassVar[bool]
+    """Whether a worker must run as its own Linux user, through ``sudo -n -u``. A backend
+    whose guard is a hook the worker's own user runs (``agy``) is a request, not a
+    barrier, unless that user cannot write what the hook runs: an account of it
+    without a ``linux_user`` is a configuration error and is refused when the
+    settings load, and a dispatch without ``sudo`` is refused again."""
 
     def default_executable(self, settings: Settings) -> str:
         """The executable to start, from this backend's settings."""
@@ -250,6 +256,7 @@ def check_backend(backend: object, *, source: str) -> Backend:
             "after_run",
             "doctor_checks",
             "settings_model",
+            "requires_linux_user",
         )
         if not hasattr(backend, name)
     ]

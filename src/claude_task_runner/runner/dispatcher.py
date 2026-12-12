@@ -2229,6 +2229,9 @@ def dispatch(
         attempt=state.attempts + 1,
         session_id=state.session_id,
         cwd=pre_hook_cwd,
+        backend=backend.name,
+        account=account,
+        linux_user=linux_user,
     )
     # The hook's exit code says what it asks for (runner.hooks, ADR-0026 and
     # ADR-0042). A wait, an input hold and a review hold park the task
@@ -3565,6 +3568,14 @@ def _account_spawn(
     # one), so the dispatched subprocess reads the same credentials the
     # supervisor's quota read uses. Without them every dispatched task would hit
     # the default account, which may be at a different or depleted quota.
+    separate_user = bool(linux_user) and _resolve_self_user() != linux_user
+    if backend.requires_linux_user and not separate_user:
+        # The settings refuse such an account when they load; this is the backstop for
+        # one built another way, and for a linux_user that is the supervisor's own.
+        raise DispatchError(
+            f"the {backend.name} backend runs its workers as a separate Linux user "
+            f"(linux_user is {linux_user!r}, the supervisor's own or none)"
+        )
     try:
         additions = backend.account_env(config_dir)
     except BackendUnavailable as exc:
@@ -3582,7 +3593,7 @@ def _account_spawn(
     # supervisor's environment from the target's session, the long-lived
     # OAuth token included.
     prefix: list[str] = []
-    if linux_user and _resolve_self_user() != linux_user:
+    if linux_user and separate_user:
         sudo_path = shutil.which("sudo")
         if sudo_path is None:
             raise DispatchError(f"linux_user={linux_user!r} requested but sudo not on PATH")

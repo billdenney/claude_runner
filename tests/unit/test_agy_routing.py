@@ -39,7 +39,12 @@ def _settings(tmp_path: Path, *, order: list[str] | None = None, **agy: Any) -> 
     data = load_defaults()
     data["accounts"] = [
         {"name": "native", "config_dir": str(tmp_path / "claude-home")},
-        {"name": "ag", "config_dir": str(tmp_path / "agy-home"), "backend": "agy"},
+        {
+            "name": "ag",
+            "config_dir": str(tmp_path / "agy-home"),
+            "backend": "agy",
+            "linux_user": "agyuser",
+        },
     ]
     data["backends"] = {
         "agy": {

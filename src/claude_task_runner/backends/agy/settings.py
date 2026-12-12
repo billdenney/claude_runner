@@ -109,11 +109,39 @@ class AgySettings(_Strict):
     """The ``agy`` binary."""
     git_guard: str = ""
     """The operator's ``git-guard.sh`` (claude-setup's ``bin/git-guard.sh``). The
-    guard's rules live there and nowhere else; the adapter only translates. Empty
+    guard's rules live there and nowhere else; the adapter only runs it in its
+    ``--headless`` mode. It is copied, read-only, into the account's hook root. Empty
     means no guard is configured, and ``agy`` then refuses every task that needs
     ``git_guard``, which is every task by default."""
-    state_dir: str = "~/.claude_task_runner/agy"
-    """Where the per-account hook roots are built, one directory per account."""
+    state_dir: str = "/var/lib/claude_task_runner/agy"
+    """Where the per-account hook roots are built, one directory per account. It is
+    owned by the operator, outside every home, and readable but not writable by the
+    ``agy`` user: the hook roots must be something the worker cannot change, so the
+    default is not under ``~``, which the worker's user cannot enter."""
+    guard_python: str = "/usr/bin/python3"
+    """The interpreter the hook runs the guard with, as the ``agy`` user: a system
+    one, since that user cannot run the operator's own."""
+    guard_bash: str = "/bin/bash"
+    """The ``bash`` the guard runs ``git-guard.sh`` with."""
+    read_roots: list[str] = Field(default_factory=list)
+    """Directories the guard lets the read tools read besides the workspace and the
+    directories added to it."""
+    root_retention_s: int = Field(default=7 * 86400, ge=60)
+    """A hook root other than the current one is removed once it is this old."""
+    unreadable_paths: list[str] = Field(
+        default_factory=lambda: [
+            "~/.claude*/.credentials.json",
+            "~/.claude*/oauth-token",
+            "~/.config/hp-llm",
+            "~/.ssh",
+        ]
+    )
+    """The operator's files and directories (globs allowed) the doctor checks the ``agy``
+    user cannot read: the credentials a worker's prompt could be asked to send to Google."""
+    operator_repos: list[str] = Field(default_factory=list)
+    """The operator's repositories. The doctor checks the ``agy`` user can write neither
+    their ``.git`` nor its ``hooks`` and ``config``, which a worker could use to run
+    code as the operator. Empty means that check does not run, and the doctor says so."""
     skills: list[str] = Field(default_factory=lambda: list(DEFAULT_SKILLS))
     """The skills copied, read-only, into the per-account root ``agy`` loads."""
     skills_source: str = "~/.claude/skills"

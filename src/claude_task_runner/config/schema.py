@@ -1313,7 +1313,38 @@ class Settings(_StrictModel):
                     f"account {acct.name!r} uses backend {acct.backend!r}, which is off: "
                     f"set enabled = true in [backends.{acct.backend}]"
                 )
+            self._check_separate_user(acct)
         return self
+
+    @staticmethod
+    def _check_separate_user(acct: AccountSettings) -> None:
+        """A backend that needs its own Linux user is refused an account without one.
+
+        No same-user mode and no warning: its guard is a hook that the worker's own user
+        runs, which only holds when that user cannot write what the hook runs
+        (ADR-0045 section 8). The error names the account as the operator wrote it.
+        """
+        from claude_task_runner.backends.registry import BackendLoadError, load_backend
+
+        try:
+            backend = load_backend(acct.backend)
+        except BackendLoadError as exc:
+            raise ValueError(f"account {acct.name!r}: {exc}") from exc
+        if not backend.requires_linux_user:
+            return
+        written = acct.name.removesuffix(f".{acct.pool}") if acct.pool else acct.name
+        if not acct.linux_user:
+            raise ValueError(
+                f"account {written!r} uses backend {acct.backend!r}, which runs its workers as "
+                "their own Linux user so that the guard on them holds: set linux_user. "
+                "See docs/runbook.md, 'Adding an agy account'."
+            )
+        if not acct.config_dir:
+            raise ValueError(
+                f"account {written!r} uses backend {acct.backend!r}: set config_dir to the home "
+                f"directory of {acct.linux_user!r}, where its login lives. "
+                "See docs/runbook.md, 'Adding an agy account'."
+            )
 
     @model_validator(mode="after")
     def _validate_reading_age_spans_two_capture_cycles(self) -> Settings:

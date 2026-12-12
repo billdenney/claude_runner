@@ -218,13 +218,34 @@ def classify_pre_dispatch(result: HookResult | None) -> PreDispatchVerdict:
     return PreDispatchVerdict("failed")
 
 
-def _build_env(task: Task, *, attempt: int, session_id: str | None) -> dict[str, str]:
+def _build_env(
+    task: Task,
+    *,
+    attempt: int,
+    session_id: str | None,
+    backend: str | None = None,
+    account: str | None = None,
+    linux_user: str | None = None,
+) -> dict[str, str]:
+    """The environment a hook runs with.
+
+    A pre-dispatch hook also gets ``TASK_BACKEND``, ``TASK_ACCOUNT`` and
+    ``TASK_LINUX_USER`` (empty: the supervisor's own): which backend runs the attempt,
+    through which account, and as which Linux user, so that the hook can choose what
+    workspace to make. For ``agy`` that is a clone the user owns, not a linked
+    worktree of the operator's repository (ADR-0045 section 8); ``TASK_WORKING_DIR``
+    is where the runner expects it. A post-dispatch hook gets none of the three.
+    """
     env = os.environ.copy()
     env["TASK_ID"] = task.id
     env["TASK_WORKING_DIR"] = str(task.working_dir) if task.working_dir else ""
     env["TASK_MODEL"] = task.model
     env["ATTEMPT"] = str(attempt)
     env["SESSION_ID"] = session_id or ""
+    if backend is not None:
+        env["TASK_BACKEND"] = backend
+        env["TASK_ACCOUNT"] = account or ""
+        env["TASK_LINUX_USER"] = linux_user or ""
     return env
 
 
@@ -298,6 +319,9 @@ def run_pre_dispatch(
     attempt: int,
     session_id: str | None = None,
     cwd: Path | None = None,
+    backend: str | None = None,
+    account: str | None = None,
+    linux_user: str | None = None,
 ) -> HookResult | None:
     """Run the pre-dispatch hook, if configured.
 
@@ -306,7 +330,14 @@ def run_pre_dispatch(
     """
     if not settings.pre_dispatch_command.strip():
         return None
-    env = _build_env(task, attempt=attempt, session_id=session_id)
+    env = _build_env(
+        task,
+        attempt=attempt,
+        session_id=session_id,
+        backend=backend,
+        account=account,
+        linux_user=linux_user,
+    )
     return _run_command(
         settings.pre_dispatch_command,
         timeout_s=settings.pre_dispatch_timeout_s,

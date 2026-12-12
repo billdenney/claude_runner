@@ -205,3 +205,158 @@ class TestTheSource:
     def test_a_home_that_cannot_be_expanded_is_a_spawn_error(self) -> None:
         with pytest.raises(UsageCaptureSpawnError, match=r"cannot be expanded"):
             self._source(_fake_run(stdout="{}"), home="~no-such-user-zz9/x").read()
+
+
+class TestDuplicatesAreDrift:
+    """Two buckets that claim the same slot cannot both be right, and the last one
+    silently winning would pick a number by the order of a list."""
+
+    def test_the_same_window_twice_in_a_group(self, payload: dict[str, Any]) -> None:
+        group = payload["command"]["data"]["groups"][0]
+        group["buckets"].append(copy.deepcopy(group["buckets"][0]))
+        with pytest.raises(
+            UsageFormatDrift, match=r"lists the (weekly|5h) bucket of pool .* twice"
+        ):
+            pools_in(payload)
+
+    def test_the_same_pool_in_two_groups(self, payload: dict[str, Any]) -> None:
+        groups = payload["command"]["data"]["groups"]
+        groups.append(copy.deepcopy(groups[0]))
+        with pytest.raises(
+            UsageFormatDrift, match=r"pool 'gemini' is reported by more than one group"
+        ):
+            pools_in(payload)
+
+
+class TestAnExhaustedPoolIsNeverAvailable:
+    """A used window must say when it frees up. The throttle skips the weekly check of a
+    reading with no reset time, so an exhausted pool without one would read as available."""
+
+    def _exhausted(self, payload: dict[str, Any], window: str) -> dict[str, Any]:
+        for group in payload["command"]["data"]["groups"]:
+            for bucket in group["buckets"]:
+                if bucket["id"] == f"gemini-{window}":
+                    bucket["remaining_fraction"] = 0.0
+                    bucket.pop("reset_time", None)
+        return payload
+
+    @pytest.mark.parametrize("window", ["weekly", "5h"])
+    def test_a_used_bucket_with_no_reset_time_is_drift(
+        self, payload: dict[str, Any], window: str
+    ) -> None:
+        with pytest.raises(UsageFormatDrift, match=r"is used .* but reports no reset_time"):
+            reading_for_pool(self._exhausted(payload, window), "gemini", NOW)
+
+    def test_an_exhausted_bucket_that_says_when_it_frees_up_is_a_full_window(
+        self, payload: dict[str, Any]
+    ) -> None:
+        for group in payload["command"]["data"]["groups"]:
+            for bucket in group["buckets"]:
+                if bucket["id"] == "gemini-weekly":
+                    bucket["remaining_fraction"] = 0.0
+        got = reading_for_pool(payload, "gemini", NOW)
+        assert got.seven_day.utilization_pct == 100
+        assert got.seven_day.resets_at is not None
+
+    def test_the_supervisor_stops_dispatching_through_the_account(
+        self, payload: dict[str, Any]
+    ) -> None:
+        """Through the real source and the real state machine: the account goes to
+        ERROR_DRIFT and dispatch stops, rather than the pool reading as available."""
+        from claude_task_runner.config.loader import load_settings
+        from claude_task_runner.supervisor.actions import StopDispatch
+        from claude_task_runner.supervisor.state_machine import StepInput, step
+        from claude_task_runner.supervisor.states import SupervisorSnapshot, SupervisorState
+
+        from .test_state_machine import _policy
+
+        run = _fake_run(stdout=json.dumps(self._exhausted(payload, "weekly")))
+        source = AgyUsageSource(FakeClock(NOW), executable="agy", pool="gemini", run=run)
+        with pytest.raises(UsageFormatDrift) as raised:
+            source.read()
+        settings = load_settings(None)
+        snapshot = SupervisorSnapshot(state=SupervisorState.DISPATCHING, since=NOW)
+        new, actions = step(
+            StepInput(
+                snapshot=snapshot,
+                reading=raised.value,
+                policy=_policy(),
+                settings_supervisor=settings.supervisor,
+                settings_usage=settings.usage,
+                pending_count=3,
+                in_flight_count=0,
+            ),
+            FakeClock(NOW),
+        )
+        assert new.state is SupervisorState.ERROR_DRIFT
+        assert any(isinstance(a, StopDispatch) for a in actions)
+
+
+class TestRunningAsTheAccountsUser:
+    """An account's login is in its own user's home, which the supervisor cannot read:
+    the quota query runs as that user, with only ``HOME`` of the supervisor's choosing."""
+
+    def test_it_goes_through_sudo_with_nothing_but_home(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from claude_task_runner.config import linux_user as linux_user_mod
+
+        monkeypatch.setattr(linux_user_mod, "current_username", lambda: "alice")
+        monkeypatch.setattr("shutil.which", lambda name, *a, **k: f"/usr/bin/{name}")
+        monkeypatch.setenv("GITLAB_PAT", "glpat-secret")
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-secret")
+        run = _fake_run(stdout=FIXTURE.read_text())
+        (tmp_path / "agyhome").mkdir()
+        source = AgyUsageSource(
+            FakeClock(NOW),
+            executable="/usr/local/bin/agy",
+            pool="3p",
+            home=str(tmp_path / "agyhome"),
+            linux_user="agyuser",
+            run=run,
+        )
+        source.read()
+        (call,) = run.calls
+        assert call["cmd"] == [
+            "/usr/bin/sudo",
+            "-n",
+            "-u",
+            "agyuser",
+            "env",
+            f"HOME={tmp_path / 'agyhome'}",
+            "/usr/local/bin/agy",
+            "usage",
+            "--json",
+        ]
+        assert call["env"] is None  # sudo's own environment does not carry the supervisor's
+        assert "secret" not in " ".join(call["cmd"])
+
+    def test_no_sudo_is_a_spawn_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from claude_task_runner.config import linux_user as linux_user_mod
+
+        monkeypatch.setattr(linux_user_mod, "current_username", lambda: "alice")
+        monkeypatch.setattr("shutil.which", lambda name, *a, **k: None)
+        (tmp_path / "h").mkdir()
+        source = AgyUsageSource(
+            FakeClock(NOW),
+            executable="agy",
+            pool="3p",
+            home=str(tmp_path / "h"),
+            linux_user="agyuser",
+            run=_fake_run(),
+        )
+        with pytest.raises(UsageCaptureSpawnError, match=r"sudo not on PATH"):
+            source.read()
+
+    def test_the_empty_directory_is_one_the_users_can_enter(self, tmp_path: Path) -> None:
+        run = _fake_run(stdout=FIXTURE.read_text())
+        seen: list[int] = []
+
+        def spy(cmd: list[str], **kwargs: Any) -> Any:
+            seen.append(Path(kwargs["cwd"]).stat().st_mode & 0o777)
+            return run(cmd, **kwargs)
+
+        AgyUsageSource(FakeClock(NOW), executable="agy", pool="3p", run=spy).read()
+        assert seen == [0o755]

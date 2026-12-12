@@ -1,0 +1,374 @@
+"""An agy worker runs as its own Linux user, and nothing of the operator's reaches it (ADR-0045 section 8)."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from claude_task_runner.backends.agy import AgyBackend
+from claude_task_runner.backends.agy.doctor import check_agy_isolation
+from claude_task_runner.backends.base import BackendUnavailable
+from claude_task_runner.backends.claude import ClaudeBackend
+from claude_task_runner.config import linux_user as linux_user_mod
+from claude_task_runner.config.loader import load_defaults
+from claude_task_runner.config.schema import Settings
+from claude_task_runner.doctor.checks import CheckStatus
+from claude_task_runner.runner import dispatcher as dispatcher_mod
+from claude_task_runner.runner.dispatcher import DispatchError
+
+from .test_agy_guard import STUB_GUARD
+
+SECRETS = {
+    "GITLAB_PAT": "glpat-0123456789",
+    "GH_TOKEN": "ghp_0123456789",
+    "GITHUB_TOKEN": "ghs_0123456789",
+    "ANTHROPIC_API_KEY": "sk-ant-api-0123456789",
+    "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-0123456789",
+    "HP_LLM_API_KEY": "hp-0123456789",
+}
+
+
+@pytest.fixture(autouse=True)
+def supervisor_is_alice(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(linux_user_mod, "current_username", lambda: "alice")
+    monkeypatch.setattr(dispatcher_mod, "_resolve_self_user", lambda: "alice")
+
+
+def _settings(tmp_path: Path, **account: Any) -> Settings:
+    guard = tmp_path / "git-guard.sh"
+    guard.write_text(STUB_GUARD)
+    skills = tmp_path / "skills"
+    for name in ("agent-stop-and-ask", "agent-bash-patterns"):
+        (skills / name).mkdir(parents=True, exist_ok=True)
+        (skills / name / "SKILL.md").write_text(f"---\nname: {name}\ndescription: d\n---\n")
+    (tmp_path / "agyhome").mkdir(exist_ok=True)
+    data = load_defaults()
+    data["accounts"] = [
+        {
+            "name": "ag",
+            "backend": "agy",
+            "config_dir": str(tmp_path / "agyhome"),
+            "linux_user": "agyuser",
+            **account,
+        }
+    ]
+    data["backends"] = {
+        "agy": {
+            "enabled": True,
+            "git_guard": str(guard),
+            "skills_source": str(skills),
+            "state_dir": str(tmp_path / "state"),
+        }
+    }
+    return Settings.model_validate(data)
+
+
+class TestAnAccountNeedsItsOwnUser:
+    def test_one_with_a_user_and_a_home_is_accepted_and_made_a_pool_account_each(
+        self, tmp_path: Path
+    ) -> None:
+        settings = _settings(tmp_path)
+        assert [(a.name, a.linux_user) for a in settings.accounts] == [
+            ("ag.3p", "agyuser"),
+            ("ag.gemini", "agyuser"),
+        ]
+
+    def test_without_a_linux_user_it_is_refused_naming_the_account_and_the_runbook(
+        self, tmp_path: Path
+    ) -> None:
+        with pytest.raises(ValueError) as raised:
+            _settings(tmp_path, linux_user=None)
+        text = str(raised.value)
+        assert "account 'ag' uses backend 'agy'" in text
+        assert "set linux_user" in text
+        assert "docs/runbook.md, 'Adding an agy account'" in text
+        assert "ag.3p" not in text  # the name the operator wrote, not the expanded one
+
+    def test_a_pinned_pool_account_is_named_as_written(self, tmp_path: Path) -> None:
+        with pytest.raises(ValueError, match=r"account 'ag' uses backend 'agy'"):
+            _settings(tmp_path, linux_user=None, pool="3p", name="ag.3p")
+
+    def test_without_a_home_it_is_refused(self, tmp_path: Path) -> None:
+        with pytest.raises(ValueError, match=r"set config_dir to the home directory of 'agyuser'"):
+            _settings(tmp_path, config_dir="")
+
+    def test_claude_needs_none(self) -> None:
+        data = load_defaults()
+        data["accounts"] = [{"name": "c", "config_dir": ""}]
+        assert Settings.model_validate(data).accounts[0].linux_user is None
+        assert ClaudeBackend.requires_linux_user is False
+        assert AgyBackend.requires_linux_user is True
+
+
+class TestTheWorkersEnvironment:
+    """The supervisor's tokens must not cross to the worker: only ``HOME`` does."""
+
+    def _spawn(self, tmp_path: Path, linux_user: str | None) -> Any:
+        return dispatcher_mod._account_spawn(AgyBackend(), str(tmp_path / "agyhome"), linux_user)
+
+    def test_only_home_crosses_sudo(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        (tmp_path / "agyhome").mkdir()
+        for name, value in SECRETS.items():
+            monkeypatch.setenv(name, value)
+        monkeypatch.setattr("shutil.which", lambda name, *a, **k: f"/usr/bin/{name}")
+        env, prefix = self._spawn(tmp_path, "agyuser")
+        assert env is None
+        assert prefix == [
+            "/usr/bin/sudo",
+            "-n",
+            "-u",
+            "agyuser",
+            "env",
+            f"HOME={tmp_path / 'agyhome'}",
+        ]
+        everything = " ".join(prefix)
+        assert not [v for v in SECRETS.values() if v in everything]
+
+    def test_the_argv_carries_none_of_them_either(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from claude_task_runner.backends.agy.root import ensure_root
+        from claude_task_runner.backends.agy.settings import agy_settings
+        from claude_task_runner.backends.base import ModelResolution, SpawnRequest
+        from claude_task_runner.queue.schema import Task
+        from claude_task_runner.runner.session import ResumeStrategy, SpawnPlan
+
+        settings = _settings(tmp_path)
+        for name, value in SECRETS.items():
+            monkeypatch.setenv(name, value)
+        task = Task(
+            id="t",
+            title="t",
+            prompt="Do it",
+            model="claude-opus-5-5",
+            effort="high",
+            needs_capabilities=[],
+        )
+        request = SpawnRequest(
+            task=task,
+            plan=SpawnPlan(ResumeStrategy.FRESH, None, task.prompt, []),
+            executable="/usr/local/bin/agy",
+            add_dirs=[Path("/queue")],
+            model="claude-opus-5-5",
+            effort="high",
+            config_dir=str(tmp_path / "agyhome"),
+            account="ag.3p",
+            settings=settings,
+            linux_user="agyuser",
+        )
+        assert ModelResolution  # the request carries the resolved pair
+        ensure_root(agy_settings(settings.backends["agy"]), "ag.3p", str(tmp_path / "agyhome"))
+        argv = AgyBackend().build_argv(request)
+        assert not [v for v in SECRETS.values() if v in " ".join(argv)]
+
+    def test_a_worker_without_a_separate_user_is_not_started(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (tmp_path / "agyhome").mkdir()
+        monkeypatch.setenv("GITLAB_PAT", SECRETS["GITLAB_PAT"])
+        for user in (None, "", "alice"):
+            with pytest.raises(DispatchError, match=r"runs its workers as a separate Linux user"):
+                self._spawn(tmp_path, user)
+
+    def test_claude_is_unchanged_by_the_check(self, tmp_path: Path) -> None:
+        env, prefix = dispatcher_mod._account_spawn(ClaudeBackend(), "", None)
+        assert (env, prefix) == (None, [])
+
+    def test_a_home_that_is_not_there_is_refused(self, tmp_path: Path) -> None:
+        with pytest.raises(BackendUnavailable, match=r"does not exist"):
+            AgyBackend().account_env(str(tmp_path / "gone"))
+        with pytest.raises(BackendUnavailable, match=r"config_dir is its worker user's home"):
+            AgyBackend().account_env("")
+
+
+class TestSessionsOfAnotherUser:
+    def test_the_users_own_test_answers_whether_a_conversation_exists(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[list[str]] = []
+
+        def run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0 if "present-id" in cmd[-1] else 1)
+
+        monkeypatch.setattr("shutil.which", lambda name, *a, **k: f"/usr/bin/{name}")
+        monkeypatch.setattr(subprocess, "run", run)
+        home = tmp_path / "agyhome"
+        assert AgyBackend().session_exists("present-id", str(home), "agyuser") is True
+        assert AgyBackend().session_exists("absent-id", str(home), "agyuser") is False
+        assert calls[0] == [
+            "/usr/bin/sudo",
+            "-n",
+            "-u",
+            "agyuser",
+            "test",
+            "-f",
+            str(home / ".gemini/antigravity-cli/conversations/present-id.db"),
+        ]
+
+    @pytest.mark.parametrize("bad", ["", "../etc/passwd", "a/b", "a b", ".x", "x" * 200])
+    def test_an_id_that_is_not_an_id_is_not_looked_up(self, tmp_path: Path, bad: str) -> None:
+        assert AgyBackend().session_exists(bad, str(tmp_path), "agyuser") is False
+
+    def test_no_sudo_or_a_failing_sudo_is_no_session(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("shutil.which", lambda name, *a, **k: None)
+        assert AgyBackend().session_exists("id", str(tmp_path), "agyuser") is False
+        monkeypatch.setattr("shutil.which", lambda name, *a, **k: f"/usr/bin/{name}")
+
+        def boom(*a: Any, **k: Any) -> Any:
+            raise subprocess.TimeoutExpired("sudo", 10)
+
+        monkeypatch.setattr(subprocess, "run", boom)
+        assert AgyBackend().session_exists("id", str(tmp_path), "agyuser") is False
+
+    def test_the_supervisors_own_user_reads_the_file_directly(self, tmp_path: Path) -> None:
+        conversations = tmp_path / ".gemini/antigravity-cli/conversations"
+        conversations.mkdir(parents=True)
+        (conversations / "abc.db").write_text("x")
+        assert AgyBackend().session_exists("abc", str(tmp_path), "alice") is True
+        assert AgyBackend().session_exists("nope", str(tmp_path), None) is False
+
+
+class _Asked:
+    """Answers ``sudo -n -u <user> test <flag> <path>`` from a table: ``(flag, path)`` -> bool."""
+
+    def __init__(self, answers: dict[tuple[str, str], bool], default: bool = False) -> None:
+        self.answers = answers
+        self.default = default
+        self.asked: list[tuple[str, str]] = []
+
+    def __call__(self, cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        flag, path = cmd[-2], cmd[-1]
+        self.asked.append((flag, path))
+        yes = self.answers.get((flag, path), self.default)
+        return subprocess.CompletedProcess(cmd, 0 if yes else 1)
+
+
+class TestTheDoctorsIsolationCheck:
+    @pytest.fixture
+    def world(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]:
+        home = tmp_path / "operator"
+        (home / ".claude").mkdir(parents=True)
+        (home / ".claude" / ".credentials.json").write_text("{}")
+        (home / ".ssh").mkdir()
+        monkeypatch.setenv("HOME", str(home))
+        repo = tmp_path / "repo"
+        (repo / ".git" / "hooks").mkdir(parents=True)
+        (repo / ".git" / "config").write_text("")
+        state = tmp_path / "state"
+        (state / "ag.3p" / "root-abc").mkdir(parents=True)
+        monkeypatch.setattr("shutil.which", lambda name, *a, **k: f"/usr/bin/{name}")
+        return {"home": home, "repo": repo, "state": state}
+
+    def _check(
+        self,
+        tmp_path: Path,
+        world: dict[str, Path],
+        answers: dict[tuple[str, str], bool],
+        *,
+        repos: bool = True,
+    ) -> Any:
+        settings = _settings(tmp_path)
+        table = dict(settings.backends["agy"])
+        table["operator_repos"] = [str(world["repo"])] if repos else []
+        settings = settings.model_copy(update={"backends": {"agy": table}})
+        ask = _Asked(
+            {("-r", str(world["state"])): True, ("-x", str(world["state"])): True, **answers}
+        )
+        return check_agy_isolation(settings, run=ask), ask
+
+    def test_a_user_that_reads_the_roots_and_writes_nothing_of_the_operators_passes(
+        self, tmp_path: Path, world: dict[str, Path]
+    ) -> None:
+        got, ask = self._check(tmp_path, world, {})
+        assert (got.status, got.detail.split(" reads")[0]) == (CheckStatus.PASS, "agyuser")
+        asked = set(ask.asked)
+        assert ("-w", str(world["state"])) in asked
+        assert ("-w", str(world["state"].parent)) in asked
+        assert ("-w", str(world["state"] / "ag.3p" / "root-abc")) in asked
+        assert ("-r", str(world["home"] / ".claude" / ".credentials.json")) in asked
+        assert ("-w", str(world["repo"] / ".git" / "hooks")) in asked
+        assert ("-w", str(world["repo"] / ".git" / "config")) in asked
+
+    @pytest.mark.parametrize(
+        ("answer", "named"),
+        [
+            (("-r", "CRED"), "can read"),
+            (("-w", "STATE"), "can write"),
+            (("-w", "PARENT"), "can write"),
+            (("-w", "ROOT"), "can write"),
+            (("-w", "HOOKS"), "could plant code that runs as the operator"),
+            (("-w", "GITCONFIG"), "could plant code that runs as the operator"),
+            (("-w", "GITDIR"), "could plant code that runs as the operator"),
+        ],
+    )
+    def test_each_way_through_is_a_fail_that_names_it(
+        self, tmp_path: Path, world: dict[str, Path], answer: tuple[str, str], named: str
+    ) -> None:
+        paths = {
+            "CRED": world["home"] / ".claude" / ".credentials.json",
+            "STATE": world["state"],
+            "PARENT": world["state"].parent,
+            "ROOT": world["state"] / "ag.3p" / "root-abc",
+            "HOOKS": world["repo"] / ".git" / "hooks",
+            "GITCONFIG": world["repo"] / ".git" / "config",
+            "GITDIR": world["repo"] / ".git",
+        }
+        flag, key = answer
+        got, _ = self._check(tmp_path, world, {(flag, str(paths[key])): True})
+        assert got.status is CheckStatus.FAIL
+        assert named in got.remediation and str(paths[key]) in got.remediation
+        assert "docs/runbook.md" in got.remediation
+
+    def test_a_user_that_cannot_read_the_hook_roots_is_a_fail(
+        self, tmp_path: Path, world: dict[str, Path]
+    ) -> None:
+        settings = _settings(tmp_path)
+        got = check_agy_isolation(settings, run=_Asked({}, default=False))
+        assert got.status is CheckStatus.FAIL
+        assert "cannot read" in got.remediation
+
+    def test_the_supervisors_own_user_is_a_fail(
+        self, tmp_path: Path, world: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(linux_user_mod, "current_username", lambda: "agyuser")
+        got = check_agy_isolation(_settings(tmp_path), run=_Asked({}))
+        assert got.status is CheckStatus.FAIL
+        assert "nothing separates the worker from the operator" in got.remediation
+
+    def test_no_repositories_named_is_a_warn_that_says_so(
+        self, tmp_path: Path, world: dict[str, Path]
+    ) -> None:
+        got, _ = self._check(tmp_path, world, {}, repos=False)
+        assert got.status is CheckStatus.WARN
+        assert "operator_repos is empty" in got.remediation
+
+    def test_a_question_that_cannot_be_asked_is_a_warn_not_a_pass(
+        self, tmp_path: Path, world: dict[str, Path]
+    ) -> None:
+        def no_sudo(cmd: list[str], **kwargs: Any) -> Any:
+            raise FileNotFoundError("sudo")
+
+        got = check_agy_isolation(_settings(tmp_path), run=no_sudo)
+        assert got.status is CheckStatus.WARN
+        assert "could not ask" in got.remediation
+
+    def test_a_sudo_that_errors_is_not_read_as_a_no(
+        self, tmp_path: Path, world: dict[str, Path]
+    ) -> None:
+        def sudo_refused(cmd: list[str], **kwargs: Any) -> Any:
+            return subprocess.CompletedProcess(cmd, 1 + 1)  # exit 2: sudo itself failed
+
+        got = check_agy_isolation(_settings(tmp_path), run=sudo_refused)
+        assert got.status is CheckStatus.WARN
+
+    def test_no_agy_account_has_nothing_to_check(self, tmp_path: Path) -> None:
+        data = load_defaults()
+        data["accounts"] = [{"name": "c", "config_dir": ""}]
+        got = check_agy_isolation(Settings.model_validate(data), run=_Asked({}))
+        assert (got.status, got.detail) == (CheckStatus.PASS, "no agy account")

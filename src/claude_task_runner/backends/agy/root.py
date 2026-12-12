@@ -3,25 +3,34 @@
 ``agy`` reads ``<dir>/.agents/hooks.json`` and ``<dir>/.agents/skills/`` from every
 ``--add-dir <dir>``, and a ``--settings`` JSON cannot carry hooks. So the runner
 builds one directory per account, outside every workspace (so no untracked file
-lands in a task's repository) and outside the account's ``HOME`` (so the
-operator's own interactive ``agy`` does not run the worker's guard), and passes it
-with ``--add-dir``:
+lands in a task's repository) and outside the worker's home (so the worker's own
+interactive ``agy`` does not run its guard), and passes it with ``--add-dir``:
 
-``<state>/<account>/root-<digest>/.agents/hooks.json``
-    one ``PreToolUse`` hook with matcher ``*``: the guard
-    (:mod:`claude_task_runner.backends.agy.guard`), then, if that cannot run at
-    all, a printed deny. ``agy`` lets a call through when its hook cannot start,
-    so the hook command ends in ``|| printf <deny>``.
-``.../.agents/guard.json``
-    what the guard needs: the operator's ``git-guard.sh``, the allowed tools and the
-    paths no tool may write.
-``.../.agents/skills/<name>/``
-    a copy of each skill the worker needs, taken from the operator's skills
-    directory, so a worker that edits a skill edits a copy.
+``<state_dir>/<account>/root-<digest>/.agents/hooks.json``
+    one ``PreToolUse`` hook with matcher ``*``: the guard, run as
+    ``<guard_python> -I <root>/.agents/guard.py <root>/.agents/guard.json``, then, if
+    that cannot run at all, a printed deny. ``agy`` lets a call through when its hook
+    cannot start, so the hook command ends in ``|| printf <deny>``.
+``.agents/guard.py``
+    a copy of :mod:`claude_task_runner.backends.agy.guard`, which uses only the standard
+    library. The hook runs this copy, never the runner's source tree.
+``.agents/git-guard.sh``
+    a copy of the operator's ``git-guard.sh``, which the guard runs with ``--headless``.
+``.agents/guard.json``
+    what the guard needs: the tools it allows, the paths no tool may write, the home
+    ``~`` stands for and the read roots.
+``.agents/skills/<name>/``
+    a copy of each skill the worker needs, taken from the operator's skills directory.
 
-The directory name carries a digest of its content and everything in it is
-read-only, so a changed setting builds a new root and :func:`verify_root` can tell
-whether a worker changed the one it used.
+The directory name carries a digest of everything in it but ``hooks.json``, whose
+content is fixed by the root's own path and the interpreter, and everything in it is
+read-only and owned by the operator. So a changed setting, script or skill builds a new
+root, and :func:`verify_root` can tell whether anything in one the worker used was
+changed, including the guard, the script it runs and the interpreter it is run with.
+
+The worker runs as its own Linux user, which can read the root and cannot write it or
+the directories above it (the doctor checks that): file modes alone would not hold
+against the user that owns them. See ADR-0045.
 """
 
 from __future__ import annotations
@@ -32,20 +41,28 @@ import os
 import shlex
 import shutil
 import stat
-import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from claude_task_runner.backends.agy import guard as guard_module
 from claude_task_runner.backends.agy.guard import DENY_ON_ERROR, GuardConfig
 from claude_task_runner.backends.agy.settings import AgySettings
-from claude_task_runner.config.paths import TaskPathError, expand_config_dir, expand_task_path
+from claude_task_runner.config.paths import TaskPathError, expand_task_path
 
 HOOK_TIMEOUT_S = 25
 """``agy`` ends a hook at 30 s by default and then lets the call through; the guard
-gives its own subprocess 10 s, so this stays between them."""
+gives its own subprocess 12 s, so this stays between them."""
 
-_PREFIX = "root-"
+ROOT_PREFIX = "root-"
+HOOKS_FILE = ".agents/hooks.json"
+GUARD_FILE = ".agents/guard.py"
+CONFIG_FILE = ".agents/guard.json"
+GIT_GUARD_FILE = ".agents/git-guard.sh"
+
+_READ_ONLY_FILE = stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH
+_READ_ONLY_DIR = _READ_ONLY_FILE | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
 
 
 class RootError(RuntimeError):
@@ -68,20 +85,52 @@ class RootFiles:
         return sha.hexdigest()[:16]
 
 
-def hook_command(config_path: Path, *, python: str = sys.executable) -> str:
-    """The command ``agy`` runs for each tool call: the guard, or a deny if it cannot run."""
+def hook_command(root: Path, python: str) -> str:
+    """The command ``agy`` runs for each tool call: the guard, or a deny if it cannot run.
+
+    ``-I`` runs Python isolated: no environment variables, no user site and neither the
+    working directory nor the script's directory on ``sys.path``, so nothing a worker
+    puts in its workspace can shadow a module the guard imports.
+    """
+    guard = shlex.quote(str(root / GUARD_FILE))
+    config = shlex.quote(str(root / CONFIG_FILE))
     return (
-        f"{shlex.quote(python)} -s -m claude_task_runner.backends.agy.guard "
-        f"{shlex.quote(str(config_path))} || printf '%s\\n' {shlex.quote(DENY_ON_ERROR)}"
+        f"{shlex.quote(python)} -I {guard} {config} || printf '%s\\n' {shlex.quote(DENY_ON_ERROR)}"
     )
 
 
-def account_dir(state_dir: str, account: str) -> Path:
-    """Where an account's roots live: ``<state_dir>/<account>``."""
+def hooks_text(root: Path, python: str) -> str:
+    """The ``hooks.json`` of ``root``: a function of its path and the interpreter."""
+    hooks = {
+        "guard": {
+            "PreToolUse": [
+                {
+                    "matcher": "*",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": hook_command(root, python),
+                            "timeout": HOOK_TIMEOUT_S,
+                        }
+                    ],
+                }
+            ]
+        }
+    }
+    return json.dumps(hooks, indent=2) + "\n"
+
+
+def state_root(settings: AgySettings) -> Path:
+    """``[backends.agy].state_dir``, expanded."""
     try:
-        return expand_task_path(state_dir, "[backends.agy].state_dir") / account
+        return expand_task_path(settings.state_dir, "[backends.agy].state_dir")
     except TaskPathError as exc:
         raise RootError(str(exc)) from exc
+
+
+def account_dir(settings: AgySettings, account: str) -> Path:
+    """Where an account's roots live: ``<state_dir>/<account>``."""
+    return state_root(settings) / account
 
 
 def _skill_files(settings: AgySettings) -> dict[str, bytes]:
@@ -99,68 +148,72 @@ def _skill_files(settings: AgySettings) -> dict[str, bytes]:
     return files
 
 
-def plan_root(
-    settings: AgySettings, accounts: Path, config_dir: str, *, python: str = sys.executable
-) -> tuple[RootFiles, Path]:
-    """The files of the root for these settings, and the directory it goes in.
-
-    ``accounts`` is the account's directory (:func:`account_dir`). The guard's
-    protected paths are that directory, which holds every root of the account, and
-    ``agy``'s own ``.gemini`` under the account's ``HOME``.
-    """
+def git_guard_script(settings: AgySettings) -> Path:
+    """The operator's ``git-guard.sh``, as a readable file."""
     if not settings.git_guard:
         raise RootError("no [backends.agy].git_guard is set")
     try:
-        git_guard = expand_task_path(settings.git_guard, "[backends.agy].git_guard")
-        home = expand_config_dir(config_dir or "~")
+        script = expand_task_path(settings.git_guard, "[backends.agy].git_guard")
     except TaskPathError as exc:
         raise RootError(str(exc)) from exc
-    if not git_guard.is_file():
-        raise RootError(f"[backends.agy].git_guard {git_guard} is not a file")
-    guard = GuardConfig(
-        git_guard=str(git_guard),
-        allowed_tools=frozenset(settings.guard_allowed_tools),
-        protected=(str(accounts), str(home / ".gemini")),
-    )
-    # The guard's config path is inside the root it belongs to, so the hook
-    # command names it relative to where the root will be: fill it in after the
-    # digest, which is of the config and the skills, not of the command.
-    skills = _skill_files(settings)
-    config_text = guard.to_json().encode()
-    base = RootFiles({".agents/guard.json": config_text, **skills})
-    root = accounts / f"{_PREFIX}{base.digest()}"
-    hooks = {
-        "guard": {
-            "PreToolUse": [
-                {
-                    "matcher": "*",
-                    "hooks": [
-                        {
-                            "type": "command",
-                            "command": hook_command(root / ".agents" / "guard.json", python=python),
-                            "timeout": HOOK_TIMEOUT_S,
-                        }
-                    ],
-                }
-            ]
-        }
-    }
-    files = RootFiles(
-        {**base.files, ".agents/hooks.json": (json.dumps(hooks, indent=2) + "\n").encode()}
-    )
-    return files, root
+    if not script.is_file():
+        raise RootError(f"[backends.agy].git_guard {script} is not a file")
+    return script
 
 
-def _read_only(path: Path) -> None:
-    for entry in sorted(path.rglob("*"), reverse=True):
-        entry.chmod(
-            stat.S_IRUSR | stat.S_IXUSR | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH
-            if entry.is_dir()
-            else stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH
+def plan_root(settings: AgySettings, accounts: Path, home: str) -> tuple[RootFiles, Path]:
+    """The files of the root for these settings, and the directory it goes in.
+
+    ``accounts`` is the account's directory (:func:`account_dir`) and ``home`` the
+    worker's home, which ``~`` and ``$HOME`` stand for in the guard. The paths the guard
+    protects are the state directory, which holds every root of every account, and
+    ``agy``'s own ``.gemini`` under that home.
+    """
+    script = git_guard_script(settings)
+    try:
+        read_roots = tuple(
+            str(expand_task_path(r, "[backends.agy].read_roots")) for r in settings.read_roots
         )
-    path.chmod(
-        stat.S_IRUSR | stat.S_IXUSR | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH
+    except TaskPathError as exc:
+        raise RootError(str(exc)) from exc
+    config = GuardConfig(
+        allowed_tools=frozenset(settings.guard_allowed_tools),
+        protected=(str(state_root(settings)), str(Path(home) / ".gemini")),
+        home=home,
+        read_roots=read_roots,
+        bash=settings.guard_bash,
+        hook_python=settings.guard_python,
     )
+    base = RootFiles(
+        {
+            CONFIG_FILE: config.to_json().encode(),
+            GUARD_FILE: Path(guard_module.__file__).read_bytes(),
+            GIT_GUARD_FILE: script.read_bytes(),
+            **_skill_files(settings),
+        }
+    )
+    return base, accounts / f"{ROOT_PREFIX}{base.digest()}"
+
+
+def _make_read_only(path: Path) -> None:
+    for entry in sorted(path.rglob("*"), reverse=True):
+        entry.chmod(_READ_ONLY_DIR if entry.is_dir() else _READ_ONLY_FILE)
+    path.chmod(_READ_ONLY_DIR)
+
+
+def _make_writable(path: Path) -> None:
+    """Undo :func:`_make_read_only`, so a tree that is not wanted can be removed."""
+    for entry in [path, *path.rglob("*")]:
+        try:
+            entry.chmod(stat.S_IRWXU if entry.is_dir() else stat.S_IRUSR | stat.S_IWUSR)
+        except OSError:
+            continue
+
+
+def _remove(path: Path) -> None:
+    """Remove a root or a staging directory, whatever its modes; best effort."""
+    _make_writable(path)
+    shutil.rmtree(path, ignore_errors=True)
 
 
 def read_root(root: Path) -> RootFiles:
@@ -177,65 +230,109 @@ def read_root(root: Path) -> RootFiles:
 def verify_root(root: Path) -> str | None:
     """Why ``root`` is not what was built, or ``None`` when it is.
 
-    The root's name carries the digest of its guard config and skills; the hook
-    file is checked against the command a build would write. A file added, removed
-    or changed (or the root gone) is a message.
+    The root's name carries the digest of its content but ``hooks.json``: the guard,
+    the copy of ``git-guard.sh``, the guard's config (which names the interpreter) and
+    the skills. ``hooks.json`` is checked against the exact text a build writes for
+    this path and interpreter. A file added, removed or changed, or the root gone, is
+    a message.
     """
     if not root.is_dir():
         return f"the hook root {root} is gone"
-    on_disk = read_root(root)
-    names = set(on_disk.files)
-    if ".agents/hooks.json" not in names or ".agents/guard.json" not in names:
-        return f"the hook root {root} lost its hooks.json or guard.json"
-    base = RootFiles({k: v for k, v in on_disk.files.items() if k != ".agents/hooks.json"})
-    if root.name != f"{_PREFIX}{base.digest()}":
+    try:
+        on_disk = read_root(root)
+    except OSError as exc:
+        return f"the hook root {root} cannot be read: {exc}"
+    for needed in (HOOKS_FILE, CONFIG_FILE, GUARD_FILE, GIT_GUARD_FILE):
+        if needed not in on_disk.files:
+            return f"the hook root {root} lost {needed}"
+    base = RootFiles({k: v for k, v in on_disk.files.items() if k != HOOKS_FILE})
+    if root.name != f"{ROOT_PREFIX}{base.digest()}":
         return f"the hook root {root} no longer matches its digest: something in it changed"
     try:
-        hooks = json.loads(on_disk.files[".agents/hooks.json"])
-        command = hooks["guard"]["PreToolUse"][0]["hooks"][0]["command"]
-        matcher = hooks["guard"]["PreToolUse"][0]["matcher"]
-    except (ValueError, KeyError, IndexError, TypeError):
+        python = GuardConfig.from_json(on_disk.files[CONFIG_FILE].decode()).hook_python
+    except (ValueError, UnicodeDecodeError) as exc:
+        return f"the guard config in {root} cannot be read: {exc}"
+    if on_disk.files[HOOKS_FILE].decode(errors="replace") != hooks_text(root, python):
         return f"the hooks.json in {root} is not the one that was built"
-    if (
-        matcher != "*"
-        or not isinstance(command, str)
-        or str(root / ".agents" / "guard.json") not in command
-        or not command.endswith(shlex.quote(DENY_ON_ERROR))
-    ):
-        return f"the hook command in {root} was changed"
     return None
 
 
-def ensure_root(
-    settings: AgySettings,
-    account: str,
-    config_dir: str,
-    *,
-    python: str = sys.executable,
-) -> Path:
+def verify_account(accounts: Path) -> str | None:
+    """Why a hook root of the account is not as built, or ``None``.
+
+    Every root the account has is checked, not only the current one: a run holds the
+    root it started under, which a setting changed meanwhile has already superseded.
+    Having none is a message too, since a run that finished must have had one.
+    """
+    roots = (
+        sorted(p for p in accounts.glob(f"{ROOT_PREFIX}*") if p.is_dir())
+        if accounts.is_dir()
+        else []
+    )
+    if not roots:
+        return f"the account has no hook root under {accounts}"
+    for root in roots:
+        problem = verify_root(root)
+        if problem is not None:
+            return problem
+    return None
+
+
+def _prune(accounts: Path, keep: Path, retention_s: int) -> None:
+    """Remove the account's other roots that are older than ``retention_s``; best effort.
+
+    A root a run still uses stays until it is that old (which is longer than any task
+    runs); one that is not removed costs a directory.
+    """
+    cutoff = time.time() - retention_s
+    for other in accounts.glob(f"{ROOT_PREFIX}*"):
+        try:
+            if other != keep and other.is_dir() and other.stat().st_mtime < cutoff:
+                _remove(other)
+        except OSError:
+            continue
+
+
+def ensure_root(settings: AgySettings, account: str, home: str) -> Path:
     """The root for ``account`` under ``settings``, built if it does not exist.
 
-    Idempotent: the directory is named by its content, so the same settings find
-    the same root. A new one is written beside it and renamed into place, so a
-    worker never sees half of it. Raises :class:`RootError` when it cannot be built.
+    Idempotent: the directory is named by its content, so the same settings find the
+    same root. A new one is written beside it and renamed into place, so a worker never
+    sees half of it. Two dispatches that build the same root at once are both fine:
+    the one whose rename loses finds the other's root, checks it and uses it. Raises
+    :class:`RootError` when it cannot be built.
     """
-    accounts = account_dir(settings.state_dir, account)
-    files, root = plan_root(settings, accounts, config_dir, python=python)
+    accounts = account_dir(settings, account)
+    files, root = plan_root(settings, accounts, home)
     if root.exists():
         problem = verify_root(root)
         if problem is None:
             return root
         raise RootError(problem)
-    accounts.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=f".{root.name}.", dir=accounts))
+    try:
+        accounts.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=f".{root.name}.", dir=accounts))
+    except OSError as exc:
+        raise RootError(f"cannot build a hook root under {accounts}: {exc}") from exc
     try:
         for name, data in files.files.items():
             target = staging / name
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
-        _read_only(staging)
-        os.replace(staging, root)
-    except BaseException:
-        shutil.rmtree(staging, ignore_errors=True)
+        (staging / HOOKS_FILE).write_text(hooks_text(root, settings.guard_python))
+        _make_read_only(staging)
+        try:
+            os.replace(staging, root)
+        except OSError:
+            # Another dispatch built it first: use theirs if it is what this would be.
+            if not (root.is_dir() and verify_root(root) is None):
+                raise
+            _remove(staging)
+            return root
+    except BaseException as exc:
+        _remove(staging)
+        if isinstance(exc, OSError):
+            raise RootError(f"cannot build the hook root {root}: {exc}") from exc
         raise
+    _prune(accounts, root, settings.root_retention_s)
     return root

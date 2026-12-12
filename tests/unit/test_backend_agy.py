@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 from typing import Any
@@ -49,7 +50,14 @@ def _settings(tmp_path: Path, **agy: Any) -> Settings:
         **agy,
     }
     data = load_defaults()
-    data["accounts"] = [{"name": "ag", "config_dir": str(tmp_path / "home"), "backend": "agy"}]
+    data["accounts"] = [
+        {
+            "name": "ag",
+            "config_dir": str(tmp_path / "home"),
+            "backend": "agy",
+            "linux_user": "agyuser",
+        }
+    ]
     data["backends"] = {"agy": table}
     return Settings.model_validate(data)
 
@@ -65,14 +73,25 @@ def _request(
         effort="high",
         needs_capabilities=[],
     )
+    served = AgyBackend().resolve_model(task.model, task.effort, settings)
+    # What the dispatch passes: the resolved pair, or the task's own when the backend
+    # refuses it (the dispatch never gets that far).
+    model, effort = (
+        (served.model, served.effort)
+        if isinstance(served, ModelResolution)
+        else (task.model, task.effort)
+    )
     return SpawnRequest(
         task=task,
         plan=plan or SpawnPlan(ResumeStrategy.FRESH, None, task.prompt, []),
         executable="agy",
         add_dirs=[Path("/queue")],
+        model=model,
+        effort=effort,
         config_dir=str(home),
         account="ag.3p",
         settings=settings,
+        linux_user="agyuser",
     )
 
 
@@ -171,7 +190,6 @@ class TestArgv:
         settings = _settings(tmp_path)
         backend = AgyBackend()
         request = _request(settings, home)
-        backend.prepare(request)
         argv = backend.build_argv(request)
         root = argv[argv.index("--add-dir", argv.index("/queue")) + 1]
         assert argv == [
@@ -233,13 +251,6 @@ class TestArgv:
         rules = json.loads(argv[argv.index("--settings") + 1])
         assert rules == {"permissions": {"allow": ["command(git)", "command(python3)"]}}
 
-    def test_a_pair_the_backend_does_not_serve_is_not_built(
-        self, tmp_path: Path, home: Path
-    ) -> None:
-        task = Task(id="t", title="t", prompt="p", effort="xhigh", needs_capabilities=[])
-        with pytest.raises(BackendUnavailable, match="effort_unsupported"):
-            AgyBackend().build_argv(_request(_settings(tmp_path), home, task=task))
-
     def test_a_task_with_allowed_tools_is_not_built(self, tmp_path: Path, home: Path) -> None:
         task = Task(id="t", title="t", prompt="p", allowed_tools=["Bash"], needs_capabilities=[])
         with pytest.raises(BackendUnavailable, match="unsupported_task_field"):
@@ -248,17 +259,91 @@ class TestArgv:
     def test_it_needs_the_settings(self, tmp_path: Path, home: Path) -> None:
         request = _request(_settings(tmp_path), home)
         bare = SpawnRequest(
-            task=request.task, plan=request.plan, executable="agy", add_dirs=[], config_dir=""
+            task=request.task,
+            plan=request.plan,
+            executable="agy",
+            add_dirs=[],
+            model="m",
+            effort="high",
+            config_dir="",
         )
         for call in (AgyBackend().build_argv, AgyBackend().prepare):
             with pytest.raises(BackendUnavailable, match="needs the settings"):
                 call(bare)
 
     def test_a_root_that_cannot_be_built_is_the_account_being_unable_to_start(
-        self, tmp_path: Path, home: Path
+        self, tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        monkeypatch.setattr("claude_task_runner.backends.agy.workspace_problem", lambda *a: None)
+        request = _request(_settings(tmp_path, git_guard=""), home)
+        request = dataclasses.replace(
+            request, task=request.task.model_copy(update={"working_dir": tmp_path})
+        )
         with pytest.raises(BackendUnavailable, match="git_guard"):
-            AgyBackend().prepare(_request(_settings(tmp_path, git_guard=""), home))
+            AgyBackend().prepare(request)
+
+
+class TestPrepare:
+    """The workspace is checked, and the hook root built, before the argv that names it."""
+
+    def _with_workspace(self, request: SpawnRequest, workspace: Path | None) -> SpawnRequest:
+        task = request.task.model_copy(update={"working_dir": workspace})
+        return dataclasses.replace(request, task=task)
+
+    def test_a_task_with_no_working_dir_is_refused(self, tmp_path: Path, home: Path) -> None:
+        request = self._with_workspace(_request(_settings(tmp_path), home), None)
+        with pytest.raises(BackendUnavailable, match="has no working_dir"):
+            AgyBackend().prepare(request)
+
+    def test_a_workspace_the_user_does_not_own_is_refused_before_anything_is_built(
+        self, tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import os
+        import pwd
+        from types import SimpleNamespace
+
+        work = tmp_path / "work"
+        work.mkdir()
+        real = pwd.getpwnam
+        monkeypatch.setattr(
+            pwd,
+            "getpwnam",
+            lambda name: (
+                SimpleNamespace(pw_uid=os.getuid() + 9) if name == "agyuser" else real(name)
+            ),
+        )
+        request = self._with_workspace(_request(_settings(tmp_path), home), work)
+        with pytest.raises(BackendUnavailable, match=r"is owned by uid \d+, not by agyuser"):
+            AgyBackend().prepare(request)
+        assert not (tmp_path / "state").exists()
+
+    def test_a_linked_worktree_is_refused(
+        self, tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        work = tmp_path / "linked"
+        work.mkdir()
+        (work / ".git").write_text("gitdir: /operator/repo/.git/worktrees/linked\n")
+        monkeypatch.setattr(
+            "pwd.getpwnam",
+            lambda name: __import__("types").SimpleNamespace(pw_uid=__import__("os").getuid()),
+        )
+        request = self._with_workspace(_request(_settings(tmp_path), home), work)
+        with pytest.raises(BackendUnavailable, match=r"is a linked worktree"):
+            AgyBackend().prepare(request)
+
+    def test_a_workspace_the_user_owns_builds_the_hook_root(
+        self, tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import os
+        from types import SimpleNamespace
+
+        work = tmp_path / "work"
+        work.mkdir()
+        monkeypatch.setattr("pwd.getpwnam", lambda name: SimpleNamespace(pw_uid=os.getuid()))
+        request = self._with_workspace(_request(_settings(tmp_path), home), work)
+        AgyBackend().prepare(request)
+        (root,) = (tmp_path / "state" / "ag.3p").glob("root-*")
+        assert verify_root(root) is None
 
 
 class TestCheckTask:
@@ -288,7 +373,7 @@ class TestCapabilities:
 
     def test_a_guard_that_allows_everything_is_refused(self, tmp_path: Path) -> None:
         guard = tmp_path / "lax.sh"
-        guard.write_text("#!/bin/sh\nexit 0\n")
+        guard.write_text("#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"verdict\":\"allow\"}'\n")
         got = AgyBackend().capabilities("", _settings(tmp_path, git_guard=str(guard)))
         assert Capability.GIT_GUARD not in got.provided
         assert "allowed a forbidden command" in got.refusals[Capability.GIT_GUARD]
@@ -296,8 +381,7 @@ class TestCapabilities:
     def test_a_guard_that_denies_everything_is_refused(self, tmp_path: Path) -> None:
         guard = tmp_path / "strict.sh"
         guard.write_text(
-            "#!/bin/sh\nprintf '%s\\n' "
-            '\'{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"no"}}\'\n'
+            '#!/bin/sh\ncat >/dev/null\nprintf \'%s\\n\' \'{"verdict":"deny","reason":"no"}\'\n'
         )
         got = AgyBackend().capabilities("", _settings(tmp_path, git_guard=str(guard)))
         assert Capability.GIT_GUARD not in got.provided
@@ -307,7 +391,7 @@ class TestCapabilities:
         got = AgyBackend().capabilities(
             "", _settings(tmp_path, git_guard=str(tmp_path / "nope.sh"))
         )
-        assert "cannot be read" in got.refusals[Capability.GIT_GUARD]
+        assert "is not a file" in got.refusals[Capability.GIT_GUARD]
 
     def test_a_missing_skill_refuses_skills(self, tmp_path: Path) -> None:
         got = AgyBackend().capabilities(
@@ -327,8 +411,9 @@ class TestCapabilities:
 
 class TestAccountAndSessions:
     def test_the_accounts_home_is_its_login(self, tmp_path: Path, home: Path) -> None:
-        assert AgyBackend().account_env("") == {}
         assert AgyBackend().account_env(str(home)) == {"HOME": str(home)}
+        with pytest.raises(BackendUnavailable, match="its worker user's home"):
+            AgyBackend().account_env("")
 
     def test_a_home_that_does_not_exist_cannot_start_a_worker(self, tmp_path: Path) -> None:
         with pytest.raises(BackendUnavailable, match="HOME does not exist"):
@@ -344,19 +429,20 @@ class TestAccountAndSessions:
         db.mkdir(parents=True)
         (db / "conv-1.db").write_text("x")
         backend = AgyBackend()
-        assert backend.session_exists("conv-1", str(home)) is True
-        assert backend.session_exists("conv-2", str(home)) is False
-        assert backend.session_exists("conv-1", "") is False
-        assert backend.session_exists("conv-1", "~no-such-user-zz9/x") is False
+        assert backend.session_exists("conv-1", str(home), None) is True
+        assert backend.session_exists("conv-2", str(home), None) is False
+        assert backend.session_exists("conv-1", "", None) is False
+        assert backend.session_exists("conv-1", "~no-such-user-zz9/x", None) is False
 
-    def test_the_default_account_reads_the_supervisors_own_home(
+    def test_an_account_with_no_home_has_no_session(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        # No fallback to the supervisor's own home: an agy account is another user's.
         monkeypatch.setenv("HOME", str(tmp_path))
         db = tmp_path / ".gemini" / "antigravity-cli" / "conversations"
         db.mkdir(parents=True)
         (db / "c.db").write_text("x")
-        assert AgyBackend().session_exists("c", "") is True
+        assert AgyBackend().session_exists("c", "", None) is False
 
 
 class TestPoolsAndExpansion:
@@ -374,7 +460,15 @@ class TestPoolsAndExpansion:
 
     def test_a_block_that_names_its_pool_is_kept(self, tmp_path: Path) -> None:
         data = load_defaults()
-        data["accounts"] = [{"name": "only", "config_dir": "", "backend": "agy", "pool": "3p"}]
+        data["accounts"] = [
+            {
+                "name": "only",
+                "config_dir": "/home/agyuser",
+                "backend": "agy",
+                "pool": "3p",
+                "linux_user": "agyuser",
+            }
+        ]
         data["backends"] = {"agy": {"enabled": True}}
         assert [a.name for a in Settings.model_validate(data).accounts] == ["only"]
 
@@ -385,7 +479,14 @@ class TestPoolsAndExpansion:
 
     def test_the_backend_must_be_switched_on(self) -> None:
         data = load_defaults()
-        data["accounts"] = [{"name": "ag", "config_dir": "", "backend": "agy"}]
+        data["accounts"] = [
+            {
+                "name": "ag",
+                "config_dir": "/home/agyuser",
+                "backend": "agy",
+                "linux_user": "agyuser",
+            }
+        ]
         with pytest.raises(
             ValueError, match=r"which is off: set enabled = true in \[backends.agy\]"
         ):

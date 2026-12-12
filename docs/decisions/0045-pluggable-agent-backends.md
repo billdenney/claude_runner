@@ -349,72 +349,150 @@ task's `needs_capabilities` against it **before** the spawn. A missing capabilit
 `Task.allowed_tools` (Claude tool names) has no meaning for another backend and
 is `unsupported_task_field` there; it is never ignored.
 
-**`agy` can enforce the git guard**, at parity with the Claude hook and with the
-residual risks below, through a per-account guard root passed with `--add-dir`:
+**An `agy` worker runs as its own Linux user (operator's decision, 2026-12-12).** An
+`[[accounts]]` block that names `agy` and no `linux_user` is refused when the
+settings load, with an error that names the account and points to the runbook;
+there is no same-user mode and no warn-only mode. A dispatch is refused again
+(`DispatchError`) when the account's `linux_user` is none or the supervisor's own,
+which backs up a settings object built another way.
 
-- The runner builds `<state>/agy/<account>/root-<digest>/` (the digest covers its
-  content) with `.agents/hooks.json` and `.agents/skills/`, read-only, outside
-  every workspace and outside the account's `HOME`, and passes it as
-  `--add-dir`. `--settings` cannot carry hooks, and a workspace `.agents/` would
-  put an untracked file in the task's repository.
+*Threat model.* The guard is a hook that `agy` runs as the worker's own user, for each
+tool call. It stops a **model** from running the forbidden git commands (rebase,
+amend, force-push, squash, `gh` and `glab` writes) and from the obvious ways round
+that. It is **not isolation from a hostile agent**: a hook that denies a `cat` cannot
+stop `python -c "open(...)"`, a text match on a command line cannot know what a
+script it runs will do, and a hook run by the same user that the worker is can be
+rewritten by it. Claude Code's own hook, which the operator relies on today, has the
+same limit. What makes the guard hold against a worker that tries to get past it is
+Unix permissions, and so the separate user:
+
+- the hook root and the state directory above it are **owned by the operator, readable
+  and not writable by the `agy` user**, and so is everything the hook runs: the
+  runner builds the root with a **copy** of the guard (`guard.py`, standard library
+  only, run as `<python> -I`) and a copy of the operator's `git-guard.sh`, so nothing
+  the hook executes is in the runner's source tree or in the operator's home;
+- the `agy` user cannot read the operator's home, so the credentials in it
+  (`~/.claude*/.credentials.json`, `oauth-token`, `~/.config/hp-llm`, `~/.ssh`) never
+  reach a prompt that is sent to Google;
+- the supervisor's environment does not cross `sudo`: the worker gets `HOME` and
+  nothing else (no `GITLAB_PAT`, `GH_TOKEN`, `ANTHROPIC_*`, `CLAUDE_CODE_OAUTH_TOKEN`,
+  no `hp-llm` key), and the same holds for `agy usage` and `agy models`, which run
+  as that user;
+- the worker's workspace is **a clone its user owns, not a linked worktree**. A
+  `git worktree` has no repository of its own: its objects, refs, `config` and `hooks/`
+  are in the operator's `.git`, so write access to it is write access to the
+  operator's repository, including a hook that would run as the operator. The runner
+  checks the workspace before it starts a worker (`backends.agy.workspace`) and refuses
+  one that is not a plain directory owned by the `agy` user, whose `.git` is a file
+  (a linked worktree) or a symlink, or is owned by someone else. The queue's
+  pre-dispatch hook makes the clone; it is told what it needs through `TASK_BACKEND`,
+  `TASK_ACCOUNT`, `TASK_LINUX_USER` and `TASK_WORKING_DIR` (the contract is in the
+  runbook), so a hook that was never updated fails loudly instead of breaking the
+  isolation;
+- the doctor's `agy_isolation` check asks, as the `agy` user, whether it can read the
+  operator's credentials or write the state directory, its parent, an account
+  directory, a hook root, or the `.git`, `.git/hooks` or `.git/config` of the
+  operator's repositories (`[backends.agy].operator_repos`); any yes is a FAIL.
+
+The textual self-protection below, and the restriction of the read tools, are
+**defence in depth**, not the barrier. They make the obvious ways round the guard
+fail loudly and stop a model from wandering, which is worth having, and they do not
+replace the permissions above.
+
+*The hook.* `agy` runs a `PreToolUse` hook for every tool call and blocks the call on a
+deny, but it runs a hook that cannot start, times out or prints invalid JSON as if it
+said nothing. So:
+
+- the runner builds `<state_dir>/<account>/root-<digest>/` (the digest covers every file
+  in it but `hooks.json`) with `.agents/hooks.json`, `guard.py`, `git-guard.sh`,
+  `guard.json` and `skills/`, read-only, outside every workspace and every home, and
+  passes it as `--add-dir`. `--settings` cannot carry hooks, and a workspace `.agents/`
+  would put an untracked file in the task's repository. `[backends.agy].state_dir`
+  defaults to `/var/lib/claude_task_runner/agy`, since the `agy` user cannot enter `~`;
 - `hooks.json` has one `PreToolUse` group with matcher `*`. Its command is
-  `<python> -I -m claude_task_runner.backends.agy.guard … || printf
-  '{"decision":"deny",…}'`, with the decision JSON printed by the shell if the
-  guard exits non-zero or cannot start. This is needed because `agy` fails a hook
-  that cannot run **open**. The guard finishes well inside the hook timeout (30
-  s) by its own 10 s limit on the subprocess it calls.
-- The guard is an adapter and holds no git rules. For `run_command` it converts
-  the payload (`toolCall.args.CommandLine`) to the Claude hook payload and runs
-  the operator's `git-guard.sh` (`[backends.agy].git_guard`, honouring
-  `CLAUDE_SETUP_DIR` as the Claude hook does); a `deny` or an `ask` (headless has
-  nobody to ask) is a `deny`, no output is `allow`. The rules stay in one place.
-- The guard **denies by default**: it allows only the tool names in
-  `[backends.agy].guard_allowed_tools` (the file, search and shell tools the
-  worker needs), so a tool added to `agy` later, a browser, MCP, subagent,
-  schedule or notebook-execution tool, is refused until the operator adds it. It
-  also refuses a write or edit whose target is the guard root, `~/.gemini`, or a
-  `hooks.json`.
-- The runner hashes the guard root before and after each worker. A difference
-  fails the run as `guard_tampered` and stops the account taking tasks until the
-  operator clears it.
-- The capability `git_guard` is reported only when `[backends.agy].git_guard` is
-  set and the file exists and a self-test passes: one synthetic benign command
-  (`git status`) must be allowed and one forbidden command (`git push --force`)
-  must be denied, so a guard broken in either direction fails. **With no
-  `git_guard` setting, `agy` refuses every task that needs it, which is every
-  task by default.** The same holds if the self-test fails.
-- `skills` is reported when the root can be built: the skills named in
-  `[backends.agy].skills` (default `agent-stop-and-ask`, `agent-bash-patterns`)
-  are copied, not linked, from `~/.claude/skills`, so the agent cannot edit the
-  source skills; a skill that is missing is `capability_missing`. A skill written
-  for Claude Code may name Claude's tools; the capability means "delivered and
-  loadable", not "behaves identically" (see Consequences).
-- The worker's allow rules (`permissions.allow`) are the `agy` form of today's
-  four: `command(git)`, `command(Rscript)`, `command(R)`, `command(make)`, plus
-  `[backends.agy].allow_commands`.
+  `<guard_python> -I <root>/.agents/guard.py <root>/.agents/guard.json || printf
+  '{"decision":"deny",…}'`. `-I` isolates the interpreter: no `PYTHON*` variables, no
+  user site, and neither the working directory nor the script's directory on
+  `sys.path`, so a module a worker puts in its workspace is not imported. (The first
+  version ran `python -s -m …`, which put the working directory first on `sys.path`: a
+  `claude_task_runner/` package in the workspace would have shadowed the guard.) The
+  printed deny covers a guard that cannot start, since `agy` fails such a hook **open**.
+  The guard finishes inside the hook's 25 s: it gives `git-guard.sh` 12 s, and that
+  script answers within its own 8 s (`GIT_GUARD_TIMEOUT_S`, which the guard sets);
+- the guard is an adapter and holds no git rules. For `run_command` it runs the operator's
+  `git-guard.sh --headless` on the payload that script already reads and takes its
+  one-line verdict (`{"verdict":"allow"}` or `{"verdict":"deny","reason":…}`; an ask
+  is already a deny there); anything else, a non-zero exit, no output or two lines, is a
+  deny. The rules, and the decision that an ask is a deny when nobody can answer, stay
+  in `git-guard.sh`, which is claude-setup's and the operator's;
+- the guard **denies by default**: it allows only the tool names in
+  `[backends.agy].guard_allowed_tools`, so a tool added to `agy` later (a browser, MCP,
+  subagent, schedule or notebook-execution tool) is refused until the operator adds it;
+- the read tools (`read_file`, `view_file`, `list_dir`, `find_by_name`, `grep_search`)
+  may read only the workspace (the payload's `workspacePaths`, which lists the
+  directories added with `--add-dir`) and `[backends.agy].read_roots`, after `~`,
+  `$HOME`, `..` and symlinks are resolved. What remains is that `run_command` can read
+  anything the user can, which is why the user is separate;
+- a write to the state directory or `agy`'s own configuration, a `hooks.json` written
+  anywhere, and a shell command that names any of them through `~`, `$HOME`, `..`, a
+  glob, `mv`, `chmod -R` or quote-splitting is denied;
+- after each worker the backend checks **every hook root the account has**, not only
+  the current one: a setting changed while the worker ran (a skill edited, the guard
+  configuration changed) builds a new root and does not make a false tamper, while a
+  change to the root the worker ran under fails the run as `guard_tampered` and
+  stops the account taking tasks until the operator clears it. Roots other than the
+  current one are removed once they are older than `[backends.agy].root_retention_s`
+  (7 days);
+- two dispatches that build the same root at once both succeed: the one whose rename
+  loses checks the other's root and uses it. A staging directory is made writable
+  again before it is removed.
 
-Residual risks, stated because "hard gate" would otherwise overstate it. A
-command that runs a script file the agent wrote (`bash ./x.sh`) is judged by its
-command line, not its contents; the Claude guard has the same limit. A hook that
-is killed by the operating system rather than failing fails open. Whether hooks
-fire inside a subagent is unverified, which is why subagent tools are not on the
-default allow list. `git-guard.sh` used to allow a command whenever it could not
-run its checks (no `python3`, an unreadable payload, a crash). That defect is in
-claude-setup, which the operator controls, so it is fixed there (branch
-`fix/git-guard-fail-closed`: the guard asks in each of those cases) and the
-adapter, which turns an ask into a deny, carries no pre-check of its own. The
-`agy` pull request is gated on that change landing.
+The capability `git_guard` is reported only when `[backends.agy].git_guard` is set and
+the file exists and a self-test passes: one synthetic benign command (`git status`)
+must be allowed and one forbidden command (`git push --force`) must be denied, so a
+guard broken in either direction fails. The answer is kept by content hash of the
+script, not by its mtime and size. **With no `git_guard` setting, `agy` refuses every
+task that needs it, which is every task by default.** The same holds if the self-test
+fails.
 
-**Live test.** `tests/unit/test_agy_live.py` is the first live test of `agy` (the
-`live` marker, `CTR_RUN_LIVE_TESTS=1`, skipped in CI). It sends only fixed trivial
-prompts from an empty temporary directory, with synthetic skills, and asserts: a
-force-push is denied by the hook through the adapter and the operator's real guard
-while a harmless command runs, a tool outside the allow list is denied, the guard
-root cannot be written, the packaged skills load, a conversation resumes from another
-directory, and `agy` refuses an effort a model lacks. It also records the tool names a
-hook sees and fails if one is not on the guard's default list. It passed on
-2026-12-12 against `agy` 1.5.29 (one test is skipped when the model does not call the
-tool it asks about). The operator runs it again after an `agy` update.
+`skills` is reported when the root can be built: the skills named in
+`[backends.agy].skills` (default `agent-stop-and-ask`, `agent-bash-patterns`) are
+copied, not linked, from `~/.claude/skills`, so the agent cannot edit the source skills;
+a skill that is missing is `capability_missing`. A skill written for Claude Code may
+name Claude's tools; the capability means "delivered and loadable", not "behaves
+identically" (see Consequences).
+
+The worker's allow rules (`permissions.allow`) are the `agy` form of today's four:
+`command(git)`, `command(Rscript)`, `command(R)`, `command(make)`, plus
+`[backends.agy].allow_commands`.
+
+Residual risks, stated because "hard gate" would otherwise overstate it. A command that
+runs a script file the agent wrote (`bash ./x.sh`) is judged by its command line, not its
+contents; the Claude guard has the same limit. A hook that is killed by the operating
+system rather than failing fails open. Whether hooks fire inside a subagent is
+unverified, which is why subagent tools are not on the default allow list. The `agy`
+user's own home and workspace are its to change: a worker can alter its own login, its
+own clone and what it pushes with its own credentials, and the guard's job there is the
+git rules only. `git-guard.sh` used to allow a command whenever it could not run its
+checks (no `python3`, an unreadable payload, a crash, a hang past the hook's timeout).
+That defect is in claude-setup, which the operator controls, so it was fixed there
+(`fix/git-guard-fail-closed`: the guard asks in each of those cases and its checks are
+cut off after `GIT_GUARD_TIMEOUT_S`), and the headless verdict mode the adapter reads was
+added to the same script, so the adapter carries no translation of the hook's output
+and no pre-check of its own. The `agy` pull request is gated on that change landing.
+
+**Live test.** `tests/unit/test_agy_live.py` is the first live test of `agy` (the `live`
+marker, `CTR_RUN_LIVE_TESTS=1`, skipped in CI). It sends only fixed trivial prompts from
+an empty temporary directory, with synthetic skills, and asserts: a force-push is denied
+by the hook through the adapter and the operator's real guard while a harmless command
+runs, a tool outside the allow list is denied, the guard root cannot be written, a
+`hooks.json` in the workspace does not replace or shadow the guard's, the packaged skills
+load, a conversation resumes from another directory, and `agy` refuses an effort a model
+lacks. It also records the tool names a hook sees and fails if one is not on the guard's
+default list. The checks that need the separate user are skipped, with the reason,
+unless `CTR_AGY_TEST_USER` names a user the operator has set up. It passed on 2026-12-12
+against `agy` 1.5.29 (one test is skipped when the model does not call the tool it asks
+about). The operator runs it again after an `agy` update.
 
 ### 9. Data leaving the machine
 
@@ -422,7 +500,10 @@ tool it asks about). The operator runs it again after an `agy` update.
 nothing about what a task contains. It adds three things: the backend is off
 until `[backends.agy].enabled = true`; `account list` shows each account's
 backend; the dispatch log line names it. Deciding which queues may use `agy` is
-the operator's, and this ADR deploys nothing.
+the operator's, and this ADR deploys nothing. Because everything the worker reads
+goes to Google, what it can read is limited the way § 8 describes: its own Linux
+user, which cannot read the operator's home, an environment of `HOME` alone, and a
+workspace that is a clone it owns.
 
 ### 10. Compatibility
 
@@ -495,9 +576,10 @@ fail-closed `git-guard.sh`. This was ordering, not a cut.
   pull request is large and mechanical, and the argv pin is its safety net.
 - The snapshot schema version changes, so a supervisor restart discards the old
   snapshot's throttle state as ADR-0007 allows.
-- An `agy` account runs under a separate `HOME`, which needs its own login and
-  its own git identity and credentials; the operator links or sets
-  `GIT_CONFIG_GLOBAL` and the SSH setup. The runbook says so.
+- An `agy` account is a Linux user of its own, with its own `HOME`, login, git
+  identity and push credentials, which the operator creates (the runner creates no
+  user). Its tasks work in a clone that user owns, which means the queue's pre-dispatch
+  hook makes a clone, not a worktree, for them. The runbook says how.
 - Skills written for Claude Code, and the sidecar protocol they carry, run in
   another harness. Which skills work there is the skill author's concern; the
   live test covers loading only.

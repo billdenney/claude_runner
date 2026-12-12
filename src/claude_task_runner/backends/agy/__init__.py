@@ -16,11 +16,19 @@ that need the real binary are in ``tests/live``:
 * a different ``HOME`` is a different login, which is how an account is isolated;
 * ``--settings`` carries ``permissions.allow`` rules but no hooks, and a hook is
   read from ``<dir>/.agents/hooks.json`` of every ``--add-dir``.
+
+An ``agy`` worker runs as its own Linux user (:attr:`AgyBackend.requires_linux_user`):
+its hook root and the state directory are the operator's, readable and not writable by
+that user, it works in a clone it owns, and the supervisor's environment does not reach
+it (ADR-0045 section 8). Without that the guard would be a request, not a barrier.
 """
 
 from __future__ import annotations
 
 import json
+import re
+import shutil
+import subprocess
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -28,14 +36,16 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from claude_task_runner.backends.agy.guard import self_test
 from claude_task_runner.backends.agy.root import (
     RootError,
+    _skill_files,
     account_dir,
     ensure_root,
-    plan_root,
-    verify_root,
+    git_guard_script,
+    verify_account,
 )
 from claude_task_runner.backends.agy.settings import AgyModelRow, AgySettings, agy_settings
 from claude_task_runner.backends.agy.stream import parse_lines as parse_agy_lines
 from claude_task_runner.backends.agy.usage import AgyUsageSource
+from claude_task_runner.backends.agy.workspace import workspace_problem
 from claude_task_runner.backends.base import (
     API_VERSION,
     Backend,
@@ -48,7 +58,13 @@ from claude_task_runner.backends.base import (
 )
 from claude_task_runner.capabilities import Capability
 from claude_task_runner.clock import RealClock
-from claude_task_runner.config.paths import ConfigDirError, expand_config_dir
+from claude_task_runner.config.linux_user import needs_sudo
+from claude_task_runner.config.paths import (
+    ConfigDirError,
+    TaskPathError,
+    expand_config_dir,
+    expand_task_path,
+)
 from claude_task_runner.runner.session import ResumeStrategy
 from claude_task_runner.runner.stream import StreamSummary
 
@@ -60,6 +76,10 @@ if TYPE_CHECKING:
     from claude_task_runner.usage.source import UsageSource
 
 
+_SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+"""What a conversation id looks like; anything else is not looked up as a file name."""
+
+
 class AgyBackend:
     """The Google Antigravity CLI (``agy``)."""
 
@@ -67,6 +87,7 @@ class AgyBackend:
     name: ClassVar[str] = "agy"
     data_egress: ClassVar[str] = "google"
     settings_model: ClassVar[type[BaseModel] | None] = AgySettings
+    requires_linux_user: ClassVar[bool] = True
 
     @staticmethod
     def _cfg(settings: Settings) -> AgySettings:
@@ -78,14 +99,23 @@ class AgyBackend:
 
     def account_env(self, config_dir: str) -> dict[str, str]:
         """The account's ``HOME``, which is its login: ``agy`` keeps its sign-in and its
-        conversations under ``$HOME/.gemini``. Empty ``config_dir`` is the supervisor's own."""
+        conversations under ``$HOME/.gemini``.
+
+        This is the whole environment the worker is given. It runs through ``sudo -n -u``
+        as its own user, so nothing else of the supervisor's environment (tokens, API
+        keys, ``PATH``) crosses; ``config_dir`` is that user's home, and an account
+        without one cannot start a worker.
+        """
         if not config_dir:
-            return {}
+            raise BackendUnavailable(
+                "an agy account's config_dir is its worker user's home; it is empty"
+            )
         try:
             home = expand_config_dir(config_dir)
-        except ConfigDirError as exc:
-            raise BackendUnavailable(str(exc)) from exc
-        if not home.is_dir():
+            exists = home.is_dir()
+        except (ConfigDirError, OSError) as exc:
+            raise BackendUnavailable(f"the agy account's HOME {config_dir!r}: {exc}") from exc
+        if not exists:
             raise BackendUnavailable(f"the agy account's HOME does not exist: {home}")
         return {"HOME": str(home)}
 
@@ -137,24 +167,17 @@ class AgyBackend:
         cfg = self._cfg(settings)
         provided: set[Capability] = set()
         refusals: dict[Capability, str] = {}
-        if not cfg.git_guard:
-            refusals[Capability.GIT_GUARD] = "no [backends.agy].git_guard is set"
-        else:
-            try:
-                from claude_task_runner.config.paths import expand_task_path
-
-                guard = str(expand_task_path(cfg.git_guard, "[backends.agy].git_guard"))
-            except ValueError as exc:
-                refusals[Capability.GIT_GUARD] = str(exc)
-            else:
-                problem = self_test(guard)
-                if problem is None:
-                    provided.add(Capability.GIT_GUARD)
-                else:
-                    refusals[Capability.GIT_GUARD] = problem
         try:
-            from claude_task_runner.backends.agy.root import _skill_files
-
+            script = git_guard_script(cfg)
+        except RootError as exc:
+            refusals[Capability.GIT_GUARD] = str(exc)
+        else:
+            problem = self_test(str(script), bash=cfg.guard_bash)
+            if problem is None:
+                provided.add(Capability.GIT_GUARD)
+            else:
+                refusals[Capability.GIT_GUARD] = problem
+        try:
             _skill_files(cfg)
             provided.add(Capability.SKILLS)
         except RootError as exc:
@@ -162,8 +185,29 @@ class AgyBackend:
         return Capabilities(provided=frozenset(provided), refusals=refusals)
 
     def prepare(self, request: SpawnRequest) -> None:
-        """Build (or find) the account's hook root, before the argv that names it."""
+        """Check the task's workspace, then build (or find) the account's hook root,
+        before the argv that names it.
+
+        The workspace must be a clone the worker's user owns: a linked worktree has no
+        repository of its own, so write access to it is write access to the operator's.
+        """
+        if request.settings is None:
+            raise BackendUnavailable("the agy backend needs the settings to start a worker")
+        problem = self._workspace_problem(request)
+        if problem is not None:
+            raise BackendUnavailable(problem)
         self._root(request)
+
+    @staticmethod
+    def _workspace_problem(request: SpawnRequest) -> str | None:
+        task = request.task
+        if task.working_dir is None:
+            return f"task {task.id} has no working_dir; an agy task works in a clone its user owns"
+        try:
+            workspace = expand_task_path(task.working_dir, "working_dir")
+        except TaskPathError as exc:
+            return str(exc)
+        return workspace_problem(workspace, request.linux_user)
 
     def _root(self, request: SpawnRequest) -> Path:
         if request.settings is None:
@@ -179,7 +223,8 @@ class AgyBackend:
         """``agy --print=<prompt> --output-format=stream-json ...``.
 
         ``--print=<prompt>`` takes a prompt that starts with ``--``. The model and effort
-        are those :meth:`resolve_model` gives (the bare model id, effort as ``--effort``),
+        are those :meth:`resolve_model` gave the dispatch (the bare model id, effort as
+        ``--effort``), which arrive in the request,
         the shell commands the worker may run are ``permissions.allow`` rules, and the
         account's hook root is added with ``--add-dir`` after the task's own directories.
         """
@@ -187,9 +232,6 @@ class AgyBackend:
         if settings is None:
             raise BackendUnavailable("the agy backend needs the settings to start a worker")
         task, plan = request.task, request.plan
-        served = self.resolve_model(task.model, task.effort, settings)
-        if isinstance(served, Refusal):
-            raise BackendUnavailable(str(served))
         unsupported = self.check_task(task)
         if unsupported is not None:
             raise BackendUnavailable(str(unsupported))
@@ -200,9 +242,9 @@ class AgyBackend:
             f"--print={plan.prompt}",
             "--output-format=stream-json",
             "--model",
-            served.model,
+            request.model,
             "--effort",
-            served.effort,
+            request.effort,
             "--mode",
             "accept-edits",
             "--settings",
@@ -219,20 +261,21 @@ class AgyBackend:
     def after_run(
         self, config_dir: str, account: str | None, settings: Settings | None
     ) -> str | None:
-        """Whether the hook root the worker ran under is still as it was built (ADR-0045 §8).
+        """Whether the hook roots of the account are still as they were built (ADR-0045 §8).
 
-        The root is read-only and named by a digest of its content; a worker that got
-        past the guard's own protection of it and changed it ran its later tool calls
-        under a different guard, so the run is not trusted.
+        Every root the account has is checked, so a run that started under a root a
+        setting has since superseded is checked against that one, not against what the
+        settings say now. A worker that changed one ran its later tool calls under
+        a different guard, so the run is not trusted.
         """
         if settings is None:
             return None
         cfg = self._cfg(settings)
         try:
-            _, root = plan_root(cfg, account_dir(cfg.state_dir, account or "default"), config_dir)
+            accounts = account_dir(cfg, account or "default")
         except RootError as exc:
             return f"the hook root cannot be checked: {exc}"
-        return verify_root(root)
+        return verify_account(accounts)
 
     def parse_lines(
         self, lines: Iterable[str | bytes], *, summary: StreamSummary | None = None
@@ -241,14 +284,37 @@ class AgyBackend:
         return parse_agy_lines(lines, summary=summary)
 
     def session_exists(self, session_id: str, config_dir: str, linux_user: str | None) -> bool:
-        """Whether ``<HOME>/.gemini/antigravity-cli/conversations/<id>.db`` exists."""
+        """Whether ``<HOME>/.gemini/antigravity-cli/conversations/<id>.db`` exists.
+
+        The home is another user's, which the supervisor cannot enter, so a worker's user
+        answers: ``sudo -n -u <user> test -f <path>``. An id that is not a plain id, or
+        any failure to ask, is no session.
+        """
+        if not config_dir or not _SESSION_ID.fullmatch(session_id):
+            return False
         try:
-            home = expand_config_dir(config_dir or "~")
+            home = expand_config_dir(config_dir)
         except ConfigDirError:
             return False
-        return (
-            home / ".gemini" / "antigravity-cli" / "conversations" / f"{session_id}.db"
-        ).is_file()
+        target = home / ".gemini" / "antigravity-cli" / "conversations" / f"{session_id}.db"
+        if not needs_sudo(linux_user):
+            try:
+                return target.is_file()
+            except OSError:
+                return False
+        sudo = shutil.which("sudo")
+        if sudo is None:
+            return False
+        try:
+            done = subprocess.run(
+                [sudo, "-n", "-u", str(linux_user), "test", "-f", str(target)],
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return done.returncode == 0
 
     def usage_source(
         self, settings: Settings, queue_path: Path, account: AccountSettings
@@ -264,6 +330,7 @@ class AgyBackend:
             executable=self._cfg(settings).executable,
             pool=account.pool,
             home=account.config_dir,
+            linux_user=account.linux_user,
         )
 
     def doctor_checks(self, settings: Settings) -> list[Callable[[], Any]]:

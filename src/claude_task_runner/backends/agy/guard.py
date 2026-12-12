@@ -2,80 +2,133 @@
 
 ``agy`` runs this for every tool call of a worker, from a ``hooks.json`` in a
 per-account root the runner builds and passes with ``--add-dir``
-(:mod:`claude_task_runner.backends.agy.root`). It reads the hook payload on stdin
-and prints one decision, ``{"decision": "allow"}`` or ``{"decision": "deny",
-"reason": ...}``; ``agy`` blocks the call on a deny.
+(:mod:`claude_task_runner.backends.agy.root`). The root holds a **copy** of this file
+and of the operator's ``git-guard.sh``, owned by the operator and read-only, so what
+the hook runs is not the runner's source tree and not anything the worker's user can
+write. It is run as ``python -I <root>/.agents/guard.py <root>/.agents/guard.json``.
 
-The guard is an adapter and holds no git rules. For a shell command it hands the
-operator's ``git-guard.sh`` (claude-setup's ``bin/git-guard.sh``) the payload that
-script already reads, ``{"tool_name": "Bash", "tool_input": {"command": ...}}``,
-and turns its answer into ``agy``'s: ``deny`` and ``ask`` are a deny (a headless
-worker has nobody to ask), no output is an allow. The rules stay in one place.
+This file therefore uses only the standard library, and nothing from the runner. It
+reads the hook payload on stdin and prints one decision, ``{"decision": "allow"}`` or
+``{"decision": "deny", "reason": ...}``; ``agy`` blocks the call on a deny.
 
-Three properties make it a gate and not a suggestion:
+The guard is an adapter and holds no git rules. For a shell command it runs the
+operator's ``git-guard.sh --headless`` on the payload that script already reads,
+``{"tool_name": "Bash", "tool_input": {"command": ...}}``. It prints exactly one line,
+``{"verdict": "allow"}`` or ``{"verdict": "deny", "reason": ...}``, and anything else
+is a deny. The rules stay in one place.
 
-* **It denies by default.** Only the tools named in the config are allowed, so a
-  tool ``agy`` adds later (a browser, an MCP call, a subagent, a scheduler) is
-  refused until the operator adds it.
+What this adds around them is a gate with three properties:
+
+* **It denies by default.** Only the tools named in the config are allowed, so a tool
+  ``agy`` adds later (a browser, an MCP call, a subagent, a scheduler) is refused until
+  the operator adds it.
 * **It fails closed.** ``agy`` runs a hook that cannot start, times out or prints
-  invalid JSON as if it said nothing, which lets the call through. This module
-  prints a deny on any error of its own, and the hook command the root writes
-  prints one when this module cannot run at all.
-* **It protects itself.** A write to the hook root or to ``agy``'s own
-  configuration, and a shell command that names either, is denied.
+  invalid JSON as if it said nothing, which lets the call through. This module prints a
+  deny on any error of its own, and the hook command the root writes prints one when
+  this module cannot run at all.
+* **It looks after itself, in depth.** A write to the root, to the state directory or to
+  ``agy``'s own configuration, a ``hooks.json`` written anywhere, and a shell command
+  that names any of them (through ``~``, ``$HOME``, ``..``, a glob or quote-splitting)
+  is denied; the read tools may read only the workspace, the directories added to it
+  and the configured read roots.
 
-It prints ``allow`` explicitly for what it passes: ``agy`` reads ``{}`` as a deny,
-and an ``allow`` does not widen the worker's ``permissions.allow`` rules (both
-verified against ``agy`` 1.5.29).
+That is the *defence in depth*, not the barrier. A hook that denies a ``cat`` of a file
+cannot stop ``python -c "open(...)"``, and a text match on a command line cannot know
+what a script it runs will do. The barrier is that the worker runs as its own Linux
+user (:func:`claude_task_runner.backends.agy.root.ensure_root`): the root and the state
+directory are owned by the operator and not writable by that user, which cannot read
+the operator's home. The guard stops a model from running the forbidden git commands
+and from the obvious ways round it; it is not isolation from a hostile agent.
+
+It prints ``allow`` explicitly for what it passes: ``agy`` reads ``{}`` as a deny, and
+an ``allow`` does not widen the worker's ``permissions.allow`` rules (both verified
+against ``agy`` 1.5.29).
 """
 
 from __future__ import annotations
 
+import dataclasses
+import glob
+import hashlib
 import json
+import os
+import re
 import subprocess
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
-from claude_task_runner.config.paths import TaskPathError, expand_task_path
+GIT_GUARD_TIMEOUT_S = 12.0
+"""How long the operator's guard may take. ``agy`` ends a hook at 30 s and then lets the
+call through, so this stays well under it, and above the 10 s ``git-guard.sh`` gives its
+own checks."""
 
-GIT_GUARD_TIMEOUT_S = 10.0
-"""How long the operator's guard may take. ``agy`` ends a hook at 30 s and then
-lets the call through, so this stays well under it."""
+GIT_GUARD_OWN_LIMIT_S = "8"
+"""``GIT_GUARD_TIMEOUT_S`` for ``git-guard.sh``: it answers before this module gives up."""
 
 WRITE_TOOLS = frozenset(
     {"write_file", "edit_file", "replace_file_content", "multi_replace_file_content", "sed_file"}
 )
 """Tools that change a file: a path they name must not be a protected one."""
 
+READ_TOOLS = frozenset({"read_file", "view_file", "list_dir", "find_by_name", "grep_search"})
+"""Tools that read: a path they name must be in the workspace or a read root."""
+
 SHELL_TOOL = "run_command"
 """The tool whose command line the operator's guard judges."""
 
-SELF_PROTECTION_MARKERS = ("hooks.json", ".gemini/config")
-"""A shell command naming one of these is refused: they are where ``agy`` keeps
-the hooks it runs, and an edit of either would end the gate."""
+SELF_PROTECTION_MARKERS = ("hooks.json", ".gemini/config", "guard.json", "guard.py")
+"""A shell command naming one of these is refused: they are where ``agy`` keeps the hooks
+it runs and where this guard keeps what it is."""
+
+PATH_KEY = re.compile(r"path|file|dir|cwd|folder|root|target", re.IGNORECASE)
+"""Argument names that hold a path (``Path``, ``TargetFile``, ``SearchDirectory``, ``Cwd``)."""
+
+GLOB_CHARS = re.compile(r"[*?\[{]")
+GLOB_LIMIT = 2000
+"""Most matches a glob in a command line is expanded to, so a pattern cannot cost time."""
+
+DENY_ON_ERROR = json.dumps(
+    {"decision": "deny", "reason": "the agy guard could not judge this tool call"}
+)
+"""What the hook command prints when this module cannot run (see ``root.py``)."""
+
+Runner = Callable[..., "subprocess.CompletedProcess[str]"]
 
 
 @dataclass(frozen=True)
 class GuardConfig:
     """What the guard needs, written beside the hooks by :mod:`...agy.root`."""
 
-    git_guard: str
-    """The operator's ``git-guard.sh``."""
     allowed_tools: frozenset[str]
     protected: tuple[str, ...]
-    """Absolute paths no tool may write and no command may name."""
+    """Absolute paths no tool may write and no command may name: the state directory,
+    which holds every root of every account, and ``agy``'s own ``.gemini``."""
+    home: str = ""
+    """The worker's home, which ``~`` and ``$HOME`` stand for in a path or a command."""
+    read_roots: tuple[str, ...] = ()
+    """Directories the read tools may read besides the workspace."""
+    bash: str = "/bin/bash"
+    git_guard: str = ""
+    """The ``git-guard.sh`` to run. Empty is the one next to the config file, which is
+    where the root keeps its copy."""
     timeout_s: float = GIT_GUARD_TIMEOUT_S
+    hook_python: str = ""
+    """The interpreter the hook command names. The guard does not use it; it is in the
+    config so the content hash covers it."""
 
     def to_json(self) -> str:
         return json.dumps(
             {
-                "git_guard": self.git_guard,
                 "allowed_tools": sorted(self.allowed_tools),
                 "protected": list(self.protected),
+                "home": self.home,
+                "read_roots": list(self.read_roots),
+                "bash": self.bash,
+                "git_guard": self.git_guard,
                 "timeout_s": self.timeout_s,
+                "hook_python": self.hook_python,
             },
             indent=2,
         )
@@ -85,10 +138,14 @@ class GuardConfig:
         try:
             raw = json.loads(text)
             return cls(
-                git_guard=str(raw["git_guard"]),
                 allowed_tools=frozenset(raw["allowed_tools"]),
                 protected=tuple(raw["protected"]),
+                home=str(raw["home"]),
+                read_roots=tuple(raw["read_roots"]),
+                bash=str(raw["bash"]),
+                git_guard=str(raw["git_guard"]),
                 timeout_s=float(raw["timeout_s"]),
+                hook_python=str(raw["hook_python"]),
             )
         except (ValueError, KeyError, TypeError) as exc:
             raise ValueError(f"the guard config is not valid: {exc!r}") from exc
@@ -107,95 +164,137 @@ class Decision:
         return json.dumps({"decision": "deny", "reason": self.reason})
 
 
-DENY_ON_ERROR = json.dumps(
-    {"decision": "deny", "reason": "the agy guard could not judge this tool call"}
-)
-"""What the hook command prints when this module cannot run (see ``root.py``)."""
-
-Runner = Callable[..., "subprocess.CompletedProcess[str]"]
-
-
-def _string_values(value: Any) -> list[str]:
+def _strings(value: Any) -> list[str]:
     """Every string in ``value``, however deeply it is nested."""
     if isinstance(value, str):
         return [value]
     if isinstance(value, dict):
-        return [s for v in value.values() for s in _string_values(v)]
-    if isinstance(value, list | tuple):
-        return [s for v in value for s in _string_values(v)]
+        return [s for v in value.values() for s in _strings(v)]
+    if isinstance(value, (list, tuple)):
+        return [s for v in value for s in _strings(v)]
     return []
 
 
-def _resolved(text: str) -> Path | None:
-    """``text`` as an absolute resolved path, or ``None`` when it is not one."""
-    candidate = text.strip()
-    try:
-        if candidate.startswith("~"):
-            return Path(expand_task_path(candidate, "path")).resolve()
-    except TaskPathError:
-        return None
-    if candidate.startswith("/"):
-        try:
-            return Path(candidate).resolve()
-        except (OSError, RuntimeError):
-            return None
-    return None
+def _path_args(args: dict[str, Any]) -> list[str]:
+    """The values of the arguments whose name says they hold a path."""
+    found: list[str] = []
+    for key, value in args.items():
+        if PATH_KEY.search(key):
+            found.extend(_strings(value))
+    return found
 
 
-def _inside(path: Path, protected: Sequence[str]) -> bool:
-    for root in protected:
-        base = Path(root).resolve()
-        if path == base or base in path.parents:
+def _with_home(text: str, home: str) -> str:
+    """``text`` with ``~``, ``$HOME`` and ``${HOME}`` replaced by ``home``."""
+    if not home:
+        return text
+    text = text.replace("${HOME}", home).replace("$HOME", home)
+    return re.sub(r"(?:(?<=^)|(?<=[\s=:;|&(<>]))~(?=/|\s|$)", home, text)
+
+
+def _absolute(text: str, cwd: str, home: str) -> str:
+    """``text`` as a normalized absolute path: ``~`` and ``$HOME`` expanded, a relative
+    path taken from ``cwd``, ``..`` and symlinks resolved."""
+    path = _with_home(text.strip(), home)
+    if not os.path.isabs(path):
+        path = os.path.join(cwd or "/", path)
+    return os.path.realpath(os.path.normpath(path))
+
+
+def _under(path: str, roots: Sequence[str]) -> bool:
+    for root in roots:
+        base = os.path.realpath(os.path.normpath(root))
+        if path == base or path.startswith(base.rstrip("/") + "/"):
             return True
     return False
 
 
-def _names_protected(command: str, protected: Sequence[str]) -> bool:
-    """Whether a shell command line names a protected path or a self-protection marker."""
-    if any(marker in command for marker in SELF_PROTECTION_MARKERS):
+def _flat(command: str, home: str) -> str:
+    """A command line with what hides a name taken out: ``$HOME`` and ``~`` replaced,
+    and quotes, backslashes and backticks removed (``.ag"ents"`` is ``.agents``)."""
+    text = _with_home(command.replace("\\\n", ""), home)
+    return re.sub(r"[\\'\"`]", "", text)
+
+
+def _expansions(token: str, cwd: str) -> list[str]:
+    """What a word in a command line may name: itself, and, when it holds glob
+    characters, the paths it matches from ``cwd``."""
+    if not GLOB_CHARS.search(token):
+        return [token]
+    pattern = token if os.path.isabs(token) else os.path.join(cwd or "/", token)
+    matches = []
+    try:
+        for match in glob.iglob(pattern):
+            matches.append(match)
+            if len(matches) >= GLOB_LIMIT:
+                break
+    except OSError:
+        return [token]
+    return matches or [token]
+
+
+def names_protected(command: str, cwd: str, config: GuardConfig) -> bool:
+    """Whether a shell command line names a protected path or a self-protection marker.
+
+    Defence in depth: the line is read through ``~``, ``$HOME``, quote-splitting, ``..``
+    from the working directory and globs. What a script it runs will do is not known.
+    """
+    flat = _flat(command, config.home)
+    if any(marker in flat for marker in SELF_PROTECTION_MARKERS):
         return True
-    for root in protected:
-        if root in command or str(Path(root).resolve()) in command:
+    roots = [r for r in config.protected if r]
+    for root in roots:
+        if root in flat or os.path.realpath(root) in flat:
             return True
-    # ``~/.gemini`` spelled with a tilde, which the expanded roots above miss.
-    return any(Path(root).name == ".gemini" and "~/.gemini" in command for root in protected)
+    for token in re.split(r"[\s;|&()<>=:,]+", flat):
+        if "/" not in token and not GLOB_CHARS.search(token):
+            continue
+        for candidate in _expansions(token, cwd):
+            if _under(_absolute(candidate, cwd, config.home), roots):
+                return True
+    return False
 
 
 def _ask_git_guard(command: str, config: GuardConfig, run: Runner) -> Decision:
-    """The operator's ``git-guard.sh`` on ``command``, as an allow or a deny."""
+    """The operator's ``git-guard.sh --headless`` on ``command``, as an allow or a deny."""
     payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}})
+    env = dict(os.environ)
+    env["GIT_GUARD_TIMEOUT_S"] = GIT_GUARD_OWN_LIMIT_S
     try:
         done = run(
-            ["bash", config.git_guard],
+            [config.bash, config.git_guard, "--headless"],
             input=payload,
             capture_output=True,
             text=True,
             timeout=config.timeout_s,
             check=False,
+            env=env,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return Decision(False, f"the git guard could not run ({type(exc).__name__})")
     if done.returncode != 0:
         return Decision(False, f"the git guard exited with status {done.returncode}")
-    out = done.stdout.strip()
-    if not out:
-        return Decision(True)
+    lines = done.stdout.strip().splitlines()
+    if len(lines) != 1:
+        return Decision(False, "the git guard's answer could not be read")
     try:
-        verdict = json.loads(out)["hookSpecificOutput"]
-        decision = verdict["permissionDecision"]
-        reason = str(verdict.get("permissionDecisionReason", ""))
-    except (ValueError, KeyError, TypeError):
+        verdict = json.loads(lines[0])
+        decision = verdict["verdict"]
+        reason = str(verdict.get("reason", ""))
+    except (ValueError, KeyError, TypeError, AttributeError):
         return Decision(False, "the git guard's answer could not be read")
     if decision == "allow":
         return Decision(True)
-    return Decision(False, reason or f"the git guard said {decision}")
+    if decision == "deny":
+        return Decision(False, reason or "the git guard refused this command")
+    return Decision(False, "the git guard's answer could not be read")
 
 
 def decide(payload: Any, config: GuardConfig, *, run: Runner = subprocess.run) -> Decision:
     """The decision for one ``PreToolUse`` payload.
 
-    ``run`` is :func:`subprocess.run`, replaceable for tests. Anything this does
-    not understand is a deny.
+    ``run`` is :func:`subprocess.run`, replaceable for tests. Anything this does not
+    understand is a deny.
     """
     if not isinstance(payload, dict):
         return Decision(False, "the hook payload is not an object")
@@ -205,21 +304,47 @@ def decide(payload: Any, config: GuardConfig, *, run: Runner = subprocess.run) -
     name: str = call["name"]
     raw_args = call.get("args")
     args: dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
+    raw_cwd = payload.get("cwd")
+    cwd: str = raw_cwd if isinstance(raw_cwd, str) else ""
 
     if name not in config.allowed_tools:
         return Decision(False, f"the tool {name!r} is not allowed for this worker")
 
+    protected = [r for r in config.protected if r]
     if name in WRITE_TOOLS:
-        for text in _string_values(args):
-            path = _resolved(text)
-            if path is not None and _inside(path, config.protected):
+        for text in _path_args(args):
+            path = _absolute(text, cwd, config.home)
+            if _under(path, protected):
                 return Decision(False, f"{name} may not write {path}: it holds the worker's guard")
+            if (
+                os.path.basename(path) == "hooks.json"
+                and os.path.basename(os.path.dirname(path)) == ".agents"
+            ):
+                return Decision(False, f"{name} may not write {path}: a hooks file")
+
+    if name in READ_TOOLS:
+        workspace = payload.get("workspacePaths")
+        roots = [w for w in workspace if isinstance(w, str)] if isinstance(workspace, list) else []
+        roots += [cwd, *config.read_roots] if cwd else list(config.read_roots)
+        for text in _path_args(args):
+            path = _absolute(text, cwd, config.home)
+            if not _under(path, roots):
+                return Decision(
+                    False,
+                    f"{name} may not read {path}: it is outside the workspace and the read roots",
+                )
 
     if name == SHELL_TOOL:
         command = args.get("CommandLine")
         if not isinstance(command, str):
             return Decision(False, "the shell command is not text")
-        if _names_protected(command, config.protected):
+        where = args.get("Cwd")
+        if isinstance(where, str) and where:
+            path = _absolute(where, cwd, config.home)
+            if _under(path, protected):
+                return Decision(False, f"a shell command may not run in {path}")
+            cwd = path
+        if names_protected(command, cwd, config):
             return Decision(
                 False, "a shell command may not name the worker's guard or agy's config"
             )
@@ -228,39 +353,54 @@ def decide(payload: Any, config: GuardConfig, *, run: Runner = subprocess.run) -
     return Decision(True)
 
 
-def main(argv: Sequence[str], stdin_text: str) -> str:
+def main(argv: Sequence[str], stdin_text: str, *, run: Runner = subprocess.run) -> str:
     """The hook entry point: ``argv[0]`` is the config path; returns the line to print."""
     try:
-        config = GuardConfig.from_json(Path(argv[0]).read_text(encoding="utf-8"))
-        return decide(json.loads(stdin_text), config).to_json()
+        with open(argv[0], encoding="utf-8") as handle:
+            config = GuardConfig.from_json(handle.read())
+        if not config.git_guard:
+            beside = os.path.join(os.path.dirname(os.path.abspath(argv[0])), "git-guard.sh")
+            config = dataclasses.replace(config, git_guard=beside)
+        return decide(json.loads(stdin_text), config, run=run).to_json()
     except Exception:  # fail closed: every error is a deny
         return DENY_ON_ERROR
 
 
-_SELF_TEST_CACHE: dict[tuple[str, int, int], str | None] = {}
+def content_hash(path: str) -> str:
+    """The SHA-256 of a file's content, or ``""`` when it cannot be read."""
+    try:
+        with open(path, "rb") as handle:
+            return hashlib.sha256(handle.read()).hexdigest()
+    except OSError:
+        return ""
+
+
+_SELF_TEST_CACHE: dict[str, str | None] = {}
 
 
 def _shell_payload(command: str) -> dict[str, Any]:
     return {"toolCall": {"id": "self-test", "name": SHELL_TOOL, "args": {"CommandLine": command}}}
 
 
-def self_test(git_guard: str, *, run: Runner = subprocess.run) -> str | None:
+def self_test(
+    git_guard: str, *, bash: str = "/bin/bash", run: Runner = subprocess.run
+) -> str | None:
     """Why the operator's guard does not work as the adapter needs, or ``None``.
 
-    One benign command must be allowed and one forbidden command denied, so a
-    guard that is broken in either direction fails: one that denies everything
-    would stop every worker, and one that allows everything would gate nothing.
-    The answer is kept per (path, mtime, size) of the script, so it is checked
-    again when the script changes and not for every dispatch.
+    One benign command must be allowed and one forbidden command denied, so a guard
+    that is broken in either direction fails: one that denies everything would stop
+    every worker, and one that allows everything would gate nothing. The answer is kept
+    per content hash of the script, so it is checked again when the script changes and
+    not for every dispatch.
     """
-    try:
-        info = Path(git_guard).stat()
-    except OSError as exc:
-        return f"the git guard {git_guard} cannot be read: {exc.strerror or exc}"
-    key = (git_guard, info.st_mtime_ns, info.st_size)
-    if key in _SELF_TEST_CACHE:
-        return _SELF_TEST_CACHE[key]
-    config = GuardConfig(git_guard=git_guard, allowed_tools=frozenset({SHELL_TOOL}), protected=())
+    digest = content_hash(git_guard)
+    if not digest:
+        return f"the git guard {git_guard} cannot be read"
+    if digest in _SELF_TEST_CACHE:
+        return _SELF_TEST_CACHE[digest]
+    config = GuardConfig(
+        allowed_tools=frozenset({SHELL_TOOL}), protected=(), bash=bash, git_guard=git_guard
+    )
     benign = decide(_shell_payload("git status"), config, run=run)
     forbidden = decide(_shell_payload("git push --force origin main"), config, run=run)
     problem: str | None = None
@@ -268,7 +408,7 @@ def self_test(git_guard: str, *, run: Runner = subprocess.run) -> str | None:
         problem = f"the git guard denied a harmless command (git status): {benign.reason}"
     elif forbidden.allow:
         problem = "the git guard allowed a forbidden command (a force-push)"
-    _SELF_TEST_CACHE[key] = problem
+    _SELF_TEST_CACHE[digest] = problem
     return problem
 
 

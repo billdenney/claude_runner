@@ -12,12 +12,19 @@ source reads the one pool its account names.
 ``utilization_pct`` is ``round((1 - remaining_fraction) * 100)``. A window the
 pool does not report is ``None`` for the 5-hour window (ADR-0038) and an error for
 the weekly one, which every pool has.
+
+A window that has been used says when it resets. One that has not (``reset_time``
+absent with ``remaining_fraction`` under 1) is an error: the throttle skips the
+weekly check of a reading with no reset time, so an exhausted pool would read as
+available. A drift stops dispatch through the account until a poll is clean.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
 import subprocess
 import tempfile
 from collections.abc import Callable
@@ -25,6 +32,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from claude_task_runner.clock import Clock
+from claude_task_runner.config.linux_user import needs_sudo
 from claude_task_runner.config.paths import ConfigDirError, expand_config_dir
 from claude_task_runner.usage.drift import (
     UsageApiAuthExpired,
@@ -66,6 +74,12 @@ def _window(bucket: dict[str, Any], group: str) -> WindowReading:
             raise UsageFormatDrift(
                 f"agy usage: bucket {bucket.get('id')!r} has reset_time {raw!r}, not an ISO time"
             ) from None
+    if resets_at is None and fraction < 1:
+        raise UsageFormatDrift(
+            f"agy usage: bucket {bucket.get('id')!r} of {group!r} is used "
+            f"(remaining_fraction {fraction}) but reports no reset_time, so when it frees "
+            "up is not known; it is not read as available"
+        )
     return WindowReading(
         utilization_pct=min(100, max(0, round((1 - fraction) * 100))),
         resets_at_raw=raw if isinstance(raw, str) else NOT_REPORTED,
@@ -101,12 +115,20 @@ def pools_in(payload: Any) -> dict[str, dict[str, dict[str, Any]]]:
                     f"agy usage: group {name!r} has an unreadable bucket {bucket!r}"
                 )
             group_pools.add(match["pool"])
+            if match["window"] in windows:
+                raise UsageFormatDrift(
+                    f"agy usage: group {name!r} lists the {match['window']} bucket of pool "
+                    f"{match['pool']!r} twice"
+                )
             windows[match["window"]] = bucket
         if len(group_pools) != 1:
             raise UsageFormatDrift(
                 f"agy usage: the buckets of group {name!r} name different pools: {sorted(group_pools)}"
             )
-        pools[group_pools.pop()] = windows
+        pool = group_pools.pop()
+        if pool in pools:
+            raise UsageFormatDrift(f"agy usage: pool {pool!r} is reported by more than one group")
+        pools[pool] = windows
     return pools
 
 
@@ -139,12 +161,14 @@ class AgyUsageSource:
         executable: str,
         pool: str,
         home: str = "",
+        linux_user: str | None = None,
         run: Runner = subprocess.run,
     ) -> None:
         self._clock = clock
         self._executable = executable
         self._pool = pool
         self._home = home
+        self._linux_user = linux_user
         self._run = run
 
     def read(self) -> UsageReading:
@@ -156,20 +180,32 @@ class AgyUsageSource:
         :class:`UsageCaptureTimeout`, and an answer of another shape
         :class:`UsageFormatDrift`.
         """
+        argv = [self._executable, "usage", "--json"]
         env = None
         if self._home:
-            import os
-
             try:
-                env = {**os.environ, "HOME": str(expand_config_dir(self._home))}
+                home = str(expand_config_dir(self._home))
             except ConfigDirError as exc:
                 raise UsageCaptureSpawnError(str(exc)) from exc
+            if needs_sudo(self._linux_user):
+                # The account's user reads its own login; the supervisor's environment
+                # does not go with it.
+                sudo = shutil.which("sudo")
+                if sudo is None:
+                    raise UsageCaptureSpawnError(
+                        f"linux_user={self._linux_user!r} requested but sudo not on PATH"
+                    )
+                argv = [sudo, "-n", "-u", str(self._linux_user), "env", f"HOME={home}", *argv]
+            else:
+                env = {**os.environ, "HOME": home}
         try:
             # ``agy`` is run from an empty directory: it reads the working directory
-            # as its workspace, and a quota query has no use for one.
+            # as its workspace, and a quota query has no use for one. It is readable
+            # by the account's user, which a ``mkdtemp`` directory is not.
             with tempfile.TemporaryDirectory(prefix="agy-usage-") as empty:
+                os.chmod(empty, 0o755)
                 done = self._run(
-                    [self._executable, "usage", "--json"],
+                    argv,
                     capture_output=True,
                     text=True,
                     timeout=USAGE_TIMEOUT_S,

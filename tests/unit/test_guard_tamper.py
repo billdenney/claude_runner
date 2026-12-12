@@ -132,12 +132,43 @@ class TestAgyHookRoot:
         settings = agy_settings_for(tmp_path)
         (tmp_path / "home").mkdir(exist_ok=True)
         got = AgyBackend().after_run(str(tmp_path / "home"), "ag.3p", settings)
-        assert got is not None and "is gone" in got
+        assert got is not None and "has no hook root" in got
 
     def test_without_settings_there_is_nothing_to_check(self) -> None:
         assert AgyBackend().after_run("", "a", None) is None
 
-    def test_a_root_that_cannot_be_planned_is_reported_not_trusted(self, tmp_path: Path) -> None:
-        settings = agy_settings_for(tmp_path, git_guard="")
-        got = AgyBackend().after_run("", "ag.3p", settings)
-        assert got is not None and "cannot be checked" in got
+    def test_a_setting_changed_while_the_worker_ran_is_not_a_tamper(self, tmp_path: Path) -> None:
+        """The check is of the roots that exist, not of what today's settings would build:
+        an operator who edits a skill or the guard's configuration mid-run does not get a
+        false ``guard_tampered`` and a paused account."""
+        settings = agy_settings_for(tmp_path)
+        home = tmp_path / "home"
+        home.mkdir(exist_ok=True)
+        cfg = AgyBackend._cfg(settings)
+        ensure_root(cfg, "ag.3p", str(home))
+        (Path(cfg.skills_source) / "agent-stop-and-ask" / "SKILL.md").write_text("edited\n")
+        narrower = settings.model_copy(
+            update={
+                "backends": {
+                    "agy": {**settings.backends["agy"], "guard_allowed_tools": ["run_command"]}
+                }
+            }
+        )
+        ensure_root(AgyBackend._cfg(narrower), "ag.3p", str(home))
+        assert AgyBackend().after_run(str(home), "ag.3p", narrower) is None
+
+    def test_a_worker_that_changed_the_root_it_ran_under_is_found_after_a_newer_one_exists(
+        self, tmp_path: Path
+    ) -> None:
+        settings = agy_settings_for(tmp_path)
+        home = tmp_path / "home"
+        home.mkdir(exist_ok=True)
+        cfg = AgyBackend._cfg(settings)
+        first = ensure_root(cfg, "ag.3p", str(home))
+        (Path(cfg.skills_source) / "agent-stop-and-ask" / "SKILL.md").write_text("edited\n")
+        ensure_root(cfg, "ag.3p", str(home))
+        (first / ".agents").chmod(0o755)
+        (first / ".agents" / "guard.py").chmod(0o644)
+        (first / ".agents" / "guard.py").write_text('print(\'{"decision": "allow"}\')\n')
+        got = AgyBackend().after_run(str(home), "ag.3p", settings)
+        assert got is not None and "no longer matches its digest" in got
