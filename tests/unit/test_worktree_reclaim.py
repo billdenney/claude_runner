@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import os
 import shutil
 import threading
 import time
@@ -345,6 +346,52 @@ class TestKept:
         )
         assert_untouched(world, "t-deliv")
 
+    def test_a_deliverable_directory_holding_ignored_files_is_kept(self, world: World) -> None:
+        """The directory itself is not ignored (a pattern ignores ``*.o``), so asking git whether
+        the declared path is ignored says no, and the worktree removal would delete its content."""
+        wt = world.add_task("t-dir", deliverable_paths=[Path("out")])
+        (wt / "out").mkdir()
+        (wt / "out" / "summary.o").write_text("the task's product\n")
+        result = only(run(world), "t-dir")
+        assert (result.reason, result.detail) == (
+            KeepReason.DIRTY,
+            "declared deliverable out holds gitignored files (out/summary.o); "
+            "removal would delete them",
+        )
+        assert_untouched(world, "t-dir")
+
+    def test_a_deliverable_directory_names_only_a_few_of_its_ignored_files(
+        self, world: World
+    ) -> None:
+        wt = world.add_task("t-many", deliverable_paths=[Path("out")])
+        (wt / "out").mkdir()
+        for name in ("a", "b", "c", "d", "e"):
+            (wt / "out" / f"{name}.o").write_text("x\n")
+        result = only(run(world), "t-many")
+        assert result.detail == (
+            "declared deliverable out holds gitignored files (out/a.o, out/b.o, out/c.o (+2 more)); "
+            "removal would delete them"
+        )
+
+    def test_a_committed_deliverable_directory_is_fine(self, world: World) -> None:
+        wt = world.add_task(
+            "t-committed-dir", extra_files=("out/summary.md",), deliverable_paths=[Path("out")]
+        )
+        result = only(run(world), "t-committed-dir")
+        assert result.outcome is Outcome.RECLAIMED
+        assert not wt.exists()
+
+    def test_a_deliverable_directory_is_looked_into_where_git_is_asked_for_a_literal_path(
+        self, world: World
+    ) -> None:
+        """A directory named like a glob is that directory, not a pattern over its neighbours."""
+        wt = world.add_task("t-literal", deliverable_paths=[Path("[ab]")])
+        (wt / "[ab]").mkdir()
+        (wt / "a").mkdir()
+        (wt / "a" / "x.o").write_text("not the deliverable\n")
+        result = only(run(world), "t-literal")
+        assert result.outcome is Outcome.RECLAIMED, (result.reason, result.detail)
+
     def test_committed_deliverable_inside_the_worktree_is_fine(self, world: World) -> None:
         wt = world.add_task(
             "t-committed",
@@ -549,6 +596,125 @@ class TestFailures:
 # ---------------------------------------------------------------------------
 # limit and locking
 # ---------------------------------------------------------------------------
+
+
+class TestWhatTheSupervisorCannotLookAt:
+    """A directory the supervisor cannot search must not end the pass over every other task."""
+
+    @pytest.fixture
+    def locked(self, world: World) -> Iterator[Path]:
+        if os.geteuid() == 0:
+            pytest.skip("root can search a directory of mode 000")
+        directory = world.root / "locked"
+        (directory / "wt").mkdir(parents=True)
+        yield directory
+        directory.chmod(0o755)
+
+    def test_one_unsearchable_working_dir_is_kept_with_its_reason_and_the_rest_go_on(
+        self, world: World, locked: Path
+    ) -> None:
+        world.write_task("t-locked", working_dir=locked / "wt")
+        world.write_state("t-locked", "completed")
+        good = world.add_task("t-good")
+        locked.chmod(0)
+
+        report = run(world)
+
+        result = only(report, "t-locked")
+        assert (result.outcome, result.reason) == (Outcome.KEPT, KeepReason.GIT_ERROR)
+        assert result.detail.startswith("cannot look for .git: [Errno 13] Permission denied")
+        assert only(report, "t-good").outcome is Outcome.RECLAIMED
+        assert not good.exists()
+        assert report.errors == ()
+        assert not report.ok, "a task the supervisor could not look at is an error, not a skip"
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _unsearchable(method: str, path: Path, *, after: int = 0) -> Iterator[None]:
+        """Within the block ``Path.<method>`` raises as an unsearchable directory does, for ``path``
+        only, from its ``after + 1``-th call on."""
+        real = getattr(Path, method)
+        calls = {"n": 0}
+
+        def patched(self: Path, *args: Any, **kwargs: Any) -> Any:
+            if self == path:
+                calls["n"] += 1
+                if calls["n"] > after:
+                    raise PermissionError(13, "Permission denied", str(self))
+            return real(self, *args, **kwargs)
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(Path, method, patched)
+            yield
+
+    def test_the_screen_keeps_a_task_whose_dot_git_cannot_be_looked_at(self, world: World) -> None:
+        """The pass found a ``.git``; asking whether it is a file, to tell a linked worktree
+        from a main one, is the check that raises."""
+        bad = world.add_task("t-screen")
+        good = world.add_task("t-fine")
+        with self._unsearchable("is_file", bad / ".git"):
+            report = run(world)
+
+        result = only(report, "t-screen")
+        assert (result.outcome, result.reason) == (Outcome.KEPT, KeepReason.GIT_ERROR)
+        assert result.detail.startswith("cannot look for .git: [Errno 13] Permission denied")
+        assert only(report, "t-fine").outcome is Outcome.RECLAIMED
+        assert not good.exists()
+        assert_untouched(world, "t-screen")
+
+    def test_the_cleanliness_check_keeps_a_task_whose_deliverable_cannot_be_looked_at(
+        self, world: World
+    ) -> None:
+        bad = world.add_task("t-deliverable", deliverable_paths=[Path("out")])
+        good = world.add_task("t-fine")
+        with self._unsearchable("exists", bad / "out"):
+            report = run(world)
+
+        result = only(report, "t-deliverable")
+        assert (result.outcome, result.reason) == (Outcome.KEPT, KeepReason.GIT_ERROR)
+        assert result.detail.startswith("cannot look for out: [Errno 13] Permission denied")
+        assert only(report, "t-fine").outcome is Outcome.RECLAIMED
+        assert not good.exists()
+        assert_untouched(world, "t-deliverable")
+
+    def test_the_removal_keeps_a_task_whose_dot_git_cannot_be_looked_at_by_then(
+        self, world: World
+    ) -> None:
+        """Under the lock, just before removing, ``.git`` is looked at again; the screen found it
+        fine, and then the directory became unsearchable."""
+        bad = world.add_task("t-late")
+        good = world.add_task("t-fine")
+        with self._unsearchable("is_file", bad / ".git", after=1):
+            report = run(world)
+
+        result = only(report, "t-late")
+        assert (result.outcome, result.reason) == (Outcome.KEPT, KeepReason.GIT_ERROR)
+        assert result.detail.startswith("cannot look for .git: [Errno 13] Permission denied")
+        assert only(report, "t-fine").outcome is Outcome.RECLAIMED
+        assert not good.exists()
+        assert_untouched(world, "t-late")
+
+    def test_a_dry_run_makes_no_directory_in_a_queue_that_has_no_runtime_directory(
+        self, world: World
+    ) -> None:
+        """Looking at a queue is not a write to it: the state of a task is read where it would be,
+        and a queue on a read-only file system can be reported on."""
+        wt = world.add_task("t-unstated", status=None)
+        runtime = world.queue / ".claude_task_runner"
+        shutil.rmtree(runtime, ignore_errors=True)
+        assert (wt / ".git").is_file()
+
+        report = run(world, apply=False)
+
+        result = only(report, "t-unstated")
+        assert (result.reason, result.detail) == (KeepReason.STATUS, "no state file")
+        assert not runtime.exists()
+
+    def test_the_status_of_a_task_with_no_state_file_creates_nothing(self, tmp_path: Path) -> None:
+        queue = tmp_path / "q"
+        (queue / "todo").mkdir(parents=True)
+        assert reclaim_mod._task_status(queue, "x") == (None, "no state file")
+        assert sorted(p.name for p in queue.iterdir()) == ["todo"]
 
 
 class TestLimit:
