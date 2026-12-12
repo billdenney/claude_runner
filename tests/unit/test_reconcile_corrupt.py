@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -367,15 +368,15 @@ class TestAFileThatStaysStuckIsLoggedOnceAnHour:
     @pytest.fixture
     def stuck(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> tuple[Path, Path, dict[str, str]]:
+    ) -> tuple[Path, Path, dict[str, Any]]:
         from claude_task_runner.supervisor import reconcile_corrupt as rc
 
         qd = _queue(tmp_path)
         path = _seed_corrupt(qd, "t-bad")
-        why = {"text": "proc is unreadable"}
+        why: dict[str, Any] = {"exc": RuntimeError("proc is unreadable")}
 
         def boom(*args: object, **kwargs: object) -> None:
-            raise RuntimeError(why["text"])
+            raise why["exc"]
 
         monkeypatch.setattr(rc, "_live_worker_state", boom)
         return qd, path, why
@@ -386,7 +387,7 @@ class TestAFileThatStaysStuckIsLoggedOnceAnHour:
 
     def test_the_same_reason_is_one_error_within_the_hour_and_the_file_is_kept(
         self,
-        stuck: tuple[Path, Path, dict[str, str]],
+        stuck: tuple[Path, Path, dict[str, Any]],
         caplog: pytest.LogCaptureFixture,
     ) -> None:
         qd, path, _ = stuck
@@ -400,7 +401,7 @@ class TestAFileThatStaysStuckIsLoggedOnceAnHour:
         assert "could not look for t-bad's worker (proc is unreadable)" in self._errors(caplog)[0]
 
     def test_it_is_logged_again_once_an_hour_later(
-        self, stuck: tuple[Path, Path, dict[str, str]], caplog: pytest.LogCaptureFixture
+        self, stuck: tuple[Path, Path, dict[str, Any]], caplog: pytest.LogCaptureFixture
     ) -> None:
         qd, _, _ = stuck
         with caplog.at_level("ERROR"):
@@ -408,22 +409,85 @@ class TestAFileThatStaysStuckIsLoggedOnceAnHour:
                 quarantine_corrupt_state_files(qd, now=_NOW + timedelta(minutes=minutes))
         assert len(self._errors(caplog)) == 3  # at 0, 60 and 120 minutes
 
-    def test_a_changed_reason_is_logged_at_once(
-        self, stuck: tuple[Path, Path, dict[str, str]], caplog: pytest.LogCaptureFixture
+    def test_a_message_that_varies_does_not_defeat_the_throttle(
+        self, stuck: tuple[Path, Path, dict[str, Any]], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The key is the kind of failure, the exception's type and its errno; the text (a pid, a
+        counter, a timestamp) is in the line and not in the key."""
+        qd, _, why = stuck
+        with caplog.at_level("ERROR"):
+            for minute in range(5):
+                why["exc"] = RuntimeError(f"proc {1000 + minute} is unreadable")
+                quarantine_corrupt_state_files(qd, now=_NOW + timedelta(minutes=minute))
+        errors = self._errors(caplog)
+        assert len(errors) == 1
+        assert "proc 1000 is unreadable" in errors[0]  # the full text of the first
+
+    def test_another_type_of_failure_is_logged_at_once(
+        self, stuck: tuple[Path, Path, dict[str, Any]], caplog: pytest.LogCaptureFixture
     ) -> None:
         qd, _, why = stuck
         with caplog.at_level("ERROR"):
             quarantine_corrupt_state_files(qd, now=_NOW)
-            why["text"] = "no such process table"
+            why["exc"] = ValueError("no such process table")
             quarantine_corrupt_state_files(qd, now=_NOW + timedelta(minutes=1))
         errors = self._errors(caplog)
         assert len(errors) == 2
         assert "proc is unreadable" in errors[0]
         assert "no such process table" in errors[1]
 
+    def test_another_errno_is_logged_at_once_and_the_same_one_is_not(
+        self, stuck: tuple[Path, Path, dict[str, Any]], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        qd, _, why = stuck
+        with caplog.at_level("ERROR"):
+            for minute, number in enumerate((13, 13, 5, 5)):
+                why["exc"] = OSError(number, f"error {number} at {minute}")
+                quarantine_corrupt_state_files(qd, now=_NOW + timedelta(minutes=minute))
+        assert len(self._errors(caplog)) == 2  # EACCES once, then EIO once
+
+    def test_the_kind_of_reason_is_part_of_the_key(
+        self,
+        stuck: tuple[Path, Path, dict[str, Any]],
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """The same exception type for a different step (the look, then the copy) is another line."""
+        import shutil
+
+        qd, _, why = stuck
+        with caplog.at_level("ERROR"):
+            why["exc"] = OSError(13, "denied")
+            quarantine_corrupt_state_files(qd, now=_NOW)
+            from claude_task_runner.supervisor import reconcile_corrupt as rc
+
+            monkeypatch.setattr(rc, "_live_worker_state", lambda *a, **k: None)
+
+            def no_copy(*args: object, **kwargs: object) -> None:
+                raise OSError(13, "denied")
+
+            monkeypatch.setattr(shutil, "copy2", no_copy)
+            quarantine_corrupt_state_files(qd, now=_NOW + timedelta(minutes=1))
+        errors = self._errors(caplog)
+        assert len(errors) == 2
+        assert "could not look for" in errors[0]
+        assert "FAILED to copy" in errors[1]
+
+    def test_a_clock_that_steps_back_logs_at_once_instead_of_staying_muted(
+        self, stuck: tuple[Path, Path, dict[str, Any]], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        qd, _, _ = stuck
+        with caplog.at_level("ERROR"):
+            quarantine_corrupt_state_files(qd, now=_NOW + timedelta(hours=5))
+            quarantine_corrupt_state_files(qd, now=_NOW + timedelta(hours=5, minutes=1))
+            quarantine_corrupt_state_files(qd, now=_NOW)  # five hours earlier: due
+            quarantine_corrupt_state_files(qd, now=_NOW + timedelta(minutes=1))  # muted again
+            quarantine_corrupt_state_files(qd, now=_NOW + timedelta(minutes=61))  # an hour later
+        assert len(self._errors(caplog)) == 3
+
     def test_a_file_that_is_dealt_with_and_then_sticks_again_is_logged_as_the_first(
         self,
-        stuck: tuple[Path, Path, dict[str, str]],
+        stuck: tuple[Path, Path, dict[str, Any]],
         monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
