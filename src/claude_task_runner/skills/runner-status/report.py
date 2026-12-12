@@ -76,7 +76,11 @@ STATUSES = (
 the package, so tests/unit/test_snapshot_script.py seeds a state file for
 every TaskStatus and fails until each has its row."""
 
-_STATUS_RE = re.compile(r"^status:\s*(\S+)\s*$", re.M)
+# ``status: pending``, as a state file written by the runner has it, and as a person may edit it:
+# quoted, or with a trailing comment.
+_STATUS_RE = re.compile(
+    r"""^status:[ \t]*(?:"([^"\n]*)"|'([^'\n]*)'|([^\s#]+))[ \t]*(?:\#.*)?$""", re.M
+)
 
 CONFIG_ERROR_LEAD = "configuration error: "
 """How the CLI's ``"error"`` starts when the queue settings file does not
@@ -331,12 +335,30 @@ def _command(command: str, key: str, prefix: str) -> CommandResult:
 def _status_of(path: str) -> str | None:
     """The ``status:`` a state file names, ``None`` when it cannot be read or names none."""
     try:
-        with open(path) as fh:
+        with open(path, encoding="utf-8", errors="replace") as fh:
             text = fh.read(2000)
     except (OSError, ValueError):
         return None
     m = _STATUS_RE.search(text)
-    return m.group(1) if m else None
+    return (m.group(1) or m.group(2) or m.group(3)) if m else None
+
+
+def _cell(value: object, empty: str = "—") -> str:
+    """``value`` as the text of one markdown table cell: ``|`` escaped and each line break a
+    space, so a message from a file the operator wrote cannot split the row; ``empty`` for
+    ``None`` or nothing."""
+    if value is None:
+        return empty
+    text = re.sub(r"\s*[\r\n]+\s*", " ", str(value).replace("|", "\\|")).strip()
+    return text or empty
+
+
+def _nullable(record: dict[str, Any], key: str, missing: str) -> object:
+    """``record[key]`` for a table cell: ``missing`` when the key is absent, an em dash when it
+    is ``null`` or empty (a JSON ``null`` is not the word ``None``)."""
+    if key not in record:
+        return missing
+    return _cell(record[key])
 
 
 def parse_idle_line(line: str, source: str) -> IdleLine | None:
@@ -481,6 +503,14 @@ def _duration(delta: timedelta) -> str:
             n = seconds // size
             return f"{n} {unit}{'s' if n != 1 else ''}"
     return f"{seconds} second{'s' if seconds != 1 else ''}"
+
+
+def _ttl_words(seconds: float) -> str:
+    """A time to live in the unit it is a whole number of: minutes when it is a whole number of
+    them, else seconds (``100`` is not "2 minutes", nor ``20`` "0 minutes")."""
+    if seconds >= 60 and seconds % 60 == 0:
+        return _plural(int(seconds // 60), "minute")
+    return _plural(round(seconds), "second")
 
 
 def _plural(n: int, word: str) -> str:
@@ -1180,7 +1210,7 @@ def _tasks_line(facts: Facts, notes: Notes, live: bool, room: int | None) -> str
     if live and affined:
         ttl = holds.get("affinity_ttl_s")
         after = (
-            f"after {_plural(round(ttl / 60), 'minute')} without running"
+            f"after {_ttl_words(ttl)} without running"
             if isinstance(ttl, int | float) and ttl > 0
             else "once its session has been idle long enough"
         )
@@ -1386,11 +1416,11 @@ def supervisor_json_section(facts: Facts) -> str:
         ("5h util", _util(d.get("last_5h_util_pct", "?"))),
         ("weekly util", f"{d.get('last_weekly_util_pct', '?')}%"),
         ("in_flight", len(d.get("in_flight") or [])),
-        ("since", d.get("since", "?")),
-        ("scheduled_wakeup", d.get("scheduled_wakeup_at", "-")),
-        ("5h reset_at", d.get("last_5h_reset_at", "?") or "—"),
-        ("weekly reset_at", d.get("last_weekly_reset_at", "?")),
-        ("drift", d.get("last_drift_message", "") or "-"),
+        ("since", _nullable(d, "since", "?")),
+        ("scheduled_wakeup", _nullable(d, "scheduled_wakeup_at", "-")),
+        ("5h reset_at", _nullable(d, "last_5h_reset_at", "?")),
+        ("weekly reset_at", _nullable(d, "last_weekly_reset_at", "?")),
+        ("drift", _cell(d.get("last_drift_message"), empty="-")),
         ("last saved", saved),
     ]
     out = [
@@ -1435,7 +1465,7 @@ def accounts_section(facts: Facts) -> str:
     out.append("|---|---:|---:|---:|:-:|---|---|---|")
     for row in data.get("accounts") or []:
         limit = row.get("max_concurrency")
-        error = (row.get("policy_error") or "").replace("|", r"\|")
+        error = _cell(row.get("policy_error"), empty="")
         catch_up = _parse_time(row.get("weekly_catch_up_at"))
         out.append(
             f"| {row.get('name')} | {'—' if limit is None else limit} "
@@ -1540,7 +1570,7 @@ def per_account_section(facts: Facts) -> str:
         out += ["", "_Per-account drift messages:_", ""]
         for name, msg in drift_rows:
             # Pipe-escaped so a markdown renderer does not cut the bullet short.
-            safe = msg.replace("|", "\\|")
+            safe = _cell(msg, empty="")
             out.append(f"- `{name}`: {safe}")
     return "\n".join(out) + "\n"
 
@@ -1635,8 +1665,7 @@ def holds_section(facts: Facts) -> str:
             "|---|---|---|",
         ]
         out += [
-            f"| {r.get('task_id')} | {r.get('since')} | "
-            f"{str(r.get('reason')).replace('|', chr(92) + '|')} |"
+            f"| {r.get('task_id')} | {r.get('since')} | {_cell(r.get('reason'), empty='')} |"
             for r in review
         ]
     turned_back = turned_back_words(facts)
