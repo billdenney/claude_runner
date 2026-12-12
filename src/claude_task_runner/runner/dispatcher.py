@@ -44,6 +44,7 @@ ProcessPoolExecutor) when ``target_concurrency > 1``.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import io
 import json
@@ -2258,7 +2259,7 @@ def dispatch(
     # that cannot start a worker does not run the hook for every task.
     try:
         spawn_env, sudo_prefix, secret_stdin = _account_spawn(
-            backend, claude_config_dir, linux_user
+            backend, claude_config_dir, linux_user, task.id
         )
     except Exception as exc:
         return _defer_unstartable(unstartable, exc)
@@ -3585,8 +3586,10 @@ def _hand_over_secrets(process: subprocess.Popen[str], text: str) -> None:
     """Write ``text`` to the worker's standard input and close it.
 
     The worker's ``sh`` reads the secrets and then ``exec``s the command, so the pipe is closed
-    at once and the command runs with an empty standard input. A worker that has already gone
-    (the pipe is broken) is reaped as any other exit, with the reason in its own log.
+    at once and the command runs with an empty standard input. ``process.stdin`` is dropped
+    with it: ``communicate`` flushes a standard input it still holds, which is an error once it
+    is closed. A worker that has already gone (the pipe is broken) is reaped as any other exit,
+    with the reason in its own log.
     """
     stdin = process.stdin
     if stdin is None:  # pragma: no cover - Popen was given a pipe
@@ -3598,14 +3601,23 @@ def _hand_over_secrets(process: subprocess.Popen[str], text: str) -> None:
         logger.warning(
             "could not hand the account's secrets to the worker (pid %s): %s", process.pid, exc
         )
+        with contextlib.suppress(OSError, ValueError):
+            stdin.close()
+    process.stdin = None
 
 
 def _account_spawn(
-    backend: Backend, config_dir: str, linux_user: str | None
+    backend: Backend, config_dir: str, linux_user: str | None, task_id: str
 ) -> tuple[dict[str, str] | None, list[str], str | None]:
-    """The worker's environment (``None``: the supervisor's), the ``sudo`` prefix of its
-    command line (empty: none), and what goes on its standard input (``None``: nothing), for
-    its account.
+    """The worker's environment (``None``: the one ``sudo`` builds), the ``sudo`` prefix of
+    its command line (empty: none), and what goes on its standard input (``None``: nothing),
+    for its account and task.
+
+    The worker's own environment is the supervisor's plus ``TASK_ID`` (the ``agent-stop-and-ask``
+    skill needs it to know it runs under the runner, and for the sidecar request's task id)
+    and what the backend adds for the account (``claude``: ``CLAUDE_CONFIG_DIR`` and its
+    token). For a worker run as another user it is the ``env`` pairs of the ``sudo`` command,
+    which is all that crosses.
 
     The variables of the account that hold a secret (``claude``: its long-lived OAuth token)
     are the standard input of a worker run as another user: a ``sudo`` wrapper that carries
@@ -3630,7 +3642,9 @@ def _account_spawn(
         additions = backend.account_env(config_dir)
     except BackendUnavailable as exc:
         raise DispatchError(str(exc)) from exc
-    spawn_env: dict[str, str] | None = {**os.environ, **additions} if additions else None
+    secrets = {k: v for k, v in additions.items() if SECRET_ENV_NAME.search(k)}
+    worker_env = {"TASK_ID": task_id, **{k: v for k, v in additions.items() if k not in secrets}}
+    spawn_env: dict[str, str] | None = {**os.environ, **worker_env, **secrets}
 
     # Multi-Linux-user dispatch: when the resolved account has a
     # `linux_user` set and it differs from the supervisor's own user,
@@ -3656,10 +3670,7 @@ def _account_spawn(
                 worker_home = str(user_home(linux_user))
             except ConfigDirError as exc:
                 raise DispatchError(str(exc)) from exc
-        env_pairs = {
-            k: v for k, v in additions.items() if k != "HOME" and not SECRET_ENV_NAME.search(k)
-        }
-        secrets = {k: v for k, v in additions.items() if SECRET_ENV_NAME.search(k)}
+        env_pairs = {k: v for k, v in worker_env.items() if k != "HOME"}
         try:
             command = sudo_command(linux_user, [], home=worker_home, env=env_pairs, secrets=secrets)
         except SudoUnavailable as exc:

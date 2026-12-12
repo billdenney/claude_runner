@@ -115,17 +115,6 @@ def sudo_command(
     )
 
 
-def sudo_argv(
-    linux_user: str,
-    argv: Sequence[str],
-    *,
-    home: str | None = None,
-    env: Mapping[str, str] | None = None,
-) -> list[str]:
-    """:func:`sudo_command` for a command with no secrets, as its command line."""
-    return sudo_command(linux_user, argv, home=home, env=env).argv
-
-
 def capture_refusal(linux_user: str | None) -> str | None:
     """Why the TTY usage capture cannot read the usage of an account run as ``linux_user``.
 

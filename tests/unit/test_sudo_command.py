@@ -10,7 +10,6 @@ from claude_task_runner.as_user import run_as_user
 from claude_task_runner.config.linux_user import (
     SECRET_ENV_NAME,
     SudoUnavailable,
-    sudo_argv,
     sudo_command,
 )
 
@@ -70,13 +69,11 @@ class TestNoSecretInTheCommandLine:
         assert SECRET_ENV_NAME.search(name)
         with pytest.raises(ValueError, match=r"looks like a secret"):
             sudo_command("bob", ["x"], env={name: "v"})
-        with pytest.raises(ValueError, match=r"looks like a secret"):
-            sudo_argv("bob", ["x"], env={name: "v"})
 
     @pytest.mark.parametrize("name", ["HOME", "CLAUDE_CONFIG_DIR", "PATH", "LANG"])
     def test_ordinary_names_are_not_taken_for_secrets(self, name: str) -> None:
         assert not SECRET_ENV_NAME.search(name)
-        assert sudo_argv("bob", ["x"], env={name: "v"})[-2:] == [f"{name}=v", "x"]
+        assert sudo_command("bob", ["x"], env={name: "v"}).argv[-2:] == [f"{name}=v", "x"]
 
     @pytest.mark.parametrize("bad", ["a b", "1A", "A=B", "A;B", ""])
     def test_a_name_that_is_not_a_variable_is_refused(self, bad: str) -> None:

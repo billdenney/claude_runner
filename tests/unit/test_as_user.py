@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from claude_task_runner.as_user import AsUserError, ask, run_as_user
-from claude_task_runner.config.linux_user import SudoUnavailable, sudo_argv
+from claude_task_runner.config.linux_user import SudoUnavailable, sudo_command
 
 
 @pytest.fixture(autouse=True)
@@ -50,15 +50,15 @@ class TestTheOneCommandLineBuilder:
     def test_sudo_is_not_optional(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr("shutil.which", lambda *a, **k: None)
         with pytest.raises(SudoUnavailable, match=r"sudo not on PATH"):
-            sudo_argv("bob", ["true"])
+            sudo_command("bob", ["true"])
 
     def test_with_a_home_it_is_the_whole_environment(self) -> None:
-        assert sudo_argv("bob", ["claude", "-p"], home="/home/bob") == [
+        assert sudo_command("bob", ["claude", "-p"], home="/home/bob").argv == [
             "/usr/bin/sudo", "-n", "-u", "bob", "env", "HOME=/home/bob", "claude", "-p",
         ]  # fmt: skip
 
     def test_without_one_it_is_the_plain_command(self) -> None:
-        assert sudo_argv("bob", ["true"]) == ["/usr/bin/sudo", "-n", "-u", "bob", "true"]
+        assert sudo_command("bob", ["true"]).argv == ["/usr/bin/sudo", "-n", "-u", "bob", "true"]
 
 
 class TestRunning:
