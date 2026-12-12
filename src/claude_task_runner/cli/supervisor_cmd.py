@@ -88,14 +88,22 @@ def _count_in_flight(queue_dir: Path) -> int:
     return n
 
 
-def _build_tty_source(settings: object, queue_path: Path, *, config_dir: str) -> ClaudeUsageSource:
-    """Build a TTY usage source against an account's ``config_dir``."""
+def _build_tty_source(
+    settings: object, queue_path: Path, *, config_dir: str, linux_user: str | None
+) -> ClaudeUsageSource:
+    """Build a TTY usage source against an account's ``config_dir``.
+
+    Never for an account that runs as another Linux user: the capture runs ``claude`` as
+    the supervisor (settings validation refuses that combination, and the source refuses
+    it again).
+    """
     return ClaudeUsageSource(
         settings.usage,  # type: ignore[attr-defined]
         RealClock(),
         captures_dir=_captures_dir(queue_path),
         claude_executable=settings.claude.executable,  # type: ignore[attr-defined]
         claude_config_dir=config_dir,
+        linux_user=linux_user,
     )
 
 
@@ -151,7 +159,7 @@ def _build_per_account_source(
         # The TTY capture reads the account's claude.ai login whether or
         # not a long-lived token exists; without that login it fails with
         # UsageCaptureLoginRequired (ADR-0039). No composite to undo.
-        return _build_tty_source(settings, queue_path, config_dir=config_dir)
+        return _build_tty_source(settings, queue_path, config_dir=config_dir, linux_user=linux_user)
     if mode == "api":
         return _build_api_source(settings, config_dir=config_dir, linux_user=linux_user)
     if mode == "api_then_tty":
@@ -159,7 +167,9 @@ def _build_per_account_source(
             return _build_api_source(settings, config_dir=config_dir, linux_user=linux_user)
         return ApiThenTtyUsageSource(
             api=_build_api_source(settings, config_dir=config_dir, linux_user=linux_user),
-            tty=_build_tty_source(settings, queue_path, config_dir=config_dir),
+            tty=_build_tty_source(
+                settings, queue_path, config_dir=config_dir, linux_user=linux_user
+            ),
         )
     raise ValueError(f"unknown [usage].source: {mode!r}")
 

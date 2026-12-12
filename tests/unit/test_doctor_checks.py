@@ -1305,6 +1305,7 @@ def test_check_skills_installed_an_account_directory_that_cannot_be_worked_out(
     monkeypatch.setattr(linux_user_mod, "current_username", lambda: "alice")
     path = tmp_path / "claude_runner.toml"
     path.write_text(
+        '[usage]\nsource = "api"\n\n'
         '[[accounts]]\nname = "ghost"\nconfig_dir = ""\nlinux_user = "no-such-user-zz9"\n'
     )
     result = check_skills_installed(load_settings(path))
@@ -1855,13 +1856,14 @@ def test_all_checks_missing_queue_leaves_out_the_queue_checks(
         "account_policies",
         "dispatch_pct_legacy",
         "account_sudo",
+        "usage_capture_accounts",
         "queue_perms_multi_user",
         "global_lock",
         "queue_layout",
         "skills_installed",
         "watchdog_installed",
     ]
-    assert results[9].status is CheckStatus.FAIL
+    assert results[10].status is CheckStatus.FAIL
     assert not gone.exists()
 
 
@@ -1871,7 +1873,7 @@ def test_all_checks_existing_queue_runs_the_queue_checks(
     """The contrast to the test above: the same battery plus the queue checks."""
     present = [fn().name for fn in all_checks(settings, queue_dir)]
     missing = [fn().name for fn in all_checks(settings, tmp_path / "gone")]
-    assert present[10:17] == _QUEUE_CHECKS
+    assert present[11:18] == _QUEUE_CHECKS
     assert [name for name in present if name not in _QUEUE_CHECKS] == missing
 
 

@@ -1209,6 +1209,45 @@ def check_skills_installed(settings: Settings) -> CheckResult:
     )
 
 
+def check_usage_capture_accounts(settings: Settings) -> CheckResult:
+    """No account that runs as another Linux user is read through the TTY capture.
+
+    The capture runs ``claude`` as the supervisor, so for such an account it would report
+    the supervisor's own usage under the account's name (or write the other user's
+    directory as the supervisor). Settings validation refuses the combination when the
+    settings load; this is the check for settings that got here another way, and it names
+    each account with the way out (``[usage].source = "api"``).
+    """
+    from claude_task_runner.config.linux_user import capture_refusal
+
+    if settings.usage.source == "api":
+        return CheckResult(
+            name="usage_capture_accounts",
+            status=CheckStatus.PASS,
+            detail='[usage].source = "api": no account is read through the TTY capture',
+        )
+    problems = [
+        f"{acct.name}: {refusal}"
+        for acct in settings.accounts
+        if (refusal := capture_refusal(acct.linux_user)) is not None
+    ]
+    if problems:
+        return CheckResult(
+            name="usage_capture_accounts",
+            status=CheckStatus.FAIL,
+            detail=(
+                f"{len(problems)} account(s) run as another Linux user and "
+                f"[usage].source = {settings.usage.source!r} reads them through the TTY capture"
+            ),
+            remediation="\n".join(problems),
+        )
+    return CheckResult(
+        name="usage_capture_accounts",
+        status=CheckStatus.PASS,
+        detail="every account the TTY capture reads runs as the supervisor's own user",
+    )
+
+
 def check_api_usage_source(settings: Settings) -> CheckResult:
     """Probe the API usage source against each configured account.
 
@@ -1557,6 +1596,7 @@ def all_checks(
         lambda: check_account_policies(settings),
         lambda: check_dispatch_pct_legacy(settings, queue_dir),
         lambda: check_account_sudo(settings),
+        lambda: check_usage_capture_accounts(settings),
         lambda: check_queue_perms_for_linux_users(settings, queue_dir),
         lambda: check_global_lock(settings),
         lambda: check_queue_layout(settings, queue_dir),

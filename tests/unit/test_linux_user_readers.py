@@ -160,5 +160,6 @@ class TestTheSupervisorsSourceBuilders:
         monkeypatch.setattr(api_source, "ApiUsageSource", Fake)
         data = load_defaults()
         data["accounts"] = [{"name": "a", "config_dir": "", "linux_user": "bob"}]
+        data["usage"] = {**data["usage"], "source": "api"}
         check_api_usage_source(Settings.model_validate(data))
         assert (seen[0]["config_dir"], seen[0]["linux_user"]) == ("", "bob")

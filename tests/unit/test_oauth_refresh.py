@@ -41,6 +41,7 @@ from claude_task_runner.usage.oauth_refresh import (
 class _FakeAccount:
     name: str
     config_dir: str
+    linux_user: str | None = None
 
 
 def _reading() -> UsageReading:
@@ -70,6 +71,7 @@ def test_refresh_returns_inner_reading_on_success(tmp_path: Path) -> None:
             settings=settings,
             captures_dir=tmp_path,
             clock=RealClock(),
+            linux_user=None,
         )
     assert out.five_hour.utilization_pct == 8
     assert out.seven_day.utilization_pct == 76
@@ -97,6 +99,7 @@ def test_refresh_wraps_inner_exceptions(tmp_path: Path, inner_exc: Exception) ->
             settings=settings,
             captures_dir=tmp_path,
             clock=RealClock(),
+            linux_user=None,
         )
     assert exc_info.value.__cause__ is inner_exc
 

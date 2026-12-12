@@ -37,6 +37,25 @@ def needs_sudo(linux_user: str | None) -> bool:
     return bool(linux_user) and linux_user != current_username()
 
 
+def capture_refusal(linux_user: str | None) -> str | None:
+    """Why the TTY usage capture cannot read the usage of an account run as ``linux_user``.
+
+    The capture starts ``claude`` as the supervisor, with the supervisor's own login. For an
+    account that runs as another user it would report the supervisor's usage under that
+    account's name (an empty ``config_dir``), or prepare and read the other user's
+    directory as the supervisor (a set one). Running it through ``sudo`` is not supported;
+    the API source reads that user's own token. ``None`` for the supervisor's own user.
+    """
+    if not needs_sudo(linux_user):
+        return None
+    return (
+        f"the TTY usage capture runs claude as the supervisor, not as {linux_user!r}, so it "
+        f"would report the supervisor's own usage for this account, or write {linux_user!r}'s "
+        'directory as the supervisor; set [usage].source = "api", which reads that user\'s '
+        "own token"
+    )
+
+
 def sudo_problem(linux_user: str | None) -> str | None:
     """Why a worker for ``linux_user`` cannot be started, or ``None``.
 
