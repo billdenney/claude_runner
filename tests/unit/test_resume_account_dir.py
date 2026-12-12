@@ -158,3 +158,52 @@ class TestForceDispatch:
     ) -> None:
         _seed_session(home / ".claude")
         assert self._plan(queue_dir).strategy is ResumeStrategy.FRESH
+
+
+class TestAPlaceThatCannotBeSearchedIsNotNoSession:
+    """The attempt is not dispatched: planning FRESH would throw the session away."""
+
+    @staticmethod
+    def _lookup_fails(*args: Any, **kwargs: Any) -> Any:
+        from claude_task_runner.runner.session import SessionLookupError
+
+        raise SessionLookupError("could not ask 'bob' whether session s is under /x")
+
+    def test_the_dispatch_thread_logs_it_and_starts_nothing(
+        self, queue_dir: Path, home: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        task = Task(id="t", title="t", prompt="p")
+        write_state_atomic(
+            TaskState(task_id="t", status="failed", session_id=SESSION_ID),
+            state_path_for(queue_dir, "t"),
+        )
+
+        def never(**kwargs: Any) -> Any:
+            raise AssertionError("a worker was started")
+
+        with (
+            patch("claude_task_runner.runner.orchestrator.plan_next_spawn", self._lookup_fails),
+            patch.object(dispatcher_mod, "dispatch", side_effect=never),
+            caplog.at_level("ERROR", logger="claude_task_runner.runner.orchestrator"),
+        ):
+            _dispatch_one_safely(
+                task, queue_dir, _thread_settings(), RealClock(), "claude", "", "bob", "default"
+            )
+        assert any(
+            "task t is not dispatched: could not ask 'bob'" in r.getMessage()
+            for r in caplog.records
+        )
+        assert not any(r.exc_info for r in caplog.records)  # an answer, not a traceback
+
+    def test_force_dispatch_refuses_naming_it(self, queue_dir: Path, home: Path) -> None:
+        _make_task(queue_dir, "t1")
+        _seed_sessioned_state(queue_dir, "t1", session_id=SESSION_ID, session_account="personal")
+        settings = _multi_account_settings(queue_dir)
+        settings.session = SessionSettings(max_resume_attempts=3)
+        with (
+            patch.object(fd_mod, "plan_next_spawn", self._lookup_fails),
+            pytest.raises(fd_mod.ForceDispatchError, match=r"task t1: could not ask 'bob'"),
+        ):
+            fd_mod.dispatch_synchronously(
+                task_id="t1", queue_dir=queue_dir, settings=settings, clock=RealClock()
+            )

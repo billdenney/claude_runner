@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,7 @@ from claude_task_runner.queue.schema import Task, TaskState
 from claude_task_runner.runner.session import (
     CONTINUATION_PROMPT,
     ResumeStrategy,
+    SessionLookupError,
     plan_next_spawn,
     session_jsonl_exists,
 )
@@ -200,14 +202,15 @@ class TestPlanNextSpawnAccountDir:
         self, task: Task, home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Dispatch runs it through ``sudo -n -u`` with no CLAUDE_CONFIG_DIR, so claude
-        keeps its sessions in that user's ``~/.claude``, not the supervisor's."""
+        keeps its sessions in that user's ``~/.claude``, not the supervisor's; that user is
+        asked, since its home may be one the supervisor cannot enter."""
         import pwd
         from types import SimpleNamespace
 
-        from claude_task_runner.config import linux_user as linux_user_mod
+        from ._fake_sudo import install
 
         bobs = tmp_path / "bobs-home"
-        monkeypatch.setattr(linux_user_mod, "current_username", lambda: "alice")
+        fake = install(monkeypatch)
         monkeypatch.setattr(pwd, "getpwnam", lambda name: SimpleNamespace(pw_dir=str(bobs)))
         state = TaskState(task_id=task.id, session_id="sess-1")
         _seed_account_session(home / ".claude", "sess-1")  # the supervisor's, not bob's
@@ -216,6 +219,7 @@ class TestPlanNextSpawnAccountDir:
         _seed_account_session(bobs / ".claude", "sess-1")
         theirs = plan_next_spawn(task, state, settings=_settings(), config_dir="", linux_user="bob")
         assert theirs.strategy is ResumeStrategy.RESUME
+        assert {user for user, _argv, _home in fake.calls} == {"bob"}
 
     @pytest.mark.parametrize("both", [False, True])
     def test_the_account_must_be_named(self, task: Task, tmp_path: Path, both: bool) -> None:
@@ -229,3 +233,92 @@ class TestPlanNextSpawnAccountDir:
                 settings=_settings(),
                 **extra,  # type: ignore[arg-type]
             )
+
+
+class TestAnAccountOfAnotherUserIsAskedNotRead:
+    """``find`` is run as the account's user; a user who cannot be asked is an error."""
+
+    @pytest.fixture
+    def projects(self, tmp_path: Path) -> Path:
+        path = tmp_path / "bobs" / "projects"
+        (path / "slug").mkdir(parents=True)
+        (path / "slug" / "sess-1.jsonl").write_text("{}")
+        return path
+
+    def test_the_users_answer_is_yes_or_no(
+        self, projects: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from ._fake_sudo import install
+
+        fake = install(monkeypatch)
+        assert session_jsonl_exists("sess-1", claude_projects_dir=projects, linux_user="bob")
+        assert not session_jsonl_exists("sess-2", claude_projects_dir=projects, linux_user="bob")
+        gone = projects.parent / "elsewhere"
+        assert not session_jsonl_exists("sess-1", claude_projects_dir=gone, linux_user="bob")
+        assert len(fake.calls) == 3
+        assert fake.calls[0][1][:3] == ["sh", "-c", fake.calls[0][1][2]]
+        assert fake.calls[0][1][-2:] == [str(projects), "sess-1"]
+
+    def test_a_sudo_that_refuses_is_an_error_not_no_session(
+        self, projects: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from ._fake_sudo import install
+
+        install(monkeypatch, refuse=True)
+        with pytest.raises(SessionLookupError, match=r"could not ask 'bob' whether session sess-1"):
+            session_jsonl_exists("sess-1", claude_projects_dir=projects, linux_user="bob")
+
+    def test_the_planner_does_not_plan_fresh_when_it_could_not_look(
+        self, task: Task, projects: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from ._fake_sudo import install
+
+        install(monkeypatch, refuse=True)
+        with pytest.raises(SessionLookupError):
+            plan_next_spawn(
+                task,
+                TaskState(task_id=task.id, session_id="sess-1"),
+                settings=_settings(),
+                claude_projects_dir=projects,
+                linux_user="bob",
+            )
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root searches everything")
+    def test_a_directory_the_supervisor_cannot_search_is_an_error_not_no_session(
+        self, tmp_path: Path
+    ) -> None:
+        sealed = tmp_path / "sealed"
+        (sealed / "projects").mkdir(parents=True)
+        sealed.chmod(0)
+        try:
+            with pytest.raises(SessionLookupError, match=r"cannot search .*projects"):
+                session_jsonl_exists("sess-1", claude_projects_dir=sealed / "projects")
+        finally:
+            sealed.chmod(0o755)
+
+    @pytest.mark.parametrize(
+        ("session_id", "plain"),
+        [
+            ("0b5e6d4c-1111-4222-8333-444455556666", True),
+            ("sess_1-a", True),
+            ("", False),
+            (".", False),
+            ("..", False),
+            (".hidden", False),
+            ("../x", False),
+            ("a/b", False),
+            ("a\0b", False),
+            ("a*", False),
+            ("a b", False),
+            ("x" * 129, False),
+        ],
+    )
+    def test_an_id_is_one_plain_file_name(
+        self, tmp_path: Path, session_id: str, plain: bool
+    ) -> None:
+        from claude_task_runner.runner.session import is_session_id
+
+        assert is_session_id(session_id) is plain
+        if not plain:
+            (tmp_path / "projects" / "slug").mkdir(parents=True)
+            assert not session_jsonl_exists(session_id, claude_projects_dir=tmp_path / "projects")

@@ -19,10 +19,13 @@ for the dispatcher. The actual subprocess management is in
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
+from claude_task_runner.as_user import Runner, ask
+from claude_task_runner.config.linux_user import needs_sudo
 from claude_task_runner.config.paths import ConfigDirError, effective_config_dir
 from claude_task_runner.config.schema import SessionSettings
 from claude_task_runner.queue.schema import Task, TaskState
@@ -69,7 +72,36 @@ CONTINUATION_PROMPT = "Continue where you left off."
 forward without restating the full task."""
 
 
-def session_jsonl_exists(session_id: str, *, claude_projects_dir: Path) -> bool:
+SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+"""What a conversation id looks like, for every backend: one file name, with no separator, no
+dot at the start and no glob character, so an id is never taken for a path."""
+
+
+def is_session_id(session_id: str) -> bool:
+    """Whether ``session_id`` is a plain id (:data:`SESSION_ID`) and may be looked up as a file."""
+    return SESSION_ID.fullmatch(session_id) is not None
+
+
+class SessionLookupError(RuntimeError):
+    """The place a session would be kept could not be searched. It is not "no session": a
+    resume the runner could not look for must not start the task again from its prompt."""
+
+
+_FIND_SESSION = (
+    'if test -d "$1"; then '
+    'if find "$1" -mindepth 2 -maxdepth 2 -name "$2.jsonl" -print -quit | grep -q .; '
+    "then echo yes; else echo no; fi; else echo no; fi"
+)
+"""What the account's user runs: ``yes`` when ``<projects>/<slug>/<id>.jsonl`` is there."""
+
+
+def session_jsonl_exists(
+    session_id: str,
+    *,
+    claude_projects_dir: Path,
+    linux_user: str | None = None,
+    run: Runner | None = None,
+) -> bool:
     """True iff a JSONL for ``session_id`` is found under ``claude_projects_dir``.
 
     Scans recursively because Claude Code namespaces sessions by
@@ -78,16 +110,32 @@ def session_jsonl_exists(session_id: str, *, claude_projects_dir: Path) -> bool:
     the account the session lives in (:func:`config.paths.effective_config_dir`):
     each account keeps its sessions under its own ``CLAUDE_CONFIG_DIR``, so
     ``claude --resume`` finds a session only when run with that account's.
+
+    An account that runs as another user keeps it in that user's home, which the
+    supervisor may not be able to enter: the user is asked (``find`` as that user,
+    :mod:`as_user`). An id that is not a plain id is no session. A place that cannot be
+    searched, or a user who cannot be asked, is a :class:`SessionLookupError`, never "no".
     """
-    base = claude_projects_dir
-    if not base.exists():
+    if not is_session_id(session_id):
         return False
+    base = claude_projects_dir
+    if needs_sudo(linux_user):
+        found = ask(str(linux_user), _FIND_SESSION, str(base), session_id, run=run)
+        if found is None:
+            raise SessionLookupError(
+                f"could not ask {linux_user!r} whether session {session_id} is under {base} "
+                "(sudo -n -u must be allowed to run sh as that user)"
+            )
+        return found
     target = f"{session_id}.jsonl"
-    for project_dir in base.iterdir():
-        if not project_dir.is_dir():
-            continue
-        if (project_dir / target).exists():
-            return True
+    try:
+        if not base.exists():
+            return False
+        for project_dir in base.iterdir():
+            if project_dir.is_dir() and (project_dir / target).exists():
+                return True
+    except OSError as exc:
+        raise SessionLookupError(f"cannot search {base} for session {session_id}: {exc}") from exc
     return False
 
 
@@ -124,7 +172,9 @@ def plan_next_spawn(
     whenever it has one (ADR-0024). A ``config_dir`` that cannot be expanded
     finds no session, so the plan is FRESH and the dispatch then refuses the
     same directory with its own reason. ``claude_projects_dir`` names the ``projects`` folder
-    itself, for a caller that already has it.
+    itself, for a caller that already has it. Raises :class:`SessionLookupError` when the
+    place cannot be searched (:func:`session_jsonl_exists`): the attempt is not dispatched,
+    since planning FRESH would throw the session away.
     """
     if (config_dir is None) == (claude_projects_dir is None):
         raise ValueError("plan_next_spawn needs exactly one of config_dir and claude_projects_dir")
@@ -152,7 +202,9 @@ def plan_next_spawn(
                 "task %s plans FRESH, its account's config_dir is unusable: %s", task.id, exc
             )
             return fresh
-    if not session_jsonl_exists(state.session_id, claude_projects_dir=projects):
+    if not session_jsonl_exists(
+        state.session_id, claude_projects_dir=projects, linux_user=linux_user
+    ):
         return fresh
 
     return SpawnPlan(

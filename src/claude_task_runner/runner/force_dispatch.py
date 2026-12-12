@@ -67,7 +67,7 @@ from claude_task_runner.runner import readiness
 from claude_task_runner.runner.account_dispatch import account_in_flight_count, dispatch_headroom
 from claude_task_runner.runner.effort_levels import UnknownEffortLevel, validate_effort
 from claude_task_runner.runner.in_flight import DispatchSlot, to_in_flight_records
-from claude_task_runner.runner.session import plan_next_spawn
+from claude_task_runner.runner.session import SessionLookupError, plan_next_spawn
 from claude_task_runner.runner.spawn_gate import SpawnGate
 from claude_task_runner.supervisor.states import InFlightRecord
 
@@ -712,13 +712,16 @@ def dispatch_synchronously(
         raise ForceDispatchError(f"task {task.id}: {pick.reason}")
     picked = pick.account
 
-    plan = plan_next_spawn(
-        task,
-        state,
-        settings=settings.session,
-        config_dir=picked.config_dir,
-        linux_user=picked.linux_user,
-    )
+    try:
+        plan = plan_next_spawn(
+            task,
+            state,
+            settings=settings.session,
+            config_dir=picked.config_dir,
+            linux_user=picked.linux_user,
+        )
+    except SessionLookupError as exc:
+        raise ForceDispatchError(f"task {task.id}: {exc}") from exc
     outcome = dispatcher_mod.dispatch(
         task=task,
         state=state,
