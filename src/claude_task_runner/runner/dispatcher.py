@@ -66,6 +66,7 @@ from typing import IO
 
 from claude_task_runner import process_signals
 from claude_task_runner.clock import Clock, utc_from_timestamp
+from claude_task_runner.config.linux_user import SudoUnavailable, sudo_command, sudo_problem
 from claude_task_runner.config.linux_user import current_username as _resolve_self_user
 from claude_task_runner.config.paths import (
     ConfigDirError,
@@ -2278,7 +2279,7 @@ def dispatch(
     # The account's checks run before the pre-dispatch hook, so an account
     # that cannot start a worker does not run the hook for every task.
     try:
-        spawn_env, sudo_prefix = _account_spawn(claude_config_dir, linux_user)
+        spawn_env, sudo_prefix, secret_stdin = _account_spawn(claude_config_dir, linux_user)
     except Exception as exc:
         return _defer_unstartable(unstartable, exc)
 
@@ -2450,12 +2451,17 @@ def dispatch(
             bufsize=1,
             cwd=str(task.working_dir) if task.working_dir else None,
             env=spawn_env,
+            # The pipe the account's secrets are handed over on, when it has any (and the
+            # supervisor's own stdin otherwise).
+            stdin=subprocess.PIPE if secret_stdin is not None else None,
             # New session ⇒ the subprocess is a process-group leader, so a
             # cap-kill (`_terminate`) can `os.killpg` the whole group and
             # reap children `claude` forked (MCP servers, shelled-out
             # git/Rscript). Without this the children survive as orphans.
             start_new_session=True,
         )
+        if secret_stdin is not None:
+            _hand_over_secrets(process, secret_stdin)
     except Exception as exc:
         # No worker started: a working_dir that is not there, a log file
         # that cannot be opened (OSError), an argument Popen refuses
@@ -3574,11 +3580,36 @@ def _finalize_state(
     return new_state, run
 
 
+def _hand_over_secrets(process: subprocess.Popen[str], text: str) -> None:
+    """Write ``text`` to the worker's standard input and close it.
+
+    The worker's ``sh`` reads the secrets and then ``exec``s the command, so the pipe is closed
+    at once and the command runs with an empty standard input. A worker that has already gone
+    (the pipe is broken) is reaped as any other exit, with the reason in its own log.
+    """
+    stdin = process.stdin
+    if stdin is None:  # pragma: no cover - Popen was given a pipe
+        return
+    try:
+        stdin.write(text)
+        stdin.close()
+    except (OSError, ValueError) as exc:
+        logger.warning(
+            "could not hand the account's secrets to the worker (pid %s): %s", process.pid, exc
+        )
+
+
 def _account_spawn(
     claude_config_dir: str, linux_user: str | None
-) -> tuple[dict[str, str] | None, list[str]]:
-    """The worker's environment (``None``: the supervisor's) and the
-    ``sudo`` prefix of its command line (empty: none), for its account.
+) -> tuple[dict[str, str] | None, list[str], str | None]:
+    """The worker's environment (``None``: the supervisor's), the ``sudo`` prefix of its
+    command line (empty: none), and what goes on its standard input (``None``: nothing), for
+    its account.
+
+    The long-lived OAuth token of an account run as another user is the standard input: a
+    ``sudo`` wrapper that carries it in its arguments shows it to every local user in
+    ``/proc/<pid>/cmdline`` for as long as the worker runs
+    (:func:`config.linux_user.sudo_command`).
 
     Raises :class:`DispatchError` when the account cannot start a worker:
     its ``CLAUDE_CONFIG_DIR`` cannot be expanded, does not exist or cannot
@@ -3629,10 +3660,10 @@ def _account_spawn(
     # explicit ``env`` wrapper because sudo defaults strip the
     # supervisor's environment from the target's session.
     prefix: list[str] = []
+    stdin_text: str | None = None
     if linux_user and _resolve_self_user() != linux_user:
-        sudo_path = shutil.which("sudo")
-        if sudo_path is None:
-            raise DispatchError(f"linux_user={linux_user!r} requested but sudo not on PATH")
+        if (problem := sudo_problem(linux_user)) is not None:
+            raise DispatchError(problem)
         # HOME is pinned to that user's home, not left to sudo's env_reset (a sudoers
         # policy may keep the caller's HOME): where the worker's claude keeps its state,
         # and so where the planner and the readers look (config.paths.effective_config_dir),
@@ -3641,25 +3672,34 @@ def _account_spawn(
             worker_home = user_home(linux_user)
         except ConfigDirError as exc:
             raise DispatchError(str(exc)) from exc
-        env_pairs: list[str] = [f"HOME={worker_home}"]
+        env_pairs: dict[str, str] = {}
+        secrets: dict[str, str] = {}
         if spawn_env is not None:
-            env_pairs.append(f"CLAUDE_CONFIG_DIR={spawn_env['CLAUDE_CONFIG_DIR']}")
+            env_pairs["CLAUDE_CONFIG_DIR"] = spawn_env["CLAUDE_CONFIG_DIR"]
             # PR 14: propagate the long-lived OAuth token across the
             # sudo boundary too — sudo's default env_reset would strip
             # CLAUDE_CODE_OAUTH_TOKEN. Without this the per-account
             # token would only affect the supervisor's own dispatches,
-            # not the multi-Linux-user spawn (PR 3) target shells.
+            # not the multi-Linux-user spawn (PR 3) target shells. It goes on
+            # the worker's stdin, never in the command line.
             if "CLAUDE_CODE_OAUTH_TOKEN" in spawn_env:
-                env_pairs.append(f"CLAUDE_CODE_OAUTH_TOKEN={spawn_env['CLAUDE_CODE_OAUTH_TOKEN']}")
+                secrets["CLAUDE_CODE_OAUTH_TOKEN"] = spawn_env["CLAUDE_CODE_OAUTH_TOKEN"]
         # Propagate explicit env via `env` so sudo's default
         # env_reset behaviour doesn't drop CLAUDE_CONFIG_DIR.
-        prefix = [sudo_path, "-n", "-u", linux_user, "env", *env_pairs]
+        try:
+            command = sudo_command(
+                linux_user, [], home=str(worker_home), env=env_pairs, secrets=secrets
+            )
+        except SudoUnavailable as exc:
+            raise DispatchError(str(exc)) from exc
+        prefix = command.argv
+        stdin_text = command.stdin
         # Once the subprocess transitions to <linux_user>, the
         # supervisor's own env stops mattering — the env=... arg to
         # Popen below would only apply to the sudo invocation itself.
         # Clear it so we don't fight the sudo prefix.
         spawn_env = None
-    return spawn_env, prefix
+    return spawn_env, prefix, stdin_text
 
 
 def _task_spawn(

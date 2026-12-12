@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
 
@@ -42,23 +44,86 @@ class SudoUnavailable(RuntimeError):
     """``sudo`` is not on ``PATH``, so a command cannot be run as another user."""
 
 
-def sudo_argv(linux_user: str, argv: Sequence[str], *, home: str | None = None) -> list[str]:
+SECRET_ENV_NAME = re.compile(r"TOKEN|SECRET|PASSW(?:OR)?D|API_?KEY|CREDENTIAL|PRIVATE_?KEY", re.I)
+"""Environment variable names that hold a secret. A secret is never put on a command line, where
+``/proc/<pid>/cmdline`` shows it to every local user for as long as ``sudo`` runs."""
+
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+@dataclass(frozen=True)
+class SudoCommand:
+    """A command run as another user: its command line, and what goes on its standard input."""
+
+    argv: list[str]
+    stdin: str | None = None
+    """The secrets, one per line, in the order they are read; ``None`` when there are none.
+    The caller opens a pipe, writes this, and closes it."""
+
+
+def sudo_command(
+    linux_user: str,
+    argv: Sequence[str],
+    *,
+    home: str | None = None,
+    env: Mapping[str, str] | None = None,
+    secrets: Mapping[str, str] | None = None,
+) -> SudoCommand:
     """``argv`` run as ``linux_user``: the one place a ``sudo`` command line is built.
 
-    ``sudo -n -u <user> env HOME=<home> <argv>``: ``-n`` fails instead of asking for a
-    password, and the ``env`` wrapper is the whole environment the command gets, so the
-    supervisor's own (tokens, keys) does not cross. With no ``home`` the command is
-    ``sudo -n -u <user> <argv>``, for a question that does not read ``HOME`` (a ``test``, a
-    ``find``) and so needs no user lookup. Raises :class:`SudoUnavailable` when ``sudo`` is
-    not on ``PATH``; there is no fallback to a bare ``sudo``.
+    ``sudo -n -u <user> env HOME=<home> NAME=value... <argv>``: ``-n`` fails instead of asking
+    for a password, and the ``env`` wrapper is the whole environment the command gets, so the
+    supervisor's own (tokens, keys) does not cross. With no ``home`` and no ``env`` the command
+    is ``sudo -n -u <user> <argv>``, for a question that does not read ``HOME`` (a ``test``, a
+    ``find``) and so needs no user lookup. Raises :class:`SudoUnavailable` when ``sudo`` is not
+    on ``PATH``; there is no fallback to a bare ``sudo``.
+
+    ``env`` holds what is safe to show: it is on the command line. A name that looks like a
+    secret (:data:`SECRET_ENV_NAME`) there is a :class:`ValueError`. A secret is passed in
+    ``secrets`` and travels on the command's standard input: the user's own ``sh`` reads one line
+    per name, exports it, and ``exec``s the command, so it is in neither ``sudo``'s arguments nor
+    its environment, only in the environment of the command, which is the user's. The caller writes
+    :attr:`SudoCommand.stdin` to the pipe. This needs ``sudo`` to let the supervisor run ``sh``
+    as the user, which the supervisor needs anyway (the doctor's ``account_sudo`` asks).
     """
     sudo = shutil.which("sudo")
     if sudo is None:
         raise SudoUnavailable(f"linux_user={linux_user!r} requested but sudo not on PATH")
-    prefix = [sudo, "-n", "-u", linux_user]
+    pairs = dict(env or {})
+    for name in pairs:
+        if SECRET_ENV_NAME.search(name):
+            raise ValueError(
+                f"{name} looks like a secret: pass it as `secrets`, not in the command line"
+            )
     if home is not None:
-        prefix += ["env", f"HOME={home}"]
-    return [*prefix, *argv]
+        pairs = {"HOME": home, **pairs}
+    prefix = [sudo, "-n", "-u", linux_user]
+    if pairs:
+        prefix += ["env", *(f"{k}={v}" for k, v in pairs.items())]
+    if not secrets:
+        return SudoCommand([*prefix, *argv])
+    for name, value in secrets.items():
+        if not _ENV_NAME.fullmatch(name):
+            raise ValueError(f"{name!r} is not an environment variable name")
+        if "\n" in value or "\0" in value:
+            raise ValueError(f"the value of {name} holds a line break or a NUL")
+    reads = " && ".join(f"IFS= read -r {n} && export {n}" for n in secrets)
+    script = f'{reads} && exec "$@"'
+    return SudoCommand(
+        [*prefix, "sh", "-c", script, "sh", *argv],
+        "".join(f"{value}\n" for value in secrets.values()),
+    )
+
+
+def sudo_argv(
+    linux_user: str,
+    argv: Sequence[str],
+    *,
+    home: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> list[str]:
+    """:func:`sudo_command` for a command with no secrets, as its command line."""
+    return sudo_command(linux_user, argv, home=home, env=env).argv
 
 
 def capture_refusal(linux_user: str | None) -> str | None:
