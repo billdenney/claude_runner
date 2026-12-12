@@ -240,14 +240,37 @@ class TestTheHookCommand:
         assert self._run(command, self.PAYLOAD, work) == {"decision": "allow"}
         assert self._run(command, self.FORBIDDEN, work)["decision"] == "deny"
 
-    @pytest.mark.parametrize("shadow", ["json.py", "glob.py", "subprocess.py", "os.py", "re.py"])
+    SHADOWS = ("json.py", "glob.py", "subprocess.py", "os.py", "re.py", "shlex.py")
+
+    @pytest.mark.parametrize("shadow", SHADOWS)
     def test_a_module_in_the_workspace_with_a_standard_name_is_not_imported(
         self, settings: AgySettings, home: Path, tmp_path: Path, shadow: str
     ) -> None:
+        # A harmless command is still allowed: a hook that failed on the shadow would
+        # deny it too, so only the allow shows the real modules were used.
         work = tmp_path / "work"
         work.mkdir()
         (work / shadow).write_text("raise SystemExit('the workspace module ran')\n")
         command = self._command(_build(settings, home))
+        assert self._run(command, self.PAYLOAD, work) == {"decision": "allow"}
+        assert self._run(command, self.FORBIDDEN, work)["decision"] == "deny"
+
+    @pytest.mark.skipif(
+        not os.environ.get("CTR_REAL_GIT_GUARD"),
+        reason="CTR_REAL_GIT_GUARD names claude-setup's git-guard.sh",
+    )
+    @pytest.mark.parametrize("shadow", SHADOWS)
+    def test_the_operators_script_does_not_import_them_either(
+        self, settings: AgySettings, home: Path, tmp_path: Path, shadow: str
+    ) -> None:
+        """Through the whole hook command, with claude-setup's real ``git-guard.sh`` in the
+        root: its python reads the payload and judges the command with the real modules."""
+        work = tmp_path / "work"
+        work.mkdir()
+        (work / shadow).write_text("raise SystemExit('the workspace module ran')\n")
+        real = settings.model_copy(update={"git_guard": os.environ["CTR_REAL_GIT_GUARD"]})
+        command = self._command(_build(real, home))
+        assert self._run(command, self.PAYLOAD, work) == {"decision": "allow"}
         assert self._run(command, self.FORBIDDEN, work)["decision"] == "deny"
 
     def test_a_package_called_claude_task_runner_in_the_workspace_is_not_imported(

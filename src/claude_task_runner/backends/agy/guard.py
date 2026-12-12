@@ -53,16 +53,23 @@ import hashlib
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+HOOK_BUDGET_S = 15.0
+"""The whole of one hook run: reading the payload, judging the command (glob expansion
+included) and the operator's guard. ``agy`` ends a hook at the ``timeout`` the root
+writes (:data:`root.HOOK_TIMEOUT_S`, 25 s) and lets the call through, so this stays well
+under it: a call this module could not judge in time is denied by it, not allowed by
+``agy``'s timeout."""
+
 GIT_GUARD_TIMEOUT_S = 12.0
-"""How long the operator's guard may take. ``agy`` ends a hook at 30 s and then lets the
-call through, so this stays well under it, and above the 10 s ``git-guard.sh`` gives its
-own checks."""
+"""How long the operator's guard may take, within :data:`HOOK_BUDGET_S`; above the
+limit ``git-guard.sh`` gives its own checks."""
 
 GIT_GUARD_OWN_LIMIT_S = "8"
 """``GIT_GUARD_TIMEOUT_S`` for ``git-guard.sh``: it answers before this module gives up."""
@@ -102,6 +109,10 @@ DENY_ON_ERROR = json.dumps(
 """What the hook command prints when this module cannot run (see ``root.py``)."""
 
 Runner = Callable[..., "subprocess.CompletedProcess[str]"]
+
+
+class OutOfTime(Exception):
+    """The hook ran out of its budget (:data:`HOOK_BUDGET_S`) before it could judge."""
 
 
 @dataclass(frozen=True)
@@ -267,6 +278,10 @@ def _ask_git_guard(command: str, config: GuardConfig, run: Runner) -> Decision:
     payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}})
     env = dict(os.environ)
     env["GIT_GUARD_TIMEOUT_S"] = GIT_GUARD_OWN_LIMIT_S
+    # The script's own python is the one this hook runs under: the interpreter the
+    # operator named, which the worker cannot write, not whatever ``python3`` the
+    # script's search path finds.
+    env["GIT_GUARD_PYTHON"] = config.hook_python or sys.executable
     try:
         done = run(
             [config.bash, config.git_guard, "--headless"],
@@ -276,6 +291,9 @@ def _ask_git_guard(command: str, config: GuardConfig, run: Runner) -> Decision:
             timeout=config.timeout_s,
             check=False,
             env=env,
+            # Not the worker's working directory: a module or a git config in it must
+            # not be found by what the script starts.
+            cwd="/",
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return Decision(False, f"the git guard could not run ({type(exc).__name__})")
@@ -360,8 +378,19 @@ def decide(payload: Any, config: GuardConfig, *, run: Runner = subprocess.run) -
     return Decision(True)
 
 
+def _on_alarm(_signum: int, _frame: object) -> None:
+    raise OutOfTime
+
+
 def main(argv: Sequence[str], stdin_text: str, *, run: Runner = subprocess.run) -> str:
-    """The hook entry point: ``argv[0]`` is the config path; returns the line to print."""
+    """The hook entry point: ``argv[0]`` is the config path; returns the line to print.
+
+    The whole run is held to :data:`HOOK_BUDGET_S` by an interval timer, so a command
+    whose glob expansion or whose operator guard is slow is denied here, in time, instead
+    of being let through by ``agy``'s own timeout.
+    """
+    previous = signal.signal(signal.SIGALRM, _on_alarm)
+    signal.setitimer(signal.ITIMER_REAL, HOOK_BUDGET_S)
     try:
         with open(argv[0], encoding="utf-8") as handle:
             config = GuardConfig.from_json(handle.read())
@@ -369,8 +398,15 @@ def main(argv: Sequence[str], stdin_text: str, *, run: Runner = subprocess.run) 
             beside = os.path.join(os.path.dirname(os.path.abspath(argv[0])), "git-guard.sh")
             config = dataclasses.replace(config, git_guard=beside)
         return decide(json.loads(stdin_text), config, run=run).to_json()
+    except OutOfTime:
+        return Decision(
+            False, f"the agy guard could not judge this tool call within {HOOK_BUDGET_S:g} s"
+        ).to_json()
     except Exception:  # fail closed: every error is a deny
         return DENY_ON_ERROR
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 def content_hash(path: str) -> str:

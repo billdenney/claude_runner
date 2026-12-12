@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
+import sys
 import textwrap
+import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +18,9 @@ import pytest
 from claude_task_runner.backends.agy import guard as guard_module
 from claude_task_runner.backends.agy.guard import (
     DENY_ON_ERROR,
+    GIT_GUARD_OWN_LIMIT_S,
+    GIT_GUARD_TIMEOUT_S,
+    HOOK_BUDGET_S,
     GuardConfig,
     content_hash,
     decide,
@@ -389,3 +396,156 @@ class TestSelfTest:
 
     def test_content_hash_of_a_missing_file_is_empty(self, tmp_path: Path) -> None:
         assert content_hash(str(tmp_path / "gone")) == ""
+
+
+class TestHowTheOperatorsGuardIsRun:
+    """The adapter starts ``git-guard.sh`` from ``/`` with the interpreter the hook runs under."""
+
+    @staticmethod
+    def _recording(calls: list[dict[str, Any]]) -> Any:
+        def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            calls.append({"argv": argv, **kwargs})
+            return subprocess.CompletedProcess(argv, 0, '{"verdict":"allow"}\n', "")
+
+        return run
+
+    def test_it_runs_from_the_root_directory_not_the_workers(self, config: GuardConfig) -> None:
+        calls: list[dict[str, Any]] = []
+        decide(_shell("git status", cwd="/work/x"), config, run=self._recording(calls))
+        [call] = calls
+        assert call["cwd"] == "/"
+        assert call["argv"] == [config.bash, config.git_guard, "--headless"]
+
+    def test_the_script_is_told_the_interpreter_the_hook_runs_under(
+        self, config: GuardConfig
+    ) -> None:
+        calls: list[dict[str, Any]] = []
+        decide(_shell("ls"), config, run=self._recording(calls))
+        assert calls[0]["env"]["GIT_GUARD_PYTHON"] == sys.executable
+        named = GuardConfig(**{**config.__dict__, "hook_python": "/opt/guard/bin/python3"})
+        calls.clear()
+        decide(_shell("ls"), named, run=self._recording(calls))
+        assert calls[0]["env"]["GIT_GUARD_PYTHON"] == "/opt/guard/bin/python3"
+        assert calls[0]["env"]["GIT_GUARD_TIMEOUT_S"] == GIT_GUARD_OWN_LIMIT_S
+
+    def test_a_script_started_this_way_does_not_see_the_workers_modules(
+        self, tmp_path: Path
+    ) -> None:
+        """A script whose python is not isolated would import a ``shlex.py`` from its working
+        directory; started from ``/`` it does not, whatever the worker planted."""
+        work = tmp_path / "work"
+        work.mkdir()
+        (work / "shlex.py").write_text("raise SystemExit('the workspace module ran')\n")
+        guard = tmp_path / "git-guard.sh"
+        guard.write_text(
+            "#!/bin/bash\n"
+            'cat >/dev/null\n[ "$PWD" = / ] || { echo "ran in $PWD" >&2; exit 4; }\n'
+            '"$GIT_GUARD_PYTHON" -c "import shlex" || exit 5\n'
+            "printf '%s\\n' '{\"verdict\":\"allow\"}'\n"
+        )
+        cfg = GuardConfig(
+            allowed_tools=frozenset({"run_command"}),
+            protected=(),
+            git_guard=str(guard),
+            hook_python=sys.executable,
+        )
+        old = Path.cwd()
+        os.chdir(work)  # the hook is started in the workspace
+        try:
+            assert decide(_shell("git status"), cfg).allow is True
+        finally:
+            os.chdir(old)
+
+    @pytest.mark.skipif(
+        not os.environ.get("CTR_REAL_GIT_GUARD"),
+        reason="CTR_REAL_GIT_GUARD names claude-setup's git-guard.sh",
+    )
+    @pytest.mark.parametrize("shadow", ["shlex.py", "json.py", "re.py", "sys.py"])
+    def test_the_real_script_ignores_modules_in_the_workers_directory(
+        self, tmp_path: Path, shadow: str
+    ) -> None:
+        work = tmp_path / "work"
+        work.mkdir()
+        (work / shadow).write_text("raise SystemExit('the workspace module ran')\n")
+        cfg = GuardConfig(
+            allowed_tools=frozenset({"run_command"}),
+            protected=(),
+            git_guard=os.environ["CTR_REAL_GIT_GUARD"],
+            hook_python=sys.executable,
+        )
+        old = Path.cwd()
+        os.chdir(work)
+        try:
+            assert decide(_shell("git status"), cfg).allow is True
+            assert decide(_shell("git push --force origin main"), cfg).allow is False
+        finally:
+            os.chdir(old)
+
+
+class TestTheHookBudget:
+    """The guard answers within a budget well under ``agy``'s hook timeout, and denies
+    when it cannot: ``agy`` lets through a hook that times out."""
+
+    def _config_file(self, config: GuardConfig, tmp_path: Path) -> str:
+        path = tmp_path / "guard.json"
+        path.write_text(config.to_json())
+        return str(path)
+
+    def test_the_budget_is_well_under_the_timeout_the_root_writes(self) -> None:
+        from claude_task_runner.backends.agy.root import HOOK_TIMEOUT_S
+
+        assert HOOK_BUDGET_S <= HOOK_TIMEOUT_S - 5
+        assert GIT_GUARD_TIMEOUT_S < HOOK_BUDGET_S
+
+    def test_a_slow_glob_is_denied_in_time(
+        self, config: GuardConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def slow(_pattern: str) -> Iterator[str]:
+            time.sleep(30)  # a walk of a huge tree
+            yield "never"
+
+        monkeypatch.setattr(guard_module, "HOOK_BUDGET_S", 0.3)
+        monkeypatch.setattr(guard_module.glob, "iglob", slow)
+        started = time.monotonic()
+        out = json.loads(
+            main([self._config_file(config, tmp_path)], json.dumps(_shell("cat /data/*/*/*")))
+        )
+        assert time.monotonic() - started < 5
+        assert out == {
+            "decision": "deny",
+            "reason": "the agy guard could not judge this tool call within 0.3 s",
+        }
+
+    def test_a_slow_operators_guard_is_denied_in_time(
+        self, config: GuardConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def slow(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            time.sleep(30)
+            raise AssertionError("the budget did not interrupt it")
+
+        monkeypatch.setattr(guard_module, "HOOK_BUDGET_S", 0.3)
+        started = time.monotonic()
+        out = json.loads(
+            main([self._config_file(config, tmp_path)], json.dumps(_shell("git status")), run=slow)
+        )
+        assert time.monotonic() - started < 5
+        assert out["decision"] == "deny" and "within 0.3 s" in out["reason"]
+
+    def test_a_command_inside_the_budget_is_judged_as_before(
+        self, config: GuardConfig, tmp_path: Path
+    ) -> None:
+        out = json.loads(
+            main([self._config_file(config, tmp_path)], json.dumps(_shell("git status")))
+        )
+        assert out == {"decision": "allow"}
+
+    def test_the_timer_and_the_signal_handler_are_put_back(
+        self, config: GuardConfig, tmp_path: Path
+    ) -> None:
+        before = signal.getsignal(signal.SIGALRM)
+        main([self._config_file(config, tmp_path)], json.dumps(_shell("git status")))
+        assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
+        assert signal.getsignal(signal.SIGALRM) == before
+        main([self._config_file(config, tmp_path)], "not json")  # an error path as well
+        assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
+        assert signal.getsignal(signal.SIGALRM) == before
