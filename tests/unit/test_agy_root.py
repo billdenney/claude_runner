@@ -822,3 +822,43 @@ class TestWhatCannotBeReadIsARootError:
 def _valid(data: dict[str, Any]) -> dict[str, Any]:
     """The settings pieces ``capabilities`` reads (``backends``), without validating the rest."""
     return {"backends": data["backends"], "accounts": []}
+
+
+class TestTheRetentionIsCountedOnTheInjectedClock:
+    """ADR-0009: nothing here reads the host's clock."""
+
+    DAY = 86400.0
+
+    @staticmethod
+    def _clock(at: float) -> Any:
+        from datetime import UTC, datetime
+
+        from claude_task_runner.clock import FakeClock
+
+        return FakeClock(datetime.fromtimestamp(at, tz=UTC))
+
+    def test_a_root_is_aged_by_the_clocks_time_not_the_hosts(
+        self, settings: AgySettings, home: Path
+    ) -> None:
+        t0 = 1_800_000_000.0  # a time far from the host's
+        first = ensure_root(settings, "acct", str(home), clock=self._clock(t0))
+        assert first.stat().st_mtime == t0
+        (Path(settings.skills_source) / "agent-stop-and-ask" / "SKILL.md").write_text("new\n")
+        # Not yet a week on the clock: the superseded root stays, though the host's own
+        # time is a long way past t0.
+        ensure_root(settings, "acct", str(home), clock=self._clock(t0 + 6 * self.DAY))
+        assert first.is_dir()
+        # A week and a day on: it is removed.
+        (Path(settings.skills_source) / "agent-stop-and-ask" / "SKILL.md").write_text("newer\n")
+        ensure_root(settings, "acct", str(home), clock=self._clock(t0 + 8 * self.DAY))
+        assert not first.exists()
+
+    def test_a_root_used_again_is_marked_with_the_clocks_time(
+        self, settings: AgySettings, home: Path
+    ) -> None:
+        t0 = 1_800_000_000.0
+        root = ensure_root(settings, "acct", str(home), clock=self._clock(t0))
+        assert (
+            ensure_root(settings, "acct", str(home), clock=self._clock(t0 + 5 * self.DAY)) == root
+        )
+        assert root.stat().st_mtime == t0 + 5 * self.DAY

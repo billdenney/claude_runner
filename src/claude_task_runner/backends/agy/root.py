@@ -43,13 +43,13 @@ import shlex
 import shutil
 import stat
 import tempfile
-import time
 from dataclasses import dataclass
 from pathlib import Path
 
 from claude_task_runner.backends.agy import guard as guard_module
 from claude_task_runner.backends.agy.guard import DENY_ON_ERROR, GuardConfig
 from claude_task_runner.backends.agy.settings import AgySettings
+from claude_task_runner.clock import Clock, RealClock
 from claude_task_runner.config.paths import (
     ConfigDirError,
     TaskPathError,
@@ -323,18 +323,18 @@ def verify_account(accounts: Path) -> str | None:
     return None
 
 
-def _record_use(root: Path) -> None:
+def _record_use(root: Path, now: float) -> None:
     """Mark ``root`` as used now: it is pruned by the time since a dispatch last used it, not
     since it was built, so a root that has been current for a week is not removed the
     moment a setting supersedes it while a worker started under it still runs. The operator
     owns the root, and the owner may set a time on a directory it cannot write."""
     try:
-        os.utime(root)
+        os.utime(root, (now, now))
     except OSError as exc:
         logger.warning("could not record the use of the hook root %s: %s", root, exc)
 
 
-def _prune(accounts: Path, keep: Path, retention_s: int) -> None:
+def _prune(accounts: Path, keep: Path, retention_s: int, now: float) -> None:
     """Remove what the account no longer needs; best effort.
 
     * Other roots not used for ``retention_s`` (:func:`_record_use`): a root a run still uses
@@ -346,7 +346,6 @@ def _prune(accounts: Path, keep: Path, retention_s: int) -> None:
 
     One that is not removed costs a directory.
     """
-    now = time.time()
     cutoff = now - retention_s
     for other in accounts.glob(f"{ROOT_PREFIX}*"):
         try:
@@ -385,7 +384,9 @@ def _make_searchable_dir(path: Path) -> None:
     path.chmod(0o755)
 
 
-def ensure_root(settings: AgySettings, account: str, home: str) -> Path:
+def ensure_root(
+    settings: AgySettings, account: str, home: str, *, clock: Clock | None = None
+) -> Path:
     """The root for ``account`` under ``settings``, built if it does not exist.
 
     Idempotent: the directory is named by its content, so the same settings find the
@@ -393,14 +394,18 @@ def ensure_root(settings: AgySettings, account: str, home: str) -> Path:
     sees half of it. Two dispatches that build the same root at once are both fine:
     the one whose rename loses finds the other's root, checks it and uses it. Raises
     :class:`RootError` when it cannot be built.
+
+    ``clock`` says when "now" is (ADR-0009): the time a used root is marked with, and the
+    one the retention is counted from.
     """
+    now = (clock or RealClock()).now().timestamp()
     accounts = account_dir(settings, account)
     files, root = plan_root(settings, accounts, home)
     if root.exists():
         problem = verify_root(root)
         if problem is None:
-            _record_use(root)
-            _prune(accounts, root, settings.root_retention_s)
+            _record_use(root, now)
+            _prune(accounts, root, settings.root_retention_s, now)
             return root
         raise RootError(problem)
     try:
@@ -423,12 +428,13 @@ def ensure_root(settings: AgySettings, account: str, home: str) -> Path:
             if not (root.is_dir() and verify_root(root) is None):
                 raise
             _remove(staging)
-            _record_use(root)
+            _record_use(root, now)
             return root
     except BaseException as exc:
         _remove(staging)
         if isinstance(exc, OSError):
             raise RootError(f"cannot build the hook root {root}: {exc}") from exc
         raise
-    _prune(accounts, root, settings.root_retention_s)
+    _record_use(root, now)  # built now: the clock's time, not the file system's
+    _prune(accounts, root, settings.root_retention_s, now)
     return root

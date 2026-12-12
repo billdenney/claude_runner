@@ -1008,3 +1008,56 @@ class TestAnInterpreterReplacedAtTheSamePathIsAskedAgain:
         before = _fingerprint(str(here))
         here.write_text("longer")
         assert _fingerprint(str(here)) != before
+
+
+class TestAWriteThroughALinkIsJudgedByTheNameItWasGiven:
+    """``_absolute`` resolves symlinks, so the name a tool was given and the one it lands on
+    differ; a hooks file is refused by either."""
+
+    @pytest.fixture
+    def work(self, tmp_path: Path) -> Path:
+        path = tmp_path / "work"
+        (path / ".agents").mkdir(parents=True)
+        return path
+
+    def test_hooks_json_that_is_a_symlink_to_another_file(
+        self, config: GuardConfig, work: Path
+    ) -> None:
+        (work / "notes.txt").write_text("x")
+        (work / ".agents" / "hooks.json").symlink_to(work / "notes.txt")
+        got = decide(_call("write_file", Path=str(work / ".agents" / "hooks.json")), config)
+        assert got.allow is False
+        assert "a hooks file" in got.reason
+
+    def test_a_linked_agents_directory_is_refused_whatever_the_file_is_called(
+        self, config: GuardConfig, tmp_path: Path
+    ) -> None:
+        work = tmp_path / "work2"
+        (work / "real").mkdir(parents=True)
+        (work / ".agents").symlink_to(work / "real")
+        got = decide(_call("write_file", Path=str(work / ".agents" / "config.json")), config)
+        assert got.allow is False
+        assert ".agents on its way is a symlink" in got.reason
+
+    def test_hooks_json_through_a_linked_agents_directory(
+        self, config: GuardConfig, tmp_path: Path
+    ) -> None:
+        work = tmp_path / "work3"
+        (work / "real").mkdir(parents=True)
+        (work / ".agents").symlink_to(work / "real")
+        got = decide(_call("write_file", Path=str(work / ".agents" / "hooks.json")), config)
+        assert got.allow is False
+
+    def test_a_relative_name_is_judged_from_the_working_directory(
+        self, config: GuardConfig, work: Path
+    ) -> None:
+        (work / "notes.txt").write_text("x")
+        (work / ".agents" / "hooks.json").symlink_to(work / "notes.txt")
+        got = decide({**_call("write_file", Path=".agents/hooks.json"), "cwd": str(work)}, config)
+        assert got.allow is False
+
+    def test_an_ordinary_agents_directory_and_file_are_still_written(
+        self, config: GuardConfig, work: Path
+    ) -> None:
+        got = decide(_call("write_file", Path=str(work / ".agents" / "notes.md")), config)
+        assert got.allow is True

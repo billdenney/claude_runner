@@ -329,6 +329,26 @@ def _absolute(text: str, cwd: str, home: str) -> str:
     return os.path.realpath(os.path.normpath(path))
 
 
+def _lexical(text: str, cwd: str, home: str) -> str:
+    """``text`` as an absolute path with ``~``/``$HOME`` expanded and ``..`` folded, but with no
+    symlink followed: the name the tool was given, which :func:`_absolute` replaces by the name
+    of what it resolves to."""
+    path = _with_home(text.strip(), home, cwd)
+    if not os.path.isabs(path):
+        path = os.path.join(cwd or "/", path)
+    return os.path.normpath(path)
+
+
+def _through_a_linked_agents(lexical: str) -> bool:
+    """Whether a directory called ``.agents`` on the way to ``lexical`` is a symlink: a write
+    through it lands in the directory it points at, where no name says ``.agents``."""
+    parts = lexical.split(os.sep)
+    for index, part in enumerate(parts[:-1]):
+        if part == ".agents" and os.path.islink(os.sep.join(parts[: index + 1])):
+            return True
+    return False
+
+
 def _real(roots: Sequence[str]) -> list[str]:
     return [os.path.realpath(os.path.normpath(root)) for root in roots]
 
@@ -604,8 +624,13 @@ def decide(payload: Any, config: GuardConfig, *, run: Runner = subprocess.run) -
             path = _absolute(text, cwd, config.home)
             if _under(path, protected):
                 return Decision(False, f"{name} may not write {path}: it holds the worker's guard")
-            if os.path.basename(path) == "hooks.json":
-                return Decision(False, f"{name} may not write {path}: a hooks file")
+            lexical = _lexical(text, cwd, config.home)
+            if "hooks.json" in (os.path.basename(path), os.path.basename(lexical)):
+                return Decision(False, f"{name} may not write {lexical}: a hooks file")
+            if _through_a_linked_agents(lexical):
+                return Decision(
+                    False, f"{name} may not write {lexical}: .agents on its way is a symlink"
+                )
 
     if name in READ_TOOLS:
         schema = READ_TOOL_SCHEMA[name]

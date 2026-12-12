@@ -474,7 +474,8 @@ said nothing. So:
   call. What remains is that `run_command` can read anything the user can, which is why
   the user is separate;
 - a write to the state directory or `agy`'s own configuration, a `hooks.json` written
-  anywhere, and a shell command that names any of them through `~`, `~user`, `$HOME`,
+  anywhere (judged by the name the tool was given as well as the one it resolves to, so a
+  symlink called `hooks.json` is refused, as is any write through a symlinked `.agents`), and a shell command that names any of them through `~`, `~user`, `$HOME`,
   `..`, a glob, a brace expression (`~/{.gemini,x}`), `mv`, `chmod -R`, quote-splitting, or
   a bare name taken from the working directory or from the directory of a `cd` in the
   command (`cd ~ && rm -rf .gemini`) is denied. A command whose brace expressions make more
