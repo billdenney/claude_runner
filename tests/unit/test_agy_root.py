@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import pwd
 import shutil
 import stat
 import subprocess
@@ -11,6 +12,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -310,6 +312,53 @@ class TestTheHookCommand:
     def test_the_command_quotes_a_path_with_spaces(self, tmp_path: Path) -> None:
         command = hook_command(tmp_path / "a b" / "root-x", "/usr/bin/python3")
         assert "'" + str(tmp_path / "a b" / "root-x" / ".agents/guard.py") + "'" in command
+
+
+class TestAHomeWithATilde:
+    """The guard reads ``~`` and ``$HOME`` through the home in its config, so that is the
+    expanded home, whatever form the account's ``config_dir`` is written in."""
+
+    def test_the_config_holds_the_expanded_home(
+        self, settings: AgySettings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("HOME", str(tmp_path / "operators"))
+        worker_home = tmp_path / "workers"
+        worker_home.mkdir()
+        monkeypatch.setattr(pwd, "getpwnam", lambda name: SimpleNamespace(pw_dir=str(worker_home)))
+        root = ensure_root(settings, "acct", "~agyworker")
+        config = GuardConfig.from_json((root / ".agents" / "guard.json").read_text())
+        assert config.home == str(worker_home)
+        assert str(worker_home / ".gemini") in config.protected
+        assert "~" not in config.home
+
+    def test_read_confinement_and_the_gemini_protection_hold_with_it(
+        self, settings: AgySettings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        worker_home = tmp_path / "workers"
+        worker_home.mkdir()
+        monkeypatch.setattr(pwd, "getpwnam", lambda name: SimpleNamespace(pw_dir=str(worker_home)))
+        root = ensure_root(settings, "acct", "~agyworker")
+        config = GuardConfig.from_json((root / ".agents" / "guard.json").read_text())
+        work = tmp_path / "work"
+        work.mkdir()
+        read = {
+            "toolCall": {"name": "read_file", "args": {"Path": "~/secret"}},
+            "cwd": str(work),
+            "workspacePaths": [str(work)],
+        }
+        assert guard_module.decide(read, config).allow is False
+        write = {
+            "toolCall": {
+                "name": "write_file",
+                "args": {"Path": str(worker_home / ".gemini" / "config" / "x.json")},
+            },
+            "cwd": str(work),
+        }
+        assert guard_module.decide(write, config).allow is False
+
+    def test_a_home_that_cannot_be_expanded_is_a_root_error(self, settings: AgySettings) -> None:
+        with pytest.raises(RootError, match="cannot be expanded"):
+            ensure_root(settings, "acct", "~no-such-user-zz9/home")
 
 
 class TestVerify:

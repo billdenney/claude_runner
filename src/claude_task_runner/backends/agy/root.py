@@ -49,7 +49,12 @@ from pathlib import Path
 from claude_task_runner.backends.agy import guard as guard_module
 from claude_task_runner.backends.agy.guard import DENY_ON_ERROR, GuardConfig
 from claude_task_runner.backends.agy.settings import AgySettings
-from claude_task_runner.config.paths import TaskPathError, expand_task_path
+from claude_task_runner.config.paths import (
+    ConfigDirError,
+    TaskPathError,
+    expand_config_dir,
+    expand_task_path,
+)
 
 HOOK_TIMEOUT_S = 25
 """``agy`` ends a hook at 30 s by default and then lets the call through; the guard
@@ -178,6 +183,13 @@ def plan_root(settings: AgySettings, accounts: Path, home: str) -> tuple[RootFil
     ``agy``'s own ``.gemini`` under that home.
     """
     script = git_guard_script(settings)
+    # The guard reads ``~`` and ``$HOME`` through this, so it is the expanded home: a
+    # literal ``~user`` in guard.json would leave read confinement and the .gemini write
+    # protection comparing paths against text no path ever starts with.
+    try:
+        home = str(expand_config_dir(home)) if home else home
+    except ConfigDirError as exc:
+        raise RootError(str(exc)) from exc
     try:
         read_roots = tuple(
             str(expand_task_path(r, "[backends.agy].read_roots")) for r in settings.read_roots

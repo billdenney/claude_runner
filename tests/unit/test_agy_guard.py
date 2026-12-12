@@ -195,7 +195,16 @@ class TestProtectingItself:
         link.symlink_to(tmp_path / "state" / "acct")
         assert decide(_call("write_file", Path=str(link / "x")), config).allow is False
 
-    @pytest.mark.parametrize("where", ["work/.agents/hooks.json", "work/sub/.agents/hooks.json"])
+    @pytest.mark.parametrize(
+        "where",
+        [
+            "work/.agents/hooks.json",
+            "work/sub/.agents/hooks.json",
+            "work/hooks.json",
+            "work/sub/hooks.json",
+            "hooks.json",
+        ],
+    )
     def test_a_hooks_json_in_any_workspace_cannot_be_written(
         self, config: GuardConfig, tmp_path: Path, where: str
     ) -> None:

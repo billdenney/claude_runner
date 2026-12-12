@@ -371,10 +371,7 @@ def decide(payload: Any, config: GuardConfig, *, run: Runner = subprocess.run) -
             path = _absolute(text, cwd, config.home)
             if _under(path, protected):
                 return Decision(False, f"{name} may not write {path}: it holds the worker's guard")
-            if (
-                os.path.basename(path) == "hooks.json"
-                and os.path.basename(os.path.dirname(path)) == ".agents"
-            ):
+            if os.path.basename(path) == "hooks.json":
                 return Decision(False, f"{name} may not write {path}: a hooks file")
 
     if name in READ_TOOLS:
