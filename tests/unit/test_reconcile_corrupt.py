@@ -214,3 +214,92 @@ def test_a_completed_state_with_such_a_run_pid_keeps_completed(tmp_path: Path) -
         task_id="t-run-pid", status="completed", stop_reason=CORRUPT_STOP_REASON
     )
     assert Path(results[0].quarantined_path).read_bytes() == original
+
+
+def test_the_rebuilt_state_replaces_the_file_before_it_is_retired(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A task is never left without a state file while one is being worked out: the
+    replacement is written over the corrupt file, which a copy in the quarantine dir has
+    already kept."""
+    from claude_task_runner.supervisor import reconcile_corrupt as rc
+
+    qd = _queue(tmp_path)
+    p = _seed_corrupt(qd, "t-done", status="completed")
+    seen: list[tuple[bool, list[str]]] = []
+    real = rc.write_state_atomic
+
+    def spy(state: TaskState, path: Path) -> None:
+        seen.append(
+            (path.exists(), sorted(f.name for f in (state_dir(qd) / CORRUPT_DIRNAME).glob("*")))
+        )
+        real(state, path)
+
+    monkeypatch.setattr(rc, "write_state_atomic", spy)
+    quarantine_corrupt_state_files(qd, now=_NOW)
+    [(existed, kept)] = seen
+    assert existed is True
+    assert len(kept) == 1 and kept[0].startswith("t-done.")
+    assert load_state(p).status == "completed"
+
+
+def test_a_rebuilt_state_that_cannot_be_written_reverts_the_task_and_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from claude_task_runner.supervisor import reconcile_corrupt as rc
+
+    qd = _queue(tmp_path)
+    p = _seed_corrupt(qd, "t-done", status="completed")
+
+    def full_disk(state: TaskState, path: Path) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(rc, "write_state_atomic", full_disk)
+    with caplog.at_level("ERROR"):
+        results = quarantine_corrupt_state_files(qd, now=_NOW)
+    assert [(r.task_id, r.preserved_status) for r in results] == [("t-done", None)]
+    assert not p.exists()
+    assert "could not write t-done's rebuilt state" in caplog.text
+    assert len(list((state_dir(qd) / CORRUPT_DIRNAME).glob("t-done.*"))) == 1
+
+
+def test_a_failed_look_for_the_worker_does_not_leave_the_file_wedged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from claude_task_runner.supervisor import reconcile_corrupt as rc
+
+    qd = _queue(tmp_path)
+    p = _seed_corrupt(qd, "t-bad")
+
+    def boom(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("proc is unreadable")
+
+    monkeypatch.setattr(rc, "_live_worker_state", boom)
+    with caplog.at_level("ERROR"):
+        results = quarantine_corrupt_state_files(qd, now=_NOW)
+    assert [r.task_id for r in results] == ["t-bad"]
+    assert not p.exists()
+    assert "could not look for t-bad's worker" in caplog.text
+
+
+def test_a_copy_that_fails_leaves_the_corrupt_file_in_place(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from claude_task_runner.supervisor import reconcile_corrupt as rc
+
+    qd = _queue(tmp_path)
+    p = _seed_corrupt(qd, "t-bad")
+
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise OSError(13, "Permission denied")
+
+    monkeypatch.setattr(rc.shutil, "copy2", refuse)
+    assert quarantine_corrupt_state_files(qd, now=_NOW) == []
+    assert p.exists()
+
+
+def test_the_first_of_two_worker_lines_is_the_one_salvaged() -> None:
+    from claude_task_runner.supervisor.reconcile_corrupt import _salvage_worker
+
+    got = _salvage_worker("task_id: t\npid: 2000\nattempts: 2\npid: 1000\nattempts: 1\n")
+    assert got == {"pid": 2000, "attempts": 2}

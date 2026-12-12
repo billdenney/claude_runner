@@ -14,10 +14,13 @@ is wedged. ``doctor``'s ``state_yamls`` check flags them, but nothing
 recovers them at runtime.
 
 This module is the missing layer. It scans the state dir, and for each
-file that fails to parse it moves the file into ``state/.corrupt/``
-(atomic ``os.replace`` within the same filesystem). Because
+file that fails to parse it keeps a copy in ``state/.corrupt/`` and then
+replaces the file with the state the task is left with (below), or removes
+it. The replacement is written, atomically, before the corrupt file is
+retired, so a failure on the way leaves the file for the next scan instead
+of a task that reads as pending with its worker still running. Because
 :func:`queue.store.list_state_files` globs the state dir
-*non-recursively*, a quarantined file disappears from every sweep.
+*non-recursively*, the copy is not seen by any sweep.
 
 With its state file gone, the task reverts to the **no-state == pending**
 baseline (the orchestrator's ``_DISPATCHABLE_STATUSES`` includes
@@ -42,8 +45,8 @@ that worker on record is written instead
 from __future__ import annotations
 
 import logging
-import os
 import re
+import shutil
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -131,7 +134,7 @@ def _salvage_worker(raw: str) -> dict[str, object]:
             TaskState.model_validate({"task_id": "salvage", name: parsed[name]})
         except ValueError:
             continue
-        found[name] = parsed[name]
+        found.setdefault(name, parsed[name])  # the first, as _salvage_status keeps
     return found
 
 
@@ -201,9 +204,10 @@ def quarantine_corrupt_state_files(
             raw = ""
         salvaged = _salvage_status(raw)
 
-        # Atomic move into the quarantine dir (same filesystem as the
-        # state dir, so os.replace is atomic). A unique suffix avoids
-        # clobbering an earlier quarantine of the same task_id.
+        # What the task is left with is worked out and written before the corrupt file is
+        # retired: a failure on the way leaves the file for the next scan instead of a task
+        # that reads as pending with a worker still running. The corrupt copy is kept in the
+        # quarantine dir first (a unique suffix avoids clobbering an earlier one).
         try:
             corrupt_dir.mkdir(parents=True, exist_ok=True)
             dest = corrupt_dir / f"{task_id}.{stamp}.yaml"
@@ -211,51 +215,63 @@ def quarantine_corrupt_state_files(
             while dest.exists():
                 dest = corrupt_dir / f"{task_id}.{stamp}.{n}.yaml"
                 n += 1
-            os.replace(sp, dest)
+            shutil.copy2(sp, dest)
         except OSError as exc:
             logger.error(
-                "corrupt-state quarantine: FAILED to move %s (%s); leaving in place",
+                "corrupt-state quarantine: FAILED to copy %s (%s); leaving in place",
                 sp,
                 exc,
             )
             continue
 
-        preserved: str | None = None
-        parked = _live_worker_state(queue_dir, task_id, raw)
+        parked: TaskState | None = None
+        try:
+            parked = _live_worker_state(queue_dir, task_id, raw)
+        except Exception as exc:  # a failed look is not a reason to leave the file wedged
+            logger.error(
+                "corrupt-state quarantine: could not look for %s's worker (%s); "
+                "task reverts to pending",
+                task_id,
+                exc,
+            )
+        rebuilt: TaskState | None = None
         if parked is not None:
-            try:
-                write_state_atomic(parked, sp)
-                preserved = parked.status
-            except Exception as exc:
-                logger.error(
-                    "corrupt-state quarantine: %s's worker pid=%s still runs but its "
-                    "parked state could not be written (%s); task reverts to pending",
-                    task_id,
-                    parked.pid,
-                    exc,
-                )
+            rebuilt = parked
         elif salvaged in _SALVAGE_STATUSES:
-            # Rebuild a minimal valid state so a finished task is not
-            # redone. Run history / session_id can't be trusted from a
-            # corrupt file, so they are intentionally dropped.
+            # A minimal valid state so a finished task is not redone. Run history /
+            # session_id can't be trusted from a corrupt file, so they are dropped.
+            rebuilt = TaskState(
+                task_id=task_id,
+                status="completed",
+                stop_reason=CORRUPT_STOP_REASON,
+            )
+        preserved: str | None = None
+        if rebuilt is not None:
             try:
-                write_state_atomic(
-                    TaskState(
-                        task_id=task_id,
-                        status="completed",
-                        stop_reason=CORRUPT_STOP_REASON,
-                    ),
-                    sp,
-                )
-                preserved = salvaged
+                write_state_atomic(rebuilt, sp)  # replaces the corrupt file in one step
+                preserved = rebuilt.status
             except Exception as exc:
                 logger.error(
-                    "corrupt-state quarantine: salvaged status=%s for %s but "
-                    "failed to rebuild state (%s); task reverts to pending",
-                    salvaged,
+                    "corrupt-state quarantine: could not write %s's rebuilt state (%s); "
+                    "task reverts to pending%s",
                     task_id,
                     exc,
+                    f" although its worker pid={parked.pid} still runs" if parked else "",
                 )
+        if preserved is None:
+            try:
+                sp.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                logger.error(
+                    "corrupt-state quarantine: copied %s to %s but could not remove it (%s); "
+                    "it will be found again",
+                    sp,
+                    dest,
+                    exc,
+                )
+                continue
 
         logger.warning(
             "corrupt-state quarantine: %s was unparseable (%s); moved to %s; %s",
