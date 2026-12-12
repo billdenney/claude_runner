@@ -956,7 +956,9 @@ def test_a_worker_that_exited_on_its_own_keeps_its_own_record(
     monkeypatch.setenv("SHIM_FAIL_FAST", "worker crashed")
     raise_in_dispatch_loop(None)
     stopped: list[int] = []
-    monkeypatch.setattr(dispatcher_mod, "_terminate", lambda process: stopped.append(process.pid))
+    monkeypatch.setattr(
+        dispatcher_mod, "_terminate", lambda process, linux_user: stopped.append(process.pid)
+    )
 
     outcome = _dispatch(queue_dir, task, fresh_plan, adopt=True)
     assert isinstance(outcome, DispatchOutcome)
@@ -990,7 +992,7 @@ def test_a_worker_that_cannot_be_stopped_is_parked_with_no_run(
 
     stops: list[int] = []
 
-    def _cannot_stop(process: subprocess.Popen[str]) -> None:
+    def _cannot_stop(process: subprocess.Popen[str], *, linux_user: str | None) -> None:
         stops.append(process.pid)
         raise dispatcher_mod.TerminateFailed(f"task pid {process.pid} survived SIGKILL")
 
@@ -1106,7 +1108,7 @@ def test_a_park_that_cannot_be_written_is_said_and_not_reported(
     monkeypatch.setenv("SHIM_SLEEP_BETWEEN_S", "30")
     raise_in_dispatch_loop(_INIT_LINES)
 
-    def _cannot_stop(process: subprocess.Popen[str]) -> None:
+    def _cannot_stop(process: subprocess.Popen[str], *, linux_user: str | None) -> None:
         raise dispatcher_mod.TerminateFailed(f"task pid {process.pid} survived SIGKILL")
 
     monkeypatch.setattr(dispatcher_mod, "_terminate", _cannot_stop)
@@ -1151,7 +1153,7 @@ def test_a_park_stands_down_for_a_record_another_writer_made(
     state_path = state_path_for(queue_dir, task.id)
     reaped: list[TaskState] = []
 
-    def _cannot_stop(process: subprocess.Popen[str]) -> None:
+    def _cannot_stop(process: subprocess.Popen[str], *, linux_user: str | None) -> None:
         if not reaped:
             reaped.append(
                 load_state(state_path).model_copy(
@@ -1201,7 +1203,7 @@ def test_a_worker_that_cannot_be_stopped_in_memory_is_not_parked(
     monkeypatch.setenv("SHIM_SLEEP_BETWEEN_S", "30")
     raise_in_dispatch_loop(_INIT_LINES)
 
-    def _cannot_stop(process: subprocess.Popen[str]) -> None:
+    def _cannot_stop(process: subprocess.Popen[str], *, linux_user: str | None) -> None:
         raise dispatcher_mod.TerminateFailed(f"task pid {process.pid} survived SIGKILL")
 
     monkeypatch.setattr(dispatcher_mod, "_terminate", _cannot_stop)
@@ -1259,11 +1261,11 @@ def test_a_cap_kill_that_raises_is_retried_and_recorded_as_the_cap(
     real_terminate = dispatcher_mod._terminate
     calls: list[int] = []
 
-    def _fails_once(process: subprocess.Popen[str]) -> None:
+    def _fails_once(process: subprocess.Popen[str], *, linux_user: str | None) -> None:
         calls.append(process.pid)
         if len(calls) == 1:
             raise dispatcher_mod.TerminateFailed(f"task pid {process.pid} survived SIGKILL")
-        real_terminate(process)
+        real_terminate(process, linux_user=linux_user)
 
     monkeypatch.setattr(dispatcher_mod, "_terminate", _fails_once)
 
@@ -1298,7 +1300,7 @@ def test_a_cap_kill_that_cannot_stop_the_worker_parks_it(
     monkeypatch.setenv("SHIM_SLEEP_BEFORE_RESULT_S", "30")
     calls: list[int] = []
 
-    def _cannot_stop(process: subprocess.Popen[str]) -> None:
+    def _cannot_stop(process: subprocess.Popen[str], *, linux_user: str | None) -> None:
         calls.append(process.pid)
         raise dispatcher_mod.TerminateFailed(f"task pid {process.pid} survived SIGKILL")
 
