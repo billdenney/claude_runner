@@ -95,16 +95,17 @@ class TestArgumentsAreCheckedBeforeAnythingRuns:
         proc = _gate("--worktree", tmp_path, "--results", results)
         assert (proc.returncode, proc.stdout) == (2, f"--results {results} cannot be written\n")
 
-    def test_the_results_file_is_emptied_so_an_earlier_run_cannot_count(
+    def test_a_run_that_renders_nothing_leaves_no_results_file_and_no_stale_one(
         self, tmp_path: Path
     ) -> None:
-        """A worktree with no vignettes ends the run at once, after the file is made."""
+        """A worktree with no vignettes ends the run at once: an earlier run's records are not
+        left in a file for the caller to read as this run's."""
         results = tmp_path / "results.jsonl"
         results.write_text('{"ok":true,"file":"old.Rmd","secs":1}\n')
         proc = _gate("--worktree", tmp_path, "--results", results, "--skip-install", "--offline")
         assert proc.returncode == 0, proc.stdout + proc.stderr
         assert "no vignettes found" in proc.stdout
-        assert results.read_text() == ""
+        assert not results.exists()
 
     def test_a_relative_results_path_means_the_callers_directory(self, tmp_path: Path) -> None:
         """The gate changes into the worktree and its workers append records from there, so a

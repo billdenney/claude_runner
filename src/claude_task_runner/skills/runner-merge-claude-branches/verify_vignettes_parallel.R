@@ -23,7 +23,9 @@
 #     --results <path>                      # JSONL output, one record per vignette; default:
 #                                           # vignette_results-<pid>.jsonl in $TMPDIR (or /tmp).
 #                                           # Made absolute before the gate changes directory,
-#                                           # and emptied first, so no earlier run's records count.
+#                                           # and emptied when rendering starts, so no earlier
+#                                           # run's records count; a run that renders nothing
+#                                           # leaves no file.
 #     --full-lib                            # opt OUT of the DESCRIPTION-only library path
 #                                           # (see build_description_libpath below); the gate
 #                                           # then sees every package installed on the machine,
@@ -138,12 +140,14 @@ RXTHREADS <- int_arg("--rx-threads", "2", 0L)
 if (RXTHREADS < 1L) RXTHREADS <- NULL
 TIMEOUT  <- int_arg("--timeout", 900L, 1L)
 # One file per run: a fixed path in /tmp would be another user's, or an earlier run's. Absolute
-# now, since the setwd() below would make a relative path mean the worktree; emptied now, so a
-# file that cannot be written stops the gate before anything is rendered.
+# now, since the setwd() below would make a relative path mean the worktree; made now and
+# removed again, so a file that cannot be written stops the gate before anything is rendered
+# and a run that renders nothing leaves no file.
 RESULTS  <- get_arg("--results", file.path(Sys.getenv("TMPDIR", "/tmp"),
                                            sprintf("vignette_results-%d.jsonl", Sys.getpid())))
 if (!suppressWarnings(file.create(RESULTS))) bad_usage("--results %s cannot be written", RESULTS)
 RESULTS  <- normalizePath(RESULTS, mustWork = TRUE)  # only an existing file is made absolute
+unlink(RESULTS)
 SKIP_INSTALL <- has_flag("--skip-install")
 # DESCRIPTION-only library path: ON by default. --full-lib opts out.
 DESC_LIB <- !has_flag("--full-lib")
@@ -405,6 +409,7 @@ report_rxode2_build(LIBPATH, OFFLINE, RXODE2_API)
 
 cat(sprintf("--- rendering %d vignettes on %d cores (timeout %ds per vignette) ---\n",
             length(rmds), JOBS, TIMEOUT))
+if (!suppressWarnings(file.create(RESULTS))) bad_usage("--results %s cannot be written", RESULTS)
 
 render_one <- function(rmd) {
   t0 <- Sys.time()
