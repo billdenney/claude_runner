@@ -299,6 +299,7 @@ def test_exited_worker_finalize_matches_owned_finalize(
     write_state_atomic(running, state_path_for(queue_dir, task.id))
 
     exited = finalize_exited_worker(
+        linux_user=None,
         backend=ClaudeBackend(),
         task=task,
         state=running,

@@ -229,12 +229,15 @@ def _build_env(
 ) -> dict[str, str]:
     """The environment a hook runs with.
 
-    A pre-dispatch hook also gets ``TASK_BACKEND``, ``TASK_ACCOUNT`` and
-    ``TASK_LINUX_USER`` (empty: the supervisor's own): which backend runs the attempt,
-    through which account, and as which Linux user, so that the hook can choose what
-    workspace to make. For ``agy`` that is a clone the user owns, not a linked
-    worktree of the operator's repository (ADR-0045 section 8); ``TASK_WORKING_DIR``
-    is where the runner expects it. A post-dispatch hook gets none of the three.
+    Both hooks also get ``TASK_BACKEND``, ``TASK_ACCOUNT`` and ``TASK_LINUX_USER``
+    (empty: the supervisor's own): which backend ran the attempt, through which account,
+    and as which Linux user. A pre-dispatch hook uses them to choose what workspace to
+    make: for ``agy`` a clone the user owns, not a linked worktree of the operator's
+    repository (ADR-0045 section 8); ``TASK_WORKING_DIR`` is where the runner expects
+    it. **A hook that runs git in a workspace that user owns must run it as that user**
+    (``sudo -n -u "$TASK_LINUX_USER" env HOME=... git -C "$TASK_WORKING_DIR" ...``): the
+    workspace's ``.git/config`` is the user's to write, and git runs commands that
+    config names (``core.fsmonitor``, hooks), which must not run as the operator.
     """
     env = os.environ.copy()
     env["TASK_ID"] = task.id
@@ -353,6 +356,9 @@ def run_post_dispatch(
     attempt: int,
     session_id: str | None,
     cwd: Path | None = None,
+    backend: str | None = None,
+    account: str | None = None,
+    linux_user: str | None = None,
 ) -> HookResult | None:
     """Run the post-dispatch hook, if configured.
 
@@ -360,7 +366,14 @@ def run_post_dispatch(
     """
     if not settings.post_dispatch_command.strip():
         return None
-    env = _build_env(task, attempt=attempt, session_id=session_id)
+    env = _build_env(
+        task,
+        attempt=attempt,
+        session_id=session_id,
+        backend=backend,
+        account=account,
+        linux_user=linux_user,
+    )
     return _run_command(
         settings.post_dispatch_command,
         timeout_s=settings.post_dispatch_timeout_s,

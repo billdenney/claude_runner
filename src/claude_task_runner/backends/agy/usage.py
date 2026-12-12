@@ -24,7 +24,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import subprocess
 import tempfile
 from collections.abc import Callable
@@ -32,7 +31,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from claude_task_runner.clock import Clock
-from claude_task_runner.config.linux_user import needs_sudo
+from claude_task_runner.config.linux_user import SudoUnavailable, needs_sudo, sudo_argv
 from claude_task_runner.config.paths import ConfigDirError, expand_config_dir
 from claude_task_runner.usage.drift import (
     UsageApiAuthExpired,
@@ -190,12 +189,10 @@ class AgyUsageSource:
             if needs_sudo(self._linux_user):
                 # The account's user reads its own login; the supervisor's environment
                 # does not go with it.
-                sudo = shutil.which("sudo")
-                if sudo is None:
-                    raise UsageCaptureSpawnError(
-                        f"linux_user={self._linux_user!r} requested but sudo not on PATH"
-                    )
-                argv = [sudo, "-n", "-u", str(self._linux_user), "env", f"HOME={home}", *argv]
+                try:
+                    argv = sudo_argv(str(self._linux_user), argv, home=home)
+                except SudoUnavailable as exc:
+                    raise UsageCaptureSpawnError(str(exc)) from exc
             else:
                 env = {**os.environ, "HOME": home}
         try:

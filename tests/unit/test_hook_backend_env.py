@@ -72,12 +72,36 @@ def test_a_claude_account_run_by_the_supervisors_own_user_has_an_empty_user(
     )
 
 
+def test_the_post_dispatch_hook_gets_the_backend_account_and_user_too(tmp_path: Path) -> None:
+    """A post-dispatch hook that runs git in an agy workspace must run it as that user, so
+    it is told who that is."""
+    settings = HookSettings(
+        pre_dispatch_command="",
+        pre_dispatch_timeout_s=10,
+        post_dispatch_command=f'shell:echo "$TASK_BACKEND|$TASK_ACCOUNT|$TASK_LINUX_USER" > {tmp_path / "post.txt"}',
+        post_dispatch_timeout_s=10,
+    )
+    result = hooks_mod.run_post_dispatch(
+        settings,
+        _task(tmp_path),
+        attempt=1,
+        session_id=None,
+        backend="agy",
+        account="work-agy.3p",
+        linux_user="agy-worker",
+    )
+    assert result is not None and result.exit_code == 0, result
+    assert (tmp_path / "post.txt").read_text() == "agy|work-agy.3p|agy-worker\n"
+
+
 def test_a_caller_that_names_no_backend_adds_none_of_the_variables(tmp_path: Path) -> None:
     hooks_mod.run_pre_dispatch(_settings(_report(tmp_path)), _task(tmp_path), attempt=1)
     assert (tmp_path / "seen.txt").read_text().startswith("TASK_BACKEND=|TASK_ACCOUNT=|")
 
 
-def test_the_post_dispatch_hook_gets_none_of_the_three(tmp_path: Path) -> None:
+def test_a_post_dispatch_call_that_names_no_backend_adds_none_of_the_variables(
+    tmp_path: Path,
+) -> None:
     hooks_mod.run_post_dispatch(
         _settings(_report(tmp_path)), _task(tmp_path), attempt=1, session_id=None
     )

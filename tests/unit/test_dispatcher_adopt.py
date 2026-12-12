@@ -182,6 +182,7 @@ def test_adopt_stops_tailing_when_the_pid_passes_to_another_process(
         assert len(sleeps) < 100, "still tailing a pid that is not the worker"
 
     outcome = adopt_worker(
+        linux_user=None,
         backend=ClaudeBackend(),
         task=task,
         state=state,
@@ -215,6 +216,7 @@ def test_adopt_alive_finalizes_from_terminal_result(
     monkeypatch.setattr(dispatcher_mod, "_pid_alive", lambda _pid: False)
 
     outcome = adopt_worker(
+        linux_user=None,
         backend=ClaudeBackend(),
         task=task,
         state=state,
@@ -263,6 +265,7 @@ def test_adopt_crashed_no_result_finalizes_failed(
     monkeypatch.setattr(dispatcher_mod, "_pid_alive", lambda _pid: False)
 
     outcome = adopt_worker(
+        linux_user=None,
         backend=ClaudeBackend(),
         task=task,
         state=state,
@@ -303,6 +306,7 @@ def test_adopt_missing_log_path_finalizes_crashed(queue_dir: Path) -> None:
     write_state_atomic(state, state_path_for(queue_dir, task.id))
 
     outcome = adopt_worker(
+        linux_user=None,
         backend=ClaudeBackend(),
         task=task,
         state=state,
@@ -346,6 +350,7 @@ def test_adopt_cap_kill_terminates_by_pid(queue_dir: Path, monkeypatch: pytest.M
     )
 
     outcome = adopt_worker(
+        linux_user=None,
         backend=ClaudeBackend(),
         task=task,
         state=state,
@@ -396,6 +401,7 @@ def test_adopt_finalize_stands_down_when_reaper_won(
     monkeypatch.setattr(dispatcher_mod, "load_state", racing_load_state)
 
     outcome = adopt_worker(
+        linux_user=None,
         backend=ClaudeBackend(),
         task=task,
         state=state,
@@ -442,6 +448,7 @@ def test_finalize_exited_success_result_completes(queue_dir: Path) -> None:
     state = _seed_running(queue_dir, task, log_path=log, started_at=_STARTED)
 
     outcome = finalize_exited_worker(
+        linux_user=None,
         backend=ClaudeBackend(),
         task=task,
         state=state,
@@ -504,6 +511,7 @@ def test_finalize_exited_without_result_writes_nothing(
     state = _seed_running(queue_dir, task, log_path=log, started_at=_STARTED)
 
     outcome = finalize_exited_worker(
+        linux_user=None,
         backend=ClaudeBackend(),
         task=task,
         state=state,
@@ -531,6 +539,7 @@ def test_finalize_exited_without_log_path_writes_nothing(queue_dir: Path) -> Non
     write_state_atomic(state, state_path_for(queue_dir, task.id))
 
     outcome = finalize_exited_worker(
+        linux_user=None,
         backend=ClaudeBackend(),
         task=task,
         state=state,
@@ -670,6 +679,7 @@ def test_finalize_exited_classifies_like_adopt_worker(
     exited_qd = _fresh_queue(tmp_path / "exited")
     task, state = _seed_case(exited_qd, tmp_path, case)
     exited = finalize_exited_worker(
+        linux_user=None,
         backend=ClaudeBackend(),
         task=task,
         state=state,
@@ -682,6 +692,7 @@ def test_finalize_exited_classifies_like_adopt_worker(
     adopted_qd = _fresh_queue(tmp_path / "adopted")
     task, state = _seed_case(adopted_qd, tmp_path, case)
     adopted: DispatchOutcome = adopt_worker(
+        linux_user=None,
         backend=ClaudeBackend(),
         task=task,
         state=state,
@@ -837,6 +848,7 @@ def _finalize(
     )
     if entry == "exited":
         outcome = finalize_exited_worker(
+            linux_user=None,
             backend=ClaudeBackend(),
             task=task,
             state=state,
@@ -849,6 +861,7 @@ def _finalize(
         assert outcome is not None
         return outcome
     return adopt_worker(
+        linux_user=None,
         backend=ClaudeBackend(),
         task=task,
         state=state,
@@ -1113,6 +1126,7 @@ def _adopt(
     on_park: Callable[[TaskState, str], None] | None = None,
 ) -> DispatchOutcome:
     return adopt_worker(
+        linux_user=None,
         backend=ClaudeBackend(),
         task=task,
         state=state,
@@ -1408,6 +1422,7 @@ def test_adopt_records_the_session_while_the_worker_runs(
     monkeypatch.setattr(dispatcher_mod, "write_state_atomic", _spy)
 
     adopt_worker(
+        linux_user=None,
         backend=ClaudeBackend(),
         task=task,
         state=state,
@@ -1458,6 +1473,7 @@ def test_adopt_leaves_a_park_made_while_the_worker_runs(
             worker.alive = False
 
     outcome = adopt_worker(
+        linux_user=None,
         backend=ClaudeBackend(),
         task=task,
         state=state,
@@ -1584,6 +1600,7 @@ def test_adopt_stamps_the_heartbeat_at_the_first_line_after_the_restart(
             worker.alive = False
 
     adopt_worker(
+        linux_user=None,
         backend=ClaudeBackend(),
         task=task,
         state=state,
@@ -1617,6 +1634,7 @@ def test_adopt_counts_silence_from_the_logs_last_write(
             worker.alive = False  # ends the run if no tick stops the worker
 
     outcome = adopt_worker(
+        linux_user=None,
         backend=ClaudeBackend(),
         task=task,
         state=state,
@@ -1671,6 +1689,7 @@ def test_finalize_exited_dates_a_log_mtime_no_datetime_can_hold_now(
 
     with caplog.at_level("WARNING", logger="claude_task_runner.file_mtime"):
         outcome = finalize_exited_worker(
+            linux_user=None,
             backend=ClaudeBackend(),
             task=task,
             state=state,

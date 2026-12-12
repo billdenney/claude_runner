@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+from collections.abc import Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +36,24 @@ def current_username() -> str:
 def needs_sudo(linux_user: str | None) -> bool:
     """Whether a worker for ``linux_user`` runs through ``sudo``."""
     return bool(linux_user) and linux_user != current_username()
+
+
+class SudoUnavailable(RuntimeError):
+    """``sudo`` is not on ``PATH``, so a command cannot be run as another user."""
+
+
+def sudo_argv(linux_user: str, argv: Sequence[str], *, home: str) -> list[str]:
+    """``argv`` run as ``linux_user`` with ``HOME`` set to ``home`` and nothing else.
+
+    ``sudo -n -u <user> env HOME=<home> <argv>``: ``-n`` fails instead of asking for a
+    password, and the ``env`` wrapper is the whole environment the command gets, so the
+    supervisor's own (tokens, keys) does not cross. Raises :class:`SudoUnavailable`
+    when ``sudo`` is not on ``PATH``.
+    """
+    sudo = shutil.which("sudo")
+    if sudo is None:
+        raise SudoUnavailable(f"linux_user={linux_user!r} requested but sudo not on PATH")
+    return [sudo, "-n", "-u", linux_user, "env", f"HOME={home}", *argv]
 
 
 def sudo_problem(linux_user: str | None) -> str | None:

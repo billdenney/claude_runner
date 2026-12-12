@@ -66,7 +66,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from claude_task_runner.backends.routing import backend_of_state
+from claude_task_runner.backends.routing import backend_of_state, linux_user_of
 from claude_task_runner.clock import Clock
 from claude_task_runner.config.schema import Settings
 from claude_task_runner.queue.schema import Task, TaskState
@@ -388,6 +388,7 @@ def _record_exited(
             require_result=not dispatcher_mod.is_parked_live_worker(state),
             cap_violation=cap_violation,
             backend=backend_of_state(state),
+            linux_user=linux_user_of(settings, account),
         )
     except Exception as exc:
         raise _RecordFailed(f"its finalize raised {exc!r}") from exc
@@ -772,6 +773,7 @@ def _adopt_one_safely(
             account=account,
             on_park=on_park,
             backend=backend_of_state(state),
+            linux_user=linux_user_of(settings, account),
         )
     except Exception:
         logger.exception("adopt_worker failed for task %s", task.id)

@@ -49,6 +49,18 @@ def backend_of(settings: Settings, account: str | None) -> Backend:
     )
 
 
+def linux_user_of(settings: Settings, account: str | None) -> str | None:
+    """The ``linux_user`` of the account named ``account``, or ``None``.
+
+    ``None`` for no account, an account no longer configured, and an account that runs
+    as the supervisor's own user.
+    """
+    for declared in settings.accounts:
+        if declared.name == account:
+            return declared.linux_user
+    return None
+
+
 def backend_of_state(state: TaskState) -> Backend:
     """The backend that started the worker ``state`` records.
 
