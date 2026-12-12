@@ -138,6 +138,40 @@ TEXT_KEY = re.compile(
 text a replacement looks for), ``FileContent``. A name that merely contains one
 (``ContentPath``) still holds a path."""
 
+UNREADABLE_QUOTING = re.compile(r"\$['\"]")
+"""``$'...'`` (ANSI-C quoting: ``$'\\056gemini'`` is ``.gemini``) and ``$"..."``: what a word
+spells is not in the text, and the guard does not decode it, so a command that has one is
+denied."""
+
+UNPARSED_EXPANSION = re.compile(r"\$\{(?!\w+\})")
+"""A ``${...}`` that is not a plain ``${name}``: ``${HOME:-/x}``, ``${HOME%/}``, ``${!x}``. Only
+``$HOME`` and ``${HOME}`` are expanded, and the guard cannot evaluate an operator, so a
+command that has one is denied."""
+
+LINKING = re.compile(r"(?:^|/)(?:ln|cp|link|install)$")
+"""A command that can make a link a later word of the line writes through."""
+
+WRITE_VALUE_ARGS = frozenset(
+    {
+        "Overwrite",
+        "EmptyFile",
+        "StartLine",
+        "EndLine",
+        "AllowMultiple",
+        "Description",
+        "Instruction",
+        "Complexity",
+        "ReplacementChunks",
+        "CodeMarkdownLanguage",
+        "IsArtifact",
+        "ArtifactMetadata",
+    }
+)
+"""Arguments of a write tool that hold a value, not a place, besides those whose name says a path
+or ends as a text (:data:`PATH_KEY`, :data:`TEXT_KEY`). **An argument that is none of these is a
+deny**, as for the read tools: the guard cannot tell what a name it does not know writes, and a
+name it knows wrong costs a refused call."""
+
 BRACE_LIMIT = 512
 """Most words a brace expression in a command line is expanded to; a command that makes more is
 denied, since the guard cannot say what it names."""
@@ -425,6 +459,8 @@ def names_protected(command: str, cwd: str, config: GuardConfig) -> bool:
     working directory or from a directory the line ``cd``s to. What a script it runs will do
     is not known.
     """
+    if UNREADABLE_QUOTING.search(command) or UNPARSED_EXPANSION.search(command):
+        return True
     flat = _flat(command, config.home, cwd)
     if any(marker in flat for marker in SELF_PROTECTION_MARKERS):
         return True
@@ -437,9 +473,44 @@ def names_protected(command: str, cwd: str, config: GuardConfig) -> bool:
         return True  # more alternatives than can be judged
     real_roots = _real(roots)
     bases = _bases(words, cwd, config.home)
+    if any(_names_under(word, base, real_roots, config.home) for word in words for base in bases):
+        return True
+    return _links_to_an_ancestor(flat, bases, real_roots, config.home)
+
+
+def _is_symbolic(flags: Sequence[str]) -> bool:
+    """Whether the options of a ``cp`` or ``ln`` make symbolic links (``-s``, ``-rs``)."""
     return any(
-        _names_under(word, base, real_roots, config.home) for word in words for base in bases
+        f == "--symbolic-link" or (f.startswith("-") and not f.startswith("--") and "s" in f)
+        for f in flags
     )
+
+
+def _links_to_an_ancestor(
+    flat: str, bases: Sequence[str], real_roots: Sequence[str], home: str
+) -> bool:
+    """Whether a link is made to the home, or to any directory above a protected path.
+
+    ``ln -s ~ /tmp/h && echo x > /tmp/h/.gemini/s`` names no protected path: the link does, once
+    it exists. So a ``ln`` (or a symbolic ``cp``) whose operands include a directory that holds a
+    protected path is denied, wherever the link is put.
+    """
+    for segment in re.split(r"[;|&\n]+", flat):
+        words = segment.split()
+        for index, word in enumerate(words):
+            if not LINKING.search(word):
+                continue
+            flags = [w for w in words[index + 1 :] if w.startswith("-")]
+            if word.endswith("cp") and not _is_symbolic(flags):
+                continue
+            for operand in (w for w in words[index + 1 :] if not w.startswith("-")):
+                for base in bases:
+                    target = _absolute(operand, base, home)
+                    if any(
+                        r == target or r.startswith(target.rstrip("/") + "/") for r in real_roots
+                    ):
+                        return True
+    return False
 
 
 def _ask_git_guard(command: str, config: GuardConfig, run: Runner) -> Decision:
@@ -513,6 +584,17 @@ def decide(payload: Any, config: GuardConfig, *, run: Runner = subprocess.run) -
 
     protected = [r for r in config.protected if r]
     if name in WRITE_TOOLS:
+        unknown_write = sorted(
+            key
+            for key in args
+            if not (key in WRITE_VALUE_ARGS or TEXT_KEY.search(key) or PATH_KEY.search(key))
+        )
+        if unknown_write:
+            return Decision(
+                False,
+                f"{name} was called with argument(s) {', '.join(map(repr, unknown_write))} that "
+                "the guard does not know, so it cannot tell what they write",
+            )
         written = _path_args(args)
         if not written:
             return Decision(
@@ -617,6 +699,20 @@ asked again soon, and not for every dispatch."""
 _SELF_TEST_CACHE: dict[tuple[str, str, str], tuple[str | None, float]] = {}
 
 
+def _fingerprint(path: str) -> str:
+    """What identifies the program at ``path`` without reading it: its real path, inode, size
+    and modification time. An interpreter replaced at the same path has another one, so a
+    verdict reached with the old is not taken for the new."""
+    if not path:
+        return ""
+    try:
+        real = os.path.realpath(path)
+        info = os.stat(real)
+    except OSError:
+        return f"{path}:missing"
+    return f"{real}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}"
+
+
 def _shell_payload(command: str) -> dict[str, Any]:
     return {"toolCall": {"id": "self-test", "name": SHELL_TOOL, "args": {"CommandLine": command}}}
 
@@ -634,14 +730,15 @@ def self_test(
     that is broken in either direction fails: one that denies everything would stop
     every worker, and one that allows everything would gate nothing. It is run with the
     ``bash`` and the ``python`` the hook will use. A pass is kept per content hash of the
-    script, ``bash`` and ``python`` (so it is checked again when any of them changes, and not
-    for every dispatch); a failure is kept for :data:`SELF_TEST_RETRY_S` only, since a
+    script and per identity of ``bash`` and ``python`` (:func:`_fingerprint`: real path, inode,
+    size and time, so one replaced at the same path is asked again, and the check is not
+    repeated for every dispatch); a failure is kept for :data:`SELF_TEST_RETRY_S` only, since a
     timeout or an interpreter that is not installed yet is not the script's verdict.
     """
     digest = content_hash(git_guard)
     if not digest:
         return f"the git guard {git_guard} cannot be read"
-    key = (digest, bash, python)
+    key = (digest, _fingerprint(bash), _fingerprint(python))
     kept = _SELF_TEST_CACHE.get(key)
     if kept is not None and (kept[0] is None or time.monotonic() - kept[1] < SELF_TEST_RETRY_S):
         return kept[0]

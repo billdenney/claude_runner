@@ -751,9 +751,9 @@ class TestAnArgumentTheGuardCannotReadIsADeny:
     @pytest.mark.parametrize(
         "args",
         [
-            {"edits": [{"path": "STATE/x/.agents/hooks.json", "new": "x"}]},
-            {"changes": {"File": "~/.gemini/config.json"}},
-            {"Files": ["ok.txt", "STATE/x"]},
+            {"ReplacementChunks": [{"TargetFile": "STATE/x/.agents/hooks.json", "x": "y"}]},
+            {"ReplacementChunks": {"inner": {"File": "~/.gemini/config.json"}}},
+            {"Path": "ok.txt", "ReplacementChunks": [{"Files": ["ok.txt", "STATE/x"]}]},
         ],
     )
     def test_a_path_nested_in_the_arguments_is_judged(
@@ -762,6 +762,7 @@ class TestAnArgumentTheGuardCannotReadIsADeny:
         text = json.dumps(args).replace("STATE", str(tmp_path / "state"))
         got = decide(_call("multi_replace_file_content", **json.loads(text)), config)
         assert got.allow is False
+        assert "may not write" in got.reason or "names no path" in got.reason, got.reason
 
 
 class TestOnlyThePathArgumentsAreJudged:
@@ -776,7 +777,6 @@ class TestOnlyThePathArgumentsAreJudged:
                 TargetFile=str(tmp_path / "work" / "docs.md"),
                 TargetContent=str(tmp_path / "state"),
                 ReplacementContent="~/.gemini/config.json",
-                Target=".agents/hooks.json",
             ),
             config,
         )
@@ -863,3 +863,148 @@ class TestTheSelfTestIsKeptWithWhatItWasRunWith:
 
         assert self_test(guard, python="/usr/bin/python3", run=spy) is None
         assert set(seen) == {"/usr/bin/python3"}
+
+
+class TestFormsTheGuardCannotReadAreDenied:
+    """What a word spells is not in the text of a command that decodes or evaluates it."""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "echo x > ~/$'\\056gemini'/s",
+            "echo x > ~/.gem$'\\x69'ni/s",
+            'echo x > ~/$".gemini"/s',
+            "cat $'\\x2e\\x73sh/id_rsa'",
+        ],
+    )
+    def test_ansi_c_and_locale_quoting(self, config: GuardConfig, command: str) -> None:
+        assert decide(_shell(command), config).allow is False, command
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "echo x > ${HOME:-/x}/.gemini/s",
+            "echo x > ${HOME%/}/.gemini/s",
+            "echo x > ${HOME/x/y}/.gemini/s",
+            "echo x > ${!name}/.gemini/s",
+            "echo ${#HOME}",
+            "echo x > ${HOME:?}/.gemini/s",
+        ],
+    )
+    def test_a_parameter_expansion_with_an_operator(
+        self, config: GuardConfig, command: str
+    ) -> None:
+        assert decide(_shell(command), config).allow is False, command
+
+    @pytest.mark.parametrize("command", ["echo ${HOME}/work", "make CC=${CC}", "echo $HOME/work"])
+    def test_a_plain_name_is_still_read(self, config: GuardConfig, command: str) -> None:
+        assert decide(_shell(command), config).allow is True, command
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "ln -s ~ /tmp/h && echo x > /tmp/h/.gemini/s",
+            "ln -sf $HOME /tmp/h",
+            "ln -s ~/. /tmp/h",
+            "cp -rs ~ /tmp/h",
+            "cp --symbolic-link -r ~ /tmp/h",
+            "/bin/ln -s / /tmp/root",
+            "sudo ln -s ~ /tmp/h",
+            "cd ~ && ln -s . /tmp/h",
+        ],
+    )
+    def test_a_link_to_the_home_or_to_a_directory_above_a_protected_path(
+        self, config: GuardConfig, tmp_path: Path, command: str
+    ) -> None:
+        got = decide(_shell(command, cwd=str(tmp_path / "home")), config)
+        assert got.allow is False, command
+
+    def test_the_state_directorys_parent_is_one_too(
+        self, config: GuardConfig, tmp_path: Path
+    ) -> None:
+        assert decide(_shell(f"ln -s {tmp_path} /tmp/up"), config).allow is False
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "ln -s ../data link",
+            "ln -s build/out latest",
+            "cp -r src dst",
+            "cp a.txt b.txt",
+            "ln target hardlink",
+        ],
+    )
+    def test_an_ordinary_link_or_copy_is_not_one(
+        self, config: GuardConfig, tmp_path: Path, command: str
+    ) -> None:
+        work = tmp_path / "home" / "work" / "proj"
+        work.mkdir(parents=True)
+        assert decide(_shell(command, cwd=str(work)), config).allow is True, command
+
+
+class TestAWriteToolRefusesWhatItDoesNotKnow:
+    def test_an_argument_that_is_not_a_path_a_text_or_a_known_value_is_a_deny(
+        self, config: GuardConfig, tmp_path: Path
+    ) -> None:
+        got = decide(
+            _call("write_file", Path=str(tmp_path / "work" / "ok.txt"), Dest="~/.gemini/s"),
+            config,
+        )
+        assert got.allow is False
+        assert "'Dest'" in got.reason and "does not know" in got.reason
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            {"Path": "ok.txt", "Content": "hello"},
+            {"Path": "ok.txt", "CodeContent": "hello", "Overwrite": True},
+            {"TargetFile": "ok.txt", "TargetContent": "a", "ReplacementContent": "b"},
+            {"TargetFile": "ok.txt", "ReplacementChunks": [{"TargetContent": "a"}]},
+            {"AbsolutePath": "ok.txt", "Instruction": "edit", "Description": "d"},
+        ],
+    )
+    def test_the_known_shapes_are_still_written(
+        self, config: GuardConfig, tmp_path: Path, args: dict[str, Any]
+    ) -> None:
+        args = {
+            k: (str(tmp_path / "work" / v) if k.endswith("Path") or k == "TargetFile" else v)
+            for k, v in args.items()
+        }
+        assert decide(_call("replace_file_content", **args), config).allow is True
+
+
+class TestAnInterpreterReplacedAtTheSamePathIsAskedAgain:
+    @pytest.fixture(autouse=True)
+    def a_fresh_cache(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(guard_module, "_SELF_TEST_CACHE", {})
+
+    def test_a_replaced_bash_or_python_is_not_the_one_that_passed(self, tmp_path: Path) -> None:
+        guard = tmp_path / "git-guard.sh"
+        guard.write_text(STUB_GUARD)
+        shell = tmp_path / "bash"
+        shell.write_text('#!/bin/sh\nexec /bin/bash "$@"\n')
+        shell.chmod(0o755)
+        assert self_test(str(guard), bash=str(shell)) is None
+
+        def must_not_run(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("asked again with nothing changed")
+
+        assert self_test(str(guard), bash=str(shell), run=must_not_run) is None
+        # Replaced at the same path (another inode, size and time): the pass is not the new one's.
+        replacement = tmp_path / "bash.new"
+        replacement.write_text("#!/bin/sh\nexit 7  # a different program\n")
+        replacement.chmod(0o755)
+        replacement.replace(shell)
+        again = self_test(str(guard), bash=str(shell))
+        assert again is not None and "denied a harmless command" in again
+
+    def test_a_missing_interpreter_has_its_own_fingerprint(self, tmp_path: Path) -> None:
+        from claude_task_runner.backends.agy.guard import _fingerprint
+
+        assert _fingerprint("") == ""
+        assert _fingerprint(str(tmp_path / "gone")).endswith(":missing")
+        here = tmp_path / "x"
+        here.write_text("a")
+        before = _fingerprint(str(here))
+        here.write_text("longer")
+        assert _fingerprint(str(here)) != before
