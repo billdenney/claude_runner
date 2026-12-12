@@ -191,6 +191,7 @@ def test_adopt_stops_tailing_when_the_pid_passes_to_another_process(
         clock=RealClock(),
         settings_caps=_caps(),
         sleep_fn=no_sleep,
+        linux_user=None,
     )
 
     assert sleeps == []
@@ -224,6 +225,7 @@ def test_adopt_alive_finalizes_from_terminal_result(
         clock=RealClock(),
         settings_caps=_caps(),
         sleep_fn=lambda _s: None,
+        linux_user=None,
     )
 
     assert outcome.new_state.status == "completed"
@@ -272,6 +274,7 @@ def test_adopt_crashed_no_result_finalizes_failed(
         clock=RealClock(),
         settings_caps=_caps(),
         sleep_fn=lambda _s: None,
+        linux_user=None,
     )
 
     assert outcome.new_state.status == "failed"
@@ -312,6 +315,7 @@ def test_adopt_missing_log_path_finalizes_crashed(queue_dir: Path) -> None:
         clock=RealClock(),
         settings_caps=_caps(),
         sleep_fn=lambda _s: None,
+        linux_user=None,
     )
     assert outcome.new_state.status == "failed"
 
@@ -336,14 +340,18 @@ def test_adopt_cap_kill_terminates_by_pid(queue_dir: Path, monkeypatch: pytest.M
     state = _seed_running(queue_dir, task, log_path=log, started_at=started)
 
     # The worker stays alive for the whole loop so the CAP verdict (not
-    # pid-gone) is what ends it.
-    monkeypatch.setattr(dispatcher_mod, "_pid_alive", lambda _pid: True)
+    # pid-gone) is what ends it, and dies when the group is signalled.
+    worker_alive = {"yes": True}
+    monkeypatch.setattr(dispatcher_mod, "_pid_alive", lambda _pid: worker_alive["yes"])
 
     # Record the kill instead of signalling a real pid.
     killed: list[tuple[int, int]] = []
-    monkeypatch.setattr(
-        dispatcher_mod, "_signal_group_by_pid", lambda pid, sig: killed.append((pid, sig))
-    )
+
+    def record_kill(pid: int, sig: int) -> None:
+        killed.append((pid, sig))
+        worker_alive["yes"] = False
+
+    monkeypatch.setattr(dispatcher_mod, "_signal_group_by_pid", record_kill)
 
     outcome = adopt_worker(
         backend=ClaudeBackend(),
@@ -356,6 +364,7 @@ def test_adopt_cap_kill_terminates_by_pid(queue_dir: Path, monkeypatch: pytest.M
         # 300s duration cap; started_at is 1h ago ⇒ tripped on first event.
         settings_caps=_caps(max_duration=300.0),
         sleep_fn=lambda _s: None,
+        linux_user=None,
     )
 
     # The worker group was SIGTERM'd by pid (the kill mechanism for the
@@ -405,6 +414,7 @@ def test_adopt_finalize_stands_down_when_reaper_won(
         clock=RealClock(),
         settings_caps=_caps(),
         sleep_fn=lambda _s: None,
+        linux_user=None,
     )
 
     # The adopt monitor stood down: it returns the concurrent writer's
@@ -691,6 +701,7 @@ def test_finalize_exited_classifies_like_adopt_worker(
         clock=clock,
         settings_caps=_caps(),
         sleep_fn=lambda _s: None,
+        linux_user=None,
     )
 
     assert exited is not None
@@ -859,6 +870,7 @@ def _finalize(
         settings_hooks=settings_hooks,
         settings_failure_classifier=_SETTINGS.failure_classifier,
         sleep_fn=lambda _s: None,
+        linux_user=None,
     )
 
 
@@ -1123,6 +1135,7 @@ def _adopt(
         settings_hooks=_SETTINGS.hooks,
         sleep_fn=lambda _s: None,
         on_park=on_park,
+        linux_user=None,
     )
 
 
@@ -1264,6 +1277,26 @@ def test_adopt_worker_that_cannot_be_stopped_is_parked_with_no_run(
     assert reloaded.pid == _PID
     assert reloaded.runs == []
     assert parks == [(reloaded, "after its dispatch loop failed and it could not be stopped")]
+
+
+def test_adopt_cap_kill_of_a_worker_that_survives_is_parked_not_finalised(
+    queue_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The cap kill's SIGKILL does not end the worker (an uninterruptible one): the
+    terminate says so, instead of logging and returning, so the worker is parked with its
+    pid and no run is recorded, as for an owned worker. Finalising it as failed would free
+    the slot and run the post-dispatch hook while the worker may still run."""
+    task, state = _seed_adopted(queue_dir, [_init_line(), _assistant_line()])
+    worker = _AdoptedWorker(monkeypatch, survives=True)
+
+    with pytest.raises(dispatcher_mod.DispatchError, match=r"could not be stopped and is parked"):
+        _adopt(queue_dir, task, state, caps=_caps().model_copy(update={"max_tokens_per_task": 50}))
+
+    assert worker.signals[-1] == (_PID, signal.SIGKILL)
+    reloaded = load_state(state_path_for(queue_dir, task.id))
+    assert (reloaded.status, reloaded.stop_reason) == ("possibly_hung", "worker_still_running")
+    assert reloaded.pid == _PID
+    assert reloaded.runs == []
 
 
 def test_adopt_park_stands_down_for_a_record_another_writer_made(
@@ -1418,6 +1451,7 @@ def test_adopt_records_the_session_while_the_worker_runs(
         settings_hooks=_SETTINGS.hooks,
         account="work",
         sleep_fn=lambda _s: None,
+        linux_user=None,
     )
 
     assert ("running", "sess-adopt", "work") in writes
@@ -1467,6 +1501,7 @@ def test_adopt_leaves_a_park_made_while_the_worker_runs(
         settings_dispatch=_SETTINGS.dispatch,
         settings_hooks=_SETTINGS.hooks,
         sleep_fn=_sleep,
+        linux_user=None,
     )
 
     parked_at = writes.index("possibly_hung")
@@ -1593,6 +1628,7 @@ def test_adopt_stamps_the_heartbeat_at_the_first_line_after_the_restart(
         settings_dispatch=_SETTINGS.dispatch,
         settings_hooks=_SETTINGS.hooks,
         sleep_fn=_sleep,
+        linux_user=None,
     )
 
     assert heartbeats[-1] == _RESTART + timedelta(seconds=5)
@@ -1626,6 +1662,7 @@ def test_adopt_counts_silence_from_the_logs_last_write(
         settings_dispatch=_SETTINGS.dispatch,
         settings_hooks=_SETTINGS.hooks,
         sleep_fn=_sleep,
+        linux_user=None,
     )
 
     assert worker.signals == [(_PID, signal.SIGTERM)]

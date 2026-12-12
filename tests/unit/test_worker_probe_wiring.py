@@ -258,6 +258,7 @@ def test_adoption_monitor_stops_at_another_process(
         settings_dispatch=settings.dispatch,
         settings_hooks=settings.hooks,
         sleep_fn=no_sleep,
+        linux_user=None,
     )
 
     assert sleeps == []
@@ -301,6 +302,7 @@ def test_adoption_monitor_does_not_signal_a_pid_that_changed_hands(
         settings_dispatch=settings.dispatch,
         settings_hooks=settings.hooks,
         sleep_fn=lambda _s: None,
+        linux_user=None,
     )
 
     assert signalled == []

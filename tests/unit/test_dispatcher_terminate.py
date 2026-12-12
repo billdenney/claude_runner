@@ -98,7 +98,7 @@ def test_terminate_sigterms_group_then_no_kill_on_clean_wait() -> None:
         mock.patch.object(dispatcher_mod.os, "getpgid", return_value=1000) as getpgid,
         mock.patch.object(dispatcher_mod.os, "killpg") as killpg,
     ):
-        _terminate(process)  # type: ignore[arg-type]
+        _terminate(process, linux_user=None)  # type: ignore[arg-type]
 
     getpgid.assert_called_once_with(1000)
     killpg.assert_called_once_with(1000, signal.SIGTERM)
@@ -117,7 +117,7 @@ def test_terminate_escalates_sigterm_then_sigkill_then_verifies() -> None:
         mock.patch.object(dispatcher_mod.os, "getpgid", return_value=2000),
         mock.patch.object(dispatcher_mod.os, "killpg") as killpg,
     ):
-        _terminate(process)  # type: ignore[arg-type]
+        _terminate(process, linux_user=None)  # type: ignore[arg-type]
 
     assert killpg.call_args_list == [
         mock.call(2000, signal.SIGTERM),
@@ -135,7 +135,7 @@ def test_terminate_returns_silently_when_parent_already_gone() -> None:
         mock.patch.object(dispatcher_mod.os, "getpgid", side_effect=ProcessLookupError),
         mock.patch.object(dispatcher_mod.os, "killpg") as killpg,
     ):
-        _terminate(process)  # type: ignore[arg-type]
+        _terminate(process, linux_user=None)  # type: ignore[arg-type]
 
     killpg.assert_not_called()
     assert process.wait_calls == []
@@ -151,7 +151,7 @@ def test_terminate_sends_nothing_once_popen_has_reaped_the_worker() -> None:
         mock.patch.object(dispatcher_mod.os, "getpgid") as getpgid,
         mock.patch.object(dispatcher_mod.os, "killpg") as killpg,
     ):
-        _terminate(process)  # type: ignore[arg-type]
+        _terminate(process, linux_user=None)  # type: ignore[arg-type]
 
     getpgid.assert_not_called()
     killpg.assert_not_called()
@@ -167,7 +167,7 @@ def test_terminate_returns_silently_when_group_vanished_on_sigterm() -> None:
         mock.patch.object(dispatcher_mod.os, "getpgid", return_value=3100),
         mock.patch.object(dispatcher_mod.os, "killpg", side_effect=ProcessLookupError) as killpg,
     ):
-        _terminate(process)  # type: ignore[arg-type]
+        _terminate(process, linux_user=None)  # type: ignore[arg-type]
 
     killpg.assert_called_once_with(3100, signal.SIGTERM)
     assert process.wait_calls == []
@@ -195,7 +195,7 @@ def test_terminate_warns_on_sigterm_oserror_and_falls_through_to_sigkill(
         mock.patch.object(dispatcher_mod.os, "killpg", side_effect=killpg_side_effect),
         caplog.at_level(logging.WARNING, logger="claude_task_runner.runner.dispatcher"),
     ):
-        _terminate(process)  # type: ignore[arg-type]
+        _terminate(process, linux_user=None)  # type: ignore[arg-type]
 
     warn = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert warn, "expected a WARNING log for the SIGTERM EPERM"
@@ -227,7 +227,7 @@ def test_terminate_raises_terminate_failed_on_sigkill_oserror(
         caplog.at_level(logging.ERROR, logger="claude_task_runner.runner.dispatcher"),
         pytest.raises(TerminateFailed) as exc_info,
     ):
-        _terminate(process)  # type: ignore[arg-type]
+        _terminate(process, linux_user=None)  # type: ignore[arg-type]
 
     assert "SIGKILL to PG 5100" in str(exc_info.value)
     assert isinstance(exc_info.value.__cause__, PermissionError)
@@ -256,7 +256,7 @@ def test_terminate_returns_silently_when_group_vanished_on_sigkill() -> None:
         mock.patch.object(dispatcher_mod.os, "getpgid", return_value=5200),
         mock.patch.object(dispatcher_mod.os, "killpg", side_effect=killpg_side_effect),
     ):
-        _terminate(process)  # type: ignore[arg-type]
+        _terminate(process, linux_user=None)  # type: ignore[arg-type]
 
     # SIGTERM wait timed out; SIGKILL hit ProcessLookupError, so we
     # returned without invoking the post-kill wait.
@@ -281,7 +281,7 @@ def test_terminate_raises_terminate_failed_when_parent_survives_sigkill(
         caplog.at_level(logging.ERROR, logger="claude_task_runner.runner.dispatcher"),
         pytest.raises(TerminateFailed) as exc_info,
     ):
-        _terminate(process)  # type: ignore[arg-type]
+        _terminate(process, linux_user=None)  # type: ignore[arg-type]
 
     assert "survived SIGKILL" in str(exc_info.value)
     assert isinstance(exc_info.value.__cause__, subprocess.TimeoutExpired)
@@ -454,7 +454,7 @@ def test_terminate_kills_real_sigterm_ignoring_subprocess() -> None:
 
     process.wait = fast_wait  # type: ignore[method-assign]
 
-    _terminate(process)  # type: ignore[arg-type]
+    _terminate(process, linux_user=None)  # type: ignore[arg-type]
 
     assert _wait_until_dead(pid), f"parent pid {pid} still alive after _terminate"
     # Whitespace / pid recycle: the post-condition is "parent gone",
@@ -493,7 +493,7 @@ def test_terminate_kills_real_subprocess_pgwide_including_grandchild() -> None:
 
     process.wait = fast_wait  # type: ignore[method-assign]
 
-    _terminate(process)  # type: ignore[arg-type]
+    _terminate(process, linux_user=None)  # type: ignore[arg-type]
 
     assert _wait_until_dead(parent_pid), f"parent pid {parent_pid} alive after _terminate"
     assert _wait_until_dead(grandchild_pid), (

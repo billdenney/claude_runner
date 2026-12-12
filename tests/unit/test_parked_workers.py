@@ -583,7 +583,7 @@ def test_parked_worker_past_its_duration_cap_is_stopped_and_recorded(
     _park(queue_dir, cap_s=600)
     terminated: list[int] = []
 
-    def terminate(pid: int) -> bool:
+    def terminate(pid: int, linux_user: str | None = None) -> bool:
         terminated.append(pid)
         worker["alive"] = False
         return True
@@ -618,7 +618,9 @@ def test_parked_worker_within_its_cap_is_left_running(
     monkeypatch.setattr(
         reconcile_silent,
         "terminate_worker",
-        lambda _pid: (_ for _ in ()).throw(AssertionError("terminated within its cap")),
+        lambda _pid, linux_user=None: (_ for _ in ()).throw(
+            AssertionError("terminated within its cap")
+        ),
     )
     parked = _track(queue_dir, ["work"])
     assert [r.task_id for r in parked.in_flight] == ["t-parked"]
@@ -637,7 +639,9 @@ def test_a_capped_worker_that_survives_keeps_its_slot_and_backs_off(
     _park(queue_dir, cap_s=600)
     attempts: list[int] = []
     monkeypatch.setattr(
-        reconcile_silent, "terminate_worker", lambda pid: attempts.append(pid) or False
+        reconcile_silent,
+        "terminate_worker",
+        lambda pid, linux_user=None: attempts.append(pid) or False,
     )
     tracker = ParkedWorkerTracker()
 
@@ -671,7 +675,7 @@ def test_a_capped_runs_retry_is_still_recorded_as_killed_by_the_cap(
     worker that crashed."""
     _park(queue_dir, cap_s=600)
 
-    def terminate(_pid: int) -> bool:
+    def terminate(_pid: int, linux_user: str | None = None) -> bool:
         worker["alive"] = False
         return True
 
@@ -700,7 +704,7 @@ def test_a_worker_that_survived_the_cap_terminate_and_then_exits_is_killed_by_th
     """The terminate cannot confirm the kill, and the worker exits before
     the retry: its run is recorded as killed by the duration cap."""
     _park(queue_dir, cap_s=600)
-    monkeypatch.setattr(reconcile_silent, "terminate_worker", lambda _pid: False)
+    monkeypatch.setattr(reconcile_silent, "terminate_worker", lambda _pid, linux_user=None: False)
     tracker = ParkedWorkerTracker()
     settings = _settings(["work"])
 
