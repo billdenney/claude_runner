@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from claude_task_runner.clock import Clock
+from claude_task_runner.cron.command_env import c_locale_env
 
 BEGIN_MARKER = "# BEGIN claude_task_runner"
 END_MARKER = "# END claude_task_runner"
@@ -108,7 +109,7 @@ def crontab_l(crontab_executable: str = "crontab") -> str:
         capture_output=True,
         text=True,
         check=False,
-        env={**os.environ, "LC_ALL": "C"},
+        env=c_locale_env(),
     )
     if proc.returncode == 0:
         return proc.stdout

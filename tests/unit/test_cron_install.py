@@ -159,6 +159,9 @@ class TestCrontabSubprocess:
         * ``"denied"`` — exits 1 with a refusal on stderr, as ``cron.deny`` does.
         * ``"silent_failure"`` — exits 1 with nothing on stderr.
         * ``"locale"`` — like ``"empty"``, and records ``$LC_ALL`` in ``locale.txt``.
+        * ``"german"`` — says ``no crontab`` in German (``keine crontab für user``) unless run with
+          ``LC_ALL=C``, as the real one does under a German locale; with a German locale set by the
+          test, only an English-environment read can tell this is an empty crontab.
         * ``"busybox_empty"`` — exits 1 with busybox's wording for the invoking user's missing
           file (``crontab: can't open '<user>': No such file or directory``).
         * ``"busybox_other_user"`` — the same wording for another user's name.
@@ -193,6 +196,14 @@ class TestCrontabSubprocess:
             body = (
                 "#!/usr/bin/env bash\n"
                 f"echo \"crontab: can't open '{who}': {reason}\" 1>&2\nexit {status}\n"
+            )
+        elif mode == "german":
+            body = (
+                "#!/usr/bin/env bash\n"
+                'if [ "$1" = "-l" ]; then\n'
+                '  if [ "${LC_ALL:-}" = C ]; then echo "no crontab for user" 1>&2;\n'
+                '  else echo "keine crontab für user" 1>&2; fi\n'
+                "  exit 1\nfi\nexit 0\n"
             )
         elif mode == "locale":
             body = (
@@ -247,6 +258,27 @@ class TestCrontabSubprocess:
         binary = self._make_fake_crontab(tmp_path, "locale")
         assert crontab_l(crontab_executable=str(binary)) == ""
         assert (tmp_path / "locale.txt").read_text() == "C"
+
+    def test_a_missing_crontab_reads_as_empty_under_a_german_locale(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("LC_ALL", "de_DE.UTF-8")
+        binary = self._make_fake_crontab(tmp_path, "german")
+        assert crontab_l(crontab_executable=str(binary)) == ""
+
+    def test_a_german_refusal_is_still_an_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Only the English wording of a missing crontab is recognised, and only under LC_ALL=C:
+        the same stub with anything else on exit 1 stays a failure."""
+        monkeypatch.setenv("LC_ALL", "de_DE.UTF-8")
+        script = tmp_path / "crontab"
+        script.write_text(
+            '#!/usr/bin/env bash\necho "Sie duerfen crontab nicht benutzen" 1>&2\nexit 1\n'
+        )
+        script.chmod(0o755)
+        with pytest.raises(CrontabError, match=r"crontab -l failed with code 1: Sie duerfen"):
+            crontab_l(crontab_executable=str(script))
 
     def test_crontab_l_populated(self, tmp_path: Path) -> None:
         binary = self._make_fake_crontab(tmp_path, "populated")
