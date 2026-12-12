@@ -1190,6 +1190,122 @@ class TestWhatTheShellExpandsThatTheGuardCannotEvaluate:
         assert not names_protected(command, "/work", config), command
 
 
+class TestACdToAPlaceTheGuardCannotEvaluateThenALiteralPath:
+    """After ``cd "$(...)"``, a literal relative path that could lie inside a protected directory
+    is refused: ``cd "$(echo ~)" && echo x > .gemini/s`` is built entirely on the line, and a
+    relative path that starts with an ordinary name (``out.txt``, ``build/log``, ``state/x``) is not
+    taken for one."""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            'cd "$(echo ~)" && echo x > .gemini/s',
+            "cd $(dirname $(mktemp -d ~/x.XXXX)) && echo x > .gemini/s",
+            'cd "$(echo ~)" && touch .gemin?/s',
+            'cd "$(echo ~)" && cp a .g[e]mini/s',
+            "cd $d && cp a .gemini/s",
+            'pushd "$(echo ~)" && echo x > .gemini/s',
+            'cd -P "$(echo ~)" && echo x > .gemini/s',
+            'cd -- "$(echo ~)" && echo x > .gemini/s',
+            'env -C "$(echo ~)" tee .gemini/s',
+            'env --chdir="$(echo ~)" tee .gemini/s',
+            "tar -C $(echo ~) -xf a.tar .gemini/s",
+            'cd "$(echo ~)" && echo x > home/.gemini/s',
+            'cd "$(echo ~)"; rm -rf .gemini',
+            "cd `echo ~` && echo x >> .gemini/log",
+            'shopt -s dotglob; cd "$(echo ~)" && touch *emini/s',
+        ],
+    )
+    def test_a_literal_path_that_could_be_inside_a_protected_directory_is_denied(
+        self, config: GuardConfig, command: str
+    ) -> None:
+        reason = protected_reason(command, "/work", config)
+        assert reason is not None, command
+        # The refusal says what it could not evaluate and that a literal one works (the
+        # directory option's own target is named as the expansion it is).
+        assert "cannot evaluate" in reason and "literal" in reason and "works" in reason, reason
+        assert reason != NAMES_REASON
+
+    def test_the_reason_says_the_cd_target_cannot_be_evaluated_and_a_literal_cd_works(
+        self, config: GuardConfig
+    ) -> None:
+        reason = protected_reason('cd "$(echo ~)" && echo x > .gemini/s', "/work", config)
+        assert reason is not None
+        assert 'cd to "$(echo' in reason or "cd to $(echo" in reason, reason
+        assert "the guard cannot evaluate" in reason and "A literal cd works" in reason
+
+    def test_the_state_directorys_trailing_components_are_matched_too(
+        self, config: GuardConfig, tmp_path: Path
+    ) -> None:
+        # The state directory is <tmp>/state: "state" is a generic word, so its last two
+        # components have to match.
+        parent = tmp_path.name
+        assert names_protected(f'cd "$(echo ~)" && mkdir -p {parent}/state/x', "/work", config)
+        assert names_protected(f'cd "$(echo ~)" && mkdir -p {parent}/st*/x', "/work", config)
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            'cd "$(git rev-parse --show-toplevel)" && echo hi > out.txt',
+            'cd "$(git rev-parse --show-toplevel)" && echo hi > build/log',
+            'cd "$(git rev-parse --show-toplevel)" && mkdir -p state/x',
+            'cd "$(git rev-parse --show-toplevel)" && cp a notes/x',
+            'cd "$(git rev-parse --show-toplevel)" && echo hi > ./out.txt',
+            'cd "$(git rev-parse --show-toplevel)" && touch *emini/s',
+            'cd "$(git rev-parse --show-toplevel)" && git status',
+            "cd /tmp/w && echo x > build/log",
+            "cd /tmp/w && mkdir -p state/x",
+            'env -C "$(git rev-parse --show-toplevel)" make > out.txt',
+        ],
+    )
+    def test_an_ordinary_relative_path_is_left_alone(
+        self, config: GuardConfig, command: str
+    ) -> None:
+        assert protected_reason(command, "/work", config) is None, command
+
+    def test_a_state_directory_with_a_distinctive_name_is_matched_by_that_name_alone(
+        self, tmp_path: Path
+    ) -> None:
+        state = tmp_path / "var" / "lib" / "agy-hooks"
+        state.mkdir(parents=True)
+        config = GuardConfig(
+            allowed_tools=frozenset(DEFAULT_GUARD_ALLOWED_TOOLS),
+            protected=(str(state), str(tmp_path / "home" / ".gemini")),
+            home=str(tmp_path / "home"),
+            git_guard="/bin/true",
+        )
+        # Built on the line, and naming neither the state directory nor its path in the text:
+        parent = state.parent
+        assert names_protected(f'cd "$(echo {parent})" && mkdir -p agy-hooks/x', "/work", config)
+        assert names_protected(
+            f"cd $(dirname $(mktemp -d {parent}/x.XXXX)) && echo x > agy-hooks/log", "/work", config
+        )
+        assert names_protected(
+            f'cd "$(echo {parent.parent})" && echo x > lib/agy-hooks/s', "/work", config
+        )
+        assert names_protected(f'cd "$(echo {parent})" && touch agy-ho?ks/s', "/work", config)
+        assert not names_protected(f'cd "$(echo {parent})" && mkdir -p hooks/x', "/work", config)
+        assert names_protected("cd $d && mkdir -p agy-hooks/x", "/work", config)
+        assert names_protected("cd $d && mkdir -p lib/agy-hooks/x", "/work", config)
+        assert names_protected("cd $d && mkdir -p agy-h*/x", "/work", config)
+        assert not names_protected("cd $d && mkdir -p state/x", "/work", config)
+        assert not names_protected("cd $d && mkdir -p hooks/x", "/work", config)
+        assert not names_protected("cd $d && mkdir -p lib/x", "/work", config)
+
+    def test_a_generic_last_component_needs_two_to_match(self, tmp_path: Path) -> None:
+        state = tmp_path / "claude-runner" / "state"
+        state.mkdir(parents=True)
+        config = GuardConfig(
+            allowed_tools=frozenset(DEFAULT_GUARD_ALLOWED_TOOLS),
+            protected=(str(state), str(tmp_path / "home" / ".gemini")),
+            home=str(tmp_path / "home"),
+            git_guard="/bin/true",
+        )
+        assert not names_protected("cd $d && mkdir -p state/x", "/work", config)
+        assert names_protected("cd $d && mkdir -p claude-runner/state/x", "/work", config)
+        assert names_protected("cd $d && mkdir -p claude-run*/state", "/work", config)
+
+
 class TestFormsTheGuardCannotReadAreDenied:
     """What a word spells is not in the text of a command that decodes or evaluates it."""
 

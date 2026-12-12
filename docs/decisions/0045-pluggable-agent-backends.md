@@ -508,8 +508,14 @@ said nothing. So:
   expansion itself stands for the home (`$(echo ~)`). `cp "$src" dst/`, `mkdir -p "$d"`,
   `rm -rf "$TMPDIR/x"`, `touch $f`, `echo hi > $OUT`, `tar -xf x.tar -C $OUTDIR`,
   `for f in *.py; do echo $f; done`, a `#` comment, and a commit message built by
-  `$(cat <<EOF ...)` are not near one and pass. Every such refusal names the expansion
-  and says that a literal path works. The path arguments of a write tool are those whose
+  `$(cat <<EOF ...)` are not near one and pass. After a `cd`, `pushd`, `-C`, `--chdir` or
+  `--directory` to a place the guard cannot evaluate (`cd "$(echo ~)"`), a written **literal**
+  relative path whose leading components, read as glob patterns, match the trailing components
+  of a protected path (`.gemini/s`, `.gemin?/s`, or the state directory's last one or more) is
+  refused too; when the last component of the protected path is a generic word (`state`,
+  `build`, ...), its last two have to match, so that `state/x` or `build/log` is not. Every
+  such refusal names the expansion and says that a literal path (or a literal cd) works. The
+  path arguments of a write tool are those whose
   name says a path (`Path`, `TargetFile`, ...) at any depth of the arguments, not the ones
   that end as a text (`TargetContent`, `FileContent`); a write tool with an argument that is
   none of a path, a text or a known value (`Overwrite`, `ReplacementChunks`, ...), as read
@@ -521,9 +527,8 @@ said nothing. So:
   whole; `~-` (it is read as the working directory, since the directory before a `cd` is
   not known); a variable set outside the command line that points at a protected path
   (`export d=~/.gemini` in an earlier command, then `echo x > $d/s`: the line does not say
-  what `$d` is, and a path that starts at the working directory is not near one); a `cd` to
-  a place it cannot evaluate followed by a relative path that names no expansion
-  (`cd $d && echo x > .gemini/s`); a command that runs something it does not read
+  what `$d` is, and a path that starts at the working directory is not near one); a command
+  that runs something it does not read
   (`find ~ -exec ...`, `find ~/.gemini -delete`, `xargs sh -c ...`, `sh -c "$c"`,
   `python -c ...`, `perl -e`, `eval`, a script written by `printf` and then run,
   `git config alias.x '!...'`), whose effect is in text the guard does not parse. These
