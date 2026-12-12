@@ -205,6 +205,26 @@ runner refuses both rather than throttle on the wrong numbers.
 `.credentials.json`. `usage whoami --quick` still works for it; the form that captures does
 not.
 
+## The supervisor acts in another user's home as that user
+
+**Symptom:** a task on an account with a `linux_user` is not dispatched, with `could not ask
+'<user>' whether session <id> is under ...` in the supervisor's log (or `claude-task-runner
+force-dispatch` says it), or the dispatch is refused with `cannot prepare <home>/.claude.json
+as '<user>'`; the doctor's `account_sudo` check FAILs naming `sh`; the `accounts` check says
+it `cannot check` the account's directory.
+
+**Cause:** the account's sessions and its `.claude.json` are in that user's home, which the
+supervisor may not be able to enter. It looks for a session with `find`, and reads and
+replaces `.claude.json` (to trust the task's directory), as that user, through `sudo -n -u
+<user> env HOME=<home> sh -c ...`. A `sudoers` rule that lists commands has to allow `sh`
+(and `kill`, for stopping a worker) for the supervisor's user, as `/etc/sudoers.d/` in the
+doctor's remediation does with `NOPASSWD: ALL`. A session that cannot be looked for is not
+taken for "no session": the task keeps it and is not dispatched until the question can be
+asked, since planning from its prompt would discard it.
+
+**Fix:** make `sudo -n -u <user> sh -c 'exit 0'` work for the supervisor's user, then
+`claude-task-runner doctor`.
+
 ## An account file is broken
 
 A broken account file is fatal when the supervisor starts and non-fatal
