@@ -41,7 +41,7 @@ passes, whether to open the PR) stay interactive.
 ## Quick start
 
 ```bash
-bash /home/bill/.claude/skills/runner-merge-claude-branches/merge_branches.sh \
+bash "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/runner-merge-claude-branches/merge_branches.sh" \
     --repo /home/bill/github/nlmixr2/nlmixr2lib \
     --base origin/main \
     --pattern 'origin/claude/*' \
@@ -1049,7 +1049,7 @@ not included in that run. Fold them into the same branch with `--fold-in`
 ## Fold-in rounds
 
 ```bash
-bash /home/bill/.claude/skills/runner-merge-claude-branches/merge_branches.sh \
+bash "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/runner-merge-claude-branches/merge_branches.sh" \
     --repo /home/bill/github/nlmixr2/nlmixr2lib \
     --branch-name merge-all-claude-branches-<date> --fold-in --yes
 ```

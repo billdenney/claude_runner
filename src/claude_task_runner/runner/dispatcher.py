@@ -67,7 +67,12 @@ from typing import IO
 from claude_task_runner import process_signals
 from claude_task_runner.clock import Clock, utc_from_timestamp
 from claude_task_runner.config.linux_user import current_username as _resolve_self_user
-from claude_task_runner.config.paths import ConfigDirError, TaskPathError, existing_config_dir
+from claude_task_runner.config.paths import (
+    ConfigDirError,
+    TaskPathError,
+    existing_config_dir,
+    user_home,
+)
 from claude_task_runner.config.schema import (
     DEFAULT_DEFERRAL_MAX_COOLDOWN_S,
     DispatchSettings,
@@ -2353,6 +2358,7 @@ def dispatch(
             claude_executable=claude_executable,
             claude_config_dir=claude_config_dir,
             sudo_prefix=sudo_prefix,
+            linux_user=linux_user,
         )
     except Exception as exc:
         return _defer_unstartable(unstartable, exc)
@@ -3627,7 +3633,15 @@ def _account_spawn(
         sudo_path = shutil.which("sudo")
         if sudo_path is None:
             raise DispatchError(f"linux_user={linux_user!r} requested but sudo not on PATH")
-        env_pairs: list[str] = []
+        # HOME is pinned to that user's home, not left to sudo's env_reset (a sudoers
+        # policy may keep the caller's HOME): where the worker's claude keeps its state,
+        # and so where the planner and the readers look (config.paths.effective_config_dir),
+        # then does not depend on how sudo is configured.
+        try:
+            worker_home = user_home(linux_user)
+        except ConfigDirError as exc:
+            raise DispatchError(str(exc)) from exc
+        env_pairs: list[str] = [f"HOME={worker_home}"]
         if spawn_env is not None:
             env_pairs.append(f"CLAUDE_CONFIG_DIR={spawn_env['CLAUDE_CONFIG_DIR']}")
             # PR 14: propagate the long-lived OAuth token across the
@@ -3639,9 +3653,7 @@ def _account_spawn(
                 env_pairs.append(f"CLAUDE_CODE_OAUTH_TOKEN={spawn_env['CLAUDE_CODE_OAUTH_TOKEN']}")
         # Propagate explicit env via `env` so sudo's default
         # env_reset behaviour doesn't drop CLAUDE_CONFIG_DIR.
-        prefix = [sudo_path, "-n", "-u", linux_user]
-        if env_pairs:
-            prefix.extend(["env", *env_pairs])
+        prefix = [sudo_path, "-n", "-u", linux_user, "env", *env_pairs]
         # Once the subprocess transitions to <linux_user>, the
         # supervisor's own env stops mattering — the env=... arg to
         # Popen below would only apply to the sudo invocation itself.
@@ -3659,6 +3671,7 @@ def _task_spawn(
     claude_executable: str,
     claude_config_dir: str,
     sudo_prefix: list[str],
+    linux_user: str | None = None,
 ) -> tuple[list[str], list[Path]]:
     """The worker's argv, behind ``sudo_prefix``, and its ``--add-dir``
     list, with the target ``.claude.json`` prepared for the task.
@@ -3694,7 +3707,7 @@ def _task_spawn(
 
     _trust_dir = task.working_dir if task.working_dir else Path.cwd()
     try:
-        _ensure_claude_init(claude_config_dir or None, _trust_dir)
+        _ensure_claude_init(claude_config_dir or None, _trust_dir, linux_user)
     except TaskPathError as exc:
         raise DispatchError(str(exc)) from exc
 

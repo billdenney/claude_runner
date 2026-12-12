@@ -30,7 +30,7 @@ agent-loop turns and lets new sidecars sneak in mid-pass.
    from the skill directory:
 
    ```bash
-   bash /home/bill/.claude/skills/runner-answer-sidecar/fetch_all.sh \
+   bash "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/runner-answer-sidecar/fetch_all.sh" \
        --queue <CWD>
    ```
 

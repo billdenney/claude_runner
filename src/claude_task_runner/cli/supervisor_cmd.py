@@ -99,11 +99,14 @@ def _build_tty_source(settings: object, queue_path: Path, *, config_dir: str) ->
     )
 
 
-def _build_api_source(settings: object, *, config_dir: str) -> ApiUsageSource:
+def _build_api_source(
+    settings: object, *, config_dir: str, linux_user: str | None = None
+) -> ApiUsageSource:
     """Build an API usage source against an account's ``config_dir``."""
     return ApiUsageSource(
         RealClock(),
         config_dir=config_dir,
+        linux_user=linux_user,
         probe_model=settings.usage.api_probe_model,  # type: ignore[attr-defined]
         timeout_s=settings.usage.api_timeout_s,  # type: ignore[attr-defined]
     )
@@ -113,6 +116,7 @@ def _build_per_account_source(
     settings: object,
     queue_path: Path,
     config_dir: str,
+    linux_user: str | None = None,
 ) -> UsageSource:
     """Build the usage source for one account, honouring ``[usage].source``.
 
@@ -135,7 +139,7 @@ def _build_per_account_source(
     from claude_task_runner.usage.oauth_token_file import oauth_token_path
 
     try:
-        long_lived = oauth_token_path(config_dir).exists()
+        long_lived = oauth_token_path(config_dir, linux_user).exists()
     except (ConfigDirError, OSError) as exc:
         # The user behind a ~user config_dir was removed after the settings
         # loaded, or the file cannot be checked: build the composite source,
@@ -149,12 +153,12 @@ def _build_per_account_source(
         # UsageCaptureLoginRequired (ADR-0039). No composite to undo.
         return _build_tty_source(settings, queue_path, config_dir=config_dir)
     if mode == "api":
-        return _build_api_source(settings, config_dir=config_dir)
+        return _build_api_source(settings, config_dir=config_dir, linux_user=linux_user)
     if mode == "api_then_tty":
         if long_lived:
-            return _build_api_source(settings, config_dir=config_dir)
+            return _build_api_source(settings, config_dir=config_dir, linux_user=linux_user)
         return ApiThenTtyUsageSource(
-            api=_build_api_source(settings, config_dir=config_dir),
+            api=_build_api_source(settings, config_dir=config_dir, linux_user=linux_user),
             tty=_build_tty_source(settings, queue_path, config_dir=config_dir),
         )
     raise ValueError(f"unknown [usage].source: {mode!r}")
@@ -187,11 +191,13 @@ def _build_usage_source(
     """
     accounts = settings.accounts  # type: ignore[attr-defined]
     if len(accounts) == 1:
-        return _build_per_account_source(settings, queue_path, accounts[0].config_dir)
+        return _build_per_account_source(
+            settings, queue_path, accounts[0].config_dir, accounts[0].linux_user
+        )
 
     # Multi-account: one inner source per account.
     per_account: dict[str, UsageSource] = {
-        acct.name: _build_per_account_source(settings, queue_path, acct.config_dir)
+        acct.name: _build_per_account_source(settings, queue_path, acct.config_dir, acct.linux_user)
         for acct in accounts
     }
     # Local import to keep the CLI module's import graph slim.
