@@ -651,6 +651,11 @@ fail-closed `git-guard.sh`. This was ordering, not a cut.
   kill unconfirmed while the worker lives. An adopted worker that survives its SIGKILL is
   likewise a `TerminateFailed` (parked `possibly_hung`), not a logged line followed by a
   run recorded as failed. `CTR_AGY_TEST_USER` runs the real thing in a live test.
+  **This needs `sudo` to let the supervisor's user run `kill` (and `sh`, for the questions
+  it asks of the user's files) as that user.** A rule that lists commands and lacks `kill`
+  makes every cap kill a `TerminateFailed`; the doctor's `account_sudo` check runs `kill -l`
+  and `sh` as each account's user and names the command that is refused. The sudoers
+  snippet the doctor recommends, `NOPASSWD: ALL`, has it.
 - A state written for a worker of another backend carries `backend:`, which a
   runner from before this change refuses (its schema is strict). **Rolling back
   below this version needs every non-`claude` state cleared first**: remove the

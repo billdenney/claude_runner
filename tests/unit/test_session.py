@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from pathlib import Path
 
@@ -13,6 +14,8 @@ from claude_task_runner.queue.schema import Task, TaskState
 from claude_task_runner.runner.session import (
     CONTINUATION_PROMPT,
     ResumeStrategy,
+    SessionLookupError,
+    is_session_id,
     plan_next_spawn,
 )
 
@@ -186,3 +189,112 @@ class TestClaudeSessionsLiveInTheAccountsDir:
     def test_a_config_dir_that_cannot_be_expanded_plans_fresh(self, task: Task, home: Path) -> None:
         # The dispatch refuses the same directory with its own reason.
         assert self._plan(task, "~no-such-user-zz9/.claude") is ResumeStrategy.FRESH
+
+
+class TestAnAccountOfAnotherUserIsAskedNotRead:
+    """``find`` is run as the account's user; a user who cannot be asked is an error, and an
+    error is never "no session"."""
+
+    @pytest.fixture
+    def projects(self, tmp_path: Path) -> Path:
+        path = tmp_path / "bobs" / "projects"
+        (path / "slug").mkdir(parents=True)
+        (path / "slug" / "sess-1.jsonl").write_text("{}")
+        return path
+
+    def test_the_users_answer_is_yes_or_no(
+        self, projects: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from ._fake_sudo import install
+
+        fake = install(monkeypatch)
+        assert session_jsonl_exists("sess-1", claude_projects_dir=projects, linux_user="bob")
+        assert not session_jsonl_exists("sess-2", claude_projects_dir=projects, linux_user="bob")
+        gone = projects.parent / "elsewhere"
+        assert not session_jsonl_exists("sess-1", claude_projects_dir=gone, linux_user="bob")
+        assert len(fake.calls) == 3
+        assert fake.calls[0][1][:2] == ["sh", "-c"]
+        assert fake.calls[0][1][-2:] == [str(projects), "sess-1"]
+
+    def test_the_backend_asks_the_user_for_its_own_home(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import pwd
+        from types import SimpleNamespace
+
+        from ._fake_sudo import install
+
+        bobs = tmp_path / "bobs-home"
+        fake = install(monkeypatch)
+        monkeypatch.setattr(pwd, "getpwnam", lambda name: SimpleNamespace(pw_dir=str(bobs)))
+        _seed_account_session(bobs / ".claude", "sess-1")
+        assert ClaudeBackend().session_exists("sess-1", "", "bob") is True
+        assert ClaudeBackend().session_exists("sess-2", "", "bob") is False
+        assert {user for user, _argv, _home in fake.calls} == {"bob"}
+
+    def test_a_sudo_that_refuses_is_an_error_not_no_session(
+        self, projects: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from ._fake_sudo import install
+
+        install(monkeypatch, refuse=True)
+        with pytest.raises(SessionLookupError, match=r"could not ask 'bob' whether session sess-1"):
+            session_jsonl_exists("sess-1", claude_projects_dir=projects, linux_user="bob")
+
+    def test_the_planner_does_not_plan_fresh_when_the_backend_could_not_look(
+        self, task: Task, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import pwd
+        from types import SimpleNamespace
+
+        from ._fake_sudo import install
+
+        install(monkeypatch, refuse=True)
+        monkeypatch.setattr(pwd, "getpwnam", lambda name: SimpleNamespace(pw_dir=str(tmp_path)))
+        with pytest.raises(SessionLookupError):
+            plan_next_spawn(
+                task,
+                TaskState(task_id=task.id, session_id="sess-1"),
+                settings=_settings(),
+                session_exists=lambda session_id: ClaudeBackend().session_exists(
+                    session_id, "", "bob"
+                ),
+            )
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root searches everything")
+    def test_a_directory_the_supervisor_cannot_search_is_an_error_not_no_session(
+        self, tmp_path: Path
+    ) -> None:
+        sealed = tmp_path / "sealed"
+        (sealed / "projects").mkdir(parents=True)
+        sealed.chmod(0)
+        try:
+            with pytest.raises(SessionLookupError, match=r"cannot search .*projects"):
+                session_jsonl_exists("sess-1", claude_projects_dir=sealed / "projects")
+        finally:
+            sealed.chmod(0o755)
+
+    @pytest.mark.parametrize(
+        ("session_id", "plain"),
+        [
+            ("0b5e6d4c-1111-4222-8333-444455556666", True),
+            ("sess_1-a", True),
+            ("", False),
+            (".", False),
+            ("..", False),
+            (".hidden", False),
+            ("../x", False),
+            ("a/b", False),
+            ("a\0b", False),
+            ("a*", False),
+            ("a b", False),
+            ("x" * 129, False),
+        ],
+    )
+    def test_an_id_is_one_plain_file_name(
+        self, tmp_path: Path, session_id: str, plain: bool
+    ) -> None:
+        assert is_session_id(session_id) is plain
+        if not plain:
+            (tmp_path / "projects" / "slug").mkdir(parents=True)
+            assert not session_jsonl_exists(session_id, claude_projects_dir=tmp_path / "projects")

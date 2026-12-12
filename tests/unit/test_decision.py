@@ -433,11 +433,12 @@ class TestWeeklyResetUnparseable:
             "weekly utilization 96% > hard cap 95% and the reading has no weekly reset time "
             "(the curve cannot be followed); pausing dispatch until a reading says otherwise"
         )
-        assert [r.getMessage() for r in caplog.records] == [
-            "account t: weekly utilization 96% is over the hard cap 95% and the reading has "
-            "no weekly reset time, so the curve cannot be followed; dispatch is paused until "
-            "a reading says otherwise"
-        ]
+        # The reason is the decision's message, which the state machine announces once, on
+        # entry; decide() runs every tick and logs nothing.
+        assert caplog.records == []
+        for _ in range(3):
+            self._decide(96)
+        assert caplog.records == []
 
     def test_the_hard_cap_is_the_policys_eow_pct(self) -> None:
         assert self._decide(80, eow_pct=75).state is SupervisorState.THROTTLED_WEEKLY

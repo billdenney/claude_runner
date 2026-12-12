@@ -219,11 +219,11 @@ class TestSessionsAndStreams:
         import pwd
         from types import SimpleNamespace
 
-        from claude_task_runner.config import linux_user as linux_user_mod
+        from ._fake_sudo import install
 
         home, bobs = tmp_path / "home", tmp_path / "bobs-home"
         monkeypatch.setenv("HOME", str(home))
-        monkeypatch.setattr(linux_user_mod, "current_username", lambda: "alice")
+        install(monkeypatch)
         monkeypatch.setattr(pwd, "getpwnam", lambda name: SimpleNamespace(pw_dir=str(bobs)))
         for root in (home / ".claude", bobs / ".claude"):
             (root / "projects" / "slug").mkdir(parents=True)
@@ -304,8 +304,11 @@ class TestDoctor:
 
 
 class TestFindingASession:
-    def test_a_projects_tree_that_cannot_be_searched_holds_no_session(self, tmp_path: Path) -> None:
+    def test_a_projects_tree_that_cannot_be_searched_is_an_error_not_no_session(
+        self, tmp_path: Path
+    ) -> None:
         from claude_task_runner.backends.claude import session_jsonl_exists
+        from claude_task_runner.runner.session import SessionLookupError
 
         projects = tmp_path / "projects"
         (projects / "slug").mkdir(parents=True)
@@ -313,7 +316,8 @@ class TestFindingASession:
         assert session_jsonl_exists("abc", claude_projects_dir=projects) is True
         projects.chmod(0o000)
         try:
-            assert session_jsonl_exists("abc", claude_projects_dir=projects) is False
+            with pytest.raises(SessionLookupError, match=r"cannot search .*projects.*abc"):
+                session_jsonl_exists("abc", claude_projects_dir=projects)
         finally:
             projects.chmod(0o755)
 

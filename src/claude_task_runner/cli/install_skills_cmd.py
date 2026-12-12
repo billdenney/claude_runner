@@ -45,6 +45,7 @@ from claude_task_runner.cli._helpers import (
     resolve_per_queue_config,
     styled,
 )
+from claude_task_runner.config.linux_user import needs_sudo
 from claude_task_runner.config.paths import ConfigDirError, effective_config_dir
 from claude_task_runner.config.schema import Settings
 
@@ -119,12 +120,26 @@ def skills_dirs(settings: Settings | None = None) -> list[tuple[str, Path]]:
     return found
 
 
-def _targets_or_exit(console: Console, config: Path | None, queue_dir: Path) -> list[Path]:
-    """The skills directories for the queue at ``queue_dir``, or exit 2 naming why."""
+def skills_copy_only(settings: Settings | None = None) -> set[Path]:
+    """The ``skills/`` directories that are another user's: a symlink there would point into
+    the supervisor's package, a path that user may not be able to read, so a skill is
+    always copied into them."""
+    found: set[Path] = set()
+    for acct in settings.accounts if settings is not None else ():
+        if needs_sudo(acct.linux_user):
+            found.add(effective_config_dir(acct.config_dir, acct.linux_user) / "skills")
+    return found
+
+
+def _targets_or_exit(
+    console: Console, config: Path | None, queue_dir: Path
+) -> tuple[list[Path], set[Path]]:
+    """The skills directories for the queue at ``queue_dir`` and those of them that take
+    copies only, or exit 2 naming why."""
     queue = require_queue_option(queue_dir, console)
     settings = load_settings_or_exit(resolve_per_queue_config(config, queue), console)
     try:
-        return [path for _label, path in skills_dirs(settings)]
+        return [path for _label, path in skills_dirs(settings)], skills_copy_only(settings)
     except ConfigDirError as exc:
         console.print(
             f"cannot work out where to install the skills: {exc}",
@@ -249,12 +264,14 @@ def _install_one(
     target_dir: Path,
     use_symlinks: bool,
     overwrite: bool,
+    copy_only: bool = False,
 ) -> tuple[bool, str]:
     """Install one skill. Returns ``(installed, detail)``.
 
     ``installed=False`` means we skipped (already present and
     overwrite=False). A symlink to nothing is replaced without
-    ``overwrite``, since there is nothing in it to keep. Raises OSError
+    ``overwrite``, since there is nothing in it to keep; so is a symlink in a
+    ``copy_only`` directory (another user's), whose target that user may not read. Raises OSError
     when the install fails, including FileExistsError when something
     without a ``SKILL.md`` is in the way and ``overwrite`` is False.
     """
@@ -265,6 +282,9 @@ def _install_one(
     state = skill_state(dst)
     if state is SkillState.DANGLING:
         replaced = f", replacing a broken symlink to {os.readlink(dst)}"
+        dst.unlink()
+    elif state is SkillState.SYMLINKED and copy_only:
+        replaced = f", replacing a symlink to {os.readlink(dst)}, which its user may not read"
         dst.unlink()
     elif state is not SkillState.MISSING:
         if not overwrite:
@@ -278,7 +298,7 @@ def _install_one(
         else:
             shutil.rmtree(dst)
 
-    if use_symlinks:
+    if use_symlinks and not copy_only:
         dst.symlink_to(src)
         return True, f"symlinked → {src}{replaced}"
     try:
@@ -360,7 +380,7 @@ def install_skills(
         return
 
     console = Console()
-    targets = _targets_or_exit(console, config, queue_dir)
+    targets, copy_only = _targets_or_exit(console, config, queue_dir)
 
     plan: list[tuple[str, Path]] = []
     for name in SKILL_NAMES:
@@ -382,14 +402,15 @@ def install_skills(
             failed_targets += 1
             _say(console, f"cannot create {target}: {exc}", "bold red")
             continue
-        modes[target] = (not copy) and _supports_symlinks(target)
+        modes[target] = (not copy) and target not in copy_only and _supports_symlinks(target)
 
     for target, use_symlinks in modes.items():
+        why = " (another user reads it)" if target in copy_only and not copy else ""
         console.print(
             literal(
                 styled("Skills target:", "bold"),
                 f" {target}    ",
-                styled(f"mode: {'symlink' if use_symlinks else 'copy'}", "dim"),
+                styled(f"mode: {'symlink' if use_symlinks else 'copy'}{why}", "dim"),
             )
         )
         for name, src in plan:
@@ -410,6 +431,7 @@ def install_skills(
                     target_dir=target,
                     use_symlinks=use_symlinks,
                     overwrite=overwrite,
+                    copy_only=target in copy_only,
                 )
             except OSError as exc:
                 failed += 1
@@ -453,7 +475,7 @@ def uninstall_skills(
     directory.
     """
     console = Console()
-    targets = _targets_or_exit(console, config, queue_dir)
+    targets, _copy_only = _targets_or_exit(console, config, queue_dir)
     total = len(SKILL_NAMES) * len(targets)
 
     present: list[tuple[Path, str, SkillState]] = []
@@ -541,7 +563,7 @@ def list_installed(
 ) -> None:
     """Show which task-runner skills are installed."""
     console = Console()
-    targets = _targets_or_exit(console, config, queue_dir)
+    targets, _copy_only = _targets_or_exit(console, config, queue_dir)
     unchecked = 0
     for target in targets:
         if len(targets) > 1:

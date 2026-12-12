@@ -263,23 +263,71 @@ def test_a_rebuilt_state_that_cannot_be_written_reverts_the_task_and_says_so(
     assert len(list((state_dir(qd) / CORRUPT_DIRNAME).glob("t-done.*"))) == 1
 
 
-def test_a_failed_look_for_the_worker_does_not_leave_the_file_wedged(
+def test_a_failed_look_for_the_worker_keeps_the_file_for_the_next_scan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """The worker may be running: the file is not retired (the task would read as pending with
+    it running), nothing is copied, and the next scan looks again."""
     from claude_task_runner.supervisor import reconcile_corrupt as rc
 
     qd = _queue(tmp_path)
     p = _seed_corrupt(qd, "t-bad")
+    original = p.read_bytes()
 
     def boom(*args: object, **kwargs: object) -> None:
         raise RuntimeError("proc is unreadable")
 
     monkeypatch.setattr(rc, "_live_worker_state", boom)
     with caplog.at_level("ERROR"):
-        results = quarantine_corrupt_state_files(qd, now=_NOW)
-    assert [r.task_id for r in results] == ["t-bad"]
-    assert not p.exists()
+        assert quarantine_corrupt_state_files(qd, now=_NOW) == []
+        assert quarantine_corrupt_state_files(qd, now=_NOW) == []
+    assert p.read_bytes() == original
+    assert not (state_dir(qd) / CORRUPT_DIRNAME).exists()  # no copy per scan
     assert "could not look for t-bad's worker" in caplog.text
+    assert "kept and looked at again on the next scan" in caplog.text
+
+
+def test_the_next_scan_deals_with_it_once_the_look_works(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from claude_task_runner.supervisor import reconcile_corrupt as rc
+
+    qd = _queue(tmp_path)
+    p = _seed_corrupt(qd, "t-bad")
+    real = rc._live_worker_state
+
+    def boom(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("proc is unreadable")
+
+    monkeypatch.setattr(rc, "_live_worker_state", boom)
+    assert quarantine_corrupt_state_files(qd, now=_NOW) == []
+    monkeypatch.setattr(rc, "_live_worker_state", real)
+    assert [r.task_id for r in quarantine_corrupt_state_files(qd, now=_NOW)] == ["t-bad"]
+    assert not p.exists()
+
+
+def test_a_live_workers_state_that_cannot_be_written_keeps_the_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The claim's own scenario: a worker is found, its state cannot be recorded, and the file
+    stays, so the task does not read as pending while that worker runs."""
+    from claude_task_runner.supervisor import reconcile_corrupt as rc
+
+    qd = _queue(tmp_path)
+    p = _seed_corrupt(qd, "t-live")
+    original = p.read_bytes()
+    parked = TaskState(task_id="t-live", status="possibly_hung", pid=4242)
+    monkeypatch.setattr(rc, "_live_worker_state", lambda *a, **k: parked)
+
+    def full_disk(state: TaskState, path: Path) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(rc, "write_state_atomic", full_disk)
+    with caplog.at_level("ERROR"):
+        assert quarantine_corrupt_state_files(qd, now=_NOW) == []
+    assert p.read_bytes() == original
+    assert list((state_dir(qd) / CORRUPT_DIRNAME).glob("t-live.*")) == []  # the copy is dropped
+    assert "although its worker pid=4242 runs" in caplog.text
 
 
 def test_a_copy_that_fails_leaves_the_corrupt_file_in_place(

@@ -321,6 +321,35 @@ def test_check_accounts_no_credentials_warns(settings: Settings, tmp_path: Path)
     assert "no .credentials.json" in result.remediation
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root searches everything")
+def test_check_accounts_a_home_the_supervisor_cannot_search_is_a_fail_naming_it(
+    settings: Settings, tmp_path: Path
+) -> None:
+    """A claude account of another user whose home is mode 0750: reported, not raised, and
+    the other accounts are still checked."""
+    sealed = tmp_path / "sealed"
+    (sealed / ".claude").mkdir(parents=True)
+    ok = tmp_path / "ok"
+    ok.mkdir()
+    (ok / ".credentials.json").write_text("{}")
+    s = _set_accounts(
+        settings,
+        [
+            AccountSettings(name="theirs", config_dir=str(sealed / ".claude")),
+            AccountSettings(name="mine", config_dir=str(ok)),
+        ],
+    )
+    sealed.chmod(0)
+    try:
+        result = check_accounts(s)
+    finally:
+        sealed.chmod(0o755)
+    assert result.status == CheckStatus.FAIL
+    assert "1 of 2 accounts have a missing or unreadable directory" in result.detail
+    assert f"theirs: cannot check {sealed / '.claude'}: " in result.remediation
+    assert "Permission denied" in result.remediation
+
+
 def test_check_accounts_multi_mixed_states(settings: Settings, tmp_path: Path) -> None:
     """One PASS + one WARN + one FAIL → FAIL (highest severity wins)."""
     good = tmp_path / "good"
@@ -2124,3 +2153,66 @@ def test_check_working_dir_template_no_null_tasks_passes(
     result = check_working_dir_template(s, queue_dir)
     assert result.status == CheckStatus.PASS
     assert "no pending tasks with working_dir: null" in result.detail
+
+
+def test_check_account_sudo_asks_for_every_command_the_supervisor_runs_as_the_user(
+    settings: Settings,
+) -> None:
+    """``sh`` is how the supervisor reads and replaces the user's files: a sudoers rule that
+    lists commands and lacks it is found here, naming the command."""
+    from types import SimpleNamespace
+
+    s = _set_accounts(
+        settings, [AccountSettings(name="work", config_dir="", linux_user="bill-work")]
+    )
+    asked: list[list[str]] = []
+
+    def run(cmd: list[str], **kw: object) -> SimpleNamespace:
+        asked.append(cmd[4:])
+        refuse = cmd[4:6] == ["sh", "-c"]
+        return SimpleNamespace(
+            returncode=1 if refuse else 0, stderr="sudo: command not allowed\n" if refuse else ""
+        )
+
+    with (
+        patch("claude_task_runner.doctor.checks._current_username", return_value="me"),
+        patch("claude_task_runner.doctor.checks.shutil.which", return_value="/usr/bin/sudo"),
+        patch("claude_task_runner.as_user.subprocess.run", run),
+    ):
+        result = check_account_sudo(s)
+    assert [argv[0] for argv in asked] == ["/bin/true", "sh"]  # it stops at the first refused
+    assert result.status == CheckStatus.FAIL
+    assert "sudo -n -u bill-work sh failed (rc=1): sudo: command not allowed" in result.remediation
+
+
+def test_check_account_sudo_asks_for_kill_too_and_names_it_when_refused(
+    settings: Settings,
+) -> None:
+    """A worker is stopped as its user with ``kill``: a rule that lacks it turns every cap kill
+    into a task that could not be stopped, which is found here instead."""
+    from types import SimpleNamespace
+
+    s = _set_accounts(
+        settings, [AccountSettings(name="work", config_dir="", linux_user="bill-work")]
+    )
+    asked: list[list[str]] = []
+
+    def run(cmd: list[str], **kw: object) -> SimpleNamespace:
+        asked.append(cmd[4:])
+        refuse = cmd[4] == "kill"
+        return SimpleNamespace(
+            returncode=1 if refuse else 0, stderr="sudo: a terminal is required\n" if refuse else ""
+        )
+
+    with (
+        patch("claude_task_runner.doctor.checks._current_username", return_value="me"),
+        patch("claude_task_runner.doctor.checks.shutil.which", return_value="/usr/bin/sudo"),
+        patch("claude_task_runner.as_user.subprocess.run", run),
+    ):
+        result = check_account_sudo(s)
+    assert [argv[0] for argv in asked] == ["/bin/true", "sh", "kill"]
+    assert asked[-1] == ["kill", "-l"]
+    assert result.status == CheckStatus.FAIL
+    assert "sudo -n -u bill-work kill failed (rc=1): sudo: a terminal is required" in (
+        result.remediation
+    )

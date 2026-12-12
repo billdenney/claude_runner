@@ -43,7 +43,6 @@ in-flight tasks at it.
 
 from __future__ import annotations
 
-import logging
 import math
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -54,8 +53,6 @@ from claude_task_runner.throttle import curve as _curve
 from claude_task_runner.throttle import time_of_day as _tod
 from claude_task_runner.throttle.policy import ResolvedPolicy
 from claude_task_runner.usage.models import UsageReading, WindowReading
-
-logger = logging.getLogger(__name__)
 
 FIVE_HOUR_LENGTH_S: float = 5.0 * 3600.0
 """Nominal length of the 5-hour window. Fallback when ``resets_at`` is
@@ -333,14 +330,6 @@ def decide(
         # only limit that holds whatever the time is the curve's ceiling.
         weekly_target = float(policy.week.eow_pct)
         weekly_throttled = True
-        logger.warning(
-            "account %s: weekly utilization %s%% is over the hard cap %s%% and the "
-            "reading has no weekly reset time, so the curve cannot be followed; "
-            "dispatch is paused until a reading says otherwise",
-            policy.account_name,
-            observed_weekly,
-            policy.week.eow_pct,
-        )
 
     # ---- 5h band selection ---------------------------------------------
     now_local = _tod.to_local(now, policy.timezone)

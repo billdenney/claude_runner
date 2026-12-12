@@ -133,6 +133,33 @@ class TestTheUsageCommands:
         assert "account 'theirs' uses the 'recording' backend" in text
         assert "claude accounts only" in text
 
+    def test_refresh_naming_it_is_a_usage_error_not_a_success(self, config: Path) -> None:
+        with patch(
+            "claude_task_runner.usage.oauth_refresh.refresh_all_accounts",
+            side_effect=AssertionError("refreshed"),
+        ):
+            result = CliRunner().invoke(
+                app, ["usage", "--config", str(config), "--account", "theirs", "refresh"]
+            )
+        assert result.exit_code == 2, result.output
+        text = " ".join(result.output.replace("│", " ").split())
+        assert "account 'theirs' uses the 'recording' backend" in text
+        assert "claude accounts only" in text
+
+    def test_refresh_naming_a_claude_account_refreshes_that_one(self, config: Path) -> None:
+        seen: list[list[str]] = []
+
+        def fake_refresh(*, accounts: list[Any], **_: object) -> list[object]:
+            seen.append([a.name for a in accounts])
+            return []
+
+        with patch("claude_task_runner.usage.oauth_refresh.refresh_all_accounts", fake_refresh):
+            result = CliRunner().invoke(
+                app, ["usage", "--config", str(config), "--account", "mine", "refresh"]
+            )
+        assert result.exit_code == 0, result.output
+        assert seen == [["mine"]]
+
     def test_refresh_leaves_it_out(self, config: Path) -> None:
         seen: list[list[str]] = []
 
