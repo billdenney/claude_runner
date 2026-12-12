@@ -23,7 +23,7 @@ def _other_user(monkeypatch: pytest.MonkeyPatch, name: str = "agyuser") -> None:
 
     def getpwnam(user: str) -> object:
         if user == name:
-            return SimpleNamespace(pw_uid=os.getuid() + 7)
+            return SimpleNamespace(pw_uid=os.getuid() + 7, pw_dir="/nonexistent-home")
         return real(user)
 
     monkeypatch.setattr(pwd, "getpwnam", getpwnam)
@@ -208,3 +208,102 @@ class TestTheRepositoryAWorkspaceIsInIsTheOneChecked:
 
     def test_no_repository_anywhere_above_is_fine(self, work: Path) -> None:
         assert workspace_problem(work, ME) is None
+
+
+def _user_with_home(monkeypatch: pytest.MonkeyPatch, home: Path, name: str = "agyuser") -> str:
+    """A user the host lists, with the test's own uid (so the workspace passes the ownership
+    rule) and ``home`` as the home directory."""
+    real = pwd.getpwnam
+
+    def getpwnam(user: str) -> object:
+        if user == name:
+            return SimpleNamespace(pw_uid=os.getuid(), pw_dir=str(home))
+        return real(user)
+
+    monkeypatch.setattr(pwd, "getpwnam", getpwnam)
+    return name
+
+
+class TestTheWorkspaceIsNotTheUsersOwnPlace:
+    """The user owns its own home, so the ownership rule lets it through; but agy keeps its
+    sign-in and configuration in ``~/.gemini`` and the runner keeps its hook roots in the state
+    directory, and the worker may write wherever its workspace is."""
+
+    @pytest.fixture
+    def layout(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+        home = tmp_path / "agy-home"
+        (home / ".gemini" / "x").mkdir(parents=True)
+        (home / "work" / "repo").mkdir(parents=True)
+        state = tmp_path / "agy-state"
+        (state / "acct").mkdir(parents=True)
+        user = _user_with_home(monkeypatch, home)
+        return SimpleNamespace(home=home, state=state, user=user, tmp=tmp_path)
+
+    def _problem(self, layout: SimpleNamespace, workspace: Path) -> str:
+        return workspace_problem(workspace, layout.user, state_dir=str(layout.state)) or ""
+
+    def test_the_home_is_refused_and_a_subdirectory_is_suggested(
+        self, layout: SimpleNamespace
+    ) -> None:
+        got = self._problem(layout, layout.home)
+        assert "is the home of agyuser" in got and f"{layout.home}/work/<repo>" in got
+
+    def test_a_symlinked_parent_that_leads_to_the_home_is_followed(
+        self, layout: SimpleNamespace
+    ) -> None:
+        (layout.tmp / "via").symlink_to(layout.tmp)
+        got = self._problem(layout, layout.tmp / "via" / "agy-home")
+        assert "is the home of agyuser" in got
+
+    def test_a_symlink_to_the_home_is_refused(self, layout: SimpleNamespace) -> None:
+        # The plain-directory rule refuses a workspace that is itself a symlink; the test above
+        # (a symlinked parent) is the one that depends on the real-path comparison.
+        link = layout.tmp / "shortcut"
+        link.symlink_to(layout.home)
+        assert self._problem(layout, link) != ""
+
+    def test_a_directory_that_holds_the_home_is_refused(self, layout: SimpleNamespace) -> None:
+        got = self._problem(layout, layout.tmp)
+        assert "holds the home of agyuser" in got
+
+    def test_the_homes_gemini_directory_and_what_is_in_it_are_refused(
+        self, layout: SimpleNamespace
+    ) -> None:
+        assert "inside agy's own configuration" in self._problem(layout, layout.home / ".gemini")
+        assert "inside agy's own configuration" in self._problem(
+            layout, layout.home / ".gemini" / "x"
+        )
+
+    def test_the_state_directory_and_what_is_in_it_are_refused(
+        self, layout: SimpleNamespace
+    ) -> None:
+        assert "inside the runner's agy state directory" in self._problem(layout, layout.state)
+        assert "inside the runner's agy state directory" in self._problem(
+            layout, layout.state / "acct"
+        )
+
+    def test_a_directory_that_holds_the_state_directory_is_refused(
+        self, layout: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        elsewhere = layout.tmp / "elsewhere"
+        deep = elsewhere / "var" / "agy"
+        deep.mkdir(parents=True)
+        got = workspace_problem(elsewhere, layout.user, state_dir=str(deep)) or ""
+        assert "holds the runner's agy state directory" in got
+
+    def test_the_accounts_own_home_counts_as_well_as_the_one_the_host_lists(
+        self, layout: SimpleNamespace
+    ) -> None:
+        account_home = layout.tmp / "the-account-home"
+        account_home.mkdir()
+        got = workspace_problem(account_home, layout.user, homes=[str(account_home)]) or ""
+        assert "is the home of agyuser" in got
+        assert workspace_problem(account_home, layout.user) is None  # unknown to the host: fine
+
+    @pytest.mark.parametrize("where", ["agy-home/work/repo", "plain-workspace", "agy-home/work"])
+    def test_a_subdirectory_of_the_home_and_an_unrelated_directory_are_allowed(
+        self, layout: SimpleNamespace, where: str
+    ) -> None:
+        workspace = layout.tmp / where
+        workspace.mkdir(parents=True, exist_ok=True)
+        assert workspace_problem(workspace, layout.user, state_dir=str(layout.state)) is None

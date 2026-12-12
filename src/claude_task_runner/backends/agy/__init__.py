@@ -201,16 +201,19 @@ class AgyBackend:
             raise BackendUnavailable(problem)
         self._root(request)
 
-    @staticmethod
-    def _workspace_problem(request: SpawnRequest) -> str | None:
+    def _workspace_problem(self, request: SpawnRequest) -> str | None:
         task = request.task
         if task.working_dir is None:
             return f"task {task.id} has no working_dir; an agy task works in a clone its user owns"
+        if request.settings is None:
+            return "the agy backend needs the settings to start a worker"
         try:
             workspace = expand_task_path(task.working_dir, "working_dir")
-        except TaskPathError as exc:
+            homes = [str(expand_config_dir(request.config_dir))] if request.config_dir else []
+            state_dir = str(state_root(self._cfg(request.settings)))
+        except (TaskPathError, ConfigDirError, RootError) as exc:
             return str(exc)
-        return workspace_problem(workspace, request.linux_user)
+        return workspace_problem(workspace, request.linux_user, homes=homes, state_dir=state_dir)
 
     def _root(self, request: SpawnRequest) -> Path:
         if request.settings is None:

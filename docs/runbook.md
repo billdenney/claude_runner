@@ -660,7 +660,9 @@ supervisor):
    write access to your repository, and a hook planted there would run as you. The
    runner refuses to start a worker in a workspace that is in a linked worktree (or a
    subdirectory of one), is not a plain directory, or is not owned by the user, and says
-   so.
+   so. It also refuses the user's own home, a directory that holds it, a place inside
+   the home's `.gemini` and the state directory (`/var/lib/claude_task_runner/agy`):
+   use a subdirectory, such as `~agy-worker/work/<task id>`.
    The queue's directory is yours too: give the user only what the sidecar protocol
    needs, for example `setfacl -m u:agy-worker:rwx <queue>/sidecar <queue>/reports`
    (and `--x` on each directory above them, which lets it reach those paths without

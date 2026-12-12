@@ -9,6 +9,11 @@ runs as the operator the next time they use git there. So the workspace of an ``
 task must be a clone the worker's user owns, and :func:`workspace_problem` refuses any
 other before a worker is started. The queue's pre-dispatch hook makes the clone (the
 contract is in ``docs/runbook.md``).
+
+The workspace may not be the worker user's home, a directory that holds it, or a place inside
+the home's ``.gemini`` or the runner's state directory: the user owns its own home, so the
+ownership rule alone lets it through, and the worker's own sign-in and the hook roots are there.
+A subdirectory of the home (``~/work/repo``) is the normal case and is allowed.
 """
 
 from __future__ import annotations
@@ -16,10 +21,59 @@ from __future__ import annotations
 import os
 import pwd
 import stat
+from collections.abc import Sequence
 from pathlib import Path
 
 
-def workspace_problem(workspace: Path, linux_user: str | None) -> str | None:
+def _inside(path: str, root: str) -> bool:
+    """Whether ``path`` is ``root`` or beneath it (real paths)."""
+    return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+def _placement_problem(
+    real: str, linux_user: str, homes: Sequence[str], state_dir: str | None
+) -> str | None:
+    """Why the real path ``real`` is a place an agy worker's own files and its guard live, or
+    ``None``: the user's home (the one the host lists and the one the account names), a directory
+    that holds it, the home's ``.gemini``, or the state directory."""
+    for home in dict.fromkeys(os.path.realpath(h) for h in homes if h):
+        advice = f"Use a subdirectory of it, such as {home}/work/<repo>."
+        if real == home:
+            return (
+                f"the workspace {real} is the home of {linux_user}: agy keeps its sign-in and "
+                f"configuration in {home}/.gemini, and the worker may write there. {advice}"
+            )
+        if _inside(home, real):
+            return (
+                f"the workspace {real} holds the home of {linux_user} ({home}), and with it "
+                f"agy's configuration in {home}/.gemini. {advice}"
+            )
+        if _inside(real, os.path.join(home, ".gemini")):
+            return (
+                f"the workspace {real} is inside agy's own configuration ({home}/.gemini). {advice}"
+            )
+    if state_dir:
+        state = os.path.realpath(state_dir)
+        if _inside(real, state):
+            return (
+                f"the workspace {real} is inside the runner's agy state directory ({state}), "
+                "where the hook roots are. Use a clone elsewhere, in a subdirectory of the home."
+            )
+        if _inside(state, real):
+            return (
+                f"the workspace {real} holds the runner's agy state directory ({state}), where "
+                "the hook roots are. Use a subdirectory of the home, such as ~/work/<repo>."
+            )
+    return None
+
+
+def workspace_problem(
+    workspace: Path,
+    linux_user: str | None,
+    *,
+    homes: Sequence[str] = (),
+    state_dir: str | None = None,
+) -> str | None:
     """Why ``workspace`` is not a place ``linux_user``'s worker may be started in, or ``None``.
 
     It must exist, be a real directory owned by that user, and, when it is in a git
@@ -28,11 +82,17 @@ def workspace_problem(workspace: Path, linux_user: str | None) -> str | None:
     is refused. The tree is the nearest directory at or above the workspace (by its real
     path, so a symlinked parent does not hide one) that holds a ``.git``: a subdirectory of a
     linked worktree is as much a way into the operator's repository as its root.
+
+    The workspace is also refused when its real path is the user's home (the one the host
+    lists, and each of ``homes``, the account's own), holds the home, is inside the home's
+    ``.gemini`` or is, holds or is inside ``state_dir``; a symlinked parent that leads there is
+    followed. A subdirectory of the home is allowed.
     """
     if not linux_user:
         return "an agy task runs as its own Linux user, and its account has no linux_user"
     try:
-        uid = pwd.getpwnam(linux_user).pw_uid
+        entry = pwd.getpwnam(linux_user)
+        uid, listed_home = entry.pw_uid, entry.pw_dir
     except KeyError:
         return f"the Linux user {linux_user!r} of this agy account does not exist"
     try:
@@ -52,6 +112,8 @@ def workspace_problem(workspace: Path, linux_user: str | None) -> str | None:
             f"(uid {uid}): an agy worker works in a clone its own user owns"
         )
     real = Path(os.path.realpath(workspace))
+    if placement := _placement_problem(str(real), linux_user, [listed_home, *homes], state_dir):
+        return placement
     for directory in (real, *real.parents):
         git = directory / ".git"
         try:

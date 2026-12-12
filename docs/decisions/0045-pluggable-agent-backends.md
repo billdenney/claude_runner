@@ -391,7 +391,13 @@ Unix permissions, and so the separate user:
   whose `.git` is a file (a linked worktree), a symlink, or owned by someone else. The tree
   is the nearest directory at or above the workspace, by its real path, that holds a
   `.git`, so a subdirectory of a linked worktree, or a path through a symlinked parent, is
-  refused as the worktree itself is. The queue's
+  refused as the worktree itself is. **A workspace may not be the worker user's home, a
+  directory that holds it, or a place inside the home's `.gemini` or the runner's state
+  directory** (real paths are compared, so a symlinked parent that leads there is
+  caught): the user owns its own home, so the ownership rule alone lets it through, and
+  its sign-in and the hook roots are there. A subdirectory of the home (`~/work/repo`)
+  is the normal case and is allowed; the refusal says which rule and suggests one. The
+  guard's refusal of a written expansion at the home is the second layer. The queue's
   pre-dispatch hook makes the clone; it is told what it needs through `TASK_BACKEND`,
   `TASK_ACCOUNT`, `TASK_LINUX_USER` and `TASK_WORKING_DIR` (the contract is in the
   runbook), so a hook that was never updated fails loudly instead of breaking the

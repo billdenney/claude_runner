@@ -271,10 +271,33 @@ class TestArgv:
             with pytest.raises(BackendUnavailable, match="needs the settings"):
                 call(bare)
 
+    def test_the_workspace_check_is_given_the_accounts_home_and_the_state_directory(
+        self, tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        seen: list[tuple[Path, str | None, dict[str, Any]]] = []
+
+        def refuse(workspace: Path, user: str | None, **kwargs: Any) -> str:
+            seen.append((workspace, user, kwargs))
+            return "refused for the test"
+
+        monkeypatch.setattr("claude_task_runner.backends.agy.workspace_problem", refuse)
+        settings = _settings(tmp_path)
+        request = _request(settings, home)
+        request = dataclasses.replace(
+            request, task=request.task.model_copy(update={"working_dir": home})
+        )
+        with pytest.raises(BackendUnavailable, match="refused for the test"):
+            AgyBackend().prepare(request)
+        [(workspace, user, kwargs)] = seen
+        assert (workspace, user) == (home, "agyuser")
+        assert kwargs == {"homes": [str(home)], "state_dir": str(tmp_path / "state")}
+
     def test_a_root_that_cannot_be_built_is_the_account_being_unable_to_start(
         self, tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr("claude_task_runner.backends.agy.workspace_problem", lambda *a: None)
+        monkeypatch.setattr(
+            "claude_task_runner.backends.agy.workspace_problem", lambda *a, **k: None
+        )
         request = _request(_settings(tmp_path, git_guard=""), home)
         request = dataclasses.replace(
             request, task=request.task.model_copy(update={"working_dir": tmp_path})
@@ -309,7 +332,9 @@ class TestPrepare:
             pwd,
             "getpwnam",
             lambda name: (
-                SimpleNamespace(pw_uid=os.getuid() + 9) if name == "agyuser" else real(name)
+                SimpleNamespace(pw_uid=os.getuid() + 9, pw_dir="/nonexistent-home")
+                if name == "agyuser"
+                else real(name)
             ),
         )
         request = self._with_workspace(_request(_settings(tmp_path), home), work)
@@ -325,7 +350,9 @@ class TestPrepare:
         (work / ".git").write_text("gitdir: /operator/repo/.git/worktrees/linked\n")
         monkeypatch.setattr(
             "pwd.getpwnam",
-            lambda name: __import__("types").SimpleNamespace(pw_uid=__import__("os").getuid()),
+            lambda name: __import__("types").SimpleNamespace(
+                pw_uid=__import__("os").getuid(), pw_dir="/nonexistent-home"
+            ),
         )
         request = self._with_workspace(_request(_settings(tmp_path), home), work)
         with pytest.raises(BackendUnavailable, match=r"is a linked worktree"):
@@ -339,7 +366,10 @@ class TestPrepare:
 
         work = tmp_path / "work"
         work.mkdir()
-        monkeypatch.setattr("pwd.getpwnam", lambda name: SimpleNamespace(pw_uid=os.getuid()))
+        monkeypatch.setattr(
+            "pwd.getpwnam",
+            lambda name: SimpleNamespace(pw_uid=os.getuid(), pw_dir="/nonexistent-home"),
+        )
         request = self._with_workspace(_request(_settings(tmp_path), home), work)
         AgyBackend().prepare(request)
         (root,) = (tmp_path / "state" / "ag.3p").glob("root-*")
