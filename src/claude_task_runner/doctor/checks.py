@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
+from claude_task_runner.as_user import AsUserError, run_as_user
 from claude_task_runner.backends.routing import model_refusal
 from claude_task_runner.config.linux_user import current_username
 from claude_task_runner.config.loader import (
@@ -194,7 +195,8 @@ def check_accounts(settings: Settings) -> CheckResult:
 
     Iterates ``settings.accounts`` (which the loader always populates —
     legacy ``[claude].config_dir`` is folded into a single
-    ``"default"`` entry). FAILs on any missing directory; WARNs on a
+    ``"default"`` entry). FAILs on any missing directory, and on one the
+    supervisor cannot check (it names the path and the error); WARNs on a
     directory without ``.credentials.json``; PASSes when all accounts
     are wired up.
     """
@@ -222,15 +224,27 @@ def check_accounts(settings: Settings) -> CheckResult:
             continue
         # load_settings refused a config_dir that cannot be expanded.
         path = expand_config_dir(acct.config_dir)
-        if not path.exists():
+        creds = path / ".credentials.json"
+        try:
+            exists = path.exists()
+            has_creds = exists and creds.exists()
+        except OSError as exc:
+            # An account home the supervisor may not enter (another user's, mode 0750):
+            # a diagnostic that raised here would hide every other account's state.
+            fails.append(
+                f"{acct.name}: cannot check {path}: {exc}\n"
+                f"      Fix: make it searchable by the supervisor, or run the check as "
+                f"the account's user"
+            )
+            continue
+        if not exists:
             fails.append(
                 f"{acct.name}: CLAUDE_CONFIG_DIR does not exist: {path}\n"
                 f"      Fix: mkdir -p {path} && "
                 f"CLAUDE_CONFIG_DIR={path} claude /login"
             )
             continue
-        creds = path / ".credentials.json"
-        if not creds.exists():
+        if not has_creds:
             warns.append(
                 f"{acct.name}: {path} exists but has no .credentials.json\n"
                 f"      Fix: CLAUDE_CONFIG_DIR={path} claude /login"
@@ -242,7 +256,10 @@ def check_accounts(settings: Settings) -> CheckResult:
         return CheckResult(
             name="accounts",
             status=CheckStatus.FAIL,
-            detail=f"{len(fails)} of {len(settings.accounts)} accounts have missing dirs",
+            detail=(
+                f"{len(fails)} of {len(settings.accounts)} accounts have a missing or "
+                "unreadable directory"
+            ),
             remediation="\n".join(fails + warns),
         )
     if warns:
@@ -450,6 +467,29 @@ def check_dispatch_pct_legacy(settings: Settings, queue_dir: Path) -> CheckResul
     )
 
 
+SUDO_PROBES: list[tuple[str, list[str]]] = [
+    ("true", ["/bin/true"]),
+    ("sh", ["sh", "-c", "exit 0"]),
+]
+"""What the supervisor runs as an account's user, each ``(name, argv)``: the worker itself
+(``true`` stands for it, since a probe must not start a worker), and ``sh``, through which it
+reads and replaces the user's ``.claude.json`` and asks yes/no questions of its files. A
+``sudoers`` rule that lists commands has to list each."""
+
+
+def _refused_sudo_probe(target: str) -> str | None:
+    """Why ``sudo -n -u <target>`` does not run one of :data:`SUDO_PROBES`, or ``None``."""
+    for name, argv in SUDO_PROBES:
+        try:
+            completed = run_as_user(target, argv, timeout=5)
+        except AsUserError as exc:
+            return f"sudo invocation could not run {name!r}: {exc}"
+        if completed.returncode != 0:
+            tail = (completed.stderr or "").strip().splitlines()[-1:] or [""]
+            return f"sudo -n -u {target} {name} failed (rc={completed.returncode}): {tail[0]}"
+    return None
+
+
 def check_account_sudo(settings: Settings) -> CheckResult:
     """Each account with ``linux_user`` set has passwordless sudo wired up.
 
@@ -488,25 +528,11 @@ def check_account_sudo(settings: Settings) -> CheckResult:
         if target == self_user:
             same_user.append(f"{acct.name} (linux_user={target!r} == supervisor user)")
             continue
-        try:
-            completed = subprocess.run(
-                [sudo_path, "-n", "-u", target, "/bin/true"],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=5,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            failures.append(f"{acct.name}: sudo invocation raised {type(exc).__name__}: {exc}")
-            continue
-        if completed.returncode == 0:
+        refused = _refused_sudo_probe(target)
+        if refused is None:
             ok.append(f"{acct.name} -> {target}")
         else:
-            stderr_tail = (completed.stderr or "").strip().splitlines()[-1:] or [""]
-            failures.append(
-                f"{acct.name}: sudo -n -u {target} failed (rc={completed.returncode}): "
-                f"{stderr_tail[0]}"
-            )
+            failures.append(f"{acct.name}: {refused}")
 
     if failures:
         suid = self_user or "<unknown>"

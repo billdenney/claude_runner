@@ -15,6 +15,7 @@ from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
+from claude_task_runner.as_user import Runner, ask
 from claude_task_runner.backends.base import (
     API_VERSION,
     Backend,
@@ -27,13 +28,18 @@ from claude_task_runner.backends.base import (
 )
 from claude_task_runner.capabilities import Capability
 from claude_task_runner.clock import RealClock
+from claude_task_runner.config.linux_user import needs_sudo
 from claude_task_runner.config.paths import (
     ConfigDirError,
     effective_config_dir,
     existing_config_dir,
 )
 from claude_task_runner.runner.effort_levels import UnknownEffortLevel, validate_effort
-from claude_task_runner.runner.session import ResumeStrategy
+from claude_task_runner.runner.session import (
+    ResumeStrategy,
+    SessionLookupError,
+    is_session_id,
+)
 from claude_task_runner.runner.stream import StreamSummary, parse_lines
 from claude_task_runner.usage.api_source import ApiUsageSource
 from claude_task_runner.usage.source import ClaudeUsageSource
@@ -93,7 +99,21 @@ def _bash_allow_settings_json() -> str:
     return json.dumps(payload, separators=(",", ":"))
 
 
-def session_jsonl_exists(session_id: str, *, claude_projects_dir: Path) -> bool:
+_FIND_SESSION = (
+    'if test -d "$1"; then '
+    'if find "$1" -mindepth 2 -maxdepth 2 -name "$2.jsonl" -print -quit | grep -q .; '
+    "then echo yes; else echo no; fi; else echo no; fi"
+)
+"""What the account's user runs: ``yes`` when ``<projects>/<slug>/<id>.jsonl`` is there."""
+
+
+def session_jsonl_exists(
+    session_id: str,
+    *,
+    claude_projects_dir: Path,
+    linux_user: str | None = None,
+    run: Runner | None = None,
+) -> bool:
     """True iff a JSONL for ``session_id`` is found under ``claude_projects_dir``.
 
     Scans recursively because Claude Code namespaces sessions by
@@ -102,23 +122,33 @@ def session_jsonl_exists(session_id: str, *, claude_projects_dir: Path) -> bool:
     the account the session lives in (:func:`config.paths.claude_projects_dir`):
     each account keeps its sessions under its own ``CLAUDE_CONFIG_DIR``, so
     ``claude --resume`` finds a session only when run with that account's.
+
+    An account that runs as another user keeps it in that user's home, which the
+    supervisor may not be able to enter: the user is asked (``find`` as that user,
+    :func:`as_user.ask`). An id that is not a plain id (:func:`runner.session.is_session_id`)
+    is no session. A place that cannot be searched, or a user who cannot be asked, is a
+    :class:`SessionLookupError`, never "no".
     """
-    if not session_id or "/" in session_id or session_id in (".", "..") or "\0" in session_id:
-        return False  # an id is one file name, whatever the stream said
+    if not is_session_id(session_id):
+        return False
     base = claude_projects_dir
+    if needs_sudo(linux_user):
+        found = ask(str(linux_user), _FIND_SESSION, str(base), session_id, run=run)
+        if found is None:
+            raise SessionLookupError(
+                f"could not ask {linux_user!r} whether session {session_id} is under {base} "
+                "(sudo -n -u must be allowed to run sh as that user)"
+            )
+        return found
     target = f"{session_id}.jsonl"
     try:
         if not base.exists():
             return False
         for project_dir in base.iterdir():
-            if not project_dir.is_dir():
-                continue
-            if (project_dir / target).exists():
+            if project_dir.is_dir() and (project_dir / target).exists():
                 return True
     except OSError as exc:
-        # A projects tree the supervisor may not search (another user's home, say) holds
-        # no session it can resume from: plan fresh, as for one that is not there.
-        logger.debug("no session %s: %s cannot be searched: %s", session_id, base, exc)
+        raise SessionLookupError(f"cannot search {base} for session {session_id}: {exc}") from exc
     return False
 
 
@@ -338,7 +368,7 @@ class ClaudeBackend:
         except ConfigDirError as exc:
             logger.debug("no session %s: the account's config_dir is unusable: %s", session_id, exc)
             return False
-        return session_jsonl_exists(session_id, claude_projects_dir=projects)
+        return session_jsonl_exists(session_id, claude_projects_dir=projects, linux_user=linux_user)
 
     def prepare(self, config_dir: str, working_dir: Path, linux_user: str | None) -> None:
         """Pre-trust ``working_dir`` and mark onboarding complete in the account's
@@ -347,11 +377,15 @@ class ClaudeBackend:
         ``--print`` mode doesn't paint the TUI trust prompt, but the trust state
         is still consulted; without this entry a fresh ``config_dir`` can bounce
         the dispatch on first use. Raises ``TaskPathError`` when ``working_dir``
-        cannot be expanded.
+        cannot be expanded, and :class:`BackendUnavailable` when another user's file cannot
+        be prepared as that user (:func:`claude_init.ensure_initialized`).
         """
-        from claude_task_runner.claude_init import ensure_initialized
+        from claude_task_runner.claude_init import ClaudeInitError, ensure_initialized
 
-        ensure_initialized(config_dir or None, working_dir, linux_user)
+        try:
+            ensure_initialized(config_dir or None, working_dir, linux_user)
+        except ClaudeInitError as exc:
+            raise BackendUnavailable(str(exc)) from exc
 
     def resolve_model(
         self, model: str, effort: str, settings: Settings

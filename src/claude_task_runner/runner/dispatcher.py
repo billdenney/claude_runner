@@ -3681,7 +3681,7 @@ def _task_spawn(
     _trust_dir = task.working_dir if task.working_dir else Path.cwd()
     try:
         backend.prepare(claude_config_dir, _trust_dir, linux_user)
-    except TaskPathError as exc:
+    except (TaskPathError, BackendUnavailable) as exc:
         raise DispatchError(str(exc)) from exc
 
     return [*sudo_prefix, *argv], resolved_add_dirs

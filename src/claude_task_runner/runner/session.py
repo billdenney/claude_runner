@@ -19,6 +19,7 @@ for the dispatcher. The actual subprocess management is in
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
@@ -61,6 +62,21 @@ class SpawnPlan:
     extra_args: list[str]
 
 
+SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+"""What a conversation id looks like, for every backend: one file name, with no separator, no
+dot at the start and no glob character, so an id is never taken for a path."""
+
+
+def is_session_id(session_id: str) -> bool:
+    """Whether ``session_id`` is a plain id (:data:`SESSION_ID`) and may be looked up as a file."""
+    return SESSION_ID.fullmatch(session_id) is not None
+
+
+class SessionLookupError(RuntimeError):
+    """The place a session would be kept could not be searched. It is not "no session": a
+    resume the runner could not look for must not start the task again from its prompt."""
+
+
 CONTINUATION_PROMPT = "Continue where you left off."
 """The prompt sent on a successful ``--resume`` to nudge the model
 forward without restating the full task."""
@@ -90,7 +106,9 @@ def plan_next_spawn(
     ``session_exists`` is the backend's answer, for the account the attempt is
     dispatched through (:meth:`backends.base.Backend.session_exists`): a session
     lives where its own account keeps it, and the planner has no default place
-    to look, so a caller cannot leave the account out (ADR-0005, ADR-0045).
+    to look, so a caller cannot leave the account out (ADR-0005, ADR-0045). A backend that
+    cannot tell raises :class:`SessionLookupError` rather than answer no: the attempt is not
+    dispatched, since planning FRESH would throw the session away.
     """
     args = list(extra_args or [])
     fresh = SpawnPlan(
