@@ -373,3 +373,26 @@ def initial_snapshot(
         since=since,
         accounts=accounts,
     )
+
+
+def seed_missing_accounts(
+    snapshot: SupervisorSnapshot,
+    *,
+    since: datetime,
+    account_names: list[str],
+) -> SupervisorSnapshot:
+    """``snapshot`` with a ``NO_READING`` entry for each of ``account_names`` it lacks.
+
+    A snapshot loaded from ``supervisor.json`` predates any account the
+    operator has added to ``[[accounts]]`` since. Without an entry the usage
+    source's round-robin picks that account on every tick (no
+    ``last_capture_at`` to rank it by), the per-account update skips it, and
+    the accounts that do have entries are never polled, so their readings go
+    stale. Existing entries, including accounts no longer configured, are kept
+    as they are.
+    """
+    missing = [name for name in account_names if name not in snapshot.accounts]
+    if not missing:
+        return snapshot
+    seeded = {name: AccountState(state=SupervisorState.NO_READING, since=since) for name in missing}
+    return snapshot.model_copy(update={"accounts": {**snapshot.accounts, **seeded}})

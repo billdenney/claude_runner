@@ -1268,9 +1268,13 @@ def start_daemon(
         pidfile_mod.write_pid_file(pid_path)
         try:
             account_names = [a.name for a in settings.accounts]
-            snapshot = persist_mod.load(state_path) or persist_mod.initial_snapshot(
-                since=clk.now(),
-                account_names=account_names,
+            loaded = persist_mod.load(state_path)
+            snapshot = (
+                persist_mod.initial_snapshot(since=clk.now(), account_names=account_names)
+                if loaded is None
+                else persist_mod.seed_missing_accounts(
+                    loaded, since=clk.now(), account_names=account_names
+                )
             )
             # Dispatches the pre-dispatch hook turns back ask for refill
             # passes through this; the recent ones carry over a restart.
