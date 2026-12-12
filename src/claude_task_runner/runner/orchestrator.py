@@ -83,6 +83,7 @@ from claude_task_runner.runner.spawn_gate import SpawnGate
 from claude_task_runner.runner.turn_backs import TurnBackLog
 from claude_task_runner.supervisor import adoption as adoption_mod
 from claude_task_runner.supervisor import reconcile as reconcile_mod
+from claude_task_runner.supervisor.reconcile_corrupt import salvage_backend
 from claude_task_runner.supervisor.states import InFlightRecord, SupervisorState
 
 if TYPE_CHECKING:
@@ -2187,7 +2188,9 @@ def _dispatch_one_safely(
         try:
             state = load_state(sp)
         except Exception:
-            state = TaskState(task_id=task.id)
+            # An unreadable file still says which backend started the worker that
+            # may be running; the state built here keeps it.
+            state = TaskState(task_id=task.id, backend=salvage_backend(sp))
     else:
         state = TaskState(task_id=task.id)
 

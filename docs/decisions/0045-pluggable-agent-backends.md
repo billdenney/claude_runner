@@ -479,6 +479,11 @@ fail-closed `git-guard.sh`. This is ordering, not a cut.
   pull request is large and mechanical, and the argv pin is its safety net.
 - The snapshot schema version changes, so a supervisor restart discards the old
   snapshot's throttle state as ADR-0007 allows.
+- A state written for a worker of another backend carries `backend:`, which a
+  runner from before this change refuses (its schema is strict). **Rolling back
+  below this version needs every non-`claude` state cleared first**: remove the
+  `backend:` line of each state file, or the file itself for a task not worth
+  keeping. A `claude`-only queue never writes the key and rolls back unchanged.
 - An `agy` account runs under a separate `HOME`, which needs its own login and
   its own git identity and credentials; the operator links or sets
   `GIT_CONFIG_GLOBAL` and the SSH setup. The runbook says so.
