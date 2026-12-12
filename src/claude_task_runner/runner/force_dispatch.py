@@ -359,9 +359,12 @@ def _pick_account(
     broken = {b.name: b for b in resolution.broken}
     serves = account_server(task, settings) if settings is not None else None
     if serves is not None:
-        for name in (affined, task.account):
-            if name in by_name and (why := serves(by_name[name])) is not None:
-                return _AccountPick(None, f"account {name!r} cannot take this task: {why}")
+        # The account the request is bound to: the session's host account, whose session
+        # only it can resume, else the task's pin. A pin is ignored while an affinity holds
+        # (ADR-0024), so it is not asked about then.
+        bound = affined if affined is not None else task.account
+        if bound in by_name and (why := serves(by_name[bound])) is not None:
+            return _AccountPick(None, f"account {bound!r} cannot take this task: {why}")
     if affined is not None:
         if affined in broken:
             return _AccountPick(

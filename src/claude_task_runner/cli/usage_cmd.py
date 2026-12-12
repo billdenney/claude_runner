@@ -76,20 +76,30 @@ def _account(ctx: typer.Context) -> AccountSettings:
     With several accounts and no ``--account`` it is a usage error (exit
     2) naming them, rather than a guess: ``[claude].config_dir`` is
     ignored once ``[[accounts]]`` is declared, and the supervisor reads
-    each account from its own ``config_dir``.
+    each account from its own ``config_dir``. The ``usage`` commands read
+    ``claude`` accounts only (ADR-0045): another backend's usage comes from
+    its own source, and its ``config_dir`` is not a Claude config directory.
     """
     settings: Settings = ctx.obj["settings"]
     name: str | None = ctx.obj["account"]
     if name is not None:
-        return _named_account(settings, name)
-    if len(settings.accounts) == 1:
-        return settings.accounts[0]
-    raise typer.BadParameter(
-        f"the queue declares {len(settings.accounts)} accounts ("
-        + ", ".join(a.name for a in settings.accounts)
-        + "); name the one to read with --account",
-        param_hint="'--account'",
-    )
+        account = _named_account(settings, name)
+    elif len(settings.accounts) == 1:
+        account = settings.accounts[0]
+    else:
+        raise typer.BadParameter(
+            f"the queue declares {len(settings.accounts)} accounts ("
+            + ", ".join(a.name for a in settings.accounts)
+            + "); name the one to read with --account",
+            param_hint="'--account'",
+        )
+    if account.backend != "claude":
+        raise typer.BadParameter(
+            f"account {account.name!r} uses the {account.backend!r} backend; the usage "
+            "commands read claude accounts only",
+            param_hint="'--account'",
+        )
+    return account
 
 
 def _bar(pct: int) -> str:
@@ -464,7 +474,16 @@ def refresh(ctx: typer.Context) -> None:
     from claude_task_runner.usage.oauth_refresh import refresh_all_accounts
 
     # The callback has refused an --account that names no account.
-    accounts = [a for a in settings.accounts if ctx.obj["account"] in (None, a.name)]
+    accounts = [
+        a
+        for a in settings.accounts
+        if ctx.obj["account"] in (None, a.name) and a.backend == "claude"
+    ]
+    if not accounts:
+        console.print(
+            "[dim]no claude account to refresh (other backends have no OAuth token here)[/]"
+        )
+        return
     results = refresh_all_accounts(
         accounts=accounts,
         settings=settings.usage,

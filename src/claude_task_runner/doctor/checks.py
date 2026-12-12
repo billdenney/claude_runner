@@ -211,6 +211,11 @@ def check_accounts(settings: Settings) -> CheckResult:
     warns: list[str] = []
     oks: list[str] = []
     for acct in settings.accounts:
+        if acct.backend != "claude":
+            # Another backend's account directory is its worker's home, which the
+            # supervisor may not be able to enter; its own doctor checks cover it.
+            oks.append(f"{acct.name} ({acct.backend} backend: checked by its own checks)")
+            continue
         if not acct.config_dir:
             oks.append(f"{acct.name} (default ~/.claude)")
             continue
@@ -1289,6 +1294,8 @@ def check_api_usage_source(settings: Settings) -> CheckResult:
     rows: list[str] = []
     failures: list[str] = []
     for acct in settings.accounts:
+        if acct.backend != "claude":
+            continue  # the API usage source reads a claude account's login
         src = ApiUsageSource(
             RealClock(),
             config_dir=acct.config_dir,
