@@ -25,8 +25,6 @@ from typing import TYPE_CHECKING, Any, ClassVar, Protocol, runtime_checkable
 from claude_task_runner.capabilities import Capability
 
 if TYPE_CHECKING:
-    from pydantic import BaseModel
-
     from claude_task_runner.config.schema import Settings
     from claude_task_runner.queue.schema import Task
     from claude_task_runner.runner.session import SpawnPlan
@@ -57,15 +55,6 @@ class RefusalCode(StrEnum):
     CAPABILITY_MISSING = "capability_missing"
     """The task needs a capability the backend cannot give this account."""
 
-    UNSUPPORTED_TASK_FIELD = "unsupported_task_field"
-    """The task sets a field that has no meaning for the backend."""
-
-    BACKEND_DISABLED = "backend_disabled"
-    """The backend is not switched on in the settings."""
-
-    BACKEND_UNAVAILABLE = "backend_unavailable"
-    """The backend's binary or account state is not usable."""
-
 
 @dataclass(frozen=True)
 class Refusal:
@@ -88,8 +77,6 @@ class ModelResolution:
     effort: str
     """The effort the backend is started with. Equal to the task's unless the
     operator mapped it, in which case the dispatch log names both."""
-    pool: str | None = None
-    """The quota pool the run draws on, or ``None`` for a backend with one quota."""
 
 
 @dataclass(frozen=True)
@@ -176,10 +163,6 @@ class Backend(Protocol):
         """Zero-argument doctor checks for this backend, in the order to run them."""
         ...
 
-    settings_model: ClassVar[type[BaseModel] | None]
-    """The model of this backend's ``[backends.<name>]`` table, or ``None`` when
-    it keeps its settings elsewhere (``claude`` uses the top-level ``[claude]``)."""
-
 
 def check_backend(backend: object, *, source: str) -> Backend:
     """``backend`` as a :class:`Backend`, or a ``TypeError`` naming ``source``.
@@ -204,7 +187,6 @@ def check_backend(backend: object, *, source: str) -> Backend:
             "resolve_model",
             "capabilities",
             "doctor_checks",
-            "settings_model",
         )
         if not hasattr(backend, name)
     ]

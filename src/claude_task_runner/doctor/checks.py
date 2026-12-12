@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
+from claude_task_runner.backends.routing import model_refusal
 from claude_task_runner.config.linux_user import current_username
 from claude_task_runner.config.loader import (
     ConfigError,
@@ -40,7 +41,6 @@ from claude_task_runner.queue.store import (
     load_task,
     queue_runtime_dir,
 )
-from claude_task_runner.runner.effort_levels import UnknownEffortLevel, validate_effort
 from claude_task_runner.supervisor import persistence as persist_mod
 from claude_task_runner.supervisor import pidfile as pidfile_mod
 
@@ -824,10 +824,9 @@ def check_task_yamls(settings: Settings, queue_dir: Path) -> CheckResult:
         except (QueueIOError, QueueSchemaError) as exc:
             bad.append(f"{path.name}: {exc}")
             continue
-        try:
-            validate_effort(task.model, task.effort, settings.effort_levels)
-        except UnknownEffortLevel as exc:
-            bad.append(f"{path.name}: invalid effort: {exc}")
+        refusal = model_refusal(task.model, task.effort, settings)
+        if refusal is not None:
+            bad.append(f"{path.name}: invalid effort: {refusal.detail}")
     if bad:
         return CheckResult(
             name="task_yamls",

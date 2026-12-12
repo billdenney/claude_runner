@@ -53,7 +53,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from claude_task_runner.backends.routing import backend_of, capability_refusal
+from claude_task_runner.backends.routing import backend_of, capability_refusal, model_refusal
 from claude_task_runner.config.loader import AccountResolution, resolve_accounts
 from claude_task_runner.queue.schema import Task, TaskState
 from claude_task_runner.queue.store import (
@@ -66,7 +66,6 @@ from claude_task_runner.queue.store import (
 from claude_task_runner.runner import dispatcher as dispatcher_mod
 from claude_task_runner.runner import readiness
 from claude_task_runner.runner.account_dispatch import account_in_flight_count, dispatch_headroom
-from claude_task_runner.runner.effort_levels import UnknownEffortLevel, validate_effort
 from claude_task_runner.runner.in_flight import DispatchSlot, to_in_flight_records
 from claude_task_runner.runner.session import plan_next_spawn
 from claude_task_runner.runner.spawn_gate import SpawnGate
@@ -487,19 +486,19 @@ def tick_consume(
             consume_request(queue_dir, task.id)
             continue
 
-        # Effort gate (ADR-0010). A (model, effort) pair [effort_levels]
-        # rejects is an authoring error, not a throttle, so force does not
-        # override it. Drop the request like the readiness branch below; the
-        # selector parks the task as `deferred` with the same message, and
-        # un-parks it once the task or [effort_levels] is fixed.
-        try:
-            validate_effort(task.model, task.effort, settings.effort_levels)
-        except UnknownEffortLevel as exc:
+        # Effort gate (ADR-0010). A (model, effort) pair that no account's
+        # backend serves (for claude, one [effort_levels] rejects) is an
+        # authoring error, not a throttle, so force does not override it. Drop
+        # the request like the readiness branch below; the selector parks the
+        # task as `deferred` with the same message, and un-parks it once the
+        # task or [effort_levels] is fixed.
+        refusal = model_refusal(task.model, task.effort, settings)
+        if refusal is not None:
             logger.warning(
                 "force-dispatch %s: invalid effort (%s); dropping request — "
                 "force overrides the throttle, not the task's configuration",
                 task.id,
-                exc,
+                refusal.detail,
             )
             consume_request(queue_dir, task.id)
             continue
@@ -688,11 +687,10 @@ def dispatch_synchronously(
         raise ForceDispatchError(live_worker_message(live))
 
     # ADR-0010, same reasoning as tick_consume: force overrides the throttle,
-    # not a (model, effort) pair the queue's [effort_levels] rejects.
-    try:
-        validate_effort(task.model, task.effort, settings.effort_levels)
-    except UnknownEffortLevel as exc:
-        raise ForceDispatchError(f"task {task.id} has an invalid effort: {exc}") from exc
+    # not a (model, effort) pair no account's backend serves.
+    refusal = model_refusal(task.model, task.effort, settings)
+    if refusal is not None:
+        raise ForceDispatchError(f"task {task.id} has an invalid effort: {refusal.detail}")
 
     # ADR-0030, same reasoning as tick_consume: force overrides the throttle,
     # not a missing input. Raising (rather than dispatching into a guaranteed
@@ -718,11 +716,16 @@ def dispatch_synchronously(
         # The caller's executable is ``[claude].executable`` (or a test's shim);
         # another backend is started from its own settings.
         claude_executable = backend.default_executable(settings)
-    refusal = capability_refusal(backend, task, picked.config_dir, settings)
-    if refusal is not None:
-        raise ForceDispatchError(f"task {task.id}: {refusal}")
+    missing = capability_refusal(backend, task, picked.config_dir, settings)
+    if missing is not None:
+        raise ForceDispatchError(f"task {task.id}: {missing}")
 
-    plan = plan_next_spawn(task, state, settings=settings.session, config_dir=picked.config_dir)
+    plan = plan_next_spawn(
+        task,
+        state,
+        settings=settings.session,
+        session_exists=lambda session_id: backend.session_exists(session_id, picked.config_dir),
+    )
     outcome = dispatcher_mod.dispatch(
         task=task,
         state=state,

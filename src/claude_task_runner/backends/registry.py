@@ -25,8 +25,10 @@ Two properties keep this safe to deploy:
 from __future__ import annotations
 
 import importlib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from importlib import metadata
+from typing import Any
 
 from claude_task_runner.backends.base import Backend, check_backend
 
@@ -37,9 +39,6 @@ BUILTIN_SPECS: dict[str, str] = {
     "claude": "claude_task_runner.backends.claude:ClaudeBackend",
 }
 """The built-in backends, as they are registered in ``pyproject.toml``."""
-
-BUILTIN_DISTRIBUTION = "claude-task-runner"
-"""The distribution that registers the built-ins."""
 
 
 class BackendLoadError(RuntimeError):
@@ -95,6 +94,17 @@ def stale_builtins() -> list[str]:
     """
     registered = {entry.name for entry in metadata.entry_points(group=GROUP)}
     return sorted(name for name in BUILTIN_SPECS if name not in registered)
+
+
+def backend_enabled(table: Mapping[str, Mapping[str, Any]], name: str) -> bool:
+    """Whether the backend ``name`` may be used, given the ``[backends]`` tables.
+
+    ``claude`` always may. Any other backend must be switched on with
+    ``enabled = true`` in its ``[backends.<name>]`` table: that is the operator's
+    explicit statement that this queue may use it, and some backends send their
+    input to a third party.
+    """
+    return name == "claude" or table.get(name, {}).get("enabled") is True
 
 
 def backend_names() -> list[str]:

@@ -68,6 +68,12 @@ VULTURE_ALLOWLIST: dict[tuple[str, str], str] = {
     ("cron/backoff.py", "next_check_at"): (
         "WatchdogDecision field; its docstring says `watchdog tick` does not read it"
     ),
+    ("capabilities.py", "SKILLS"): (
+        "Capability member, read by value (Task.needs_capabilities) and by iterating the registry"
+    ),
+    ("capabilities.py", "GIT_GUARD"): (
+        "Capability member, read by value (Task.needs_capabilities) and by iterating the registry"
+    ),
     ("cron/systemd_unit.py", "RELOADED_DIRECTIVES"): (
         "the directives START_DIRECTIVES leaves out; test_systemd_unit.py checks that "
         "every directive build_unit_text writes is in exactly one set"

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from claude_task_runner.backends.base import Backend, Refusal, RefusalCode
-from claude_task_runner.backends.registry import load_backend
+from claude_task_runner.backends.base import Backend, ModelResolution, Refusal, RefusalCode
+from claude_task_runner.backends.registry import BackendLoadError, backend_enabled, load_backend
 
 if TYPE_CHECKING:
     from claude_task_runner.config.schema import Settings
@@ -17,7 +17,10 @@ def backend_of(settings: Settings, account: str | None) -> Backend:
 
     ``None``, and an account not in ``settings.accounts`` (one removed while a
     worker of it ran), is ``claude``: the runner had no other backend before
-    ADR-0045, and every state written then belongs to it.
+    ADR-0045, and every state written then belongs to it. Raises
+    :class:`BackendLoadError` for a backend that is off (the settings refuse that
+    at load, so this is the backstop for a settings object built another way) or
+    that does not load.
     """
     name = "claude"
     # ``getattr``: some tests hand the dispatch path a settings stub that has no
@@ -26,12 +29,31 @@ def backend_of(settings: Settings, account: str | None) -> Backend:
         if declared.name == account:
             name = declared.backend
             break
+    if not backend_enabled(getattr(settings, "backends", {}), name):
+        raise BackendLoadError(f"backend {name!r} is off: set enabled = true in [backends.{name}]")
     return load_backend(name)
 
 
-def executable_of(settings: Settings, backend: Backend) -> str:
-    """The executable ``backend`` is started with, from its settings."""
-    return backend.default_executable(settings)
+def model_refusal(model: str, effort: str, settings: Settings) -> Refusal | None:
+    """Why no account's backend serves ``model`` at ``effort``, or ``None`` if one does.
+
+    A task is servable when at least one configured account's backend resolves
+    its pair (:meth:`Backend.resolve_model`). With several backends the refusals
+    are joined, each named by its backend; with one the text is the backend's own,
+    which for ``claude`` is the message the effort check always gave. Settings with
+    no accounts are asked of ``claude``.
+    """
+    names = sorted({a.backend for a in getattr(settings, "accounts", ())}) or ["claude"]
+    refusals: list[tuple[str, Refusal]] = []
+    for name in names:
+        got = load_backend(name).resolve_model(model, effort, settings)
+        if isinstance(got, ModelResolution):
+            return None
+        refusals.append((name, got))
+    if len(refusals) == 1:
+        return refusals[0][1]
+    detail = "; ".join(f"{name}: {r.detail}" for name, r in refusals)
+    return Refusal(refusals[0][1].code, detail)
 
 
 def capability_refusal(

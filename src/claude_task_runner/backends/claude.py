@@ -29,14 +29,12 @@ from claude_task_runner.capabilities import Capability
 from claude_task_runner.clock import RealClock
 from claude_task_runner.config.paths import ConfigDirError, claude_projects_dir, existing_config_dir
 from claude_task_runner.runner.effort_levels import UnknownEffortLevel, validate_effort
-from claude_task_runner.runner.session import ResumeStrategy, session_jsonl_exists
+from claude_task_runner.runner.session import ResumeStrategy
 from claude_task_runner.runner.stream import StreamSummary, parse_lines
 from claude_task_runner.usage.api_source import ApiUsageSource
 from claude_task_runner.usage.source import ClaudeUsageSource
 
 if TYPE_CHECKING:
-    from pydantic import BaseModel
-
     from claude_task_runner.config.schema import Settings
     from claude_task_runner.usage.source import UsageSource
 
@@ -91,14 +89,34 @@ def _bash_allow_settings_json() -> str:
     return json.dumps(payload, separators=(",", ":"))
 
 
+def session_jsonl_exists(session_id: str, *, claude_projects_dir: Path) -> bool:
+    """True iff a JSONL for ``session_id`` is found under ``claude_projects_dir``.
+
+    Scans recursively because Claude Code namespaces sessions by
+    project directory; the project dir name is a slug we can't recover
+    from the session id alone. The directory is the ``projects`` folder of
+    the account the session lives in (:func:`config.paths.claude_projects_dir`):
+    each account keeps its sessions under its own ``CLAUDE_CONFIG_DIR``, so
+    ``claude --resume`` finds a session only when run with that account's.
+    """
+    base = claude_projects_dir
+    if not base.exists():
+        return False
+    target = f"{session_id}.jsonl"
+    for project_dir in base.iterdir():
+        if not project_dir.is_dir():
+            continue
+        if (project_dir / target).exists():
+            return True
+    return False
+
+
 class ClaudeBackend:
     """Claude Code (``claude``), the runner's original and default backend."""
 
     api_version: ClassVar[int] = API_VERSION
     name: ClassVar[str] = "claude"
     data_egress: ClassVar[str] = "anthropic"
-    settings_model: ClassVar[type[BaseModel] | None] = None
-    """``claude`` keeps its settings in the top-level ``[claude]`` table."""
 
     def default_executable(self, settings: Settings) -> str:
         """``[claude].executable``."""

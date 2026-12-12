@@ -48,6 +48,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
+from claude_task_runner.backends.base import Refusal
 from claude_task_runner.backends.routing import backend_of, capability_refusal
 from claude_task_runner.once import first_time
 from claude_task_runner.queue.schema import RunRecord, Task, TaskHold, TaskState
@@ -2170,17 +2171,21 @@ def _dispatch_one_safely(
             _park_live_worker(queue_dir, live, _BACKSTOP_PARK, on_park)
             return
 
-    effort_reason = _effort_hold_reason(task, settings.effort_levels)
-    if effort_reason is not None:
-        logger.warning("refusing to dispatch task %s: %s", task.id, effort_reason)
-        _park_deferred(queue_dir, task.id, state, effort_reason)
-        return
-
     backend = backend_of(settings, account)
     if backend.name != "claude":
         # The caller's executable is ``[claude].executable`` (or a test's shim);
         # another backend is started from its own settings.
         claude_executable = backend.default_executable(settings)
+    # The account's own backend answers for the task's (model, effort) pair: the
+    # selector's check is the queue-wide one, and this backstop holds for every
+    # path that spawns this function.
+    served = backend.resolve_model(task.model, task.effort, settings)
+    if isinstance(served, Refusal):
+        effort_reason = effort_levels_mod.HOLD_REASON_PREFIX + served.detail
+        logger.warning("refusing to dispatch task %s: %s", task.id, effort_reason)
+        _park_deferred(queue_dir, task.id, state, effort_reason)
+        return
+
     refusal = capability_refusal(backend, task, claude_config_dir, settings)
     if refusal is not None:
         reason = effort_levels_mod.NO_BACKEND_HOLD_PREFIX + str(refusal)
@@ -2200,7 +2205,12 @@ def _dispatch_one_safely(
         return
 
     try:
-        plan = plan_next_spawn(task, state, settings=settings.session, config_dir=claude_config_dir)
+        plan = plan_next_spawn(
+            task,
+            state,
+            settings=settings.session,
+            session_exists=lambda session_id: backend.session_exists(session_id, claude_config_dir),
+        )
         outcome = dispatcher_mod.dispatch(
             task=task,
             state=state,

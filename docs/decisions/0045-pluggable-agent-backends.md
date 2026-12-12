@@ -127,6 +127,17 @@ table above that is `claude`-shaped goes behind one of them.
 | `prepare(config_dir, working_dir)` | `claude_init.ensure_initialized` | per-run setup, idempotent (the trust and onboarding keys for `claude`; the guard and skills root for `agy`) |
 | `doctor_checks(settings) -> list[callable]` | `claude_binary`, `effort_levels_cli` | the backend's own checks, run for each backend an account uses |
 
+The first pull request implements every member above except `settings_model`
+and `ModelResolution.pool` (and the refusal codes `unsupported_task_field`,
+`backend_disabled`, `backend_unavailable`), which arrive with the first backend
+that has a `[backends.<name>]` table of its own and a pooled quota: nothing in
+the runner would read them before then. `plan_next_spawn` takes the backend's
+`session_exists` for the account it dispatches through, and the dispatch backstop,
+`queue add`, `queue list`, force dispatch and the doctor ask `resolve_model`; the
+selector's per-tick check still reads `[effort_levels]`, which is the whole check
+while `claude` is the only backend, and gains the cross-backend eligibility of §7
+with the second backend.
+
 The dispatcher, the supervisor and the selector call these; no module outside
 `backends/` names a flag, an environment variable or a stream shape of one
 backend. The normalised stream types (`StreamSummary` and its events) stay in

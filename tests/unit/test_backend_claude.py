@@ -177,7 +177,7 @@ def _settings() -> Settings:
 class TestResolveModel:
     def test_a_configured_pair_is_served_as_written(self) -> None:
         got = ClaudeBackend().resolve_model("claude-opus-5-5", "high", _settings())
-        assert got == ModelResolution(model="claude-opus-5-5", effort="high", pool=None)
+        assert got == ModelResolution(model="claude-opus-5-5", effort="high")
 
     def test_an_unknown_model_is_refused_with_the_old_message(self) -> None:
         refusal = ClaudeBackend().resolve_model("no-such-model", "high", _settings())

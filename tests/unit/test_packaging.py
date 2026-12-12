@@ -254,7 +254,11 @@ class TestWheel:
         parser.optionxform = str
         parser.read_string(wheel.read(f"{DIST_INFO}/entry_points.txt").decode())
         assert {section: dict(parser[section]) for section in parser.sections()} == {
-            "console_scripts": {"claude-task-runner": "claude_task_runner.cli:main"}
+            "console_scripts": {"claude-task-runner": "claude_task_runner.cli:main"},
+            # The built-in backends register as a plugin's would (ADR-0045).
+            "claude_task_runner.backends": {
+                "claude": "claude_task_runner.backends.claude:ClaudeBackend"
+            },
         }
 
 

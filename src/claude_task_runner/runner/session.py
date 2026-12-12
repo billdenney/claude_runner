@@ -1,10 +1,11 @@
-"""Session resume logic — try ``claude --resume <id>`` then fall back to fresh.
+"""Session resume logic — try ``--resume <id>`` then fall back to fresh.
 
 See ADR-0005. The resume path is:
 
-1. If the task has a ``session_id`` AND a session JSONL exists at the
-   conventional Claude Code location, try ``claude --resume <id>`` with
-   a continuation prompt.
+1. If the task has a ``session_id`` AND the backend of the account the attempt
+   is dispatched through says that session exists (for ``claude``, a JSONL
+   under the account's own ``CLAUDE_CONFIG_DIR``), resume it with a
+   continuation prompt.
 2. Every resume attempt, whatever its outcome, increments
    ``TaskState.resume_attempts``. A resume that fails is not retried
    fresh within the same attempt; the next attempt is planned again.
@@ -18,12 +19,10 @@ for the dispatcher. The actual subprocess management is in
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
-from pathlib import Path
 
-from claude_task_runner.config.paths import ConfigDirError
-from claude_task_runner.config.paths import claude_projects_dir as _account_projects_dir
 from claude_task_runner.config.schema import SessionSettings
 from claude_task_runner.queue.schema import Task, TaskState
 
@@ -67,36 +66,13 @@ CONTINUATION_PROMPT = "Continue where you left off."
 forward without restating the full task."""
 
 
-def session_jsonl_exists(session_id: str, *, claude_projects_dir: Path) -> bool:
-    """True iff a JSONL for ``session_id`` is found under ``claude_projects_dir``.
-
-    Scans recursively because Claude Code namespaces sessions by
-    project directory; the project dir name is a slug we can't recover
-    from the session id alone. The directory is the ``projects`` folder of
-    the account the session lives in (:func:`config.paths.claude_projects_dir`):
-    each account keeps its sessions under its own ``CLAUDE_CONFIG_DIR``, so
-    ``claude --resume`` finds a session only when run with that account's.
-    """
-    base = claude_projects_dir
-    if not base.exists():
-        return False
-    target = f"{session_id}.jsonl"
-    for project_dir in base.iterdir():
-        if not project_dir.is_dir():
-            continue
-        if (project_dir / target).exists():
-            return True
-    return False
-
-
 def plan_next_spawn(
     task: Task,
     state: TaskState,
     *,
     settings: SessionSettings,
+    session_exists: Callable[[str], bool],
     extra_args: list[str] | None = None,
-    config_dir: str | None = None,
-    claude_projects_dir: Path | None = None,
 ) -> SpawnPlan:
     """Decide whether the next attempt resumes or starts fresh.
 
@@ -105,24 +81,17 @@ def plan_next_spawn(
     * No ``state.session_id`` → FRESH.
     * ``state.resume_attempts >= max_resume_attempts`` → FRESH (the
       dispatcher counts every resume attempt, successful or not).
-    * Session JSONL doesn't exist on disk → FRESH.
+    * ``session_exists(state.session_id)`` is false → FRESH.
     * Otherwise → RESUME.
 
     There is no fast fall-through: a ``--resume`` that fails counts
     toward the cap like any other, and the next attempt is planned here.
 
-    Exactly one of ``config_dir`` and ``claude_projects_dir`` says where the
-    session lives; neither has a default, so a caller cannot leave the account
-    out and silently look in ``~/.claude``. ``config_dir`` is the
-    ``CLAUDE_CONFIG_DIR`` of the account the attempt is dispatched through
-    (empty: claude's default), which hosts the task's session whenever it has
-    one (ADR-0024). A ``config_dir`` that cannot be expanded finds no session,
-    so the plan is FRESH and the dispatch then refuses the same directory with
-    its own reason. ``claude_projects_dir`` names the ``projects`` folder
-    itself, for a caller that already has it.
+    ``session_exists`` is the backend's answer, for the account the attempt is
+    dispatched through (:meth:`backends.base.Backend.session_exists`): a session
+    lives where its own account keeps it, and the planner has no default place
+    to look, so a caller cannot leave the account out (ADR-0005, ADR-0045).
     """
-    if (config_dir is None) == (claude_projects_dir is None):
-        raise ValueError("plan_next_spawn needs exactly one of config_dir and claude_projects_dir")
     args = list(extra_args or [])
     fresh = SpawnPlan(
         strategy=ResumeStrategy.FRESH,
@@ -137,15 +106,7 @@ def plan_next_spawn(
     if state.resume_attempts >= settings.max_resume_attempts:
         return fresh
 
-    if config_dir is not None:
-        try:
-            projects = _account_projects_dir(config_dir)
-        except ConfigDirError:
-            return fresh
-    else:
-        assert claude_projects_dir is not None  # narrowed by the check above
-        projects = claude_projects_dir
-    if not session_jsonl_exists(state.session_id, claude_projects_dir=projects):
+    if not session_exists(state.session_id):
         return fresh
 
     return SpawnPlan(

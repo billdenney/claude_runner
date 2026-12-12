@@ -38,6 +38,7 @@ from pathlib import Path
 import typer
 from rich.console import Console
 
+from claude_task_runner.backends.routing import model_refusal
 from claude_task_runner.cli._helpers import (
     CWD_DEFAULT_LABEL,
     literal,
@@ -69,10 +70,6 @@ from claude_task_runner.runner import holds as holds_mod
 from claude_task_runner.runner import orchestrator as orch_mod
 from claude_task_runner.runner import readiness as readiness_mod
 from claude_task_runner.runner.caps import effective_duration_cap_s
-from claude_task_runner.runner.effort_levels import (
-    UnknownEffortLevel,
-    validate_effort,
-)
 from claude_task_runner.supervisor import persistence as persist_mod
 from claude_task_runner.supervisor import pidfile as pidfile_mod
 from claude_task_runner.supervisor.reconcile import LIVE_WORKER_STOP_REASON
@@ -153,18 +150,16 @@ def template(
     typer.echo(field_reference() if reference else task_template())
 
 
-def _effort_error(task: Task, effort_levels: dict[str, list[str]]) -> str | None:
-    """Why ``[effort_levels]`` rejects ``task``'s (model, effort) pair, or ``None``.
+def _effort_error(task: Task, settings: Settings) -> str | None:
+    """Why no account's backend serves ``task``'s (model, effort) pair, or ``None``.
 
-    The task schema cannot check the pair, since the accepted sets live in
-    the settings (ADR-0010). The supervisor parks a task that fails this
-    as ``deferred`` instead of dispatching it.
+    The task schema cannot check the pair, since what a backend accepts lives
+    in the settings (for ``claude``, ``[effort_levels]``, ADR-0010). The
+    supervisor parks a task that fails this as ``deferred`` instead of
+    dispatching it.
     """
-    try:
-        validate_effort(task.model, task.effort, effort_levels)
-    except UnknownEffortLevel as exc:
-        return str(exc)
-    return None
+    refusal = model_refusal(task.model, task.effort, settings)
+    return None if refusal is None else refusal.detail
 
 
 @app.command("list")
@@ -257,7 +252,7 @@ def list_tasks(
                     "tags": task.tags,
                     "depends_on": task.depends_on,
                     "path": str(path),
-                    "effort_error": _effort_error(task, settings.effort_levels),
+                    "effort_error": _effort_error(task, settings),
                 }
             )
     else:
@@ -285,7 +280,7 @@ def list_tasks(
                     "tags": task.tags,
                     "depends_on": task.depends_on,
                     "path": str(path),
-                    "effort_error": _effort_error(task, settings.effort_levels),
+                    "effort_error": _effort_error(task, settings),
                 }
             )
 
@@ -995,20 +990,19 @@ def add_task(
             console.print(literal(styled("read failed:", "bold red"), " ", exc))
             raise typer.Exit(code=2) from exc
 
-    try:
-        validate_effort(model, effort, settings.effort_levels)
-    except UnknownEffortLevel as exc:
+    refusal = model_refusal(model, effort, settings)
+    if refusal is not None:
         # No markup: Rich would swallow the "[effort_levels]" in the message
         # as a style tag.
         console.print(
-            f"invalid effort: {exc}",
+            f"invalid effort: {refusal.detail}",
             style="bold red",
             markup=False,
             emoji=False,
             highlight=False,
             soft_wrap=True,
         )
-        raise typer.Exit(code=2) from exc
+        raise typer.Exit(code=2)
 
     target = task_path_for(qd, task_id)
     if target.exists() and not overwrite:
@@ -1540,7 +1534,7 @@ def force_dispatch(
     # ADR-0010. Checked here as well as by both force paths so that, with a
     # supervisor running, the operator hears about it now instead of the
     # supervisor quietly dropping the request on its next tick.
-    effort_error = _effort_error(task, settings.effort_levels)
+    effort_error = _effort_error(task, settings)
     if effort_error is not None:
         msg = f"task {task_id} has an invalid effort: {effort_error}"
         if json:

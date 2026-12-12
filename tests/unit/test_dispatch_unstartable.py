@@ -28,6 +28,7 @@ from unittest.mock import patch
 
 import pytest
 
+from claude_task_runner.backends.claude import session_jsonl_exists
 from claude_task_runner.clock import FakeClock
 from claude_task_runner.config.loader import load_defaults, load_settings
 from claude_task_runner.config.schema import (
@@ -535,7 +536,14 @@ def test_the_session_survives_and_the_next_dispatch_resumes(
         parked.attempts,
     ) == ("deferred", "sess-1", "work", 1, 2)
 
-    plan = plan_next_spawn(_task(), parked, settings=session, claude_projects_dir=projects)
+    plan = plan_next_spawn(
+        _task(),
+        parked,
+        settings=session,
+        session_exists=lambda session_id: session_jsonl_exists(
+            session_id, claude_projects_dir=projects
+        ),
+    )
     assert (plan.strategy, plan.session_id) == (ResumeStrategy.RESUME, "sess-1")
     mount.mkdir()
     _FakePopen.started.clear()

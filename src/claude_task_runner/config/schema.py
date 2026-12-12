@@ -1220,7 +1220,7 @@ class Settings(_StrictModel):
         """
         # Local import: the registry reads entry-point metadata, which a settings
         # model that never names a backend has no need to touch at import.
-        from claude_task_runner.backends.registry import backend_names
+        from claude_task_runner.backends.registry import backend_enabled, backend_names
 
         known = backend_names()
         listed = ", ".join(known)
@@ -1235,10 +1235,7 @@ class Settings(_StrictModel):
                     f"account {acct.name!r}: backend {acct.backend!r} is not registered; "
                     f"the backends are: {listed}"
                 )
-            if (
-                acct.backend != "claude"
-                and self.backends.get(acct.backend, {}).get("enabled") is not True
-            ):
+            if not backend_enabled(self.backends, acct.backend):
                 raise ValueError(
                     f"account {acct.name!r} uses backend {acct.backend!r}, which is off: "
                     f"set enabled = true in [backends.{acct.backend}]"
