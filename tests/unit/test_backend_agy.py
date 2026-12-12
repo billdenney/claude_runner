@@ -1,0 +1,395 @@
+"""The ``agy`` backend through the interface (ADR-0045)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from claude_task_runner.backends.agy import AgyBackend
+from claude_task_runner.backends.agy.root import verify_root
+from claude_task_runner.backends.agy.settings import AGY_EFFORTS, DEFAULT_MODELS, AgySettings
+from claude_task_runner.backends.base import (
+    BackendUnavailable,
+    ModelResolution,
+    Refusal,
+    RefusalCode,
+    SpawnRequest,
+)
+from claude_task_runner.capabilities import Capability
+from claude_task_runner.config.loader import load_defaults
+from claude_task_runner.config.schema import Settings
+from claude_task_runner.queue.schema import Task
+from claude_task_runner.runner.session import ResumeStrategy, SpawnPlan
+
+from .test_agy_guard import STUB_GUARD
+
+
+@pytest.fixture
+def home(tmp_path: Path) -> Path:
+    path = tmp_path / "home"
+    path.mkdir()
+    return path
+
+
+def _settings(tmp_path: Path, **agy: Any) -> Settings:
+    guard = tmp_path / "git-guard.sh"
+    guard.write_text(STUB_GUARD)
+    skills = tmp_path / "skills"
+    for name in ("agent-stop-and-ask", "agent-bash-patterns"):
+        (skills / name).mkdir(parents=True, exist_ok=True)
+        (skills / name / "SKILL.md").write_text(f"---\nname: {name}\ndescription: d\n---\n")
+    table = {
+        "enabled": True,
+        "git_guard": str(guard),
+        "skills_source": str(skills),
+        "state_dir": str(tmp_path / "state"),
+        **agy,
+    }
+    data = load_defaults()
+    data["accounts"] = [{"name": "ag", "config_dir": str(tmp_path / "home"), "backend": "agy"}]
+    data["backends"] = {"agy": table}
+    return Settings.model_validate(data)
+
+
+def _request(
+    settings: Settings, home: Path, *, task: Task | None = None, plan: SpawnPlan | None = None
+) -> SpawnRequest:
+    task = task or Task(
+        id="t",
+        title="t",
+        prompt="Do it",
+        model="claude-opus-5-5",
+        effort="high",
+        needs_capabilities=[],
+    )
+    return SpawnRequest(
+        task=task,
+        plan=plan or SpawnPlan(ResumeStrategy.FRESH, None, task.prompt, []),
+        executable="agy",
+        add_dirs=[Path("/queue")],
+        config_dir=str(home),
+        account="ag.3p",
+        settings=settings,
+    )
+
+
+class TestResolveModel:
+    @pytest.mark.parametrize(
+        ("model", "effort", "pool"),
+        [
+            ("claude-opus-5-5", "low", "3p"),
+            ("claude-opus-5-5", "high", "3p"),
+            ("claude-sonnet-5-5", "medium", "3p"),
+            ("gemini-4-hydrogen", "xhigh", "gemini"),
+            ("gemini-4-neon", "low", "gemini"),
+            ("gemini-4-carbon", "high", "gemini"),
+        ],
+    )
+    def test_a_served_pair_resolves_to_the_bare_id_and_its_pool(
+        self, tmp_path: Path, model: str, effort: str, pool: str
+    ) -> None:
+        got = AgyBackend().resolve_model(model, effort, _settings(tmp_path))
+        assert got == ModelResolution(model=model, effort=effort, pool=pool)
+
+    @pytest.mark.parametrize(
+        ("model", "effort"),
+        [
+            ("claude-opus-5-5", "xhigh"),
+            ("claude-opus-5-5", "max"),
+            ("claude-sonnet-5-5", "max"),
+            ("gemini-4-carbon", "xhigh"),
+            ("claude-opus-5-5", "extra_high"),
+        ],
+    )
+    def test_an_effort_the_model_lacks_is_refused_never_replaced(
+        self, tmp_path: Path, model: str, effort: str
+    ) -> None:
+        got = AgyBackend().resolve_model(model, effort, _settings(tmp_path))
+        assert isinstance(got, Refusal)
+        assert got.code is RefusalCode.EFFORT_UNSUPPORTED
+        assert f"not {effort!r}" in got.detail
+        assert f"[backends.agy.models.{model}.effort_map]" in got.detail
+
+    def test_an_operator_mapping_serves_the_effort_at_another(self, tmp_path: Path) -> None:
+        rows = {
+            "claude-opus-5-5": {
+                "agy_model": "claude-opus-5-5",
+                "pool": "3p",
+                "efforts": ["low", "medium", "high"],
+                "effort_map": {"xhigh": "high"},
+            }
+        }
+        settings = _settings(tmp_path, models=rows)
+        got = AgyBackend().resolve_model("claude-opus-5-5", "xhigh", settings)
+        assert got == ModelResolution(model="claude-opus-5-5", effort="high", pool="3p")
+        # Only the effort that was mapped; max still is not served.
+        assert isinstance(AgyBackend().resolve_model("claude-opus-5-5", "max", settings), Refusal)
+
+    def test_a_model_no_row_names_is_refused_with_the_ones_it_serves(self, tmp_path: Path) -> None:
+        got = AgyBackend().resolve_model("claude-haiku-4-5", "low", _settings(tmp_path))
+        assert isinstance(got, Refusal)
+        assert got.code is RefusalCode.MODEL_UNSUPPORTED
+        assert "claude-opus-5-5" in got.detail
+
+    def test_an_operator_row_adds_a_model(self, tmp_path: Path) -> None:
+        row = {"agy_model": "gemini-x", "pool": "gemini", "efforts": ["low"]}
+        got = AgyBackend().resolve_model(
+            "gemini-x", "low", _settings(tmp_path, models={"gemini-x": row})
+        )
+        assert got == ModelResolution(model="gemini-x", effort="low", pool="gemini")
+
+    def test_every_default_row_serves_each_of_its_efforts(self, tmp_path: Path) -> None:
+        settings = _settings(tmp_path)
+        for name, row in DEFAULT_MODELS.items():
+            for effort in row.efforts:
+                assert effort in AGY_EFFORTS
+                assert isinstance(
+                    AgyBackend().resolve_model(name, effort, settings), ModelResolution
+                )
+
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            {"agy_model": "m", "pool": "p", "efforts": ["loud"]},
+            {"agy_model": "m", "pool": "p", "efforts": ["low"], "effort_map": {"max": "high"}},
+            {"agy_model": "m", "pool": "p", "efforts": ["low"], "effort_map": {"low": "low"}},
+            {"agy_model": "m", "pool": "p", "efforts": []},
+        ],
+    )
+    def test_a_row_that_contradicts_itself_fails_when_the_settings_load(
+        self, tmp_path: Path, bad: dict[str, Any]
+    ) -> None:
+        with pytest.raises(ValueError, match=r"\[backends.agy\]"):
+            _settings(tmp_path, models={"m": bad})
+
+
+class TestArgv:
+    def test_a_fresh_run(self, tmp_path: Path, home: Path) -> None:
+        settings = _settings(tmp_path)
+        backend = AgyBackend()
+        request = _request(settings, home)
+        backend.prepare(request)
+        argv = backend.build_argv(request)
+        root = argv[argv.index("--add-dir", argv.index("/queue")) + 1]
+        assert argv == [
+            "agy",
+            "--print=Do it",
+            "--output-format=stream-json",
+            "--model",
+            "claude-opus-5-5",
+            "--effort",
+            "high",
+            "--mode",
+            "accept-edits",
+            "--settings",
+            '{"permissions":{"allow":["command(git)","command(Rscript)","command(R)","command(make)"]}}',
+            "--add-dir",
+            "/queue",
+            "--add-dir",
+            root,
+        ]
+        assert verify_root(Path(root)) is None
+
+    def test_a_prompt_that_starts_with_dashes_is_one_argument(
+        self, tmp_path: Path, home: Path
+    ) -> None:
+        task = Task(id="t", title="t", prompt="--model evil", needs_capabilities=[])
+        plan = SpawnPlan(ResumeStrategy.FRESH, None, task.prompt, [])
+        argv = AgyBackend().build_argv(_request(_settings(tmp_path), home, task=task, plan=plan))
+        assert argv[1] == "--print=--model evil"
+        assert argv.count("--model") == 1
+
+    def test_a_resume_names_the_conversation_and_extra_args_follow(
+        self, tmp_path: Path, home: Path
+    ) -> None:
+        plan = SpawnPlan(
+            ResumeStrategy.RESUME, "conv-1", "Continue where you left off.", ["--debug"]
+        )
+        argv = AgyBackend().build_argv(_request(_settings(tmp_path), home, plan=plan))
+        assert argv[-3:] == ["--resume", "conv-1", "--debug"]
+        assert argv[1] == "--print=Continue where you left off."
+
+    def test_the_effort_applied_is_the_mapped_one(self, tmp_path: Path, home: Path) -> None:
+        rows = {
+            "claude-opus-5-5": {
+                "agy_model": "claude-opus-5-5",
+                "pool": "3p",
+                "efforts": ["low", "medium", "high"],
+                "effort_map": {"xhigh": "high"},
+            }
+        }
+        task = Task(id="t", title="t", prompt="p", effort="xhigh", needs_capabilities=[])
+        argv = AgyBackend().build_argv(_request(_settings(tmp_path, models=rows), home, task=task))
+        assert argv[argv.index("--effort") + 1] == "high"
+
+    def test_the_commands_a_worker_may_run_are_the_settings(
+        self, tmp_path: Path, home: Path
+    ) -> None:
+        settings = _settings(tmp_path, allow_commands=["git", "python3"])
+        argv = AgyBackend().build_argv(_request(settings, home))
+        rules = json.loads(argv[argv.index("--settings") + 1])
+        assert rules == {"permissions": {"allow": ["command(git)", "command(python3)"]}}
+
+    def test_a_pair_the_backend_does_not_serve_is_not_built(
+        self, tmp_path: Path, home: Path
+    ) -> None:
+        task = Task(id="t", title="t", prompt="p", effort="xhigh", needs_capabilities=[])
+        with pytest.raises(BackendUnavailable, match="effort_unsupported"):
+            AgyBackend().build_argv(_request(_settings(tmp_path), home, task=task))
+
+    def test_a_task_with_allowed_tools_is_not_built(self, tmp_path: Path, home: Path) -> None:
+        task = Task(id="t", title="t", prompt="p", allowed_tools=["Bash"], needs_capabilities=[])
+        with pytest.raises(BackendUnavailable, match="unsupported_task_field"):
+            AgyBackend().build_argv(_request(_settings(tmp_path), home, task=task))
+
+    def test_it_needs_the_settings(self, tmp_path: Path, home: Path) -> None:
+        request = _request(_settings(tmp_path), home)
+        bare = SpawnRequest(
+            task=request.task, plan=request.plan, executable="agy", add_dirs=[], config_dir=""
+        )
+        for call in (AgyBackend().build_argv, AgyBackend().prepare):
+            with pytest.raises(BackendUnavailable, match="needs the settings"):
+                call(bare)
+
+    def test_a_root_that_cannot_be_built_is_the_account_being_unable_to_start(
+        self, tmp_path: Path, home: Path
+    ) -> None:
+        with pytest.raises(BackendUnavailable, match="git_guard"):
+            AgyBackend().prepare(_request(_settings(tmp_path, git_guard=""), home))
+
+
+class TestCheckTask:
+    def test_allowed_tools_is_refused_not_ignored(self) -> None:
+        refusal = AgyBackend().check_task(
+            Task(id="t", title="t", prompt="p", allowed_tools=["Read"])
+        )
+        assert refusal is not None
+        assert refusal.code is RefusalCode.UNSUPPORTED_TASK_FIELD
+        assert "allowed_tools" in refusal.detail
+
+    def test_a_task_without_it_is_accepted(self) -> None:
+        assert AgyBackend().check_task(Task(id="t", title="t", prompt="p")) is None
+
+
+class TestCapabilities:
+    def test_both_with_a_working_guard_and_the_skills(self, tmp_path: Path) -> None:
+        got = AgyBackend().capabilities("", _settings(tmp_path))
+        assert got.provided == frozenset(Capability)
+        assert got.refusals == {}
+
+    def test_no_guard_configured_refuses_git_guard(self, tmp_path: Path) -> None:
+        got = AgyBackend().capabilities("", _settings(tmp_path, git_guard=""))
+        assert Capability.GIT_GUARD not in got.provided
+        assert got.refusals[Capability.GIT_GUARD] == "no [backends.agy].git_guard is set"
+        assert Capability.SKILLS in got.provided
+
+    def test_a_guard_that_allows_everything_is_refused(self, tmp_path: Path) -> None:
+        guard = tmp_path / "lax.sh"
+        guard.write_text("#!/bin/sh\nexit 0\n")
+        got = AgyBackend().capabilities("", _settings(tmp_path, git_guard=str(guard)))
+        assert Capability.GIT_GUARD not in got.provided
+        assert "allowed a forbidden command" in got.refusals[Capability.GIT_GUARD]
+
+    def test_a_guard_that_denies_everything_is_refused(self, tmp_path: Path) -> None:
+        guard = tmp_path / "strict.sh"
+        guard.write_text(
+            "#!/bin/sh\nprintf '%s\\n' "
+            '\'{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"no"}}\'\n'
+        )
+        got = AgyBackend().capabilities("", _settings(tmp_path, git_guard=str(guard)))
+        assert Capability.GIT_GUARD not in got.provided
+        assert "denied a harmless command" in got.refusals[Capability.GIT_GUARD]
+
+    def test_a_guard_that_is_not_there_is_refused(self, tmp_path: Path) -> None:
+        got = AgyBackend().capabilities(
+            "", _settings(tmp_path, git_guard=str(tmp_path / "nope.sh"))
+        )
+        assert "cannot be read" in got.refusals[Capability.GIT_GUARD]
+
+    def test_a_missing_skill_refuses_skills(self, tmp_path: Path) -> None:
+        got = AgyBackend().capabilities(
+            "", _settings(tmp_path, skills=["agent-stop-and-ask", "gone"])
+        )
+        assert Capability.SKILLS not in got.provided
+        assert "skill 'gone' is not in" in got.refusals[Capability.SKILLS]
+        assert Capability.GIT_GUARD in got.provided
+
+    def test_every_capability_is_answered(self, tmp_path: Path) -> None:
+        # The registry again: a capability added later must be provided or refused here.
+        for setting in (_settings(tmp_path), _settings(tmp_path, git_guard="", skills=["gone"])):
+            got = AgyBackend().capabilities("", setting)
+            for capability in Capability:
+                assert (capability in got.provided) != (capability in got.refusals)
+
+
+class TestAccountAndSessions:
+    def test_the_accounts_home_is_its_login(self, tmp_path: Path, home: Path) -> None:
+        assert AgyBackend().account_env("") == {}
+        assert AgyBackend().account_env(str(home)) == {"HOME": str(home)}
+
+    def test_a_home_that_does_not_exist_cannot_start_a_worker(self, tmp_path: Path) -> None:
+        with pytest.raises(BackendUnavailable, match="HOME does not exist"):
+            AgyBackend().account_env(str(tmp_path / "nope"))
+        with pytest.raises(BackendUnavailable, match="cannot be expanded"):
+            AgyBackend().account_env("~no-such-user-zz9/x")
+
+    def test_a_conversation_is_found_under_the_accounts_home(
+        self, tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("HOME", str(tmp_path / "elsewhere"))
+        db = home / ".gemini" / "antigravity-cli" / "conversations"
+        db.mkdir(parents=True)
+        (db / "conv-1.db").write_text("x")
+        backend = AgyBackend()
+        assert backend.session_exists("conv-1", str(home)) is True
+        assert backend.session_exists("conv-2", str(home)) is False
+        assert backend.session_exists("conv-1", "") is False
+        assert backend.session_exists("conv-1", "~no-such-user-zz9/x") is False
+
+    def test_the_default_account_reads_the_supervisors_own_home(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("HOME", str(tmp_path))
+        db = tmp_path / ".gemini" / "antigravity-cli" / "conversations"
+        db.mkdir(parents=True)
+        (db / "c.db").write_text("x")
+        assert AgyBackend().session_exists("c", "") is True
+
+
+class TestPoolsAndExpansion:
+    def test_the_pools_are_those_of_the_model_rows(self, tmp_path: Path) -> None:
+        assert AgyBackend().pools({}) == ["3p", "gemini"]
+        extra = {"models": {"m": {"agy_model": "m", "pool": "other", "efforts": ["low"]}}}
+        assert AgyBackend().pools(extra) == ["3p", "gemini", "other"]
+
+    def test_one_block_becomes_one_account_per_pool(self, tmp_path: Path, home: Path) -> None:
+        settings = _settings(tmp_path)
+        assert [(a.name, a.backend, a.pool, a.config_dir) for a in settings.accounts] == [
+            ("ag.3p", "agy", "3p", str(home)),
+            ("ag.gemini", "agy", "gemini", str(home)),
+        ]
+
+    def test_a_block_that_names_its_pool_is_kept(self, tmp_path: Path) -> None:
+        data = load_defaults()
+        data["accounts"] = [{"name": "only", "config_dir": "", "backend": "agy", "pool": "3p"}]
+        data["backends"] = {"agy": {"enabled": True}}
+        assert [a.name for a in Settings.model_validate(data).accounts] == ["only"]
+
+    def test_a_claude_account_is_never_expanded(self) -> None:
+        data = load_defaults()
+        data["accounts"] = [{"name": "c", "config_dir": ""}]
+        assert [(a.name, a.pool) for a in Settings.model_validate(data).accounts] == [("c", None)]
+
+    def test_the_backend_must_be_switched_on(self) -> None:
+        data = load_defaults()
+        data["accounts"] = [{"name": "ag", "config_dir": "", "backend": "agy"}]
+        with pytest.raises(
+            ValueError, match=r"which is off: set enabled = true in \[backends.agy\]"
+        ):
+            Settings.model_validate(data)
+
+    def test_the_settings_model_is_agys(self) -> None:
+        assert AgyBackend.settings_model is AgySettings
