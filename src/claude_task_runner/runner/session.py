@@ -22,6 +22,8 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
+from claude_task_runner.config.paths import ConfigDirError
+from claude_task_runner.config.paths import claude_projects_dir as _account_projects_dir
 from claude_task_runner.config.schema import SessionSettings
 from claude_task_runner.queue.schema import Task, TaskState
 
@@ -65,22 +67,17 @@ CONTINUATION_PROMPT = "Continue where you left off."
 forward without restating the full task."""
 
 
-def session_jsonl_exists(
-    session_id: str,
-    *,
-    claude_projects_dir: Path | None = None,
-) -> bool:
-    """True iff a JSONL for ``session_id`` is found under the projects dir.
+def session_jsonl_exists(session_id: str, *, claude_projects_dir: Path) -> bool:
+    """True iff a JSONL for ``session_id`` is found under ``claude_projects_dir``.
 
     Scans recursively because Claude Code namespaces sessions by
     project directory; the project dir name is a slug we can't recover
-    from the session id alone.
+    from the session id alone. The directory is the ``projects`` folder of
+    the account the session lives in (:func:`config.paths.claude_projects_dir`):
+    each account keeps its sessions under its own ``CLAUDE_CONFIG_DIR``, so
+    ``claude --resume`` finds a session only when run with that account's.
     """
-    base = (
-        claude_projects_dir
-        if claude_projects_dir is not None
-        else Path.home() / ".claude" / "projects"
-    )
+    base = claude_projects_dir
     if not base.exists():
         return False
     target = f"{session_id}.jsonl"
@@ -98,6 +95,7 @@ def plan_next_spawn(
     *,
     settings: SessionSettings,
     extra_args: list[str] | None = None,
+    config_dir: str | None = None,
     claude_projects_dir: Path | None = None,
 ) -> SpawnPlan:
     """Decide whether the next attempt resumes or starts fresh.
@@ -112,32 +110,43 @@ def plan_next_spawn(
 
     There is no fast fall-through: a ``--resume`` that fails counts
     toward the cap like any other, and the next attempt is planned here.
+
+    Exactly one of ``config_dir`` and ``claude_projects_dir`` says where the
+    session lives; neither has a default, so a caller cannot leave the account
+    out and silently look in ``~/.claude``. ``config_dir`` is the
+    ``CLAUDE_CONFIG_DIR`` of the account the attempt is dispatched through
+    (empty: claude's default), which hosts the task's session whenever it has
+    one (ADR-0024). A ``config_dir`` that cannot be expanded finds no session,
+    so the plan is FRESH and the dispatch then refuses the same directory with
+    its own reason. ``claude_projects_dir`` names the ``projects`` folder
+    itself, for a caller that already has it.
     """
+    if (config_dir is None) == (claude_projects_dir is None):
+        raise ValueError("plan_next_spawn needs exactly one of config_dir and claude_projects_dir")
     args = list(extra_args or [])
+    fresh = SpawnPlan(
+        strategy=ResumeStrategy.FRESH,
+        session_id=None,
+        prompt=task.prompt,
+        extra_args=args,
+    )
 
     if not state.session_id:
-        return SpawnPlan(
-            strategy=ResumeStrategy.FRESH,
-            session_id=None,
-            prompt=task.prompt,
-            extra_args=args,
-        )
+        return fresh
 
     if state.resume_attempts >= settings.max_resume_attempts:
-        return SpawnPlan(
-            strategy=ResumeStrategy.FRESH,
-            session_id=None,
-            prompt=task.prompt,
-            extra_args=args,
-        )
+        return fresh
 
-    if not session_jsonl_exists(state.session_id, claude_projects_dir=claude_projects_dir):
-        return SpawnPlan(
-            strategy=ResumeStrategy.FRESH,
-            session_id=None,
-            prompt=task.prompt,
-            extra_args=args,
-        )
+    if config_dir is not None:
+        try:
+            projects = _account_projects_dir(config_dir)
+        except ConfigDirError:
+            return fresh
+    else:
+        assert claude_projects_dir is not None  # narrowed by the check above
+        projects = claude_projects_dir
+    if not session_jsonl_exists(state.session_id, claude_projects_dir=projects):
+        return fresh
 
     return SpawnPlan(
         strategy=ResumeStrategy.RESUME,
