@@ -35,6 +35,8 @@ from claude_task_runner.usage.api_source import ApiUsageSource
 from claude_task_runner.usage.source import ClaudeUsageSource
 
 if TYPE_CHECKING:
+    from pydantic import BaseModel
+
     from claude_task_runner.config.schema import Settings
     from claude_task_runner.usage.source import UsageSource
 
@@ -117,6 +119,7 @@ class ClaudeBackend:
     api_version: ClassVar[int] = API_VERSION
     name: ClassVar[str] = "claude"
     data_egress: ClassVar[str] = "anthropic"
+    settings_model: ClassVar[type[BaseModel] | None] = None
 
     def default_executable(self, settings: Settings) -> str:
         """``[claude].executable``."""
@@ -314,18 +317,21 @@ class ClaudeBackend:
             return False
         return session_jsonl_exists(session_id, claude_projects_dir=projects)
 
-    def prepare(self, config_dir: str, working_dir: Path) -> None:
-        """Pre-trust ``working_dir`` and mark onboarding complete in the account's
-        ``.claude.json`` (ADR-0019). Idempotent: it writes only when a flag changes.
+    def prepare(self, request: SpawnRequest) -> None:
+        """Pre-trust the task's working dir and mark onboarding complete in the
+        account's ``.claude.json`` (ADR-0019). Idempotent: it writes only when a
+        flag changes.
 
         ``--print`` mode doesn't paint the TUI trust prompt, but the trust state
         is still consulted; without this entry a fresh ``config_dir`` can bounce
-        the dispatch on first use. Raises ``TaskPathError`` when ``working_dir``
+        the dispatch on first use. Raises ``TaskPathError`` when the working dir
         cannot be expanded.
         """
         from claude_task_runner.claude_init import ensure_initialized
 
-        ensure_initialized(config_dir or None, working_dir)
+        task = request.task
+        trust_dir = task.working_dir if task.working_dir else Path.cwd()
+        ensure_initialized(request.config_dir or None, trust_dir)
 
     def resolve_model(
         self, model: str, effort: str, settings: Settings

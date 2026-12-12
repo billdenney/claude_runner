@@ -740,5 +740,6 @@ def dispatch_synchronously(
         linux_user=picked.linux_user,
         account=picked.name,
         backend=backend,
+        backend_settings=settings,
     )
     return outcome.new_state

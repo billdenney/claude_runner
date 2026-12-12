@@ -25,6 +25,8 @@ from typing import TYPE_CHECKING, Any, ClassVar, Protocol, runtime_checkable
 from claude_task_runner.capabilities import Capability
 
 if TYPE_CHECKING:
+    from pydantic import BaseModel
+
     from claude_task_runner.config.schema import Settings
     from claude_task_runner.queue.schema import Task
     from claude_task_runner.runner.session import SpawnPlan
@@ -55,6 +57,10 @@ class RefusalCode(StrEnum):
     CAPABILITY_MISSING = "capability_missing"
     """The task needs a capability the backend cannot give this account."""
 
+    UNSUPPORTED_TASK_FIELD = "unsupported_task_field"
+    """The task sets a field that has no meaning for the backend. It is refused,
+    never ignored."""
+
 
 @dataclass(frozen=True)
 class Refusal:
@@ -77,6 +83,8 @@ class ModelResolution:
     effort: str
     """The effort the backend is started with. Equal to the task's unless the
     operator mapped it, in which case the dispatch log names both."""
+    pool: str | None = None
+    """The quota pool the run draws on, or ``None`` for a backend with one quota."""
 
 
 @dataclass(frozen=True)
@@ -101,6 +109,11 @@ class SpawnRequest:
     executable: str
     add_dirs: list[Path]
     config_dir: str
+    account: str | None = None
+    """The account's name, where a backend keeps per-account state."""
+    settings: Settings | None = None
+    """The merged settings, for a backend whose argv depends on them (its own
+    ``[backends.<name>]`` table, the model table). ``claude`` ignores it."""
 
 
 @runtime_checkable
@@ -108,6 +121,10 @@ class Backend(Protocol):
     """One agent CLI the runner can drive."""
 
     api_version: ClassVar[int]
+    settings_model: ClassVar[type[BaseModel] | None]
+    """The model of this backend's ``[backends.<name>]`` table, validated when the
+    settings load; ``None`` for a backend with no table of its own (``claude`` keeps
+    its settings in the top-level ``[claude]``)."""
     name: ClassVar[str]
     """The name accounts use in ``[[accounts]].backend``."""
     data_egress: ClassVar[str]
@@ -145,8 +162,9 @@ class Backend(Protocol):
         """Whether resuming ``session_id`` can work for the account at ``config_dir``."""
         ...
 
-    def prepare(self, config_dir: str, working_dir: Path) -> None:
-        """Per-run setup of the account for a task in ``working_dir``. Idempotent."""
+    def prepare(self, request: SpawnRequest) -> None:
+        """Per-run setup of the account for the task in ``request``, before
+        :meth:`build_argv`. Idempotent."""
         ...
 
     def resolve_model(
@@ -187,6 +205,7 @@ def check_backend(backend: object, *, source: str) -> Backend:
             "resolve_model",
             "capabilities",
             "doctor_checks",
+            "settings_model",
         )
         if not hasattr(backend, name)
     ]

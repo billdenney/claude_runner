@@ -232,12 +232,23 @@ class TestSessionsAndStreams:
         assert got.skipped_lines == 1
 
     def test_prepare_initialises_the_account_for_the_working_dir(self, tmp_path: Path) -> None:
+        task = Task(id="t", title="t", prompt="p", working_dir=tmp_path)
+        plan = SpawnPlan(ResumeStrategy.FRESH, None, "p", [])
+
+        def request(config_dir: str, task: Task = task) -> SpawnRequest:
+            return SpawnRequest(
+                task=task, plan=plan, executable="claude", add_dirs=[], config_dir=config_dir
+            )
+
         with patch("claude_task_runner.claude_init.ensure_initialized") as ensure:
-            ClaudeBackend().prepare("", tmp_path)
-            ClaudeBackend().prepare("/some/dir", tmp_path)
+            ClaudeBackend().prepare(request(""))
+            ClaudeBackend().prepare(request("/some/dir"))
+            # A task with no working dir is trusted where the supervisor runs.
+            ClaudeBackend().prepare(request("", Task(id="u", title="u", prompt="p")))
         assert [c.args for c in ensure.call_args_list] == [
             (None, tmp_path),
             ("/some/dir", tmp_path),
+            (None, Path.cwd()),
         ]
 
 

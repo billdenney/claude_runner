@@ -2236,6 +2236,7 @@ def _dispatch_one_safely(
             spawn_gate=spawn_gate,
             on_park=on_park,
             backend=backend,
+            backend_settings=settings,
         )
     except Exception:
         logger.exception("dispatch failed for task %s", task.id)

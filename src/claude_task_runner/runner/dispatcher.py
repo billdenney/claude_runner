@@ -75,6 +75,7 @@ from claude_task_runner.config.schema import (
     DispatchSettings,
     FailureClassifierSettings,
     HookSettings,
+    Settings,
     TaskCapsSettings,
 )
 from claude_task_runner.file_mtime import file_mtime_utc
@@ -2099,8 +2100,12 @@ def dispatch(
     spawn_gate: SpawnGate | None = None,
     on_park: Callable[[TaskState, str], None] | None = None,
     backend: Backend | None = None,
+    backend_settings: Settings | None = None,
 ) -> DispatchOutcome:
     """Run one attempt for ``task`` and return the resulting state delta.
+
+    ``backend_settings`` is the merged settings, for a backend whose argv depends
+    on its own table or model rows; ``claude`` ignores it.
 
     ``backend`` is the agent CLI the account runs (ADR-0045); ``None`` is
     ``claude``. ``claude_executable`` and ``claude_config_dir`` keep their names
@@ -2262,6 +2267,8 @@ def dispatch(
             claude_config_dir=claude_config_dir,
             sudo_prefix=sudo_prefix,
             backend=backend,
+            account=account,
+            backend_settings=backend_settings,
         )
     except Exception as exc:
         return _defer_unstartable(unstartable, exc)
@@ -3556,6 +3563,8 @@ def _task_spawn(
     claude_config_dir: str,
     sudo_prefix: list[str],
     backend: Backend,
+    account: str | None = None,
+    backend_settings: Settings | None = None,
 ) -> tuple[list[str], list[Path]]:
     """The worker's argv, behind ``sudo_prefix``, and its ``--add-dir``
     list, with the account prepared for the task.
@@ -3575,26 +3584,27 @@ def _task_spawn(
         queue_dir,
         auto_detect=auto_detect,
     )
-    argv = backend.build_argv(
-        SpawnRequest(
-            task=task,
-            plan=plan,
-            executable=claude_executable,
-            add_dirs=resolved_add_dirs,
-            config_dir=claude_config_dir,
-        )
+    request = SpawnRequest(
+        task=task,
+        plan=plan,
+        executable=claude_executable,
+        add_dirs=resolved_add_dirs,
+        config_dir=claude_config_dir,
+        account=account,
+        settings=backend_settings,
     )
 
-    # The backend's per-run setup of the account for the task's working_dir
-    # (``claude``: pre-trust it and mark onboarding complete in the account's
-    # .claude.json, idempotently; see ADR-0019).
-    _trust_dir = task.working_dir if task.working_dir else Path.cwd()
+    # The backend's per-run setup of the account for the task (``claude``: pre-trust
+    # the working dir and mark onboarding complete in the account's .claude.json,
+    # idempotently; see ADR-0019), before the argv it may depend on.
     try:
-        backend.prepare(claude_config_dir, _trust_dir)
+        backend.prepare(request)
     except TaskPathError as exc:
         raise DispatchError(str(exc)) from exc
+    except BackendUnavailable as exc:
+        raise DispatchError(str(exc)) from exc
 
-    return [*sudo_prefix, *argv], resolved_add_dirs
+    return [*sudo_prefix, *backend.build_argv(request)], resolved_add_dirs
 
 
 def _start_error(exc: Exception) -> str:

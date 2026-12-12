@@ -11,7 +11,7 @@ import re
 import zoneinfo
 from typing import Any, Final, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from claude_task_runner.config.duration import DurationParseError, parse_duration
 from claude_task_runner.config.paths import (
@@ -1220,15 +1220,25 @@ class Settings(_StrictModel):
         """
         # Local import: the registry reads entry-point metadata, which a settings
         # model that never names a backend has no need to touch at import.
-        from claude_task_runner.backends.registry import backend_enabled, backend_names
+        from claude_task_runner.backends.registry import (
+            backend_enabled,
+            backend_names,
+            load_backend,
+        )
 
         known = backend_names()
         listed = ", ".join(known)
-        for table in self.backends:
+        for table, values in self.backends.items():
             if table not in known:
                 raise ValueError(
                     f"[backends.{table}] names no registered backend; the backends are: {listed}"
                 )
+            model = load_backend(table).settings_model
+            if model is not None:
+                try:
+                    model.model_validate(values)
+                except ValidationError as exc:
+                    raise ValueError(f"[backends.{table}]: {exc}") from exc
         for acct in self.accounts:
             if acct.backend not in known:
                 raise ValueError(

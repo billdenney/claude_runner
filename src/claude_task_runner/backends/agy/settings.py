@@ -1,0 +1,138 @@
+"""The ``[backends.agy]`` table and the models ``agy`` serves (ADR-0045)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+AGY_EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
+"""The names ``agy --effort`` accepts. Which of them a model has is the model's."""
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid", use_attribute_docstrings=True)
+
+
+class AgyModelRow(_Strict):
+    """One model a task may name, and how ``agy`` serves it."""
+
+    agy_model: str = Field(min_length=1)
+    """The ``agy --model`` id. The bare id, not a ``-low``/``-high`` one: the effort
+    is passed as ``--effort``, and ``agy`` refuses both together."""
+    pool: str = Field(min_length=1)
+    """The quota pool the model draws on: the prefix of its bucket ids in
+    ``agy usage`` (``gemini``, ``3p``)."""
+    efforts: list[str] = Field(min_length=1)
+    """The efforts ``agy`` serves this model at."""
+    effort_map: dict[str, str] = Field(default_factory=dict)
+    """A task effort that is not in ``efforts`` and the one to run it at instead.
+    Empty by default: a task that asks for an effort the model lacks is refused,
+    never run at another. An entry is the operator's explicit choice."""
+
+    @model_validator(mode="after")
+    def _check_efforts(self) -> AgyModelRow:
+        for effort in (*self.efforts, *self.effort_map, *self.effort_map.values()):
+            if effort not in AGY_EFFORTS:
+                raise ValueError(f"effort {effort!r} is not one of {', '.join(AGY_EFFORTS)}")
+        for task_effort, applied in self.effort_map.items():
+            if applied not in self.efforts:
+                raise ValueError(
+                    f"effort_map maps {task_effort!r} to {applied!r}, which the model does not "
+                    f"serve (it serves {', '.join(self.efforts)})"
+                )
+            if task_effort in self.efforts:
+                raise ValueError(f"effort_map maps {task_effort!r}, which the model already serves")
+        return self
+
+
+DEFAULT_MODELS: dict[str, AgyModelRow] = {
+    "claude-opus-5-5": AgyModelRow(
+        agy_model="claude-opus-5-5", pool="3p", efforts=["low", "medium", "high"]
+    ),
+    "claude-sonnet-5-5": AgyModelRow(
+        agy_model="claude-sonnet-5-5", pool="3p", efforts=["low", "medium", "high"]
+    ),
+    "gemini-4-neon": AgyModelRow(
+        agy_model="gemini-4-neon", pool="gemini", efforts=["low", "medium", "high", "xhigh"]
+    ),
+    "gemini-4-hydrogen": AgyModelRow(
+        agy_model="gemini-4-hydrogen", pool="gemini", efforts=["low", "medium", "high", "xhigh"]
+    ),
+    "gemini-4-carbon": AgyModelRow(
+        agy_model="gemini-4-carbon", pool="gemini", efforts=["low", "medium", "high"]
+    ),
+}
+"""What ``agy models`` and ``agy --model <bare id> --effort <level>`` served on
+2026-12-12 (agy 1.5.29): the Claude models and the Gemini models that take an
+effort. ``[backends.agy.models.<name>]`` adds to or replaces a row; the doctor
+checks the rows against ``agy models``."""
+
+DEFAULT_SKILLS = ("agent-stop-and-ask", "agent-bash-patterns")
+"""The skills a worker needs: the sidecar protocol and the long-command patterns."""
+
+DEFAULT_ALLOW_COMMANDS = ("git", "Rscript", "R", "make")
+"""The shell commands the worker may run: the ``agy`` form of the four ``claude``
+gets (``Bash(git *)``, ``Bash(Rscript *)``, ``Bash(R *)``, ``Bash(make *)``)."""
+
+DEFAULT_GUARD_ALLOWED_TOOLS = (
+    "run_command",
+    "command_status",
+    "send_command_input",
+    "read_file",
+    "view_file",
+    "write_file",
+    "edit_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "sed_file",
+    "list_dir",
+    "find_by_name",
+    "grep_search",
+    "wait",
+    "wait_5_seconds",
+    "finish",
+)
+"""The tool names the guard lets through; every other tool, including any ``agy``
+adds later, is denied. Only ``run_command`` and ``write_file`` are confirmed as
+the names a hook sees (``tests/live``); the rest are the file, search and
+shell-control tools the worker needs, and the live test reports any the hook sees
+under another name."""
+
+
+class AgySettings(_Strict):
+    """``[backends.agy]``."""
+
+    enabled: bool = False
+    """``agy`` sends the prompt and the files its tools read to Google. It is off
+    until the operator turns it on."""
+    executable: str = "agy"
+    """The ``agy`` binary."""
+    git_guard: str = ""
+    """The operator's ``git-guard.sh`` (claude-setup's ``bin/git-guard.sh``). The
+    guard's rules live there and nowhere else; the adapter only translates. Empty
+    means no guard is configured, and ``agy`` then refuses every task that needs
+    ``git_guard``, which is every task by default."""
+    skills: list[str] = Field(default_factory=lambda: list(DEFAULT_SKILLS))
+    """The skills copied, read-only, into the per-account root ``agy`` loads."""
+    skills_source: str = "~/.claude/skills"
+    """Where those skills are read from."""
+    allow_commands: list[str] = Field(default_factory=lambda: list(DEFAULT_ALLOW_COMMANDS))
+    """Commands the worker may run without a prompt (``permissions.allow``
+    ``command(<name>)`` rules)."""
+    guard_allowed_tools: list[str] = Field(
+        default_factory=lambda: list(DEFAULT_GUARD_ALLOWED_TOOLS)
+    )
+    """Tool names the guard lets through; all others are denied."""
+    models: dict[str, AgyModelRow] = Field(default_factory=dict)
+    """``[backends.agy.models.<name>]``: rows that add to or replace
+    :data:`DEFAULT_MODELS`."""
+
+    def model_table(self) -> dict[str, AgyModelRow]:
+        """The models a task may name: the defaults, then this table's rows."""
+        return {**DEFAULT_MODELS, **self.models}
+
+
+def agy_settings(table: Any) -> AgySettings:
+    """``[backends.agy]`` (``Settings.backends["agy"]``, ``{}`` when absent) as :class:`AgySettings`."""
+    return AgySettings.model_validate(table or {})
