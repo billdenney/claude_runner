@@ -30,7 +30,10 @@ error path than refuse to dispatch and stall the queue.
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import logging
+import pwd
 import re
 from pathlib import Path
 
@@ -147,38 +150,85 @@ def resolve_add_dirs(
         for candidate in _detect_paths_in_prompt(task.prompt):
             # Prompts typically reference *files* by absolute path
             # (e.g. ``/queue/papers/X/X.pdf``); the agent needs read
-            # access to the *containing directory*. Walk up until we
-            # hit an existing directory, then dedup.
+            # access to the *containing directory*. Then dedup.
             normalized = _normalize(task.id, candidate, "path in the prompt")
-            walked = None if normalized is None else _walk_to_existing_dir(normalized)
-            if walked is None:
+            named = None if normalized is None else _directory_named_by(normalized)
+            if named is None:
                 continue
-            if walked in seen_norm:
+            if named in seen_norm:
                 continue
-            out.append(walked)
-            seen_norm.add(walked)
+            out.append(named)
+            seen_norm.add(named)
 
     return out
 
 
-def _walk_to_existing_dir(start: Path) -> Path | None:
-    """Climb ``start``'s parent chain until we find an existing directory.
+def _existing_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
 
-    Returns ``None`` if no ancestor exists or if the ancestors we'd
-    discover are too coarse (``/`` and the cwd's first level are
-    skipped to avoid the auto-detect path widening scope to the
-    entire filesystem on a stray prompt token).
+
+def _resolved(path: Path) -> Path:
+    try:
+        return path.resolve(strict=False)
+    except OSError:
+        return path.absolute()
+
+
+@functools.cache
+def _home_directories() -> frozenset[Path]:
+    """The home directory of every account the system lists, and the running user's, resolved
+    (a home that is a symlink, or lies under one, is compared by where it leads).
+
+    Read once per process: the accounts a supervisor started with are the ones it protects.
     """
-    candidate: Path | None = start
-    while candidate is not None:
-        if _existing_dir(candidate):
-            # Block the bare root and the immediate top-level dir
-            # (``/home``, ``/var``, etc.) — too coarse to be a useful
-            # widening, almost certainly a regex false positive.
-            if candidate == candidate.parent:
-                return None
-            if candidate.parent == Path(candidate.parent.anchor):
-                return None
-            return candidate
-        candidate = candidate.parent if candidate.parent != candidate else None
-    return None
+    homes: list[str] = []
+    with contextlib.suppress(RuntimeError):  # no home directory can be determined
+        homes.append(str(Path.home()))
+    with contextlib.suppress(OSError):  # nothing lists the accounts; the running user's counts
+        homes.extend(entry.pw_dir for entry in pwd.getpwall())
+    return frozenset(_resolved(Path(home)) for home in homes if Path(home).is_absolute())
+
+
+def _is_a_home_directory(path: Path) -> bool:
+    """Whether ``path`` is a user's home directory: one an account lists (see
+    :func:`_home_directories`), or, for the accounts a directory service does not list,
+    ``/root`` or a directory directly under ``/home`` or ``/Users``."""
+    resolved = _resolved(path)
+    if resolved in _home_directories():
+        return True
+    return any(
+        candidate == Path("/root") or candidate.parent in (Path("/home"), Path("/Users"))
+        for candidate in (path, resolved)
+    )
+
+
+def _directory_named_by(path: Path) -> Path | None:
+    """The existing directory a prompt path names, or the one that holds the file it names.
+
+    An existing directory names itself, and an existing file the directory that holds it. A
+    path that does not exist names a file only if its last part has a suffix (``report.md``),
+    and then its directory, if that exists; without one it may be a directory the task will
+    create, which names nothing yet, so it is skipped. Climbing past a missing part would
+    hand the agent whichever ancestor exists, up to the user's home directory.
+
+    Returns ``None`` too for the directories too coarse to be the point of a path in prose
+    (``/`` and the top-level ones such as ``/home``) and for a user's home directory, which
+    holds credentials and the agent's own configuration; a stray token is far more likely
+    than a deliberate grant of the whole of it.
+    """
+    if _existing_dir(path):
+        directory = path
+    elif path.suffix or _existing_file(path):
+        directory = path.parent
+        if not _existing_dir(directory):
+            return None
+    else:
+        return None
+    if directory == directory.parent or directory.parent == Path(directory.parent.anchor):
+        return None
+    if _is_a_home_directory(directory):
+        return None
+    return directory

@@ -55,10 +55,10 @@ from claude_task_runner.filelock import LockTimeout, flock_exclusive
 from claude_task_runner.queue.store import (
     QueueIOError,
     QueueSchemaError,
-    list_pending_tasks,
+    iter_pending_tasks,
     load_state,
     load_task,
-    state_path_for,
+    state_file_path,
 )
 
 logger = logging.getLogger(__name__)
@@ -427,6 +427,11 @@ def _worktree_dirt(
     return blocking, discardable
 
 
+def _cannot_look(what: str, exc: OSError) -> str:
+    """The detail for a path the supervisor cannot stat (a directory it cannot search)."""
+    return f"cannot look for {what}: {exc}"
+
+
 def _describe_dirt(blocking: list[str]) -> str:
     shown = "; ".join(blocking[:_DIRT_SHOWN])
     more = len(blocking) - _DIRT_SHOWN
@@ -452,7 +457,7 @@ def require_queue_dir(queue_dir: Path) -> Path:
 
 def _task_status(queue_dir: Path, task_id: str) -> tuple[str | None, str]:
     """``(status, "")``, or ``(None, why)`` when there is no usable state."""
-    path = state_path_for(queue_dir, task_id)
+    path = state_file_path(queue_dir, task_id)
     if not path.exists():
         return None, "no state file"
     try:
@@ -490,7 +495,7 @@ def _task_yaml_paths(queue_dir: Path, task_dirs: Sequence[str]) -> Iterator[tupl
     for name in task_dirs:
         paths: Iterable[Path]
         if name == "todo":
-            paths = list_pending_tasks(queue_dir)
+            paths = iter_pending_tasks(queue_dir)
         else:
             directory = queue_dir / name
             if not directory.is_dir():
@@ -633,7 +638,11 @@ def _screen(
             KeepReason.SHARED_WORKING_DIR,
             f"working_dir is named by {len(sharers)} tasks: {', '.join(sorted(sharers))}",
         )
-    if not (working_dir / ".git").is_file():
+    try:
+        linked = (working_dir / ".git").is_file()
+    except OSError as exc:
+        return _kept(task_id, working_dir, KeepReason.GIT_ERROR, _cannot_look(".git", exc))
+    if not linked:
         return _kept(
             task_id,
             working_dir,
@@ -779,7 +788,14 @@ def _check_clean(
     if blocking:
         return _result(cand, Outcome.KEPT, reason=KeepReason.DIRTY, detail=_describe_dirt(blocking))
     for rel in cand.deliverables:
-        if not (cand.working_dir / rel).exists():
+        try:
+            present = (cand.working_dir / rel).exists()
+            is_dir = present and (cand.working_dir / rel).is_dir()
+        except OSError as exc:
+            return _result(
+                cand, Outcome.KEPT, reason=KeepReason.GIT_ERROR, detail=_cannot_look(rel, exc)
+            )
+        if not present:
             continue
         # A tracked deliverable is committed (and merged, by now); an
         # untracked one already failed the status check above. Only an
@@ -803,6 +819,42 @@ def _check_clean(
                 reason=KeepReason.GIT_ERROR,
                 detail=f"git check-ignore {rel}: {ignored.message}",
             )
+        if is_dir:
+            # The directory itself is not ignored, but a pattern may ignore what is in it
+            # (`*.rds` with a deliverable `inst/output/`); `worktree remove --force` deletes those.
+            inside = _git(
+                [
+                    "--literal-pathspecs",
+                    "ls-files",
+                    "--others",
+                    "--ignored",
+                    "--exclude-standard",
+                    "-z",
+                    "--",
+                    rel,
+                ],
+                cwd=cand.working_dir,
+                timeout_s=settings.git_timeout_s,
+            )
+            if inside.returncode != 0:
+                return _result(
+                    cand,
+                    Outcome.KEPT,
+                    reason=KeepReason.GIT_ERROR,
+                    detail=f"git ls-files {rel}: {inside.message}",
+                )
+            held = [name for name in inside.stdout.split("\0") if name]
+            if held:
+                shown = ", ".join(held[:_DIRT_SHOWN]) + (
+                    f" (+{len(held) - _DIRT_SHOWN} more)" if len(held) > _DIRT_SHOWN else ""
+                )
+                return _result(
+                    cand,
+                    Outcome.KEPT,
+                    reason=KeepReason.DIRTY,
+                    detail=f"declared deliverable {rel} holds gitignored files ({shown}); "
+                    "removal would delete them",
+                )
     return tuple(discardable)
 
 
@@ -827,7 +879,16 @@ def _remove(
                     reason=KeepReason.STATUS,
                     detail=f"status changed to {status or why} before removal",
                 )
-            if not (cand.working_dir / ".git").is_file():
+            try:
+                still_there = (cand.working_dir / ".git").is_file()
+            except OSError as exc:
+                return _result(
+                    cand,
+                    Outcome.KEPT,
+                    reason=KeepReason.GIT_ERROR,
+                    detail=_cannot_look(".git", exc),
+                )
+            if not still_there:
                 return _result(
                     cand,
                     Outcome.KEPT,
@@ -926,7 +987,21 @@ def reclaim_worktrees(
     by_repo: dict[Path, list[_Candidate]] = defaultdict(list)
 
     for entry in sorted(entries, key=lambda e: (e.task_id, str(e.working_dir))):
-        if not (entry.working_dir / ".git").exists():
+        try:
+            checked_out = (entry.working_dir / ".git").exists()
+        except OSError as exc:
+            # A directory the supervisor cannot search: not "nothing checked out", and not a
+            # reason to abandon the pass over every other task.
+            results.append(
+                _kept(
+                    entry.task_id,
+                    entry.working_dir,
+                    KeepReason.GIT_ERROR,
+                    _cannot_look(".git", exc),
+                )
+            )
+            continue
+        if not checked_out:
             continue  # nothing checked out: never dispatched, or already reclaimed
         verdict = _screen(
             entry,

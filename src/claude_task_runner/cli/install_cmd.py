@@ -57,12 +57,17 @@ def _supervisor_command(queue_dir: Path, config: Path | None = None) -> str:
     """
     exe = shutil.which("claude-task-runner")
     if exe is None:
-        raise typer.Exit(
-            code=2,
-        ) from RuntimeError("claude-task-runner not found on PATH; is the package installed?")
-    cmd = f"{exe} supervisor start --queue {queue_dir}"
+        typer.echo("claude-task-runner not found on PATH; is the package installed?", err=True)
+        raise typer.Exit(code=2)
+    # The unit holds these three as ExecStart= words without quoting or escaping; a path with a
+    # character systemd would read there raises UnitSettingError, which `install` reports and
+    # exits 2 on.
+    cmd = (
+        f"{systemd_mod.require_plain_unit_path(exe, 'the claude-task-runner executable', argument=True)}"
+        f" supervisor start --queue {systemd_mod.require_plain_unit_path(queue_dir, '--queue', argument=True)}"
+    )
     if config is not None:
-        cmd += f" --config {config}"
+        cmd += f" --config {systemd_mod.require_plain_unit_path(config, '--config', argument=True)}"
     return cmd
 
 
@@ -243,7 +248,15 @@ def install(
         return
 
     # cron path
-    cron_plan = cron_install.build_install_plan(watchdog_path=_watchdog_script_path())
+    try:
+        cron_plan = cron_install.build_install_plan(watchdog_path=_watchdog_script_path())
+    except cron_install.CrontabError as exc:
+        console.print(
+            literal(
+                styled("crontab install failed:", "bold red"), " ", exc, " Nothing was written."
+            )
+        )
+        raise typer.Exit(code=2) from exc
     verb = "replace" if cron_plan.block_existed else "add"
     console.print(
         literal("\n", styled(f"Will {verb} the managed block in your crontab:", "bold"), "\n")
@@ -372,28 +385,25 @@ def uninstall(
     with its own queue.
     """
     console = Console()
-    settings = load_settings_or_exit(config, console)
+    load_settings_or_exit(config, console)  # a config that does not load ends the command here
 
-    init_system = _detect_init_system(settings.supervisor.preferred_init_system)
-
-    # Always offer to remove cron block — it's harmless if absent.
+    # The unit file is looked for whichever init system [supervisor].preferred_init_system
+    # names, since a unit installed under another setting would otherwise remain and keep
+    # restarting the supervisor. Looking for either one is harmless when it is absent.
     console.print("[bold]Uninstalling watchdog:[/] both systemd and cron will be checked.")
 
     # systemd
-    if init_system == "systemd":
-        unit_path = systemd_mod.systemd_unit_path()
-        if unit_path.exists():
-            console.print(
-                literal(styled("systemd unit:", "bold"), f" {unit_path} — will be removed")
-            )
-            if not yes and not Confirm.ask("Remove systemd unit?", default=False):
-                console.print("[yellow]systemd uninstall skipped.[/]")
-            else:
-                removed = systemd_mod.uninstall()
-                if removed:
-                    console.print("[green]systemd unit removed.[/]")
+    unit_path = systemd_mod.systemd_unit_path()
+    if unit_path.exists():
+        console.print(literal(styled("systemd unit:", "bold"), f" {unit_path} — will be removed"))
+        if not yes and not Confirm.ask("Remove systemd unit?", default=False):
+            console.print("[yellow]systemd uninstall skipped.[/]")
         else:
-            console.print("[dim]No systemd unit installed.[/]")
+            removed = systemd_mod.uninstall()
+            if removed:
+                console.print("[green]systemd unit removed.[/]")
+    else:
+        console.print("[dim]No systemd unit installed.[/]")
 
     # cron
     try:
