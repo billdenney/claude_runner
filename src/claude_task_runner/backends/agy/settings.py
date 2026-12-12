@@ -78,7 +78,6 @@ gets (``Bash(git *)``, ``Bash(Rscript *)``, ``Bash(R *)``, ``Bash(make *)``)."""
 DEFAULT_GUARD_ALLOWED_TOOLS = (
     "run_command",
     "command_status",
-    "send_command_input",
     "read_file",
     "view_file",
     "write_file",
