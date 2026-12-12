@@ -103,15 +103,22 @@ def session_jsonl_exists(session_id: str, *, claude_projects_dir: Path) -> bool:
     each account keeps its sessions under its own ``CLAUDE_CONFIG_DIR``, so
     ``claude --resume`` finds a session only when run with that account's.
     """
+    if not session_id or "/" in session_id or session_id in (".", "..") or "\0" in session_id:
+        return False  # an id is one file name, whatever the stream said
     base = claude_projects_dir
-    if not base.exists():
-        return False
     target = f"{session_id}.jsonl"
-    for project_dir in base.iterdir():
-        if not project_dir.is_dir():
-            continue
-        if (project_dir / target).exists():
-            return True
+    try:
+        if not base.exists():
+            return False
+        for project_dir in base.iterdir():
+            if not project_dir.is_dir():
+                continue
+            if (project_dir / target).exists():
+                return True
+    except OSError as exc:
+        # A projects tree the supervisor may not search (another user's home, say) holds
+        # no session it can resume from: plan fresh, as for one that is not there.
+        logger.debug("no session %s: %s cannot be searched: %s", session_id, base, exc)
     return False
 
 

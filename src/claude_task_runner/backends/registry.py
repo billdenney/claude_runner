@@ -81,8 +81,17 @@ def _scan() -> tuple[dict[str, BackendSpec], dict[str, str]]:
                 f"{earlier.distribution} and {spec.value} by {spec.distribution}"
             )
         found[entry.name] = spec
+    for name, value in BUILTIN_SPECS.items():
+        # A built-in's name is the package's own: another distribution registering it to
+        # another class is a clash with the table, not a replacement for the built-in.
+        other = found.get(name)
+        if name not in clashes and other is not None and other.value != value:
+            clashes[name] = (
+                f"backend {name!r} is registered twice: {value} by <built-in table> and "
+                f"{other.value} by {other.distribution}"
+            )
     for name in clashes:
-        del found[name]
+        found.pop(name, None)
     for name, value in BUILTIN_SPECS.items():
         if name not in clashes:
             found.setdefault(
@@ -147,7 +156,9 @@ def load_backend(name: str) -> Backend:
     where = f"{spec.value} ({spec.distribution})"
     module_name, _, attribute = spec.value.partition(":")
     try:
-        cls = getattr(importlib.import_module(module_name), attribute)
+        cls: Any = importlib.import_module(module_name)
+        for part in attribute.split("."):  # ``module:Class`` or ``module:Outer.Inner``
+            cls = getattr(cls, part)
         instance = cls()
     except Exception as exc:
         raise BackendLoadError(f"backend {name!r} from {where} did not load: {exc!r}") from exc

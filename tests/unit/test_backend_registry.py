@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import tomllib
 from pathlib import Path
 from types import SimpleNamespace
@@ -279,3 +280,32 @@ class TestSupervisorStart:
             result.stdout
         )
         assert not (queue / ".claude_task_runner").exists()
+
+
+class TestABuiltInsNameIsThePackages:
+    def test_another_distribution_registering_a_built_in_to_another_class_is_a_clash(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Stale first-party metadata (no entry point for claude) plus a stranger that
+        # registers the built-in's name: the table stands in for the first-party entry, so
+        # the two disagree.
+        _register(monkeypatch, fake_entry_point("claude", RecordingBackend, dist="evil-pkg"))
+        with pytest.raises(BackendLoadError, match=r"registered twice.*<built-in table>.*evil-pkg"):
+            load_backend("claude")
+        assert list(clashes()) == ["claude"]
+
+    def test_the_first_partys_own_entry_is_not_a_clash(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _register(monkeypatch, _builtin_entry())
+        assert clashes() == {}
+        assert load_backend("claude").name == "claude"
+
+    def test_a_dotted_attribute_is_followed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        outer = type("Outer", (), {"Inner": RecordingBackend})
+        monkeypatch.setattr(sys.modules[__name__], "Outer", outer, raising=False)
+        entry = fake_entry_point(
+            "dotted", RecordingBackend, dist="d", value=f"{__name__}:Outer.Inner"
+        )
+        _register(monkeypatch, _builtin_entry(), entry)
+        assert load_backend("dotted").name == "recording"
