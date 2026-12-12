@@ -11,6 +11,7 @@ instead, which each caller turns into its own error:
 * :func:`expand_config_dir` for an account's ``config_dir``
   (:class:`ConfigDirError`). The queue TOML refuses one that cannot be
   expanded when it loads; later it fails only that account.
+* :func:`claude_projects_dir` for where an account's sessions are kept.
 * :func:`expand_task_path` for a task's ``working_dir`` or
   ``additional_dirs`` entry, or ``[worktree_reclaim].lock_file``
   (:class:`TaskPathError`). A dispatch parks only that task, ``--add-dir``
@@ -70,6 +71,17 @@ def existing_config_dir(config_dir: str) -> Path:
     except OSError as exc:
         raise ConfigDirError(f"cannot check CLAUDE_CONFIG_DIR {path}: {exc}") from exc
     return path
+
+
+def claude_projects_dir(config_dir: str) -> Path:
+    """The ``projects`` directory under an account's ``CLAUDE_CONFIG_DIR``.
+
+    Claude Code keeps each session as ``<config_dir>/projects/<slug>/<id>.jsonl``.
+    An empty ``config_dir`` is the account on claude's default, ``~/.claude``.
+    Raises :class:`ConfigDirError` when ``config_dir`` cannot be expanded. The
+    directory is not checked to exist: an account that has run nothing has none.
+    """
+    return (expand_config_dir(config_dir or "~/.claude")) / "projects"
 
 
 def expand_task_path(path: str | Path, what: str) -> Path:

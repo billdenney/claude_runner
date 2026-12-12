@@ -117,3 +117,94 @@ class TestPlanNextSpawn:
             extra_args=["--debug"],
         )
         assert plan.extra_args == ["--debug"]
+
+
+def _seed_account_session(config_dir: Path, session_id: str) -> Path:
+    """A session JSONL where Claude Code keeps it for the account at ``config_dir``."""
+    projects = config_dir / "projects"
+    projects.mkdir(parents=True, exist_ok=True)
+    return _seed_session_jsonl(projects, session_id)
+
+
+class TestPlanNextSpawnAccountDir:
+    """A session lives under its own account's ``CLAUDE_CONFIG_DIR``, so the plan
+    looks there and nowhere else."""
+
+    @pytest.fixture
+    def home(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setenv("HOME", str(home))
+        return home
+
+    def test_session_in_the_account_dir_resumes(
+        self, task: Task, tmp_path: Path, home: Path
+    ) -> None:
+        account = tmp_path / ".claude_personal"
+        _seed_account_session(account, "sess-1")
+        plan = plan_next_spawn(
+            task,
+            TaskState(task_id=task.id, session_id="sess-1"),
+            settings=_settings(),
+            config_dir=str(account),
+        )
+        assert plan.strategy is ResumeStrategy.RESUME
+        assert plan.session_id == "sess-1"
+
+    def test_session_only_in_the_default_dir_is_not_the_accounts(
+        self, task: Task, tmp_path: Path, home: Path
+    ) -> None:
+        # claude run with the account's CLAUDE_CONFIG_DIR cannot see it.
+        _seed_account_session(home / ".claude", "sess-1")
+        account = tmp_path / ".claude_personal"
+        account.mkdir()
+        plan = plan_next_spawn(
+            task,
+            TaskState(task_id=task.id, session_id="sess-1"),
+            settings=_settings(),
+            config_dir=str(account),
+        )
+        assert plan.strategy is ResumeStrategy.FRESH
+
+    def test_an_empty_config_dir_is_claudes_default(self, task: Task, home: Path) -> None:
+        _seed_account_session(home / ".claude", "sess-1")
+        plan = plan_next_spawn(
+            task,
+            TaskState(task_id=task.id, session_id="sess-1"),
+            settings=_settings(),
+            config_dir="",
+        )
+        assert plan.strategy is ResumeStrategy.RESUME
+
+    def test_a_tilde_config_dir_is_expanded(self, task: Task, home: Path) -> None:
+        _seed_account_session(home / ".claude_personal", "sess-1")
+        plan = plan_next_spawn(
+            task,
+            TaskState(task_id=task.id, session_id="sess-1"),
+            settings=_settings(),
+            config_dir="~/.claude_personal",
+        )
+        assert plan.strategy is ResumeStrategy.RESUME
+
+    def test_a_config_dir_that_cannot_be_expanded_plans_fresh(self, task: Task, home: Path) -> None:
+        # The dispatch refuses the same directory with its own reason.
+        plan = plan_next_spawn(
+            task,
+            TaskState(task_id=task.id, session_id="sess-1"),
+            settings=_settings(),
+            config_dir="~no-such-user-zz9/.claude",
+        )
+        assert plan.strategy is ResumeStrategy.FRESH
+
+    @pytest.mark.parametrize("both", [False, True])
+    def test_the_account_must_be_named(self, task: Task, tmp_path: Path, both: bool) -> None:
+        extra: dict[str, object] = (
+            {"claude_projects_dir": tmp_path, "config_dir": ""} if both else {}
+        )
+        with pytest.raises(ValueError, match="exactly one of config_dir and claude_projects_dir"):
+            plan_next_spawn(
+                task,
+                TaskState(task_id=task.id),
+                settings=_settings(),
+                **extra,  # type: ignore[arg-type]
+            )

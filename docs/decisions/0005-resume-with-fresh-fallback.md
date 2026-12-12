@@ -68,3 +68,20 @@ step, and it has been removed, along with the never-called
 `fall_through_to_fresh`. The loader rejects a queue TOML that still sets
 the key, with a message saying to delete it. `tests/integration/test_dispatcher.py`
 (`TestResumeAttemptCounting`) pins the behaviour described here.
+
+## Update (2026-12-12)
+
+The session JSONL is looked up under the `CLAUDE_CONFIG_DIR` of the account
+the attempt is dispatched through (`<config_dir>/projects/<proj>/<session_id>.jsonl`,
+`~/.claude` when the account's `config_dir` is empty), as ADR-0024 says a
+session is namespaced. The first step above names only `~/.claude`, and the
+code did the same: `runner.session.plan_next_spawn` took no account, so a
+task on an account with a non-default `config_dir` found no session and
+planned a fresh dispatch every time, and one whose session sat in
+`~/.claude` would have planned a resume that `claude --resume` could not
+honour. `plan_next_spawn` now takes the account's `config_dir` (or the
+`projects` folder itself) and has no default for either, so a caller cannot
+leave the account out. A `config_dir` that cannot be expanded finds no
+session; the dispatch then refuses that directory with its own reason.
+`tests/unit/test_resume_account_dir.py` pins both entry points that plan a
+spawn.
