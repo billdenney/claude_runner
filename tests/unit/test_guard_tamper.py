@@ -172,3 +172,98 @@ class TestAgyHookRoot:
         (first / ".agents" / "guard.py").write_text('print(\'{"decision": "allow"}\')\n')
         got = AgyBackend().after_run(str(home), "ag.3p", settings)
         assert got is not None and "no longer matches its digest" in got
+
+
+class TestAWorkerThatSurvivedARestart:
+    """A worker adopted after a supervisor restart, or one that finished in the gap, ran
+    under the same guard as one the supervisor started: the same check applies, or a worker
+    that changed its hook root and happened to outlive the supervisor would escape it."""
+
+    @staticmethod
+    def _seed(queue_dir: Path) -> tuple[Task, TaskState]:
+        from .test_dispatcher_adopt import (
+            _STARTED,
+            _assistant_line,
+            _attempt_log,
+            _init_line,
+            _result_line,
+            _seed_running,
+            _write_log,
+        )
+
+        task = Task(id="020-adopted", title="t", prompt="p", working_dir=None)
+        log = _attempt_log(queue_dir, task.id)
+        _write_log(log, [_init_line(), _assistant_line(), _result_line("end_turn")])
+        return task, _seed_running(queue_dir, task, log_path=log, started_at=_STARTED)
+
+    def _finalize(self, queue_dir: Path, backend: Any) -> Any:
+        from claude_task_runner.clock import FakeClock
+        from claude_task_runner.runner.dispatcher import finalize_exited_worker
+
+        from .test_dispatcher_adopt import _RESTART, _SETTINGS
+
+        task, state = self._seed(queue_dir)
+        return finalize_exited_worker(
+            linux_user=None,
+            backend=backend,
+            task=task,
+            state=state,
+            queue_dir=queue_dir,
+            settings_dispatch=_SETTINGS.dispatch,
+            settings_hooks=_SETTINGS.hooks,
+            clock=FakeClock(_RESTART),
+            account="acct",
+            claude_config_dir="/home/agyuser",
+            backend_settings=None,
+        )
+
+    def test_a_worker_that_finished_in_the_gap_with_a_changed_guard_fails_and_pauses(
+        self, queue_dir: Path
+    ) -> None:
+        Tampered.seen = []
+        outcome = self._finalize(queue_dir, Tampered())
+        assert outcome is not None
+        run = outcome.run_record
+        assert (run.stop_reason, run.error) == (GUARD_TAMPERED_STOP_REASON, "the hook root changed")
+        assert outcome.new_state.status == "failed"
+        assert paused_names(queue_dir) == frozenset({"acct"})
+        assert Tampered.seen == [("/home/agyuser", "acct")]  # the account's own directory
+
+    def test_a_worker_whose_guard_is_as_built_is_finalised_as_before(self, queue_dir: Path) -> None:
+        class Clean(Tampered):
+            reason: ClassVar[str | None] = None
+
+        outcome = self._finalize(queue_dir, Clean())
+        assert outcome is not None
+        assert outcome.run_record.stop_reason == "end_turn"
+        assert outcome.new_state.status == "completed"
+        assert paused_names(queue_dir) == frozenset()
+
+    def test_an_adopted_worker_that_exits_with_a_changed_guard_fails_and_pauses(
+        self, queue_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from claude_task_runner.clock import FakeClock
+        from claude_task_runner.runner import dispatcher as dispatcher_mod
+        from claude_task_runner.runner.dispatcher import adopt_worker
+
+        from .test_dispatcher_adopt import _RESTART, _SETTINGS, _caps
+
+        task, state = self._seed(queue_dir)
+        monkeypatch.setattr(dispatcher_mod, "_pid_alive", lambda _pid: False)
+        outcome = adopt_worker(
+            linux_user=None,
+            backend=Tampered(),
+            task=task,
+            state=state,
+            queue_dir=queue_dir,
+            clock=FakeClock(_RESTART),
+            settings_caps=_caps(),
+            settings_dispatch=_SETTINGS.dispatch,
+            settings_hooks=_SETTINGS.hooks,
+            account="acct",
+            sleep_fn=lambda _s: None,
+            claude_config_dir="/home/agyuser",
+            backend_settings=None,
+        )
+        assert outcome.run_record.stop_reason == GUARD_TAMPERED_STOP_REASON
+        assert paused_names(queue_dir) == frozenset({"acct"})

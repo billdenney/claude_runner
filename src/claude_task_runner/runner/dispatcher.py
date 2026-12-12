@@ -2243,6 +2243,34 @@ def _verify_output_evidence(
     )
 
 
+def _after_run(
+    backend: Backend,
+    *,
+    config_dir: str,
+    account: str | None,
+    backend_settings: Settings | None,
+    run_record: RunRecord,
+    task_id: str,
+    queue_dir: Path,
+) -> RunRecord:
+    """``run_record``, failed as :data:`GUARD_TAMPERED_STOP_REASON` when the backend finds the
+    guard the worker ran under is not as it was built (ADR-0045 section 8), and the account
+    paused until the operator clears it. Every path that records a worker's run applies it:
+    an owned worker, one adopted after a restart, and one that finished in the gap."""
+    tampered = backend.after_run(config_dir, account, backend_settings)
+    if tampered is None:
+        return run_record
+    logger.error("task %s: account %s: %s", task_id, account, tampered)
+    if account is not None:
+        try:
+            account_pause_mod.set_paused(queue_dir, account, paused=True)
+        except OSError as exc:
+            logger.error("could not pause account %s after a guard change: %s", account, exc)
+    return run_record.model_copy(
+        update={"stop_reason": GUARD_TAMPERED_STOP_REASON, "error": tampered}
+    )
+
+
 def dispatch(
     *,
     task: Task,
@@ -2845,17 +2873,15 @@ def dispatch(
     # (ADR-0045 §8). A worker that changed it ran its later tool calls under another
     # guard: the run fails with the reason and the account takes no more tasks until
     # the operator clears the pause.
-    tampered = backend.after_run(claude_config_dir, account, backend_settings)
-    if tampered is not None:
-        logger.error("task %s: account %s: %s", task.id, account, tampered)
-        run_record = run_record.model_copy(
-            update={"stop_reason": GUARD_TAMPERED_STOP_REASON, "error": tampered}
-        )
-        if account is not None:
-            try:
-                account_pause_mod.set_paused(queue_dir, account, paused=True)
-            except OSError as exc:
-                logger.error("could not pause account %s after a guard change: %s", account, exc)
+    run_record = _after_run(
+        backend,
+        config_dir=claude_config_dir,
+        account=account,
+        backend_settings=backend_settings,
+        run_record=run_record,
+        task_id=task.id,
+        queue_dir=queue_dir,
+    )
 
     # Detect open sidecar once and thread it through finalization. The
     # output-evidence gate (ADR-0020) consults it when deciding whether
@@ -2928,6 +2954,8 @@ def adopt_worker(
     on_park: Callable[[TaskState, str], None] | None = None,
     backend: Backend,
     linux_user: str | None,
+    claude_config_dir: str,
+    backend_settings: Settings | None,
 ) -> DispatchOutcome:
     """Monitor a worker this supervisor did NOT spawn, to completion.
 
@@ -3016,6 +3044,8 @@ def adopt_worker(
             settings_hooks=settings_hooks,
             backend=backend,
             linux_user=linux_user,
+            claude_config_dir=claude_config_dir,
+            backend_settings=backend_settings,
         )
 
     logger.info(
@@ -3147,6 +3177,8 @@ def adopt_worker(
         settings_hooks=settings_hooks,
         backend=backend,
         linux_user=linux_user,
+        claude_config_dir=claude_config_dir,
+        backend_settings=backend_settings,
         loop_error=stopped_for,
     )
 
@@ -3165,6 +3197,8 @@ def finalize_exited_worker(
     cap_violation: caps_mod.CapViolation | None = None,
     backend: Backend,
     linux_user: str | None,
+    claude_config_dir: str,
+    backend_settings: Settings | None,
 ) -> DispatchOutcome | None:
     """Record the run of a file-backed worker that exited with no supervisor watching.
 
@@ -3231,6 +3265,8 @@ def finalize_exited_worker(
         settings_hooks=settings_hooks,
         backend=backend,
         linux_user=linux_user,
+        claude_config_dir=claude_config_dir,
+        backend_settings=backend_settings,
     )
 
 
@@ -3329,6 +3365,8 @@ def _finalize_adopted(
     settings_hooks: HookSettings,
     backend: Backend,
     linux_user: str | None,
+    claude_config_dir: str,
+    backend_settings: Settings | None,
     loop_error: Exception | None = None,
 ) -> DispatchOutcome:
     """Build the RunRecord + persist terminal state for an adopted worker.
@@ -3382,6 +3420,15 @@ def _finalize_adopted(
         pid=prior.pid,
     )
     run_record = _name_loop_error(run_record, loop_error, summary)
+    run_record = _after_run(
+        backend,
+        config_dir=claude_config_dir,
+        account=account,
+        backend_settings=backend_settings,
+        run_record=run_record,
+        task_id=task.id,
+        queue_dir=queue_dir,
+    )
 
     has_open_sidecar = any(tid == task.id for tid, _seq, _path in list_open_sidecars(queue_dir))
 

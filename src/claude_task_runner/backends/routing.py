@@ -61,6 +61,15 @@ def linux_user_of(settings: Settings, account: str | None) -> str | None:
     return None
 
 
+def config_dir_of(settings: Settings, account: str | None) -> str:
+    """The ``config_dir`` of the account named ``account``; ``""`` for no account or one no
+    longer configured (what a backend reads as its default)."""
+    for declared in settings.accounts:
+        if declared.name == account:
+            return declared.config_dir
+    return ""
+
+
 def backend_of_state(state: TaskState) -> Backend:
     """The backend that started the worker ``state`` records.
 

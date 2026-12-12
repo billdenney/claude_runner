@@ -192,6 +192,8 @@ def test_adopt_stops_tailing_when_the_pid_passes_to_another_process(
         clock=RealClock(),
         settings_caps=_caps(),
         sleep_fn=no_sleep,
+        claude_config_dir="",
+        backend_settings=None,
     )
 
     assert sleeps == []
@@ -226,6 +228,8 @@ def test_adopt_alive_finalizes_from_terminal_result(
         clock=RealClock(),
         settings_caps=_caps(),
         sleep_fn=lambda _s: None,
+        claude_config_dir="",
+        backend_settings=None,
     )
 
     assert outcome.new_state.status == "completed"
@@ -275,6 +279,8 @@ def test_adopt_crashed_no_result_finalizes_failed(
         clock=RealClock(),
         settings_caps=_caps(),
         sleep_fn=lambda _s: None,
+        claude_config_dir="",
+        backend_settings=None,
     )
 
     assert outcome.new_state.status == "failed"
@@ -316,6 +322,8 @@ def test_adopt_missing_log_path_finalizes_crashed(queue_dir: Path) -> None:
         clock=RealClock(),
         settings_caps=_caps(),
         sleep_fn=lambda _s: None,
+        claude_config_dir="",
+        backend_settings=None,
     )
     assert outcome.new_state.status == "failed"
 
@@ -365,6 +373,8 @@ def test_adopt_cap_kill_terminates_by_pid(queue_dir: Path, monkeypatch: pytest.M
         # 300s duration cap; started_at is 1h ago ⇒ tripped on first event.
         settings_caps=_caps(max_duration=300.0),
         sleep_fn=lambda _s: None,
+        claude_config_dir="",
+        backend_settings=None,
     )
 
     # The worker group was SIGTERM'd by pid (the kill mechanism for the
@@ -415,6 +425,8 @@ def test_adopt_finalize_stands_down_when_reaper_won(
         clock=RealClock(),
         settings_caps=_caps(),
         sleep_fn=lambda _s: None,
+        claude_config_dir="",
+        backend_settings=None,
     )
 
     # The adopt monitor stood down: it returns the concurrent writer's
@@ -461,6 +473,8 @@ def test_finalize_exited_success_result_completes(queue_dir: Path) -> None:
         settings_hooks=_SETTINGS.hooks,
         clock=FakeClock(_RESTART),
         account="work",
+        claude_config_dir="",
+        backend_settings=None,
     )
 
     assert outcome is not None
@@ -523,6 +537,8 @@ def test_finalize_exited_without_result_writes_nothing(
         settings_dispatch=_SETTINGS.dispatch,
         settings_hooks=_SETTINGS.hooks,
         clock=FakeClock(_RESTART),
+        claude_config_dir="",
+        backend_settings=None,
     )
 
     assert outcome is None
@@ -551,6 +567,8 @@ def test_finalize_exited_without_log_path_writes_nothing(queue_dir: Path) -> Non
         settings_dispatch=_SETTINGS.dispatch,
         settings_hooks=_SETTINGS.hooks,
         clock=FakeClock(_RESTART),
+        claude_config_dir="",
+        backend_settings=None,
     )
 
     assert outcome is None
@@ -691,6 +709,8 @@ def test_finalize_exited_classifies_like_adopt_worker(
         settings_dispatch=_SETTINGS.dispatch,
         settings_hooks=_SETTINGS.hooks,
         clock=clock,
+        claude_config_dir="",
+        backend_settings=None,
     )
 
     adopted_qd = _fresh_queue(tmp_path / "adopted")
@@ -706,6 +726,8 @@ def test_finalize_exited_classifies_like_adopt_worker(
         clock=clock,
         settings_caps=_caps(),
         sleep_fn=lambda _s: None,
+        claude_config_dir="",
+        backend_settings=None,
     )
 
     assert exited is not None
@@ -861,6 +883,8 @@ def _finalize(
             settings_dispatch=settings_dispatch,
             settings_hooks=settings_hooks,
             settings_failure_classifier=_SETTINGS.failure_classifier,
+            claude_config_dir="",
+            backend_settings=None,
         )
         assert outcome is not None
         return outcome
@@ -876,6 +900,8 @@ def _finalize(
         settings_hooks=settings_hooks,
         settings_failure_classifier=_SETTINGS.failure_classifier,
         sleep_fn=lambda _s: None,
+        claude_config_dir="",
+        backend_settings=None,
     )
 
 
@@ -1141,6 +1167,8 @@ def _adopt(
         settings_hooks=_SETTINGS.hooks,
         sleep_fn=lambda _s: None,
         on_park=on_park,
+        claude_config_dir="",
+        backend_settings=None,
     )
 
 
@@ -1457,6 +1485,8 @@ def test_adopt_records_the_session_while_the_worker_runs(
         settings_hooks=_SETTINGS.hooks,
         account="work",
         sleep_fn=lambda _s: None,
+        claude_config_dir="",
+        backend_settings=None,
     )
 
     assert ("running", "sess-adopt", "work") in writes
@@ -1507,6 +1537,8 @@ def test_adopt_leaves_a_park_made_while_the_worker_runs(
         settings_dispatch=_SETTINGS.dispatch,
         settings_hooks=_SETTINGS.hooks,
         sleep_fn=_sleep,
+        claude_config_dir="",
+        backend_settings=None,
     )
 
     parked_at = writes.index("possibly_hung")
@@ -1634,6 +1666,8 @@ def test_adopt_stamps_the_heartbeat_at_the_first_line_after_the_restart(
         settings_dispatch=_SETTINGS.dispatch,
         settings_hooks=_SETTINGS.hooks,
         sleep_fn=_sleep,
+        claude_config_dir="",
+        backend_settings=None,
     )
 
     assert heartbeats[-1] == _RESTART + timedelta(seconds=5)
@@ -1668,6 +1702,8 @@ def test_adopt_counts_silence_from_the_logs_last_write(
         settings_dispatch=_SETTINGS.dispatch,
         settings_hooks=_SETTINGS.hooks,
         sleep_fn=_sleep,
+        claude_config_dir="",
+        backend_settings=None,
     )
 
     assert worker.signals == [(_PID, signal.SIGTERM)]
@@ -1721,6 +1757,8 @@ def test_finalize_exited_dates_a_log_mtime_no_datetime_can_hold_now(
             settings_dispatch=_SETTINGS.dispatch,
             settings_hooks=_SETTINGS.hooks,
             clock=FakeClock(_RESTART),
+            claude_config_dir="",
+            backend_settings=None,
         )
 
     assert outcome is not None
