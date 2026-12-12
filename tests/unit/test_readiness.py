@@ -98,6 +98,35 @@ def test_file_missing_is_unmet(queue_dir: Path) -> None:
     assert str(queue_dir / "papers" / "x_trimmed.md") in reasons[0]
 
 
+def test_file_that_cannot_be_checked_is_unmet_not_an_error(
+    queue_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A path under a directory without search permission raises PermissionError from
+    ``Path.exists()`` on Python 3.11 to 3.13; one task's path must not abort the pass."""
+    real_exists = Path.exists
+
+    def refuse(self: Path, **kwargs: object) -> bool:
+        if self.name == "locked.md":
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_exists(self, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "exists", refuse)
+    task = _task(
+        requires=[ReadinessRequirement(kind="file", path="locked.md", note="needs the paper")]
+    )
+
+    details = unmet_details(task, queue_dir)
+
+    assert details == [
+        UnmetRequirement(
+            "missing_file",
+            f"missing file: {queue_dir / 'locked.md'} "
+            "(cannot check: [Errno 13] Permission denied: "
+            f"{str(queue_dir / 'locked.md')!r}) (needs the paper)",
+        )
+    ]
+
+
 def test_file_absolute_path_used_as_is(tmp_path: Path, queue_dir: Path) -> None:
     ext = tmp_path / "elsewhere" / "input.pdf"
     ext.parent.mkdir(parents=True)

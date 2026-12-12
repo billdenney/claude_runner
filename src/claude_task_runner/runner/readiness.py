@@ -102,7 +102,21 @@ def unmet_details(
             # ReadinessRequirement's validator.
             assert req.path is not None
             target = _resolve(queue_dir, req.path)
-            if not target.exists():
+            try:
+                present = target.exists()
+            except OSError as exc:
+                # Path.exists() re-raises every OSError but "no such file" on Python 3.11 to 3.13
+                # (a directory without search permission, a path too long, a stale handle). The
+                # requirement is unmet, and the reason says why; it must not abort the pass over
+                # every other task.
+                unmet.append(
+                    UnmetRequirement(
+                        "missing_file",
+                        _describe(req, f"missing file: {target} (cannot check: {exc})"),
+                    )
+                )
+                continue
+            if not present:
                 unmet.append(
                     UnmetRequirement("missing_file", _describe(req, f"missing file: {target}"))
                 )
