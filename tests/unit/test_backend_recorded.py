@@ -31,7 +31,15 @@ from claude_task_runner.queue.store import (
 from claude_task_runner.supervisor import adoption as adoption_mod
 
 from ._fake_backend import RecordingBackend, fake_entry_point
-from .test_dispatch_unstartable import NOW, _dispatch, _FakePopen, _which
+from .test_dispatch_unstartable import (
+    NOW,
+    _dispatch,
+    _FakePopen,
+    _which,
+    fake_popen_started,  # noqa: F401 - a fixture, used through ``pytestmark``
+)
+
+pytestmark = pytest.mark.usefixtures("fake_popen_started")
 
 
 @pytest.fixture
@@ -107,7 +115,6 @@ class TestDispatchRecordsTheBackend:
         assert "backend" not in yaml.safe_load(state_path_for(queue_dir, "t1").read_text())
 
     def test_another_backend_is_recorded_while_its_worker_runs(self, queue_dir: Path) -> None:
-        _FakePopen.started.clear()
         with _which("recording-cli"), pytest.MonkeyPatch.context() as m:
             m.setattr("subprocess.Popen", _FakePopen)
             outcome = _dispatch(
@@ -128,7 +135,6 @@ class TestTheWorkerIsStartedWithWhatTheBackendServed:
     def test_the_argv_carries_the_resolved_pair_and_the_log_names_both(
         self, queue_dir: Path, home: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
-        _FakePopen.started.clear()
         task = Task(id="t1", title="t", prompt="p", model="claude-opus-5-5", effort="xhigh")
         with (
             _which("claude"),
@@ -148,7 +154,6 @@ class TestTheWorkerIsStartedWithWhatTheBackendServed:
     def test_no_resolution_is_the_tasks_own_pair_and_says_nothing(
         self, queue_dir: Path, home: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
-        _FakePopen.started.clear()
         task = Task(id="t1", title="t", prompt="p", model="claude-opus-5-5", effort="high")
         with (
             _which("claude"),
@@ -210,3 +215,17 @@ class TestAdoptionReadsTheStreamWithTheBackendThatWroteIt:
             queue_dir, state, settings=load_settings(None), clock=FakeClock(NOW), account="removed"
         )
         assert [b.name for b in seen] == ["recording"]
+
+
+class TestEachBackendInstanceRecordsItsOwnRequests:
+    """The request log of the recording backend is the instance's, not the class's: a list on
+    the class would be one list for every test of the process."""
+
+    def test_two_instances_do_not_share_a_log(self) -> None:
+        first, second = RecordingBackend(), RecordingBackend()
+        assert first.requests is not second.requests
+        first.requests.append(SimpleNamespace())  # type: ignore[arg-type]
+        assert second.requests == []
+
+    def test_the_class_has_no_log_of_its_own(self) -> None:
+        assert "requests" not in vars(RecordingBackend)

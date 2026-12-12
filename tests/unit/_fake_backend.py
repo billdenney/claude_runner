@@ -22,7 +22,11 @@ class RecordingBackend(ClaudeBackend):
     name: ClassVar[str] = "recording"
     data_egress: ClassVar[str] = "nobody"
     provides: ClassVar[frozenset[Capability]] = frozenset(Capability)
-    requests: ClassVar[list[SpawnRequest]] = []
+
+    def __init__(self) -> None:
+        # Per instance: a list on the class would be one list for every test of the process,
+        # and the first test to assert on it would depend on the ones that ran before.
+        self.requests: list[SpawnRequest] = []
 
     def build_argv(self, request: SpawnRequest) -> list[str]:
         self.requests.append(request)

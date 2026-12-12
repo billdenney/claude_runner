@@ -61,6 +61,18 @@ GONE = "~no-such-user-ctr-test"
 """A ``~user`` that names no user."""
 
 
+pytestmark = pytest.mark.usefixtures("fake_popen_started")
+
+
+@pytest.fixture
+def fake_popen_started() -> Iterator[list[dict[str, object]]]:
+    """``_FakePopen.started`` empty before the test and left empty after it, so no test has to
+    clear it (and none can read what an earlier one left)."""
+    _FakePopen.started.clear()
+    yield _FakePopen.started
+    _FakePopen.started.clear()
+
+
 class _FakePopen:
     """A worker that starts, prints nothing and exits 0."""
 
@@ -553,7 +565,6 @@ def test_the_session_survives_and_the_next_dispatch_resumes(
     )
     assert (plan.strategy, plan.session_id) == (ResumeStrategy.RESUME, "sess-1")
     mount.mkdir()
-    _FakePopen.started.clear()
     with _which("claude"), patch("subprocess.Popen", _FakePopen):
         _dispatch(queue_dir, _task(), claude_config_dir=str(mount), state=parked, plan=plan)
     (started,) = _FakePopen.started
@@ -609,7 +620,6 @@ def test_a_fixed_config_dir_runs_the_task_after_the_cooldown(
         set(),
         effort_levels=load_defaults()["effort_levels"],
     )
-    _FakePopen.started.clear()
     with _which("claude"), patch("subprocess.Popen", _FakePopen):
         run()
         parked = load_state(state_path_for(queue_dir, "t1"))

@@ -298,7 +298,9 @@ def test_linux_user_different_wraps_with_sudo(
     cfg_dir = tmp_path / "claude_other"
     cfg_dir.mkdir()
     argv = _dispatch_as_bill_work(queue_dir, task, task_state, settings_kwargs, str(cfg_dir))
-    assert argv[:8] == [
+    # Exactly the wrapper, then exactly the executable: an extra pair, or anything that merely
+    # contains "claude" in the executable's place, shifts it and fails.
+    assert argv[:9] == [
         "/usr/bin/sudo",
         "-n",
         "-u",
@@ -307,8 +309,9 @@ def test_linux_user_different_wraps_with_sudo(
         f"HOME={worker_home}",
         "TASK_ID=t1",
         f"CLAUDE_CONFIG_DIR={cfg_dir}",
+        "claude",
     ]
-    assert "claude" in argv[8]
+    assert argv[9] == "--print"
 
 
 def test_the_oauth_token_of_an_account_run_as_another_user_is_not_in_any_command_line(
@@ -334,7 +337,7 @@ def test_the_oauth_token_of_an_account_run_as_another_user_is_not_in_any_command
         "/usr/bin/sudo", "-n", "-u", "bill-work", "env", f"HOME={worker_home}", "TASK_ID=t1",
         f"CLAUDE_CONFIG_DIR={cfg_dir}", "sh",
     ]  # fmt: skip
-    assert argv[9] == "-c" and argv[11] == "sh" and "claude" in argv[12]
+    assert argv[9] == "-c" and argv[11] == "sh" and argv[12] == "claude"
     # The supervisor's environment is not given to the wrapper, and the pipe carries the token.
     assert _FakePopen.captured_env == [None]
     assert _FakePopen.captured_stdin == [subprocess.PIPE]
