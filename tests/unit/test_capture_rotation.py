@@ -28,8 +28,8 @@ def _left(directory: Path) -> list[str]:
     [(0, 5), (1, 5), (3, 5), (5, 5), (7, 10), (11, 20), (1, 200), (120, 200)],
 )
 def test_a_directory_within_the_limit_loses_nothing(tmp_path: Path, count: int, keep: int) -> None:
-    """A negative excess used to slice from the end: 7 files with keep=10 lost the oldest 4,
-    and the directory settled at about half the limit."""
+    """A directory with fewer files than the limit, or exactly as many, loses none of them, and
+    a file that is not a capture is never touched."""
     names = _seed(tmp_path, count)
     _rotate_captures(tmp_path, keep)
     assert _left(tmp_path) == sorted(names)
@@ -70,8 +70,8 @@ def test_a_file_that_cannot_be_removed_does_not_stop_the_rotation(tmp_path: Path
 
 
 def test_one_capture_added_per_round_never_loses_more_than_the_excess(tmp_path: Path) -> None:
-    """The way the supervisor uses it: add one file, rotate, repeat. The count climbs to the
-    limit and stays there; with the slice bug it fell back to half the limit every round."""
+    """The way the supervisor uses it: add one file, rotate, repeat. The count climbs by one
+    each round to the limit and stays there; it never falls below the files present."""
     counts = []
     for i in range(14):
         (tmp_path / f"20261101T{i:02d}0000Z.cap").write_bytes(b"x")
