@@ -247,19 +247,55 @@ def task_template() -> str:
 # ---------------------------------------------------------------------------
 
 
+def _model_in(annotation: Any) -> type[BaseModel] | None:
+    """The pydantic model an annotation holds, through ``list[...]``, ``X | None`` and the like."""
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        return annotation
+    for arg in typing.get_args(annotation):
+        found = _model_in(arg)
+        if found is not None:
+            return found
+    return None
+
+
+def _owner_of(model: type[BaseModel], loc: tuple[int | str, ...]) -> type[BaseModel]:
+    """The model whose field ``loc[-1]`` is: ``model`` itself for a top-level key, the nested
+    model (``ReadinessRequirement`` for ``requires.0.paht``) otherwise; ``model`` when the
+    path cannot be followed."""
+    current = model
+    for part in loc[:-1]:
+        if isinstance(part, int):
+            continue
+        field = current.model_fields.get(part)
+        nested = _model_in(field.annotation) if field is not None else None
+        if nested is None:
+            return model
+        current = nested
+    return current
+
+
+def _model_label(model: type[BaseModel]) -> str:
+    """How a message names ``model``: a task file is a "task", the others by class name."""
+    return "Task" if model is Task else model.__name__
+
+
 def explain_validation_error(
     exc: ValidationError, path: Any | None = None, model: type[BaseModel] = Task
 ) -> str:
     """Render a pydantic ValidationError as actionable authoring guidance."""
     valid = list(model.model_fields)
+    label = _model_label(model)
     lines: list[str] = []
     for err in exc.errors():
         loc = ".".join(str(p) for p in err["loc"]) or "<root>"
         etype = err.get("type", "")
         if etype == "extra_forbidden":
-            near = difflib.get_close_matches(str(loc), valid, n=1)
+            # A misspelt key is matched against the keys of the model it was written in, not
+            # against the top-level ones: `requires.0.paht` is `path` of a requirement.
+            owner = _owner_of(model, tuple(err["loc"]))
+            near = difflib.get_close_matches(str(err["loc"][-1]), list(owner.model_fields), n=1)
             hint = f" (did you mean '{near[0]}'?)" if near else ""
-            lines.append(f"  unknown field '{loc}'{hint} -- not a valid Task key")
+            lines.append(f"  unknown field '{loc}'{hint} -- not a valid {_model_label(owner)} key")
         elif etype == "missing":
             lines.append(f"  required field '{loc}' is missing")
         elif "literal" in etype or "enum" in etype:
@@ -272,8 +308,9 @@ def explain_validation_error(
     head = f"{path}: " if path is not None else ""
     footer = [
         "",
-        "Valid Task fields: " + ", ".join(valid) + ".",
+        f"Valid {label} fields: " + ", ".join(valid) + ".",
     ]
     if model is Task:
         footer.append("For a complete annotated example run: `claude-task-runner queue template`.")
-    return head + "invalid task YAML:\n" + "\n".join(lines) + "\n" + "\n".join(footer)
+    kind = "task" if model is Task else label
+    return head + f"invalid {kind} YAML:\n" + "\n".join(lines) + "\n" + "\n".join(footer)
