@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import time
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -20,7 +21,21 @@ class TestRealClock:
     def test_now_returns_utc(self) -> None:
         clock = RealClock()
         now = clock.now()
-        assert now.tzinfo is not None
+        assert now.utcoffset() == timedelta(0)
+        assert now.tzinfo is UTC
+
+    def test_now_is_utc_whatever_the_host_zone(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        if sys.platform == "win32":
+            pytest.skip("time.tzset is not available on Windows")
+        monkeypatch.setenv("TZ", "America/New_York")
+        time.tzset()
+        try:
+            now = RealClock().now()
+        finally:
+            monkeypatch.undo()
+            time.tzset()
+        assert now.utcoffset() == timedelta(0)
+        assert now.tzinfo is UTC
 
     def test_monotonic_advances(self) -> None:
         clock = RealClock()

@@ -9,6 +9,7 @@ side-effect-free pieces every operator-visible behaviour rides on:
 
 from __future__ import annotations
 
+import logging
 import math
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -160,9 +161,13 @@ def test_execute_actions_notify_via_callback() -> None:
     assert received == [("warn", "weekly at 92%")]
 
 
-def test_execute_actions_notify_without_callback_logs() -> None:
-    """No callback → log at info level. Must NOT raise."""
-    execute_actions([Notify(level="info", message="just fyi")])
+def test_execute_actions_notify_without_callback_logs(caplog: pytest.LogCaptureFixture) -> None:
+    """With no callback a Notify is logged once, at INFO, with its level and message."""
+    with caplog.at_level(logging.DEBUG, logger="claude_task_runner.supervisor.daemon"):
+        execute_actions([Notify(level="warn", message="just fyi")])
+    assert [(r.name, r.levelno, r.getMessage()) for r in caplog.records] == [
+        ("claude_task_runner.supervisor.daemon", logging.INFO, "notify[warn]: just fyi")
+    ]
 
 
 def test_execute_actions_emit_event_via_callback() -> None:
@@ -172,8 +177,24 @@ def test_execute_actions_emit_event_via_callback() -> None:
     assert received == [("drift_detected", {"clean": 0, "needed": 3})]
 
 
-def test_execute_actions_emit_event_without_callback_logs() -> None:
-    execute_actions([EmitEvent(event_type="x", payload={})])
+def test_execute_actions_emit_event_without_callback_logs(caplog: pytest.LogCaptureFixture) -> None:
+    """With no callback an EmitEvent is logged once, at DEBUG, with its type and payload."""
+    with caplog.at_level(logging.DEBUG, logger="claude_task_runner.supervisor.daemon"):
+        execute_actions([EmitEvent(event_type="x", payload={"clean": 0})])
+    assert [(r.name, r.levelno, r.getMessage()) for r in caplog.records] == [
+        ("claude_task_runner.supervisor.daemon", logging.DEBUG, "event x: {'clean': 0}")
+    ]
+
+
+def test_execute_actions_callbacks_replace_the_log(caplog: pytest.LogCaptureFixture) -> None:
+    """A supplied callback receives the action instead of the log, not as well."""
+    with caplog.at_level(logging.DEBUG, logger="claude_task_runner.supervisor.daemon"):
+        execute_actions(
+            [Notify(level="info", message="m"), EmitEvent(event_type="x", payload={})],
+            notify_callback=lambda lvl, msg: None,
+            event_callback=lambda et, p: None,
+        )
+    assert caplog.records == []
 
 
 def test_execute_actions_advisory_actions_are_no_ops() -> None:
@@ -429,7 +450,7 @@ def test_run_one_tick_idle_with_no_pending(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 def test_run_one_tick_active_with_pending(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Pending tasks + low utilisation → DISPATCHING."""
+    """Pending tasks at 20% five-hour and 10% weekly utilisation dispatch at full speed."""
     ctx = TickContext(
         settings=_settings(),
         poll_result=_make_reading(),
@@ -438,11 +459,7 @@ def test_run_one_tick_active_with_pending(monkeypatch: pytest.MonkeyPatch) -> No
     )
     clock = FakeClock(datetime(2026, 5, 16, 12, 0, 0, tzinfo=UTC))
     snap, _actions = run_one_tick(_initial_snapshot(), ctx, clock)
-    # With default thresholds and 20%/40% utilisation, the state should be active.
-    assert snap.state in (
-        SupervisorState.DISPATCHING,
-        SupervisorState.SLOWING_DOWN,
-    )
+    assert snap.state == SupervisorState.DISPATCHING
 
 
 def test_run_one_tick_with_capture_error_skips_state_change(
