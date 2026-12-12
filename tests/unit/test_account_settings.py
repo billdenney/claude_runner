@@ -112,6 +112,9 @@ class TestSettingsLegacySynthesis:
         toml.write_text(
             "\n".join(
                 [
+                    "[usage]",
+                    'source = "api"',
+                    "",
                     "[claude]",
                     'config_dir = "/legacy/should-be-ignored"',
                     "",
@@ -294,6 +297,9 @@ class TestResolveAccounts:
         toml.write_text(
             "\n".join(
                 [
+                    "[usage]",
+                    'source = "api"',
+                    "",
                     "[[accounts]]",
                     'name = "personal"',
                     f'config_dir = "{personal}"',
