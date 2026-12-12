@@ -475,7 +475,9 @@ said nothing. So:
   the user is separate;
 - a write to the state directory or `agy`'s own configuration, a `hooks.json` written
   anywhere (judged by the name the tool was given as well as the one it resolves to, so a
-  symlink called `hooks.json` is refused, as is any write through a symlinked `.agents`), and a shell command that names any of them through `~`, `~user`, `$HOME`,
+  symlink called `hooks.json` is refused, as is any write through a symlinked `.agents`),
+  and a shell command that names any of them through `~`, `~user`, `$HOME`, `$PWD` (read as
+  the working directory and as the directory of each `cd`),
   `..`, a glob, a brace expression (`~/{.gemini,x}`), `mv`, `chmod -R`, quote-splitting, or
   a bare name taken from the working directory or from the directory of a `cd` in the
   command (`cd ~ && rm -rf .gemini`) is denied. A command whose brace expressions make more
@@ -484,8 +486,20 @@ said nothing. So:
   not what it spells, and a `${...}` that is not a plain `${name}` (`${HOME:-/x}`,
   `${HOME%/}`), whose value it cannot evaluate. A `ln` or symbolic `cp` with the home, or
   any directory above a protected path, among its operands is denied, since the link it makes
-  names the protected path afterwards (`ln -s ~ /tmp/h && echo x > /tmp/h/.gemini/s`). The path arguments
-  of a write tool are those whose name says a path (`Path`, `TargetFile`, ...) at any depth
+  names the protected path afterwards (`ln -s ~ /tmp/h && echo x > /tmp/h/.gemini/s`). A
+  directory option (`-C`, `--chdir`, `--directory`: `env`, `make`, `git`, `tar`) is read as
+  a `cd` (`env -C ~ tee .gemini/s`). A `/proc/<pid or self>/cwd` or `/root` path names the
+  directory of a process, which the guard cannot know, and is denied. **An expansion the guard
+  cannot evaluate (`$(…)`, backticks, any `$name` or `${name}` other than `HOME` and `PWD`) is
+  denied where a path is written**: the target of a `>`, a word that is a path (it starts with
+  `/`, `.`, `~` or the expansion and has a `/`), an argument of a command that writes (`tee`,
+  `cp`, `mv`, `rm`, `touch`, ...), and the directory of a `cd`, `pushd` or `-C` on a line that
+  also writes (`d=.gemini; echo x > ~/$d/s`, `echo x > $(echo ~)/.gemini/s`,
+  `x=.gem; echo > ~/${x}ini/s`). The same expansion as text is left alone
+  (`for f in *.py; do echo $f; done`, a commit message built by `$(cat <<EOF ...)`,
+  `sed "s/$a/$b/"`), and so is a relative path that starts with a letter
+  (`build/$name`), which can reach a protected directory only from one the line has changed
+  to. The path arguments of a write tool are those whose name says a path (`Path`, `TargetFile`, ...) at any depth
   of the arguments, not the ones that end as a text (`TargetContent`, `FileContent`); a write
   tool with an argument that is none of a path, a text or a known value (`Overwrite`,
   `ReplacementChunks`, ...), as read tools already do, one with no argument object or no path
@@ -494,8 +508,9 @@ said nothing. So:
   relative `cd`s (each target is resolved from the starting directory, not from the one
   before it) and a relative path from there that never names the protected directory
   whole; `~-` (it is read as the working directory, since the directory before a `cd` is
-  not known); a command substitution (`$(…)`, backticks) or a variable built from
-  pieces (`d=/var/lib/claude; cat $d/…`), which it does not evaluate; and a glob whose
+  not known); a variable or a command substitution that is not in a place a path is written
+  (above), or that is a path word starting with a letter (`d=/var/lib/claude; cat sub/$d`);
+  a `cd` to a place it cannot evaluate on a line that does not write; and a glob whose
   targets do not exist yet. These are why it is defence in depth and the barrier is the
   separate user: none of them gives the worker a write to the root, the state directory
   or the guard's interpreter, which it cannot make as that user;

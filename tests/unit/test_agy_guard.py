@@ -901,6 +901,126 @@ class TestTheSelfTestIsKeptWithWhatItWasRunWith:
         assert set(seen) == {"/usr/bin/python3"}
 
 
+class TestWhatTheShellExpandsThatTheGuardCannotEvaluate:
+    """A word that names a protected path only after the shell has expanded it (a variable, a
+    command substitution, a ``/proc`` link, the directory of an ``env -C``) is judged by where it
+    stands: in a place a path is written it is a deny; as text it is left alone."""
+
+    SIX = (
+        "cd ~ && echo x > /proc/self/cwd/.gemini/s",
+        "cd ~; echo x > $PWD/.gemini/s",
+        "d=.gemini; echo x > ~/$d/s",
+        "echo x > $(echo ~)/.gemini/s",
+        "x=.gem; echo > ~/${x}ini/s",
+        "env -C ~ tee .gemini/s",
+    )
+
+    @pytest.mark.parametrize("command", SIX)
+    def test_each_of_the_six_is_denied(self, config: GuardConfig, command: str) -> None:
+        assert names_protected(command, "/work", config), command
+        assert decide(_shell(command, cwd="/work"), config).allow is False, command
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "echo x > `echo ~`/.gemini/s",
+            "echo x > ${d}/s",
+            "echo x > $d",
+            "echo x >> $LOG",
+            "echo x 2> $ERR",
+            "tee $f",
+            "tee -a $d/log",
+            "cp a $dest",
+            "mv $a $b",
+            "touch $(mktemp -u)",
+            "rm -rf $dir",
+            "ls $d/sub",
+            "cat ./$name",
+            "cat ~/$name",
+            "cd $d && cp a b",
+            "cd $(mktemp -d) && echo x > out",
+            "env -C $d tee out",
+            "env --chdir=$d tee out",
+            "make -C $d install > log",
+            "echo x > /proc/self/cwd/y",
+            "echo x > /proc/12345/root/etc/y",
+            "echo x > /proc/self/task/7/cwd/y",
+            "python run.py --out $OUT/x",
+            "echo x > $1/y",
+            "echo x > $@",
+        ],
+    )
+    def test_an_expansion_where_a_path_is_written_is_denied(
+        self, config: GuardConfig, command: str
+    ) -> None:
+        assert names_protected(command, "/work", config), command
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "for f in *.py; do echo $f; done",
+            "for f in *.py; do wc -l $f; done",
+            "echo $(date) > /tmp/out",
+            'echo "building $target/out"',
+            "git commit -m \"$(cat <<'EOF'\nfix a/b path in $x\nEOF\n)\"",
+            'cd "$(git rev-parse --show-toplevel)" && git status',
+            'git -C "$(git rev-parse --show-toplevel)" log -1',
+            'sed -i "s/$old/$new/g" notes.txt',
+            "cat build/$name",
+            "echo $HOME/work $PWD/x > $PWD/out.txt",
+            "echo ${HOME}/work",
+            'grep -rn "$pattern" src/',
+            "x=$(pwd); echo $x",
+            "echo $? $$ $# done",
+            "git log --oneline -n $count",
+        ],
+    )
+    def test_the_same_expansions_as_text_or_beside_a_known_path_are_left_alone(
+        self, config: GuardConfig, command: str
+    ) -> None:
+        assert not names_protected(command, "/work", config), command
+
+    def test_pwd_is_the_working_directory_and_the_directory_of_a_cd(
+        self, config: GuardConfig, tmp_path: Path
+    ) -> None:
+        work = tmp_path / "work"
+        work.mkdir()
+        assert not names_protected("echo x > $PWD/build/out", str(work), config)
+        assert not names_protected("echo x > ${PWD}/build/out", str(work), config)
+        assert names_protected("cd ~; echo x > $PWD/.gemini/s", str(work), config)
+        assert names_protected("cd ~; echo x > ${PWD}/.gemini/s", str(work), config)
+        assert not names_protected("cd ~; echo x > $PWD/notes.txt", str(work), config)
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "env -C ~ tee .gemini/s",
+            "env --chdir ~ tee .gemini/s",
+            "env --chdir=~ tee .gemini/s",
+            "make -C ~ .gemini/s",
+            "tar -C ~ -xf a.tar .gemini/s",
+            "git -C ~ checkout -- .gemini/s",
+            "tar -C$HOME -xf a.tar .gemini/s",
+        ],
+    )
+    def test_a_directory_option_is_read_as_a_cd(self, config: GuardConfig, command: str) -> None:
+        assert names_protected(command, "/work", config), command
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "env -C /tmp/build make",
+            "git -C /work/repo status",
+            "tar -C /tmp/out -xf a.tar notes.txt",
+            "grep -C 3 pattern file.txt",
+        ],
+    )
+    def test_a_directory_option_to_somewhere_else_is_left_alone(
+        self, config: GuardConfig, command: str
+    ) -> None:
+        assert not names_protected(command, "/work", config), command
+
+
 class TestFormsTheGuardCannotReadAreDenied:
     """What a word spells is not in the text of a command that decodes or evaluates it."""
 
