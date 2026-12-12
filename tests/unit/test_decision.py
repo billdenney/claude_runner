@@ -9,7 +9,10 @@ Exercises the decision rule end to end:
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime, time, timedelta
+
+import pytest
 
 from claude_task_runner.clock import FakeClock
 from claude_task_runner.supervisor.states import SupervisorState
@@ -378,7 +381,7 @@ class TestNoFiveHourWindow:
 
     def test_no_weekly_reset_and_no_five_hour_window_dispatches(self) -> None:
         reading = _reading(
-            five_h_pct=None, weekly_pct=99, five_h_resets_at=None, weekly_resets_at=None
+            five_h_pct=None, weekly_pct=50, five_h_resets_at=None, weekly_resets_at=None
         )
         d = decide(_policy(timezone="UTC"), reading, FakeClock(self.NOW), poll_interval_s=POLL)
         assert d.state is SupervisorState.DISPATCHING
@@ -388,21 +391,71 @@ class TestNoFiveHourWindow:
 
 
 class TestWeeklyResetUnparseable:
-    def test_missing_weekly_resets_at_allows_dispatch(self) -> None:
-        # When resets_at is None the curve has nothing to anchor to;
-        # weekly is treated as "allow dispatch" so the 5h side gets to
-        # classify normally.
-        now = datetime(2026, 5, 27, 12, 0, tzinfo=UTC)
-        clock = FakeClock(now)
+    NOW = datetime(2026, 5, 27, 12, 0, tzinfo=UTC)
+
+    def _decide(self, weekly_pct: int, *, five_h_pct: int | None = 10, **policy: int) -> Decision:
         reading = _reading(
-            five_h_pct=10,
-            weekly_pct=95,  # would be over target if curve was anchored
-            five_h_resets_at=now + timedelta(hours=2),
+            five_h_pct=five_h_pct,
+            weekly_pct=weekly_pct,
+            five_h_resets_at=self.NOW + timedelta(hours=2),
             weekly_resets_at=None,
         )
-        d = decide(_policy(timezone="UTC"), reading, clock, poll_interval_s=POLL)
+        return decide(
+            _policy(timezone="UTC", **policy),
+            reading,
+            FakeClock(self.NOW),
+            poll_interval_s=POLL,
+        )
+
+    def test_a_window_under_the_hard_cap_with_no_reset_time_leaves_the_five_hour_side_to_decide(
+        self,
+    ) -> None:
+        # With nothing to anchor the curve to, only its ceiling (eow_pct, 95 here) applies.
+        d = self._decide(94)
         assert d.state is SupervisorState.DISPATCHING
         assert d.target_pct is None
+
+    def test_a_window_at_the_hard_cap_is_not_over_it(self) -> None:
+        # The curve itself throttles on "observed > target", and its ceiling is eow_pct.
+        assert self._decide(95).state is SupervisorState.DISPATCHING
+
+    def test_a_used_window_over_the_hard_cap_with_no_reset_time_is_throttled(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.WARNING, logger="claude_task_runner.throttle.decision"):
+            d = self._decide(96)
+        assert d.state is SupervisorState.THROTTLED_WEEKLY
+        assert d.target_concurrency == 0
+        assert d.target_pct == 95.0
+        assert d.observed_weekly_pct == 96
+        assert d.wakeup_at == self.NOW + timedelta(seconds=POLL)
+        assert d.message == (
+            "weekly utilization 96% > hard cap 95% and the reading has no weekly reset time "
+            "(the curve cannot be followed); pausing dispatch until a reading says otherwise"
+        )
+        assert [r.getMessage() for r in caplog.records] == [
+            "account t: weekly utilization 96% is over the hard cap 95% and the reading has "
+            "no weekly reset time, so the curve cannot be followed; dispatch is paused until "
+            "a reading says otherwise"
+        ]
+
+    def test_the_hard_cap_is_the_policys_eow_pct(self) -> None:
+        assert self._decide(80, eow_pct=75).state is SupervisorState.THROTTLED_WEEKLY
+        assert self._decide(75, eow_pct=75).state is SupervisorState.DISPATCHING
+
+    def test_with_no_five_hour_window_the_cap_still_applies(self) -> None:
+        assert self._decide(99, five_h_pct=None).state is SupervisorState.THROTTLED_WEEKLY
+        assert self._decide(10, five_h_pct=None).state is SupervisorState.DISPATCHING
+
+    def test_the_cap_holds_whatever_the_five_hour_window_says(self) -> None:
+        # Weekly is checked first, as with a reset time.
+        assert self._decide(99, five_h_pct=0).state is SupervisorState.THROTTLED_WEEKLY
+
+    def test_an_end_of_week_only_policy_is_held_to_the_cap_too(self) -> None:
+        # early_pct = 0 confines dispatch to the end-of-week window; with no reset time the
+        # window cannot be placed, so the ceiling is all that can be applied.
+        assert self._decide(96, early_pct=0).state is SupervisorState.THROTTLED_WEEKLY
+        assert self._decide(10, early_pct=0).state is SupervisorState.DISPATCHING
 
 
 class TestInFlightSurvives:
