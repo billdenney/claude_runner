@@ -549,13 +549,15 @@ said nothing. So:
   `--only-write-batch`, `--backup-dir`, `--partial-dir`, `--temp-dir`). The value of `git`'s
   `-m` / `--message` is text, not a path (the file of `-F` is a path), and the body of a
   quoted heredoc (`<<'EOF'`, `<<"EOF"`, `<<\EOF`, `<<-'EOF'`) is data: neither makes a
-  command stand for the home because it says `$HOME` or `~`. A quoted heredoc that a shell
-  reads (`ash`, `bash`, `csh`, `dash`, `ksh`, `mksh`,
-  `sh`, `tcsh`, `zsh`; `busybox sh`; behind `env` or `sudo` too) is a
-  script, and is judged line by line as a command line of its own, from the directory the
-  outer line had reached and inside the same nesting bound; one fed to another interpreter
-  (`python`, `perl`, `ruby`, `node`) or to `cat` is not read as commands.
-  Of `cp`, `install`, `ln` and `rsync` only the
+  command stand for the home because it says `$HOME` or `~`. **A quoted heredoc body is
+  judged as a script when any command of the line is a shell** (`ash`, `bash`, `csh`,
+  `dash`, `ksh`, `mksh`, `sh`, `tcsh`, `zsh`; `busybox sh`; behind `env` or `sudo` too,
+  found with the lexer over the whole line, so a separator inside quotes cannot hide it):
+  `sh <<'EOF'`, `cat <<'EOF' | sh`, `cat <<'EOF' > s.sh && bash s.sh`. Each body of the line
+  is a command line of its own, judged from the directory the outer line had reached and
+  inside the same nesting bound. With no shell on the line a quoted heredoc is data: `cat
+  <<'EOF' > notes.md`, `tee`, and one fed to another interpreter (`python`, `perl`, `ruby`,
+  `node`) are not read as commands. Of `cp`, `install`, `ln` and `rsync` only the
   last operand, or the one after `-t`, is written (the others are read), of `dd` only `of=`,
   of `mv` every operand (it changes the directory it moves out of too), and a
   `--option=path` or an option with its path attached
@@ -590,8 +592,10 @@ said nothing. So:
   is not such a target. The text of each `$(...)`, backtick and `<(...)` / `>(...)` is
   judged as a command line of its own, recursively, from the directory the outer line had
   reached (`echo $(cp f $d/.gemini/x)`, `>(tee ~/$d/x)`); more than four levels deep is
-  refused at once. Once `CDPATH` is assigned on the line (plain, `export` or prefix, any
-  value, even empty), a relative `cd` or `pushd` target other than `.`, `..`, `./x` and
+  refused at once. Once `CDPATH` is mentioned on the line (assigned plain, `export`ed or as a
+  prefix, with any value, even empty; or `read`, `declare`d, `printf -v`, looped over,
+  `+=`, `unset`: any mention counts), a relative `cd` or `pushd` target other than `.`, `..`,
+  `./x` and
   `../x` is read as a directory the guard cannot evaluate, since bash looks for it in each
   directory of `CDPATH` (`CDPATH=$HOME cd .gemini && touch x` is refused; `CDPATH= cd build
   && touch out.txt` is not). Every refusal of an expansion names it and says that a literal

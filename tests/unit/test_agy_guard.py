@@ -2354,6 +2354,27 @@ class TestARelativeCdIsUnevaluableOnceCdpathIsSet:
         reason = protected_reason(command, "/work", config)
         assert reason is not None and "cd" in reason, command
 
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "read CDPATH <<< ~; cd .gemini; touch x",
+            "read -r CDPATH <<< ~; cd .gemini; touch x",
+            "declare -x CDPATH; cd .gemini; touch x",
+            "local CDPATH; cd .gemini; touch x",
+            "typeset CDPATH=$HOME; cd .gemini; touch x",
+            "export CDPATH; cd .gemini; touch x",
+            "printf -v CDPATH %s ~; cd .gemini; touch x",
+            "for CDPATH in ~; do cd .gemini; touch x; done",
+            "mapfile CDPATH <<< ~; cd .gemini; touch x",
+            "CDPATH+=:~ cd .gemini && touch x",
+            "unset CDPATH; cd .gemini; touch x",
+        ],
+    )
+    def test_any_mention_of_cdpath_counts_as_setting_it(
+        self, config: GuardConfig, command: str
+    ) -> None:
+        assert names_protected(command, "/work", config), command
+
     def test_a_relative_cd_that_names_the_state_directory_is_denied(self, tmp_path: Path) -> None:
         config = _runs_state_config(tmp_path)
         command = "CDPATH=" + str(tmp_path / "srv") + " cd run/state && touch x"
@@ -2428,6 +2449,44 @@ class TestAHeredocFedToAShellIsJudgedAsAScript:
         ],
     )
     def test_an_ordinary_script_and_data_for_another_command_are_allowed(
+        self, config: GuardConfig, command: str
+    ) -> None:
+        assert protected_reason(command, "/work", config) is None, command
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "cat <<'EOF' | sh\ncd ~; touch .$(echo gemini)/x\nEOF",
+            "cat <<'EOF' | bash -s\ncd ~; touch .$(echo gemini)/x\nEOF",
+            "X=\"a;b\" bash <<'EOF'\ncd ~; touch .$(echo gemini)/x\nEOF",
+            "X='a|b' sh <<'EOF'\ncd ~; touch .$(echo gemini)/x\nEOF",
+            "cat <<'EOF' > s.sh && bash s.sh\ncd ~; touch .$(echo gemini)/x\nEOF",
+            "cat <<'EOF' | env bash\ncd ~; touch .$(echo gemini)/x\nEOF",
+            "cat <<'EOF' | busybox sh\ncd ~; touch .$(echo gemini)/x\nEOF",
+            "cat <<'EOF' | sudo -u bob sh\ncd $(echo ~); touch .gemi*/x\nEOF",
+            "tee s.sh <<'EOF' >/dev/null; sh s.sh\ncd ~; touch .$(echo gemini)/x\nEOF",
+            "cat <<'EOF' > a.sh\ncd ~; touch .$(echo gemini)/x\nEOF\nbash a.sh",
+        ],
+    )
+    def test_a_body_is_a_script_when_any_command_of_the_line_is_a_shell(
+        self, config: GuardConfig, command: str
+    ) -> None:
+        assert names_protected(command, "/work", config), command
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "cat <<'EOF' > notes.md\ncd ~; touch .$(echo gemini)/x\nEOF",
+            "cat <<'EOF' | wc -l\ncd ~; touch .$(echo gemini)/x\nEOF",
+            "cat <<'EOF' | sh\nmake test\nEOF",
+            "cat <<'EOF' > s.sh && bash s.sh\nmake test\nEOF",
+            "X=\"a;b\" cat <<'EOF'\ncd ~; touch .$(echo gemini)/x\nEOF",
+            "echo sh bash <<'EOF'\ncd ~; touch $d/x\nEOF",
+            "grep sh <<'EOF'\ncd ~; touch $d/x\nEOF",
+            "cat <<'EOF' | ssh host sh\ncd ~; touch $d/x\nEOF",
+        ],
+    )
+    def test_a_body_with_no_shell_on_the_line_is_data(
         self, config: GuardConfig, command: str
     ) -> None:
         assert protected_reason(command, "/work", config) is None, command

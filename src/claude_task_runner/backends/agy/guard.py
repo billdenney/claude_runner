@@ -1224,24 +1224,39 @@ def _without_quoted_heredocs(text: str) -> str:
     return "".join(out)
 
 
-def _shell_heredocs(text: str) -> list[tuple[int, str]]:
-    """The quoted heredocs of ``text`` that a shell reads (``sh``, ``bash``, ``busybox sh``,
-    behind ``env`` or ``sudo`` too), each as where its command starts and its body (a script)."""
-    found: list[tuple[int, str]] = []
-    for heredoc in _quoted_heredocs(text):
-        line_start = max(text.rfind(separator, 0, heredoc.start) for separator in ";|&\n(") + 1
-        words = _Lexer(text[line_start : heredoc.start]).words()
-        position = _program(words, range(len(words)))
+def _line_runs_a_shell(text: str) -> bool:
+    """Whether any simple command of ``text`` is a shell (:data:`SHELLS`, or ``busybox sh``),
+    past assignments and wrappers, found with the lexer over the whole text so that a separator
+    inside quotes (``X="a;b" bash``) cannot hide it."""
+    words = _Lexer(text).words()
+    segments: dict[int, list[int]] = {}
+    for index, word in enumerate(words):
+        segments.setdefault(word.segment, []).append(index)
+    for indexes in segments.values():
+        position = _program(words, indexes)
         if position is None:
             continue
-        name = os.path.basename(words[position].literal)
-        following = words[position + 1].literal if position + 1 < len(words) else ""
-        if name not in SHELLS and not (name == "busybox" and following in SHELLS):
-            continue
+        name = os.path.basename(words[indexes[position]].literal)
+        following = words[indexes[position + 1]].literal if position + 1 < len(indexes) else ""
+        if name in SHELLS or (name == "busybox" and following in SHELLS):
+            return True
+    return False
+
+
+def _shell_heredocs(text: str) -> list[tuple[int, str]]:
+    """The quoted heredocs of ``text``, each as where it starts and its body, when any command of
+    the line is a shell: the body may be what that shell runs (``sh <<'EOF'``, ``cat <<'EOF' |
+    sh``, ``cat <<'EOF' > s.sh && bash s.sh``), so it is judged as a script. With no shell on the
+    line a quoted heredoc is data."""
+    heredocs = _quoted_heredocs(text)
+    if not heredocs or not _line_runs_a_shell(_without_quoted_heredocs(text)):
+        return []
+    found: list[tuple[int, str]] = []
+    for heredoc in heredocs:
         body = text[heredoc.body_start : heredoc.body_end]
         if heredoc.dash:
             body = "\n".join(line.lstrip("\t") for line in body.split("\n"))
-        found.append((line_start, body))
+        found.append((heredoc.start, body))
     return found
 
 
@@ -1318,7 +1333,9 @@ def _directory_changes_before(prefix: str) -> str:
     return "".join(f"{change.strip()}; " for change in changes)
 
 
-CDPATH_ASSIGNMENT = re.compile(r"CDPATH\+?=")
+CDPATH_MENTION = re.compile(r"CDPATH(?:\+?=|\Z)")
+"""A word that assigns ``CDPATH`` or is its name (``read CDPATH``, ``declare -x CDPATH``,
+``printf -v CDPATH``, ``for CDPATH in``): any mention sets it, as far as the guard can tell."""
 
 
 def _searched_through_cdpath(target: str) -> bool:
@@ -1375,7 +1392,7 @@ def _unevaluable_reason(
     inside_cd = ""  # such a directory that could be inside a protected path
     cdpath_set = False
     for index, word in enumerate(words):
-        if CDPATH_ASSIGNMENT.match(word.literal):
+        if CDPATH_MENTION.match(word.literal):
             cdpath_set = True
         if index in written:
             if inside_cd:
