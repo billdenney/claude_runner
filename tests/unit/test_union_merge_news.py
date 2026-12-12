@@ -369,8 +369,7 @@ class TestWhatABranchDidToInheritedBullets:
             ("b", _news("X 2000 doi:right-b.", "Y 2001 y.")),
         )
         assert proc.returncode == 0, proc.stdout + proc.stderr
-        news = (wt / "NEWS.md").read_text()
-        assert "doi:right-a" in news and "doi:wrong" not in news
+        assert (wt / "NEWS.md").read_text() == _news("X 2000 doi:right-a.", "Y 2001 y.")
         assert (
             "# NOTE: origin/claude/b also changes a bullet another merged branch changed"
             in proc.stdout
@@ -392,6 +391,107 @@ class TestWhatABranchDidToInheritedBullets:
         assert proc.returncode == 2, proc.stdout
         assert "origin/claude/trunc deletes 13 of its 15 inherited bullets" in proc.stderr
         assert "# rebuilt" not in proc.stdout, "it must stop before rewriting NEWS.md"
+
+
+class TestWhatTheMergeResultHasBeyondTheBase:
+    """-X theirs can bring back what main removed, with every base bullet still present."""
+
+    def _stale_world(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+        """A branch cut before main deleted ``A``; the branch's copy still has it."""
+        repo = new_repo(tmp_path, monkeypatch, {"NEWS.md": _news("A 2000 a.", "B 2001 b.")})
+        push_task_branch(
+            repo,
+            "claude/n",
+            {"NEWS.md": _news("N 2024 n.", "A 2000 a.", "B 2001 b.")},
+            "Add N",
+        )
+        update_main(repo, {"NEWS.md": _news("B 2001 b.")}, "main drops A")
+        wt = consolidate(repo, ["origin/claude/n"], "news")
+        assert "A 2000 a." in (wt / "NEWS.md").read_text(), "the fixture did not bring A back"
+        return repo, wt
+
+    def test_a_bullet_main_deleted_is_found_by_check_and_removed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repo, wt = self._stale_world(tmp_path, monkeypatch)
+
+        checked = run_helper("union_merge_news.py", "--repo", repo, "--branch", "news", "--check")
+        assert (checked.returncode, checked.stderr) == (1, ""), checked.stdout
+        assert "# bullets in the merge result that no merged branch or origin/main has: 1" in (
+            checked.stdout
+        )
+
+        fixed = run_helper("union_merge_news.py", "--repo", repo, "--branch", "news")
+        assert (fixed.returncode, fixed.stderr) == (0, ""), fixed.stdout
+        assert (wt / "NEWS.md").read_text() == _news("N 2024 n.", "B 2001 b.")
+        assert "#   - A 2000 a." in fixed.stdout
+
+        again = run_helper("union_merge_news.py", "--repo", repo, "--branch", "news", "--check")
+        assert (again.returncode, again.stderr) == (0, ""), again.stdout
+        assert "# NEWS.md already complete; nothing to do" in again.stdout
+
+    def test_a_line_main_added_that_the_branchs_copy_lacks_is_restored(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A release heading is not a bullet, so only the base's own lines bring it back."""
+        base = "# development version\n\n- A 2000 a.\n"
+        repo = new_repo(tmp_path, monkeypatch, {"NEWS.md": base})
+        push_task_branch(
+            repo,
+            "claude/n",
+            {"NEWS.md": "# development version\n\n- N 2024 n.\n\n- A 2000 a.\n"},
+            "Add N",
+        )
+        update_main(
+            repo,
+            {"NEWS.md": "# development version\n\n# mypkg 1.0.0\n\n- A 2000 a.\n"},
+            "main adds a release heading",
+        )
+        wt = consolidate(repo, ["origin/claude/n"], "news")
+        assert "mypkg 1.0.0" not in (wt / "NEWS.md").read_text(), "the fixture did not lose it"
+
+        checked = run_helper("union_merge_news.py", "--repo", repo, "--branch", "news", "--check")
+        assert (checked.returncode, checked.stderr) == (1, ""), checked.stdout
+        assert "# non-bullet lines of origin/main missing from the merge result: 1" in (
+            checked.stdout
+        )
+
+        fixed = run_helper("union_merge_news.py", "--repo", repo, "--branch", "news")
+        assert (fixed.returncode, fixed.stderr) == (0, ""), fixed.stdout
+        assert (wt / "NEWS.md").read_text() == (
+            "# development version\n\n- N 2024 n.\n\n# mypkg 1.0.0\n\n- A 2000 a.\n"
+        )
+
+
+class TestABaseWithoutTheFile:
+    def test_a_base_without_news_is_an_empty_base(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Branches that create NEWS.md on a base that has none are the first to give it one."""
+        repo = new_repo(tmp_path, monkeypatch, {"README.md": "r\n"})
+        push_task_branch(repo, "claude/n", {"NEWS.md": _news("N 2024 n.")}, "Add NEWS.md")
+        wt = consolidate(repo, ["origin/claude/n"], "news")
+
+        proc = run_helper("union_merge_news.py", "--repo", repo, "--branch", "news")
+
+        assert (proc.returncode, proc.stderr) == (0, ""), proc.stdout
+        assert (wt / "NEWS.md").read_text() == _news("N 2024 n.")
+        assert "# base bullets: 0   branch-added: 1" in proc.stdout
+
+    def test_a_base_path_that_cannot_be_read_stops_the_run(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A directory where the file should be is a read failure, not an empty base."""
+        repo = new_repo(tmp_path, monkeypatch, {"NEWS.md": _news("A 2000 a."), "d/x": "x\n"})
+        push_task_branch(repo, "claude/n", {"NEWS.md": _news("N 2024 n.", "A 2000 a.")}, "Add N")
+        wt = consolidate(repo, ["origin/claude/n"], "news")
+        before = (wt / "NEWS.md").read_text()
+
+        proc = run_helper("union_merge_news.py", "--repo", repo, "--branch", "news", "--file", "d")
+
+        assert proc.returncode == 2, proc.stdout
+        assert "cannot read origin/main:d; refusing to rewrite" in proc.stderr
+        assert (wt / "NEWS.md").read_text() == before
 
 
 def test_a_fold_in_round_keeps_the_bullets_the_consolidation_added(
