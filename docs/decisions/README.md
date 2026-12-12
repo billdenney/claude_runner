@@ -75,6 +75,7 @@ rest, or move the date and give the reason in the commit message.
 | 0042 | Tasks the pre-dispatch hook turns back no longer starve ready work | accepted | 2026-12-07 |
 | 0043 | The runner takes the queue's register lock to append to the block-list | accepted | 2026-12-10 |
 | 0044 | A triage step answers the sidecar questions the queue's written policies settle | accepted; not yet implemented | 2026-12-10 |
+| 0045 | The worker is a pluggable backend; `claude` and `agy` are its first two | accepted; not yet implemented | 2026-12-12 |
 
 ## Template
 
