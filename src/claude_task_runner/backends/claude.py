@@ -39,7 +39,7 @@ from claude_task_runner.usage.api_source import ApiUsageSource
 from claude_task_runner.usage.source import ClaudeUsageSource
 
 if TYPE_CHECKING:
-    from claude_task_runner.config.schema import Settings
+    from claude_task_runner.config.schema import AccountSettings, Settings
     from claude_task_runner.usage.source import UsageSource
 
 logger = logging.getLogger(__name__)
@@ -313,6 +313,10 @@ class ClaudeBackend:
             probe_model=settings.usage.api_probe_model,
             timeout_s=settings.usage.api_timeout_s,
         )
+
+    def policy_dir(self, account: AccountSettings, settings: Settings) -> str:
+        """The account's own ``config_dir`` (empty: the defaults apply)."""
+        return account.config_dir
 
     def session_exists(self, session_id: str, config_dir: str, linux_user: str | None) -> bool:
         """Whether ``<account dir>/projects/<slug>/<session_id>.jsonl`` exists.

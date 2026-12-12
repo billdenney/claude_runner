@@ -399,6 +399,25 @@ def _load_settings(per_queue_toml: Path | None) -> Settings:
         raise ConfigError(f"Settings validation failed: {exc}") from exc
 
 
+def account_policy_dir(settings: Settings, account: str) -> str:
+    """The directory that holds the ``runner-account.toml`` of the account named ``account``:
+    what its backend says (:meth:`backends.base.Backend.policy_dir`), ``""`` for none.
+
+    A backend that does not load is reported where it is loaded (supervisor start, the
+    doctor, dispatch), naming its distribution; here the account's own ``config_dir`` stands
+    in, so that one bad plugin does not hide every other account's file problems.
+    """
+    # Local import: the registry reads entry-point metadata.
+    from claude_task_runner.backends.registry import BackendLoadError
+    from claude_task_runner.backends.routing import backend_of
+
+    declared = next(a for a in settings.accounts if a.name == account)
+    try:
+        return backend_of(settings, account).policy_dir(declared, settings)
+    except BackendLoadError:
+        return declared.config_dir
+
+
 def per_account_toml_path(config_dir: str) -> Path | None:
     """Resolve ``<config_dir>/runner-account.toml``.
 
@@ -579,7 +598,8 @@ def resolve_accounts(settings: Settings) -> AccountResolution:
     """Compose each account's queue-side declaration with its per-account policy.
 
     Walks ``settings.accounts`` in declaration order; for each entry,
-    reads ``<config_dir>/runner-account.toml`` via
+    reads ``runner-account.toml`` from the directory its backend names
+    (:func:`account_policy_dir`: ``config_dir`` for ``claude``) via
     :func:`load_account_policy`. An account whose file loads, or whose
     ``config_dir`` has no such file (the defaults apply), becomes a
     :class:`ResolvedAccount`; any other becomes a :class:`BrokenAccount`,
@@ -593,13 +613,15 @@ def resolve_accounts(settings: Settings) -> AccountResolution:
     resolved: list[ResolvedAccount] = []
     broken: list[BrokenAccount] = []
     for acct in settings.accounts:
+        policy_dir = acct.config_dir  # what is shown if the backend cannot say
         try:
-            policy = load_account_policy(acct.config_dir)
+            policy_dir = account_policy_dir(settings, acct.name)
+            policy = load_account_policy(policy_dir)
         except ConfigError as exc:
             broken.append(
                 BrokenAccount(
                     name=acct.name,
-                    path=per_account_toml_shown(acct.config_dir) or "",
+                    path=per_account_toml_shown(policy_dir) or "",
                     error=str(exc),
                     cause="config_dir" if isinstance(exc, AccountConfigDirError) else "file",
                     transient=exc.transient,
@@ -611,7 +633,7 @@ def resolve_accounts(settings: Settings) -> AccountResolution:
             broken.append(
                 BrokenAccount(
                     name=acct.name,
-                    path=per_account_toml_shown(acct.config_dir) or "",
+                    path=per_account_toml_shown(policy_dir) or "",
                     error=problem,
                     cause="sudo",
                 )

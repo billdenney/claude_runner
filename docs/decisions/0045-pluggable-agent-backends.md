@@ -194,8 +194,12 @@ A new service is a package with one such entry. Core code is not edited.
   backend: for `claude` it is `CLAUDE_CONFIG_DIR` (empty is `~/.claude`); for
   `agy` it is the `HOME` the worker runs with (empty is the supervisor's own
   `HOME`). `linux_user` works for every backend.
-- `runner-account.toml` is read from `backend.policy_dir(config_dir)`: the
-  `config_dir` itself for `claude` as today, `<home>/.gemini` for `agy`.
+- `runner-account.toml` is read from the directory the account's backend names
+  (`backend.policy_dir(account, settings)`): the `config_dir` itself for `claude`, as
+  today. A backend whose `config_dir` is its worker's home keeps the file where the
+  operator owns it, since that home may be one the supervisor cannot enter (a mode-0750
+  home turned every load into a transient broken account) and the worker should not write
+  the policy that throttles it: `agy` reads it from below its state directory (part 2).
 - `[claude]` stays and is the `claude` backend's table. Every other backend's
   settings are `[backends.<name>]`, validated by that backend's `settings_model`
   at load, so a misspelt key is an error naming the table. `Settings.backends` is

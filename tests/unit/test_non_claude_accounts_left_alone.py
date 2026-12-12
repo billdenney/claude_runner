@@ -159,3 +159,51 @@ class TestTheUsageCommands:
             result = CliRunner().invoke(app, ["usage", "--config", str(path), "refresh"])
         assert result.exit_code == 0, result.output
         assert "no claude account to refresh" in result.output
+
+
+class TestThePolicyFileIsWhereTheBackendSays:
+    """``runner-account.toml`` comes from ``Backend.policy_dir``, not always from ``config_dir``."""
+
+    def test_claude_reads_it_from_the_config_dir(self, tmp_path: Path) -> None:
+        from claude_task_runner.config.loader import resolve_accounts
+
+        (tmp_path / "claude-dir").mkdir(exist_ok=True)
+        (tmp_path / "claude-dir" / "runner-account.toml").write_text(
+            "[concurrency]\nmax_concurrency = 4\n", encoding="utf-8"
+        )
+        got = {a.name: a for a in resolve_accounts(_settings(tmp_path)).accounts}
+        assert got["mine"].policy.concurrency.max_concurrency == 4
+
+    def test_another_backend_reads_it_from_the_directory_it_names(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from claude_task_runner.config.loader import account_policy_dir, resolve_accounts
+
+        elsewhere = tmp_path / "operator-owned"
+        elsewhere.mkdir()
+        (elsewhere / "runner-account.toml").write_text(
+            "[concurrency]\nmax_concurrency = 7\n", encoding="utf-8"
+        )
+        # The worker's home (config_dir) has a file too, which is not the one read.
+        home = tmp_path / "worker-home"
+        home.mkdir()
+        (home / "runner-account.toml").write_text(
+            "[concurrency]\nmax_concurrency = 2\n", encoding="utf-8"
+        )
+        monkeypatch.setattr(
+            RecordingBackend, "policy_dir", lambda self, account, settings: str(elsewhere)
+        )
+        settings = _settings(tmp_path)
+        assert account_policy_dir(settings, "theirs") == str(elsewhere)
+        got = {a.name: a for a in resolve_accounts(settings).accounts}
+        assert got["theirs"].policy.concurrency.max_concurrency == 7
+
+    def test_a_home_the_supervisor_cannot_enter_is_not_a_broken_account(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from claude_task_runner.config.loader import resolve_accounts
+
+        monkeypatch.setattr(RecordingBackend, "policy_dir", lambda self, account, settings: "")
+        got = resolve_accounts(_settings(tmp_path))
+        assert got.broken == ()
+        assert {a.name for a in got.accounts} == {"mine", "theirs"}

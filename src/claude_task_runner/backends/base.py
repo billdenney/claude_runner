@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Protocol, runtime_checkable
 from claude_task_runner.capabilities import Capability
 
 if TYPE_CHECKING:
-    from claude_task_runner.config.schema import Settings
+    from claude_task_runner.config.schema import AccountSettings, Settings
     from claude_task_runner.queue.schema import Task
     from claude_task_runner.runner.session import SpawnPlan
     from claude_task_runner.runner.stream import StreamSummary
@@ -154,6 +154,13 @@ class Backend(Protocol):
         is the user the account's workers run as, whose state the source reads."""
         ...
 
+    def policy_dir(self, account: AccountSettings, settings: Settings) -> str:
+        """The directory that holds the account's ``runner-account.toml``, as text; ``""``
+        for none, and the defaults apply. For ``claude`` it is the account's own
+        ``config_dir``. A backend whose ``config_dir`` is its worker's home, which the
+        supervisor may not be able to enter, keeps the file somewhere the operator owns."""
+        ...
+
     def session_exists(self, session_id: str, config_dir: str, linux_user: str | None) -> bool:
         """Whether resuming ``session_id`` can work for the account at ``config_dir``
         whose workers run as ``linux_user`` (``None``: the supervisor's own user)."""
@@ -197,6 +204,7 @@ def check_backend(backend: object, *, source: str) -> Backend:
             "build_argv",
             "parse_lines",
             "session_exists",
+            "policy_dir",
             "usage_source",
             "prepare",
             "resolve_model",
