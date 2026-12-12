@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+from collections.abc import Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +36,29 @@ def current_username() -> str:
 def needs_sudo(linux_user: str | None) -> bool:
     """Whether a worker for ``linux_user`` runs through ``sudo``."""
     return bool(linux_user) and linux_user != current_username()
+
+
+class SudoUnavailable(RuntimeError):
+    """``sudo`` is not on ``PATH``, so a command cannot be run as another user."""
+
+
+def sudo_argv(linux_user: str, argv: Sequence[str], *, home: str | None = None) -> list[str]:
+    """``argv`` run as ``linux_user``: the one place a ``sudo`` command line is built.
+
+    ``sudo -n -u <user> env HOME=<home> <argv>``: ``-n`` fails instead of asking for a
+    password, and the ``env`` wrapper is the whole environment the command gets, so the
+    supervisor's own (tokens, keys) does not cross. With no ``home`` the command is
+    ``sudo -n -u <user> <argv>``, for a question that does not read ``HOME`` (a ``test``, a
+    ``find``) and so needs no user lookup. Raises :class:`SudoUnavailable` when ``sudo`` is
+    not on ``PATH``; there is no fallback to a bare ``sudo``.
+    """
+    sudo = shutil.which("sudo")
+    if sudo is None:
+        raise SudoUnavailable(f"linux_user={linux_user!r} requested but sudo not on PATH")
+    prefix = [sudo, "-n", "-u", linux_user]
+    if home is not None:
+        prefix += ["env", f"HOME={home}"]
+    return [*prefix, *argv]
 
 
 def capture_refusal(linux_user: str | None) -> str | None:

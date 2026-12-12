@@ -3703,12 +3703,13 @@ def _task_spawn(
     # ``--print`` mode doesn't paint the TUI trust prompt, but the trust
     # state is still consulted; without this entry a fresh config_dir can
     # bounce the dispatch on first use.
+    from claude_task_runner.claude_init import ClaudeInitError
     from claude_task_runner.claude_init import ensure_initialized as _ensure_claude_init
 
     _trust_dir = task.working_dir if task.working_dir else Path.cwd()
     try:
         _ensure_claude_init(claude_config_dir or None, _trust_dir, linux_user)
-    except TaskPathError as exc:
+    except (TaskPathError, ClaudeInitError) as exc:
         raise DispatchError(str(exc)) from exc
 
     return [*sudo_prefix, *argv], resolved_add_dirs
