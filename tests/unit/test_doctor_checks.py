@@ -751,6 +751,44 @@ def test_check_queue_perms_unknown_linux_user(settings: Settings, queue_dir: Pat
     assert "does not exist" in result.remediation
 
 
+@pytest.mark.parametrize(
+    ("mode", "status"),
+    [(0o2750, CheckStatus.FAIL), (0o2770, CheckStatus.PASS), (0o2720, CheckStatus.PASS)],
+    ids=["group-read-only", "group-read-write", "group-write-only"],
+)
+def test_check_queue_perms_wants_the_groups_write_bit(
+    settings: Settings, tmp_path: Path, mode: int, status: CheckStatus
+) -> None:
+    """A queue directory the group can read but not write does not let another account's
+    files be created: only the write bit decides."""
+    import os
+    import pwd
+
+    me = pwd.getpwuid(os.getuid()).pw_name
+    queue = tmp_path / "queue"
+    for sub in (
+        "",
+        "todo",
+        ".claude_task_runner",
+        ".claude_task_runner/state",
+        ".claude_task_runner/sidecar",
+    ):
+        (queue / sub).mkdir(parents=True, exist_ok=True)
+    for path in (
+        queue,
+        queue / "todo",
+        queue / ".claude_task_runner",
+        queue / ".claude_task_runner" / "state",
+        queue / ".claude_task_runner" / "sidecar",
+    ):
+        path.chmod(mode)
+    s = _set_accounts(settings, [AccountSettings(name="work", config_dir="", linux_user=me)])
+    got = check_queue_perms_for_linux_users(s, queue)
+    assert got.status == status, got.remediation
+    if status is CheckStatus.FAIL:
+        assert "not group-writable (mode=0o750)" in got.remediation
+
+
 # ---------------------------------------------------------------------------
 # check_global_lock
 # ---------------------------------------------------------------------------

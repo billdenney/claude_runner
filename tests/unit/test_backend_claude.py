@@ -301,3 +301,29 @@ class TestDoctor:
         )
         names: list[Any] = [check().name for check in ClaudeBackend().doctor_checks(settings)]
         assert names == ["claude_binary", "effort_levels_cli"]
+
+
+class TestFindingASession:
+    def test_a_projects_tree_that_cannot_be_searched_holds_no_session(self, tmp_path: Path) -> None:
+        from claude_task_runner.backends.claude import session_jsonl_exists
+
+        projects = tmp_path / "projects"
+        (projects / "slug").mkdir(parents=True)
+        (projects / "slug" / "abc.jsonl").write_text("{}")
+        assert session_jsonl_exists("abc", claude_projects_dir=projects) is True
+        projects.chmod(0o000)
+        try:
+            assert session_jsonl_exists("abc", claude_projects_dir=projects) is False
+        finally:
+            projects.chmod(0o755)
+
+    @pytest.mark.parametrize("bad", ["", ".", "..", "../x", "a/b", "a\0b"])
+    def test_an_id_that_is_not_one_file_name_is_not_looked_up(
+        self, tmp_path: Path, bad: str
+    ) -> None:
+        from claude_task_runner.backends.claude import session_jsonl_exists
+
+        projects = tmp_path / "projects"
+        (projects / "slug").mkdir(parents=True)
+        (tmp_path / "x.jsonl").write_text("{}")
+        assert session_jsonl_exists(bad, claude_projects_dir=projects) is False
