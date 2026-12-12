@@ -998,3 +998,62 @@ class TestEveryAccountGetsTheSkills:
         assert removed.exit_code == 0, removed.stdout
         assert [p.name for p in (other / "skills").iterdir()] == []
         assert [p.name for p in (home_tmp / ".claude" / "skills").iterdir()] == []
+
+
+class TestAnotherUsersDirectoryTakesCopiesOnly:
+    """A symlink into the supervisor's package is a path that user may not be able to read."""
+
+    @pytest.fixture
+    def bobs(self, home_tmp: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        import pwd
+        from types import SimpleNamespace
+
+        from claude_task_runner.config import linux_user as linux_user_mod
+
+        home = tmp_path / "bobs-home"
+        monkeypatch.setattr(linux_user_mod, "current_username", lambda: "alice")
+        monkeypatch.setattr(pwd, "getpwnam", lambda name: SimpleNamespace(pw_dir=str(home)))
+        return home
+
+    @staticmethod
+    def _config(tmp_path: Path) -> Path:
+        path = tmp_path / "claude_runner.toml"
+        path.write_text(
+            '[usage]\nsource = "api"\n\n[[accounts]]\nname = "bob"\nconfig_dir = ""\n'
+            'linux_user = "bob"\n',
+            encoding="utf-8",
+        )
+        return path
+
+    def test_it_is_a_copy_while_the_supervisors_own_directory_is_a_symlink(
+        self, runner: CliRunner, home_tmp: Path, bobs: Path, tmp_path: Path
+    ) -> None:
+        result = runner.invoke(app, ["--yes", "--config", str(self._config(tmp_path))])
+        assert result.exit_code == 0, result.stdout
+        for name in SKILL_NAMES:
+            assert skill_state(home_tmp / ".claude" / "skills" / name) is SkillState.SYMLINKED
+            assert skill_state(bobs / ".claude" / "skills" / name) is SkillState.COPIED
+        assert "mode: copy (another user reads it)" in result.stdout
+
+    def test_a_symlink_an_earlier_install_left_there_is_replaced_by_a_copy(
+        self, runner: CliRunner, home_tmp: Path, bobs: Path, tmp_path: Path
+    ) -> None:
+        target = bobs / ".claude" / "skills"
+        target.mkdir(parents=True)
+        for name in SKILL_NAMES:
+            (target / name).symlink_to(_packaged_skill_dir(name))
+        result = runner.invoke(app, ["--yes", "--config", str(self._config(tmp_path))])
+        assert result.exit_code == 0, result.stdout
+        for name in SKILL_NAMES:
+            assert skill_state(target / name) is SkillState.COPIED
+        assert "replacing a symlink to" in result.stdout
+
+    def test_the_helper_names_only_another_users_directories(
+        self, home_tmp: Path, bobs: Path, tmp_path: Path
+    ) -> None:
+        from claude_task_runner.cli.install_skills_cmd import skills_copy_only
+
+        assert skills_copy_only(load_settings(self._config(tmp_path))) == {
+            bobs / ".claude" / "skills"
+        }
+        assert skills_copy_only(None) == set()
