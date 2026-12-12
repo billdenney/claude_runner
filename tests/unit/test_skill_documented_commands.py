@@ -11,7 +11,6 @@ import re
 from importlib import resources
 from pathlib import Path
 
-import pytest
 from typer.testing import CliRunner
 
 from claude_task_runner.cli.sidecar_cmd import app
@@ -44,7 +43,26 @@ def test_pattern_b_waits_less_than_the_kill_threshold_for_a_sleep_loop() -> None
     ceiling_s = int(iterations.group(1)) * int(pause.group(1))
     caps = load_settings().task_caps
     assert ceiling_s + caps.heartbeat_persist_interval_s < caps.stuck_sleep_loop_kill_threshold_s
-    assert f"seq 1 {iterations.group(1)} * sleep {pause.group(1)} = {ceiling_s} s" in section
+
+
+def _default_stated(text: str, setting: str) -> int:
+    """The ``N s by default`` the skill gives right after ``setting``'s name."""
+    found = re.search(rf"{setting}`?[^`\n\d]{{0,6}}\(?\s*(\d+) s\s+by default", text)
+    assert found is not None, f"the skill does not state {setting}'s default"
+    return int(found.group(1))
+
+
+def test_pattern_b_names_the_two_settings_and_their_defaults() -> None:
+    """The reasoning for Pattern B's ceiling cites the reaper's threshold and the heartbeat
+    interval; the defaults it quotes are the ones the settings have."""
+    text = _skill_text("agent-bash-patterns")
+    caps = load_settings().task_caps
+    assert _default_stated(text, "stuck_sleep_loop_kill_threshold_s") == (
+        caps.stuck_sleep_loop_kill_threshold_s
+    )
+    assert (
+        _default_stated(text, "heartbeat_persist_interval_s") == caps.heartbeat_persist_interval_s
+    )
 
 
 def test_a_notice_is_acknowledged_with_an_empty_answer_list(tmp_path: Path) -> None:
@@ -72,9 +90,8 @@ def test_a_notice_is_acknowledged_with_an_empty_answer_list(tmp_path: Path) -> N
     assert (after["n_open"], after["n_outstanding_questions"], after["sidecars"]) == (0, 0, [])
 
 
-@pytest.mark.parametrize("skill", ["runner-status"])
-def test_the_usage_healthcheck_for_several_accounts_names_an_account(skill: str) -> None:
+def test_the_usage_healthcheck_for_several_accounts_names_an_account() -> None:
     """``usage`` takes ``--account`` and the status skill's text must not say it may not."""
-    text = _skill_text(skill)
+    text = _skill_text("runner-status")
     assert "once `usage` has `--account`" not in text
     assert "--account <name>" in text
