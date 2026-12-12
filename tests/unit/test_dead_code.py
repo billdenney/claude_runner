@@ -68,12 +68,6 @@ VULTURE_ALLOWLIST: dict[tuple[str, str], str] = {
     ("cron/backoff.py", "next_check_at"): (
         "WatchdogDecision field; its docstring says `watchdog tick` does not read it"
     ),
-    ("capabilities.py", "SKILLS"): (
-        "Capability member, read by value (Task.needs_capabilities) and by iterating the registry"
-    ),
-    ("capabilities.py", "GIT_GUARD"): (
-        "Capability member, read by value (Task.needs_capabilities) and by iterating the registry"
-    ),
     ("cron/systemd_unit.py", "RELOADED_DIRECTIVES"): (
         "the directives START_DIRECTIVES leaves out; test_systemd_unit.py checks that "
         "every directive build_unit_text writes is in exactly one set"
@@ -156,6 +150,14 @@ def console_script_modules(pyproject: Path) -> list[str]:
     return sorted({target.split(":", 1)[0] for target in scripts.values()})
 
 
+def plugin_entry_modules(pyproject: Path) -> list[str]:
+    """The module half of each ``module:attribute`` in every ``[project.entry-points.*]``
+    group. The backends are found through such a group (ADR-0045), so what they import
+    is reachable although no module imports them by name."""
+    groups = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"].get("entry-points", {})
+    return sorted({t.split(":", 1)[0] for group in groups.values() for t in group.values()})
+
+
 # --- vulture --------------------------------------------------------------
 
 
@@ -180,8 +182,15 @@ class TestDeadCodeGate:
     def test_entry_points_are_the_console_scripts(self) -> None:
         assert console_script_modules(REPO_ROOT / "pyproject.toml") == [f"{PACKAGE}.cli"]
 
+    def test_the_plugin_entry_points_are_the_built_in_backends(self) -> None:
+        assert plugin_entry_modules(REPO_ROOT / "pyproject.toml") == [
+            f"{PACKAGE}.backends.agy",
+            f"{PACKAGE}.backends.claude",
+        ]
+
     def test_every_module_is_reachable_from_an_entry_point(self) -> None:
-        roots = console_script_modules(REPO_ROOT / "pyproject.toml")
+        pyproject = REPO_ROOT / "pyproject.toml"
+        roots = [*console_script_modules(pyproject), *plugin_entry_modules(pyproject)]
         modules = _package_modules(SRC_ROOT, PACKAGE)
         unreachable = sorted(set(modules) - import_closure(SRC_ROOT, PACKAGE, roots))
         unexplained = [m for m in unreachable if m not in UNREACHABLE_ALLOWLIST]
@@ -249,6 +258,18 @@ class TestImportClosureKnownAnswer:
             "pkg.orphan",
             "pkg.sub.orphan2",
         }
+
+    def test_plugin_entry_points_are_read_from_every_group(self, tmp_path: Path) -> None:
+        pyproject = tmp_path / "pyproject.toml"
+        pyproject.write_text(
+            '[project]\nname = "x"\n[project.entry-points."x.plugins"]\n'
+            'a = "pkg.a:A"\nb = "pkg.b.c:B"\n[project.entry-points."x.more"]\nc = "pkg.a:C"\n',
+            encoding="utf-8",
+        )
+        assert plugin_entry_modules(pyproject) == ["pkg.a", "pkg.b.c"]
+        bare = tmp_path / "bare.toml"
+        bare.write_text('[project]\nname = "x"\n', encoding="utf-8")
+        assert plugin_entry_modules(bare) == []
 
     def test_console_scripts_are_read_from_pyproject(self, tmp_path: Path) -> None:
         pyproject = tmp_path / "pyproject.toml"

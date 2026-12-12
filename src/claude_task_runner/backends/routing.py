@@ -61,10 +61,14 @@ def capability_refusal(
 ) -> Refusal | None:
     """Why ``backend`` will not run ``task`` on the account at ``config_dir``, or ``None``.
 
-    A task names what it needs (``needs_capabilities``); a capability the
-    backend cannot give this account is a refusal that names it and says why.
-    The task is not run degraded.
+    A task field the backend has no meaning for (:meth:`Backend.check_task`) is a
+    refusal. A task names what it needs (``needs_capabilities``); a capability the
+    backend cannot give this account is a refusal that names it and says why. The
+    task is not run degraded.
     """
+    unsupported = backend.check_task(task)
+    if unsupported is not None:
+        return unsupported
     provided = backend.capabilities(config_dir, settings)
     missing = provided.missing(task.needs_capabilities)
     if not missing:

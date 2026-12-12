@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -37,7 +37,8 @@ from claude_task_runner.usage.source import ClaudeUsageSource
 if TYPE_CHECKING:
     from pydantic import BaseModel
 
-    from claude_task_runner.config.schema import Settings
+    from claude_task_runner.config.schema import AccountSettings, Settings
+    from claude_task_runner.queue.schema import Task
     from claude_task_runner.usage.source import UsageSource
 
 logger = logging.getLogger(__name__)
@@ -240,7 +241,9 @@ class ClaudeBackend:
         """``claude --output-format=stream-json`` lines, as :func:`runner.stream.parse_lines`."""
         return parse_lines(lines, summary=summary)
 
-    def usage_source(self, settings: Settings, queue_path: Path, config_dir: str) -> UsageSource:
+    def usage_source(
+        self, settings: Settings, queue_path: Path, account: AccountSettings
+    ) -> UsageSource:
         """The account's source for ``[usage].source``: the ``/usage`` panel read
         through a TTY, the rate-limit headers of a probe request, or the API with
         the TTY as its fall-back.
@@ -260,6 +263,7 @@ class ClaudeBackend:
         from claude_task_runner.usage.oauth_token_file import oauth_token_path
         from claude_task_runner.usage.source import ApiThenTtyUsageSource
 
+        config_dir = account.config_dir
         mode = settings.usage.source
         try:
             long_lived = oauth_token_path(config_dir).exists()
@@ -347,6 +351,14 @@ class ClaudeBackend:
             )
             return Refusal(code, str(exc))
         return ModelResolution(model=model, effort=effort)
+
+    def check_task(self, task: Task) -> Refusal | None:
+        """``claude`` takes every field a task has."""
+        return None
+
+    def pools(self, table: Mapping[str, Any]) -> list[str]:
+        """``claude`` has one quota per account."""
+        return []
 
     def capabilities(self, config_dir: str, settings: Settings) -> Capabilities:
         """Everything: the skills load from ``~/.claude/skills`` and the operator's

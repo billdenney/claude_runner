@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
@@ -21,6 +21,12 @@ from claude_task_runner.doctor.checks import (
 from ._fake_backend import RecordingBackend, fake_entry_point
 
 
+class BrokenNamed(RecordingBackend):
+    """A sound backend that calls itself ``broken``, to be registered under that name."""
+
+    name: ClassVar[str] = "broken"
+
+
 @pytest.fixture(autouse=True)
 def fresh_registry() -> Iterator[None]:
     registry.reset()
@@ -35,7 +41,11 @@ def _install(monkeypatch: pytest.MonkeyPatch, *entries: Any) -> None:
 
 
 def _fresh_metadata(*extra: Any) -> tuple[Any, ...]:
-    return (fake_entry_point("claude", ClaudeBackend, dist="claude-task-runner"), *extra)
+    builtins = [
+        fake_entry_point(name, ClaudeBackend, dist="claude-task-runner", value=value)
+        for name, value in registry.BUILTIN_SPECS.items()
+    ]
+    return (*builtins, *extra)
 
 
 def _settings(*backends: str) -> Settings:
@@ -64,7 +74,7 @@ def test_stale_metadata_warns_and_says_to_reinstall(monkeypatch: pytest.MonkeyPa
     assert names[0] == "backends"
     result = check_backends(_settings("claude"))
     assert result.status is CheckStatus.WARN
-    assert "['claude']" in result.detail
+    assert str(sorted(registry.BUILTIN_SPECS)) in result.detail
     assert "Reinstall the package" in result.remediation
 
 
@@ -89,11 +99,17 @@ def test_another_backend_in_use_is_listed_with_who_receives_the_data(
 def test_a_backend_that_will_not_load_fails_naming_its_accounts_and_distribution(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    broken = fake_entry_point(
+    # The settings refuse a backend that does not load, so the doctor sees one only
+    # when it stopped loading after the settings were read: build them with the
+    # plugin sound, then break it.
+    sound = fake_entry_point("broken", BrokenNamed, dist="bad-plugin")
+    _install(monkeypatch, *_fresh_metadata(sound))
+    settings = _settings("claude", "broken", "broken")
+    registry.reset()
+    gone = fake_entry_point(
         "broken", RecordingBackend, dist="bad-plugin", value="no_such_module_zz:X"
     )
-    _install(monkeypatch, *_fresh_metadata(broken))
-    settings = _settings("claude", "broken", "broken")
+    _install(monkeypatch, *_fresh_metadata(gone))
     result = check_backends(settings)
     assert result.status is CheckStatus.FAIL
     assert result.detail == "1 backend(s) cannot be loaded"
@@ -101,3 +117,14 @@ def test_a_backend_that_will_not_load_fails_naming_its_accounts_and_distribution
     assert "bad-plugin" in result.remediation
     # Its own checks are left out; the registry check is what reports it.
     assert _names(settings) == ["backends", "claude_binary", "effort_levels_cli"]
+
+
+def test_the_settings_refuse_a_backend_that_will_not_load(monkeypatch: pytest.MonkeyPatch) -> None:
+    broken = fake_entry_point(
+        "broken", RecordingBackend, dist="bad-plugin", value="no_such_module_zz:X"
+    )
+    _install(monkeypatch, *_fresh_metadata(broken))
+    with pytest.raises(
+        ValueError, match=r"backend 'broken' from no_such_module_zz:X \(bad-plugin\)"
+    ):
+        _settings("claude", "broken")

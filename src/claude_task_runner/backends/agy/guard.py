@@ -234,5 +234,40 @@ def main(argv: Sequence[str], stdin_text: str) -> str:
         return DENY_ON_ERROR
 
 
+_SELF_TEST_CACHE: dict[tuple[str, int, int], str | None] = {}
+
+
+def _shell_payload(command: str) -> dict[str, Any]:
+    return {"toolCall": {"id": "self-test", "name": SHELL_TOOL, "args": {"CommandLine": command}}}
+
+
+def self_test(git_guard: str, *, run: Runner = subprocess.run) -> str | None:
+    """Why the operator's guard does not work as the adapter needs, or ``None``.
+
+    One benign command must be allowed and one forbidden command denied, so a
+    guard that is broken in either direction fails: one that denies everything
+    would stop every worker, and one that allows everything would gate nothing.
+    The answer is kept per (path, mtime, size) of the script, so it is checked
+    again when the script changes and not for every dispatch.
+    """
+    try:
+        info = Path(git_guard).stat()
+    except OSError as exc:
+        return f"the git guard {git_guard} cannot be read: {exc.strerror or exc}"
+    key = (git_guard, info.st_mtime_ns, info.st_size)
+    if key in _SELF_TEST_CACHE:
+        return _SELF_TEST_CACHE[key]
+    config = GuardConfig(git_guard=git_guard, allowed_tools=frozenset({SHELL_TOOL}), protected=())
+    benign = decide(_shell_payload("git status"), config, run=run)
+    forbidden = decide(_shell_payload("git push --force origin main"), config, run=run)
+    problem: str | None = None
+    if not benign.allow:
+        problem = f"the git guard denied a harmless command (git status): {benign.reason}"
+    elif forbidden.allow:
+        problem = "the git guard allowed a forbidden command (a force-push)"
+    _SELF_TEST_CACHE[key] = problem
+    return problem
+
+
 if __name__ == "__main__":  # pragma: no cover - exercised through the hook command in test_agy_root
     print(main(sys.argv[1:], sys.stdin.read()))

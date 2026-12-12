@@ -61,6 +61,7 @@ claude-task-runner = "claude_task_runner.cli:main"
 
 [project.entry-points."claude_task_runner.backends"]
 claude = "claude_task_runner.backends.claude:ClaudeBackend"
+agy = "claude_task_runner.backends.agy:AgyBackend"
 
 [project.urls]
 Homepage = "https://github.com/billdenney/claude_runner"

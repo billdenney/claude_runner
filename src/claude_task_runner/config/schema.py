@@ -762,6 +762,13 @@ class AccountSettings(_StrictModel):
     this account. ``None`` (the default) spawns as the supervisor's
     own user."""
 
+    pool: str | None = None
+    """The quota pool this account draws on, for a backend whose quota is shared by
+    model family (``agy``: ``gemini``, ``3p``). A declared ``agy`` account has none
+    and is expanded, when the settings load, into one account per pool, named
+    ``<name>.<pool>``, each with its own throttle state and caps (ADR-0045). ``None``
+    for a backend with one quota."""
+
     backend: str = "claude"
     """Which agent CLI serves this account: a name registered in the
     ``claude_task_runner.backends`` entry-point group (ADR-0045). A block with
@@ -1036,6 +1043,7 @@ class ResolvedAccount(_StrictModel):
     config_dir: str
     linux_user: str | None = None
     backend: str = "claude"
+    pool: str | None = None
     policy: AccountPolicy = Field(default_factory=AccountPolicy)
 
 
@@ -1195,6 +1203,42 @@ class Settings(_StrictModel):
         ]
         return new
 
+    @model_validator(mode="before")
+    @classmethod
+    def _expand_pooled_accounts(cls, data: object) -> object:
+        """Make one account per quota pool of a pooled backend (ADR-0045).
+
+        ``agy`` keeps two pools per login, each with its own weekly and five-hour
+        limit, and a task's model decides which pool it draws on. The supervisor's
+        throttle, caps, pause and affinity are per account, so an ``[[accounts]]``
+        block that names such a backend and no ``pool`` stands for one account per
+        pool, named ``<name>.<pool>`` and sharing the block's ``config_dir`` and
+        ``linux_user``. A block that names a ``pool`` is kept as written.
+        """
+        if not isinstance(data, dict) or not isinstance(data.get("accounts"), list):
+            return data
+        # Local import: the registry reads entry-point metadata.
+        from claude_task_runner.backends.registry import BackendLoadError, load_backend
+
+        tables = data.get("backends") if isinstance(data.get("backends"), dict) else {}
+        expanded: list[object] = []
+        for acct in data["accounts"]:
+            backend_name = acct.get("backend", "claude") if isinstance(acct, dict) else "claude"
+            pools: list[str] = []
+            if isinstance(acct, dict) and "pool" not in acct and backend_name != "claude":
+                try:
+                    table = tables.get(backend_name, {}) if isinstance(tables, dict) else {}
+                    pools = load_backend(str(backend_name)).pools(table or {})
+                except (BackendLoadError, ValueError):
+                    pools = []  # reported where the account's backend is validated
+            if not pools:
+                expanded.append(acct)
+                continue
+            expanded.extend(
+                {**acct, "name": f"{acct.get('name')}.{pool}", "pool": pool} for pool in pools
+            )
+        return {**data, "accounts": expanded}
+
     @model_validator(mode="after")
     def _validate_account_names_unique(self) -> Settings:
         names = [acct.name for acct in self.accounts]
@@ -1221,6 +1265,7 @@ class Settings(_StrictModel):
         # Local import: the registry reads entry-point metadata, which a settings
         # model that never names a backend has no need to touch at import.
         from claude_task_runner.backends.registry import (
+            BackendLoadError,
             backend_enabled,
             backend_names,
             load_backend,
@@ -1233,7 +1278,10 @@ class Settings(_StrictModel):
                 raise ValueError(
                     f"[backends.{table}] names no registered backend; the backends are: {listed}"
                 )
-            model = load_backend(table).settings_model
+            try:
+                model = load_backend(table).settings_model
+            except BackendLoadError as exc:
+                raise ValueError(str(exc)) from exc
             if model is not None:
                 try:
                     model.model_validate(values)

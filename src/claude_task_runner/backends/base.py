@@ -27,7 +27,7 @@ from claude_task_runner.capabilities import Capability
 if TYPE_CHECKING:
     from pydantic import BaseModel
 
-    from claude_task_runner.config.schema import Settings
+    from claude_task_runner.config.schema import AccountSettings, Settings
     from claude_task_runner.queue.schema import Task
     from claude_task_runner.runner.session import SpawnPlan
     from claude_task_runner.runner.stream import StreamSummary
@@ -153,9 +153,13 @@ class Backend(Protocol):
         each is yielded. The dispatcher ticks its heartbeat once per event."""
         ...
 
-    def usage_source(self, settings: Settings, queue_path: Path, config_dir: str) -> UsageSource:
+    def usage_source(
+        self, settings: Settings, queue_path: Path, account: AccountSettings
+    ) -> UsageSource:
         """The source of this account's quota readings (ADR-0045). ``queue_path``
-        is the queue directory, where a source may keep its captures."""
+        is the queue directory, where a source may keep its captures. A backend
+        with several quota pools gives each pool its own account (``account.pool``),
+        and so its own source."""
         ...
 
     def session_exists(self, session_id: str, config_dir: str) -> bool:
@@ -171,6 +175,18 @@ class Backend(Protocol):
         self, model: str, effort: str, settings: Settings
     ) -> ModelResolution | Refusal:
         """How this backend serves ``model`` at ``effort``, or why it will not."""
+        ...
+
+    def pools(self, table: Mapping[str, Any]) -> list[str]:
+        """The quota pools of this backend given its ``[backends.<name>]`` table: empty
+        for a backend with one quota, else one name per pool. An account that names a
+        pooled backend and no pool is expanded into one account per pool when the
+        settings load."""
+        ...
+
+    def check_task(self, task: Task) -> Refusal | None:
+        """Why this backend will not run ``task`` whatever the account: a field it
+        sets that has no meaning here (never silently ignored), or ``None``."""
         ...
 
     def capabilities(self, config_dir: str, settings: Settings) -> Capabilities:
@@ -203,6 +219,8 @@ def check_backend(backend: object, *, source: str) -> Backend:
             "usage_source",
             "prepare",
             "resolve_model",
+            "check_task",
+            "pools",
             "capabilities",
             "doctor_checks",
             "settings_model",

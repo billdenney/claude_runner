@@ -37,6 +37,7 @@ GROUP = "claude_task_runner.backends"
 
 BUILTIN_SPECS: dict[str, str] = {
     "claude": "claude_task_runner.backends.claude:ClaudeBackend",
+    "agy": "claude_task_runner.backends.agy:AgyBackend",
 }
 """The built-in backends, as they are registered in ``pyproject.toml``."""
 

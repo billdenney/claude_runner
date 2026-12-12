@@ -60,8 +60,12 @@ def _register(monkeypatch: pytest.MonkeyPatch, *entries: Any) -> None:
     monkeypatch.setattr(registry, "metadata", SimpleNamespace(entry_points=entry_points))
 
 
-def _builtin_entry() -> Any:
-    return fake_entry_point("claude", ClaudeBackend, dist="claude-task-runner")
+def _builtin_entries() -> list[Any]:
+    """What a fresh install's metadata lists: every built-in, from this distribution."""
+    return [
+        fake_entry_point(name, ClaudeBackend, dist="claude-task-runner", value=value)
+        for name, value in BUILTIN_SPECS.items()
+    ]
 
 
 class TestBuiltIns:
@@ -98,7 +102,7 @@ class TestStaleMetadata:
         assert load_backend("claude").name == "claude"
 
     def test_metadata_wins_over_the_table(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        _register(monkeypatch, _builtin_entry())
+        _register(monkeypatch, *_builtin_entries())
         assert stale_builtins() == []
         assert specs()["claude"].distribution == "claude-task-runner"
 
@@ -107,10 +111,10 @@ class TestPlugins:
     def test_a_plugin_package_registers_one_entry_and_loads(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        _register(monkeypatch, _builtin_entry(), fake_entry_point("recording", RecordingBackend))
+        _register(monkeypatch, *_builtin_entries(), fake_entry_point("recording", RecordingBackend))
         backend = load_backend("recording")
         assert isinstance(backend, RecordingBackend)
-        assert backend_names() == ["claude", "recording"]
+        assert backend_names() == ["agy", "claude", "recording"]
 
     def test_a_backend_loads_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _register(monkeypatch, fake_entry_point("recording", RecordingBackend))
@@ -120,7 +124,9 @@ class TestPlugins:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         _register(monkeypatch, fake_entry_point("recording", RecordingBackend))
-        with pytest.raises(BackendLoadError, match=r"no backend named 'nope'.*claude, recording"):
+        with pytest.raises(
+            BackendLoadError, match=r"no backend named 'nope'.*agy, claude, recording"
+        ):
             load_backend("nope")
 
     def test_one_name_from_two_distributions_names_both(
@@ -137,7 +143,7 @@ class TestPlugins:
             specs()
 
     def test_the_same_entry_twice_is_not_a_conflict(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        _register(monkeypatch, _builtin_entry(), _builtin_entry())
+        _register(monkeypatch, *_builtin_entries(), *_builtin_entries())
         assert load_backend("claude").name == "claude"
 
     def test_a_module_that_does_not_import_names_the_distribution(
@@ -178,7 +184,7 @@ class TestPlugins:
     ) -> None:
         _register(
             monkeypatch,
-            _builtin_entry(),
+            *_builtin_entries(),
             fake_entry_point("broken", RecordingBackend, value="no_such_module_zz:X"),
         )
         assert load_backend("claude").name == "claude"
@@ -209,7 +215,7 @@ class TestSettings:
     def test_a_backend_other_than_claude_must_be_switched_on(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        _register(monkeypatch, _builtin_entry(), fake_entry_point("recording", RecordingBackend))
+        _register(monkeypatch, *_builtin_entries(), fake_entry_point("recording", RecordingBackend))
         accounts = [{"name": "a", "config_dir": "", "backend": "recording"}]
         with pytest.raises(
             ValueError, match=r"which is off: set enabled = true in \[backends.recording\]"
