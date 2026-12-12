@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import pwd
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -19,9 +21,70 @@ from claude_task_runner.cron.install import (
     crontab_l,
     remove_block,
     replace_block,
+    require_plain_cron_path,
 )
 
 WATCHDOG = Path("/usr/local/lib/claude/watchdog.sh")
+
+
+def _current_user() -> str:
+    return pwd.getpwuid(os.getuid()).pw_name
+
+
+class TestCronPathCheck:
+    """The line holds the watchdog path unquoted; the rest of it is a shell command."""
+
+    @pytest.mark.parametrize(
+        "path", ["/usr/local/lib/w.sh", "/home/u-1/.cache/a_b+c@d=e:f,g/watchdog.sh"]
+    )
+    def test_a_plain_path_is_written_as_it_is(self, path: str) -> None:
+        assert require_plain_cron_path(Path(path)) == path
+        assert f"* * * * * {path}\n" in build_block(Path(path))
+
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            " ",
+            "\t",
+            "\n",
+            "%",
+            "$",
+            "'",
+            '"',
+            "\\",
+            ";",
+            "&",
+            "|",
+            "<",
+            ">",
+            "(",
+            ")",
+            "*",
+            "?",
+            "`",
+            "~",
+            "#",
+            "!",
+            "{",
+            "[",
+            "\u00e9",
+        ],
+    )
+    def test_a_path_the_line_cannot_carry_is_refused_naming_the_character(self, bad: str) -> None:
+        with pytest.raises(CrontabError) as excinfo:
+            build_block(Path(f"/opt/a{bad}b/watchdog.sh"))
+        assert repr(bad) in str(excinfo.value)
+        assert "cannot carry unquoted" in str(excinfo.value)
+
+    def test_the_install_plan_refuses_before_reading_the_crontab(self, tmp_path: Path) -> None:
+        """A percent sign in a crontab line is a newline: the command would be cut in two."""
+        marker = tmp_path / "crontab-was-run"
+        fake = tmp_path / "crontab"
+        fake.write_text(f'#!/usr/bin/env bash\ntouch "{marker}"\nexit 0\n')
+        fake.chmod(0o755)
+        with pytest.raises(CrontabError, match="'%'"):
+            build_install_plan(watchdog_path=Path("/opt/100%/w.sh"), crontab_executable=str(fake))
+        assert not marker.exists()
 
 
 class TestBuildBlock:
@@ -96,6 +159,11 @@ class TestCrontabSubprocess:
         * ``"denied"`` — exits 1 with a refusal on stderr, as ``cron.deny`` does.
         * ``"silent_failure"`` — exits 1 with nothing on stderr.
         * ``"locale"`` — like ``"empty"``, and records ``$LC_ALL`` in ``locale.txt``.
+        * ``"busybox_empty"`` — exits 1 with busybox's wording for the invoking user's missing
+          file (``crontab: can't open '<user>': No such file or directory``).
+        * ``"busybox_other_user"`` — the same wording for another user's name.
+        * ``"busybox_permission"`` — busybox's wording with another reason.
+        * ``"busybox_exit_2"`` — busybox's wording but exit status 2.
         """
         if mode == "empty":
             body = '#!/usr/bin/env bash\nif [ "$1" = "-l" ]; then echo "no crontab for user" 1>&2; exit 1; fi\nexit 0\n'
@@ -113,9 +181,19 @@ class TestCrontabSubprocess:
         elif mode == "broken":
             body = '#!/usr/bin/env bash\necho "kaboom" 1>&2\nexit 5\n'
         elif mode == "denied":
-            body = '#!/usr/bin/env bash\necho "You (bill) are not allowed to use this program (crontab)" 1>&2\nexit 1\n'
+            body = '#!/usr/bin/env bash\necho "You (user) are not allowed to use this program (crontab)" 1>&2\nexit 1\n'
         elif mode == "silent_failure":
             body = "#!/usr/bin/env bash\nexit 1\n"
+        elif mode.startswith("busybox_"):
+            who = "someone-else" if mode == "busybox_other_user" else _current_user()
+            reason = (
+                "Permission denied" if mode == "busybox_permission" else "No such file or directory"
+            )
+            status = 2 if mode == "busybox_exit_2" else 1
+            body = (
+                "#!/usr/bin/env bash\n"
+                f"echo \"crontab: can't open '{who}': {reason}\" 1>&2\nexit {status}\n"
+            )
         elif mode == "locale":
             body = (
                 "#!/usr/bin/env bash\n"
@@ -132,6 +210,19 @@ class TestCrontabSubprocess:
     def test_crontab_l_empty(self, tmp_path: Path) -> None:
         binary = self._make_fake_crontab(tmp_path, "empty")
         assert crontab_l(crontab_executable=str(binary)) == ""
+
+    def test_crontab_l_busybox_missing_crontab_is_empty(self, tmp_path: Path) -> None:
+        """busybox says ``can't open '<user>'`` where cron says ``no crontab for <user>``.
+        The wording is read from busybox 1.36.1's source (miscutils/crontab.c with
+        libbb/bb_cat.c and libbb/xfuncs_printf.c), not recorded from a run."""
+        binary = self._make_fake_crontab(tmp_path, "busybox_empty")
+        assert crontab_l(crontab_executable=str(binary)) == ""
+
+    @pytest.mark.parametrize("mode", ["busybox_other_user", "busybox_permission", "busybox_exit_2"])
+    def test_crontab_l_other_busybox_failures_are_errors(self, tmp_path: Path, mode: str) -> None:
+        binary = self._make_fake_crontab(tmp_path, mode)
+        with pytest.raises(CrontabError, match=r"crontab -l failed with code [12]"):
+            crontab_l(crontab_executable=str(binary))
 
     @pytest.mark.parametrize("mode", ["denied", "silent_failure", "broken"])
     def test_crontab_l_failure_is_an_error_not_an_empty_crontab(
