@@ -160,24 +160,48 @@ def resolve_add_dirs(
     return out
 
 
+def _existing_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _is_a_home_directory(path: Path) -> bool:
+    """Whether ``path`` is a user's home directory: the running user's, ``/root``, or one
+    directly under ``/home`` or ``/Users``."""
+    try:
+        if path == Path.home():
+            return True
+    except RuntimeError:  # no home directory can be determined
+        pass
+    return path == Path("/root") or path.parent in (Path("/home"), Path("/Users"))
+
+
 def _directory_named_by(path: Path) -> Path | None:
     """The existing directory a prompt path names, or the one that holds the file it names.
 
-    The only climb is from a file to its directory. A path whose directory
-    does not exist (a path under a directory the task will create, or a
-    stray token in prose) names nothing yet, so it is skipped: climbing past
-    the missing part would hand the agent whichever ancestor exists, up to
-    the user's home directory.
+    An existing directory names itself, and an existing file the directory that holds it. A
+    path that does not exist names a file only if its last part has a suffix (``report.md``),
+    and then its directory, if that exists; without one it may be a directory the task will
+    create, which names nothing yet, so it is skipped. Climbing past a missing part would
+    hand the agent whichever ancestor exists, up to the user's home directory.
 
-    Returns ``None`` too when the directory found is too coarse (``/`` and
-    the top-level directories such as ``/home``), which is almost certainly
-    a regex false positive.
+    Returns ``None`` too for the directories too coarse to be the point of a path in prose
+    (``/`` and the top-level ones such as ``/home``) and for a user's home directory, which
+    holds credentials and the agent's own configuration; a stray token is far more likely
+    than a deliberate grant of the whole of it.
     """
-    for candidate in (path, path.parent):
-        if _existing_dir(candidate):
-            if candidate == candidate.parent:
-                return None
-            if candidate.parent == Path(candidate.parent.anchor):
-                return None
-            return candidate
-    return None
+    if _existing_dir(path):
+        directory = path
+    elif path.suffix or _existing_file(path):
+        directory = path.parent
+        if not _existing_dir(directory):
+            return None
+    else:
+        return None
+    if directory == directory.parent or directory.parent == Path(directory.parent.anchor):
+        return None
+    if _is_a_home_directory(directory):
+        return None
+    return directory

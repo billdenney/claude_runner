@@ -224,6 +224,66 @@ class TestResolveAddDirs:
 
         assert result == [queue.resolve(), reports.resolve()]
 
+    def test_auto_detect_skips_a_missing_path_that_does_not_look_like_a_file(
+        self, tmp_path: Path
+    ) -> None:
+        """``/work/new_dir`` may be a directory the task will create; its parent is not offered."""
+        queue = tmp_path / "queue"
+        queue.mkdir()
+        work = tmp_path / "work"
+        work.mkdir()
+
+        result = resolve_add_dirs(_task(prompt=f"Create {work}/new_dir"), queue, auto_detect=True)
+
+        assert result == [queue.resolve()]
+
+    def test_auto_detect_adds_the_directory_of_an_existing_file_without_a_suffix(
+        self, tmp_path: Path
+    ) -> None:
+        queue = tmp_path / "queue"
+        queue.mkdir()
+        project = tmp_path / "work" / "project"
+        project.mkdir(parents=True)
+        (project / "Makefile").write_text("all:\n")
+
+        result = resolve_add_dirs(_task(prompt=f"Read {project}/Makefile"), queue, auto_detect=True)
+
+        assert result == [queue.resolve(), project.resolve()]
+
+    def test_auto_detect_never_adds_a_home_directory(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The home directory holds credentials and the agent's configuration: not through a
+        path to it, to a file in it, or to a directory the task has yet to create in it."""
+        queue = tmp_path / "queue"
+        queue.mkdir()
+        home = tmp_path / "homedir"
+        (home / "projects").mkdir(parents=True)
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+
+        prompt = (
+            f"See {home} and {home}/notes.txt and {home}/new_dir, then write {home}/projects/out.md"
+        )
+        result = resolve_add_dirs(_task(prompt=prompt), queue, auto_detect=True)
+
+        assert result == [queue.resolve(), (home / "projects").resolve()]
+
+    @pytest.mark.parametrize(
+        ("path", "expected"),
+        [
+            ("/home/u", True),
+            ("/Users/u", True),
+            ("/root", True),
+            ("/home/u/projects", False),
+            ("/srv/data", False),
+            ("/var/lib/x", False),
+        ],
+    )
+    def test_is_a_home_directory(self, path: str, expected: bool) -> None:
+        from claude_task_runner.runner.add_dirs import _is_a_home_directory
+
+        assert _is_a_home_directory(Path(path)) is expected
+
     def test_auto_detect_adds_a_named_directory_itself(self, tmp_path: Path) -> None:
         queue = tmp_path / "queue"
         queue.mkdir()
