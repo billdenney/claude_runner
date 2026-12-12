@@ -55,7 +55,12 @@ from typing import TYPE_CHECKING
 
 from claude_task_runner.backends.base import Refusal
 from claude_task_runner.backends.registry import BackendLoadError
-from claude_task_runner.backends.routing import backend_of, capability_refusal, model_refusal
+from claude_task_runner.backends.routing import (
+    account_server,
+    backend_of,
+    capability_refusal,
+    model_refusal,
+)
 from claude_task_runner.config.loader import AccountResolution, resolve_accounts
 from claude_task_runner.queue.schema import Task, TaskState
 from claude_task_runner.queue.store import (
@@ -325,6 +330,7 @@ def _pick_account(
     affined: str | None,
     resolution: AccountResolution,
     in_flight: Sequence[InFlightRecord] = (),
+    settings: Settings | None = None,
 ) -> _AccountPick:
     """Session affinity, then ``task.account`` pinning, then a free account.
 
@@ -340,9 +346,22 @@ def _pick_account(
     every request waits. A session host no longer in ``[[accounts]]`` is
     dropped with the ``queue restart-fresh`` hint (ADR-0024). A pin to an
     unknown account falls through to the unbound choice.
+
+    With ``settings`` and a queue that has an account on a backend other than
+    ``claude`` (ADR-0045), an account that may not take the task (its backend does
+    not serve the model or effort, or cannot give a capability the task needs) is
+    never picked, and an affinity or a pin that names one is declined with the
+    reason; the unbound choice takes the first account that may. Force bypasses
+    throttling and pauses, not eligibility: a request for a task that the first
+    free account's backend would refuse goes to one that serves it.
     """
     by_name = {acct.name: acct for acct in resolution.accounts}
     broken = {b.name: b for b in resolution.broken}
+    serves = account_server(task, settings) if settings is not None else None
+    if serves is not None:
+        for name in (affined, task.account):
+            if name in by_name and (why := serves(by_name[name])) is not None:
+                return _AccountPick(None, f"account {name!r} cannot take this task: {why}")
     if affined is not None:
         if affined in broken:
             return _AccountPick(
@@ -369,10 +388,20 @@ def _pick_account(
     if not by_name:
         return _AccountPick(None, "no account can take tasks")
     in_flight = list(in_flight)
-    for acct in by_name.values():
+    candidates = list(by_name.values())
+    if serves is not None:
+        reasons = {a.name: serves(a) for a in candidates}
+        candidates = [a for a in candidates if reasons[a.name] is None]
+        if not candidates:
+            return _AccountPick(
+                None,
+                "no account can take this task: "
+                + "; ".join(f"{name}: {why}" for name, why in reasons.items()),
+            )
+    for acct in candidates:
         if account_in_flight_count(acct.name, in_flight) < acct.policy.concurrency.max_concurrency:
             return _AccountPick(acct)
-    return _AccountPick(next(iter(by_name.values())))
+    return _AccountPick(candidates[0])
 
 
 def tick_consume(
@@ -562,7 +591,7 @@ def tick_consume(
         #   does not load, say) takes none, forced or not (ADR-0035): a
         #   request bound to one waits.
         affined = state.session_host_account() if state is not None else None
-        pick = _pick_account(task, affined, resolution, in_flight)
+        pick = _pick_account(task, affined, resolution, in_flight, settings)
         if pick.account is None:
             if pick.drop:
                 logger.warning("force-dispatch %s: %s; dropping request", task.id, pick.reason)
@@ -708,7 +737,9 @@ def dispatch_synchronously(
     # both are set. A session opened on account X is invisible to
     # claude running with account Y's CLAUDE_CONFIG_DIR, so this is
     # a correctness gate, not a policy choice.
-    pick = _pick_account(task, state.session_host_account(), resolve_accounts(settings))
+    pick = _pick_account(
+        task, state.session_host_account(), resolve_accounts(settings), settings=settings
+    )
     if pick.account is None:
         raise ForceDispatchError(f"task {task.id}: {pick.reason}")
     picked = pick.account

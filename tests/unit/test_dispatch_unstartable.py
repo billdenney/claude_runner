@@ -29,7 +29,7 @@ from unittest.mock import patch
 import pytest
 
 from claude_task_runner.backends.base import Backend, ModelResolution
-from claude_task_runner.backends.claude import session_jsonl_exists
+from claude_task_runner.backends.claude import ClaudeBackend, session_jsonl_exists
 from claude_task_runner.clock import FakeClock
 from claude_task_runner.config.loader import load_defaults, load_settings
 from claude_task_runner.config.schema import (
@@ -191,7 +191,7 @@ def _dispatch(
         persist_state=True,
         adopt_workers=adopt_workers,
         spawn_gate=spawn_gate,
-        backend=backend,
+        backend=backend if backend is not None else ClaudeBackend(),
         resolution=resolution,
     )
 

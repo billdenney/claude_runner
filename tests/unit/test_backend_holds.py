@@ -10,7 +10,7 @@ These tests run the selector over several ticks.
 from __future__ import annotations
 
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, ClassVar
@@ -31,13 +31,14 @@ from claude_task_runner.capabilities import Capability
 from claude_task_runner.clock import RealClock
 from claude_task_runner.config.loader import load_defaults
 from claude_task_runner.config.schema import ResolvedAccount, SessionSettings, Settings
-from claude_task_runner.queue.schema import Task
+from claude_task_runner.queue.schema import Task, TaskState
 from claude_task_runner.queue.store import (
     load_state,
     queue_runtime_dir,
     state_path_for,
     task_path_for,
     todo_dir,
+    write_state_atomic,
     write_task_atomic,
 )
 from claude_task_runner.runner import dispatcher as dispatcher_mod
@@ -64,7 +65,6 @@ class PluginBackend(RecordingBackend):
 
 @pytest.fixture(autouse=True)
 def plugin_registered(monkeypatch: pytest.MonkeyPatch) -> Any:
-    registry.reset()
     PluginBackend.provides = frozenset({Capability.SKILLS})
     entries = [
         fake_entry_point("claude", ClaudeBackend, dist="claude-task-runner"),
@@ -76,7 +76,6 @@ def plugin_registered(monkeypatch: pytest.MonkeyPatch) -> Any:
         SimpleNamespace(entry_points=lambda *, group: list(entries) if group == GROUP else []),
     )
     yield
-    registry.reset()
 
 
 def _settings(*, accounts: list[dict[str, Any]] | None = None) -> Settings:
@@ -114,7 +113,7 @@ def _tick(queue_dir: Path, settings: Settings) -> list[str]:
         [],
         set(),
         effort_levels=settings.effort_levels,
-        servable=orch_mod._servable_by(settings),
+        servable=orch_mod._servable_by(settings, queue_dir=queue_dir, now=NOW),
         now=NOW,
     )
     return [t.id for t in admitted]
@@ -190,7 +189,7 @@ class TestAHoldFromTheBackendStaysUntilSomeAccountCanTakeTheTask:
     def test_a_queue_of_claude_accounts_gets_no_filter_and_no_servable_check(self) -> None:
         settings = _settings(accounts=[{"name": "a", "config_dir": "", "backend": "claude"}])
         assert account_server(Task(id="t1", title="t", prompt="p"), settings) is None
-        assert orch_mod._servable_by(settings) is None
+        assert orch_mod._servable_by(settings, queue_dir=Path(), now=NOW) is None
 
 
 class TestABackendThatCannotBeUsed:
@@ -279,3 +278,145 @@ class TestSeveralRefusals:
 
         only = Refusal(RefusalCode.EFFORT_UNSUPPORTED, "z")
         assert combine([("a", only)]) is only
+
+
+class TestAPinAnAffinityAndBrokenAccounts:
+    """A task bound to an account that refuses it is held with a reason naming the
+    account and why, not declined again every tick; a broken account is not a way out."""
+
+    TWO: ClassVar[list[dict[str, Any]]] = [
+        {"name": "p", "config_dir": "", "backend": "plugin"},
+        {"name": "native", "config_dir": "", "backend": "claude"},
+    ]
+
+    def test_a_task_pinned_to_the_account_that_refuses_it_is_held_naming_it(
+        self, queue_dir: Path
+    ) -> None:
+        task = Task(id="t1", title="t", prompt="p", account="p")
+        write_task_atomic(task, task_path_for(queue_dir, "t1"))
+        settings = _settings(accounts=self.TWO)
+        assert _tick(queue_dir, settings) == []
+        reason = load_state(state_path_for(queue_dir, "t1")).deferred_reason
+        assert reason is not None
+        assert reason.startswith(
+            NO_BACKEND_HOLD_PREFIX + "pinned account 'p' cannot take this task"
+        )
+        assert "git_guard" in reason
+        for _ in range(2):  # held, not re-parked
+            assert _tick(queue_dir, settings) == []
+        # Pinned to the account that serves it, it goes.
+        write_task_atomic(
+            Task(id="t1", title="t", prompt="p", account="native"), task_path_for(queue_dir, "t1")
+        )
+        assert _tick(queue_dir, settings) == ["t1"]
+
+    def test_a_session_whose_host_account_refuses_the_task_is_held_until_the_affinity_expires(
+        self, queue_dir: Path
+    ) -> None:
+        task = Task(id="t1", title="t", prompt="p")
+        write_task_atomic(task, task_path_for(queue_dir, "t1"))
+        state = TaskState(
+            task_id="t1",
+            status="failed",
+            session_id="sess-1",
+            session_account="p",
+            last_finished_at=NOW,
+        )
+        write_state_atomic(state, state_path_for(queue_dir, "t1"))
+        settings = _settings(accounts=self.TWO)
+        assert _tick(queue_dir, settings) == []
+        reason = load_state(state_path_for(queue_dir, "t1")).deferred_reason
+        assert reason is not None and "session host account 'p' cannot take this task" in reason
+        # Past the affinity's TTL routing starts fresh on any account, and so does the gate.
+        later = NOW + timedelta(seconds=settings.dispatch.affinity_ttl_seconds + 60)
+        assert [
+            t.id
+            for t in orch_mod._eligible_candidates(
+                queue_dir,
+                [],
+                set(),
+                effort_levels=settings.effort_levels,
+                servable=orch_mod._servable_by(settings, queue_dir=queue_dir, now=later),
+                now=later,
+            )
+        ] == ["t1"]
+
+    def test_a_broken_account_that_could_serve_does_not_release_the_task(
+        self, queue_dir: Path
+    ) -> None:
+        task = Task(id="t1", title="t", prompt="p")
+        settings = _settings(accounts=self.TWO)
+        assert hold_reason(task, settings) is None  # the native account serves it
+        held = hold_reason(task, settings, broken={"native"})
+        assert held is not None and held.startswith(NO_BACKEND_HOLD_PREFIX)
+        assert "git_guard" in held and "native" not in held
+
+    def test_with_every_account_broken_the_task_is_not_held_for_it(self) -> None:
+        # Routing names each broken account in its decline; the task has nothing wrong.
+        settings = _settings(accounts=self.TWO)
+        assert (
+            hold_reason(Task(id="t1", title="t", prompt="p"), settings, broken={"p", "native"})
+            is None
+        )
+
+
+class TestForceDispatchPicksAnAccountThatServes:
+    TWO: ClassVar[list[dict[str, Any]]] = TestAPinAnAffinityAndBrokenAccounts.TWO
+
+    def test_the_first_free_account_that_refuses_is_passed_over(self) -> None:
+        from claude_task_runner.config.loader import resolve_accounts
+        from claude_task_runner.runner.force_dispatch import _pick_account
+
+        settings = _settings(accounts=self.TWO)
+        task = Task(id="t1", title="t", prompt="p")
+        picked = _pick_account(task, None, resolve_accounts(settings), settings=settings)
+        assert picked.account is not None and picked.account.name == "native"
+        # With no filter it would have been the first, which refuses the task.
+        assert _pick_account(task, None, resolve_accounts(settings)).account.name == "p"  # type: ignore[union-attr]
+
+    def test_an_affinity_or_a_pin_that_names_the_account_that_refuses_is_declined_with_why(
+        self,
+    ) -> None:
+        from claude_task_runner.config.loader import resolve_accounts
+        from claude_task_runner.runner.force_dispatch import _pick_account
+
+        settings = _settings(accounts=self.TWO)
+        resolution = resolve_accounts(settings)
+        for affined, pinned in (("p", None), (None, "p")):
+            task = Task(id="t1", title="t", prompt="p", account=pinned)
+            got = _pick_account(task, affined, resolution, settings=settings)
+            assert got.account is None
+            assert "account 'p' cannot take this task" in got.reason
+
+    def test_no_account_that_serves_names_each_refusal(self) -> None:
+        from claude_task_runner.config.loader import resolve_accounts
+        from claude_task_runner.runner.force_dispatch import _pick_account
+
+        settings = _settings(accounts=[self.TWO[0]])
+        got = _pick_account(
+            Task(id="t1", title="t", prompt="p"),
+            None,
+            resolve_accounts(settings),
+            settings=settings,
+        )
+        assert got.account is None
+        assert got.reason.startswith("no account can take this task: p: ")
+
+    def test_the_request_is_not_lost_it_goes_to_the_account_that_serves(
+        self, queue_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from claude_task_runner.clock import RealClock
+        from claude_task_runner.runner import force_dispatch as fd_mod
+
+        task = Task(id="t1", title="t", prompt="p")
+        write_task_atomic(task, task_path_for(queue_dir, "t1"))
+        fd_mod.write_request(queue_dir, "t1")
+        settings = _settings(accounts=self.TWO)
+        spawned: list[dict[str, Any]] = []
+        monkeypatch.setattr(fd_mod, "_spawn_dispatch_thread", lambda **kw: spawned.append(kw))
+        n = fd_mod.tick_consume(
+            queue_dir=queue_dir, settings=settings, clock=RealClock(), in_flight_slots={}
+        )
+        assert n == 1
+        assert [kw["account"] for kw in spawned] == ["native"]
+        assert not fd_mod.request_path(queue_dir, "t1").exists()

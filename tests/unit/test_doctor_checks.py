@@ -1811,8 +1811,8 @@ def test_check_watchdog_cron_queue_behind_an_unsearchable_directory(
 @pytest.fixture
 def fresh_install() -> Iterator[None]:
     """The installed entry-point metadata lists the built-in backends, as a fresh
-    install's does (an editable install made before they existed does not, and the
-    doctor then adds a ``backends`` warning)."""
+    install's does (an editable install from before the entry points were declared
+    lacks them, and the doctor then adds a ``backends`` warning)."""
     with patch("claude_task_runner.backends.registry.stale_builtins", return_value=[]):
         yield
 

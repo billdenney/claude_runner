@@ -15,7 +15,8 @@ Subprocess lifecycle:
    task ``deferred`` with a back-off cooldown, 66 and 79 park it on an input
    or review hold, anything else is a failed run
    (:func:`runner.hooks.classify_pre_dispatch`, ADR-0042).
-2. Build argv via :func:`build_argv` (uses :class:`SpawnPlan`).
+2. Build argv through the account's backend (:meth:`backends.base.Backend.build_argv`,
+   from the :class:`SpawnPlan`).
 3. ``Popen`` with ``stdout=PIPE``, line-buffered text mode, and
    ``start_new_session=True`` so a cap-kill can signal the whole
    process group. The pid is then persisted to state for the
@@ -71,7 +72,6 @@ from claude_task_runner.backends.base import (
     ModelResolution,
     SpawnRequest,
 )
-from claude_task_runner.backends.claude import ClaudeBackend
 from claude_task_runner.clock import Clock, utc_from_timestamp
 from claude_task_runner.config.linux_user import current_username as _resolve_self_user
 from claude_task_runner.config.paths import ConfigDirError, TaskPathError, user_home
@@ -116,9 +116,6 @@ from claude_task_runner.runner.stream import (
 ParseLines = Callable[..., Iterator[Any]]
 """``Backend.parse_lines``: ``(lines, *, summary) -> events``."""
 
-_DEFAULT_BACKEND: Backend = ClaudeBackend()
-"""The backend of a caller that names none: the runner's original, ``claude``."""
-
 logger = logging.getLogger(__name__)
 
 # After this many heartbeat-persist failures within a single dispatch
@@ -152,31 +149,6 @@ class DispatchOutcome:
     run_record: RunRecord
     new_state: TaskState
     summary: StreamSummary
-
-
-def build_argv(
-    task: Task,
-    plan: SpawnPlan,
-    *,
-    claude_executable: str = "claude",
-    add_dirs: list[Path] | None = None,
-) -> list[str]:
-    """The ``claude`` worker's argv: :meth:`backends.claude.ClaudeBackend.build_argv`.
-
-    Kept so callers and tests that build one attempt's argv directly do not
-    change. The dispatcher builds argv through the account's backend
-    (:func:`_task_spawn`).
-    """
-    return ClaudeBackend().build_argv(
-        SpawnRequest(
-            task=task,
-            plan=plan,
-            executable=claude_executable,
-            add_dirs=list(add_dirs or []),
-            model=task.model,
-            effort=task.effort,
-        )
-    )
 
 
 def _read_lines(stream: Iterable[str | None]) -> Iterable[str | None]:
@@ -2104,13 +2076,12 @@ def dispatch(
     adopt_workers: bool = False,
     spawn_gate: SpawnGate | None = None,
     on_park: Callable[[TaskState, str], None] | None = None,
-    backend: Backend | None = None,
+    backend: Backend,
     resolution: ModelResolution | None = None,
 ) -> DispatchOutcome:
     """Run one attempt for ``task`` and return the resulting state delta.
 
-    ``backend`` is the agent CLI the account runs (ADR-0045); ``None`` is
-    ``claude``. ``resolution`` is how that backend serves the task's (model,
+    ``backend`` is the agent CLI the account runs (ADR-0045). ``resolution`` is how that backend serves the task's (model,
     effort) (:meth:`backends.base.Backend.resolve_model`), which the worker is
     started with and the log names when it differs from the task's; ``None`` is
     the task's own pair. ``claude_executable`` and ``claude_config_dir`` keep their names
@@ -2173,7 +2144,6 @@ def dispatch(
     # the checks run before the ``running`` write below, and a process that
     # fails to start after it replaces that write, so no task is left
     # ``running`` with no worker.
-    backend = backend if backend is not None else _DEFAULT_BACKEND
     resolution = resolution if resolution is not None else ModelResolution(task.model, task.effort)
     if (resolution.model, resolution.effort) != (task.model, task.effort):
         logger.info(
@@ -2737,12 +2707,11 @@ def adopt_worker(
     account: str | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     on_park: Callable[[TaskState, str], None] | None = None,
-    backend: Backend | None = None,
+    backend: Backend,
 ) -> DispatchOutcome:
     """Monitor a worker this supervisor did NOT spawn, to completion.
 
-    ``backend`` is the one that wrote the worker's stream log (``None``:
-    ``claude``); it reads the log back.
+    ``backend`` is the one that wrote the worker's stream log; it reads the log back.
 
     ADR-0025 startup adoption. Given a ``state`` that is ``"running"``
     with a live ``pid`` and a present ``log_path``, this re-attaches to
@@ -2898,7 +2867,7 @@ def adopt_worker(
             heartbeat_persist_fn=_persist_heartbeat,
             cap_kill=cap_kill,
             session_persist_fn=_persist_session,
-            parse=(backend if backend is not None else _DEFAULT_BACKEND).parse_lines,
+            parse=backend.parse_lines,
             backlog=backlog,
             backlog_written_at=_last_log_write_at(
                 log_path,
@@ -2934,9 +2903,7 @@ def adopt_worker(
     # The tailer exits once the pid is gone; re-read the full log so the
     # summary reflects the worker's final flush (the live tailer may stop
     # one read short of the terminal result event).
-    summary = _reparse_stdout_file(
-        log_path, (backend if backend is not None else _DEFAULT_BACKEND).parse_lines
-    )
+    summary = _reparse_stdout_file(log_path, backend.parse_lines)
     stderr_tail = _read_stderr_tail(_stderr_path_for_stdout_log(log_path))
     finished_at = clock.now()
 
@@ -2969,12 +2936,11 @@ def finalize_exited_worker(
     account: str | None = None,
     require_result: bool = True,
     cap_violation: caps_mod.CapViolation | None = None,
-    backend: Backend | None = None,
+    backend: Backend,
 ) -> DispatchOutcome | None:
     """Record the run of a file-backed worker that exited with no supervisor watching.
 
-    ``backend`` is the one that wrote the worker's stream log (``None``:
-    ``claude``); it reads the log back.
+    ``backend`` is the one that wrote the worker's stream log; it reads the log back.
 
     ADR-0025 startup adoption covers a worker that is still alive when the
     next supervisor starts. A worker can also *finish* in the restart gap:
@@ -3002,9 +2968,7 @@ def finalize_exited_worker(
     """
     log_path = Path(state.log_path) if state.log_path is not None else None
     summary = (
-        _reparse_stdout_file(
-            log_path, (backend if backend is not None else _DEFAULT_BACKEND).parse_lines
-        )
+        _reparse_stdout_file(log_path, backend.parse_lines)
         if log_path is not None
         else StreamSummary()
     )

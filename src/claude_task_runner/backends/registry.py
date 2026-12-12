@@ -61,11 +61,6 @@ class BackendSpec:
 _loaded: dict[str, Backend] = {}
 
 
-def reset() -> None:
-    """Forget the backends loaded so far (tests that change the registered set)."""
-    _loaded.clear()
-
-
 def _scan() -> tuple[dict[str, BackendSpec], dict[str, str]]:
     """The registered backends and the names that cannot be resolved, with why.
 

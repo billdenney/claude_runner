@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 import yaml
 
+from claude_task_runner.backends import registry as backend_registry
 from claude_task_runner.clock import FakeClock
 from claude_task_runner.config.loader import load_settings
 from claude_task_runner.config.schema import Settings
@@ -78,6 +79,13 @@ def _worker_probe_off_host_proc(monkeypatch: pytest.MonkeyPatch) -> None:
     tree, or back to ``/proc`` for processes they start.
     """
     monkeypatch.setattr(dispatcher_mod, "_PROC_ROOT", _NO_PROC)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_backend_registry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each test loads its backends afresh: the registry caches what it loaded, and a
+    test that changes the registered set must not see (or leave) another's."""
+    monkeypatch.setattr(backend_registry, "_loaded", {})
 
 
 @pytest.fixture

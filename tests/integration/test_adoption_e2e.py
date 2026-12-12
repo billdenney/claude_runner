@@ -21,6 +21,7 @@ from pathlib import Path
 
 import pytest
 
+from claude_task_runner.backends.claude import ClaudeBackend
 from claude_task_runner.clock import RealClock
 from claude_task_runner.config.loader import load_settings
 from claude_task_runner.config.schema import TaskCapsSettings
@@ -91,6 +92,7 @@ def test_adopt_real_worker_to_completion(queue_dir: Path) -> None:
     state = _seed_running(queue_dir, task, log, pid)
 
     outcome = adopt_worker(
+        backend=ClaudeBackend(),
         task=task,
         state=state,
         queue_dir=queue_dir,
@@ -132,6 +134,7 @@ def test_adopt_real_worker_crash_no_result_failed(queue_dir: Path) -> None:
     state = _seed_running(queue_dir, task, log, pid)
 
     outcome = adopt_worker(
+        backend=ClaudeBackend(),
         task=task,
         state=state,
         queue_dir=queue_dir,
@@ -164,6 +167,7 @@ def test_adopt_waits_for_live_worker_then_finalizes(queue_dir: Path) -> None:
 
     start = time.monotonic()
     outcome = adopt_worker(
+        backend=ClaudeBackend(),
         task=task,
         state=state,
         queue_dir=queue_dir,

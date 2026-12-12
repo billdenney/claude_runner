@@ -1,10 +1,10 @@
-"""The claude backend's account environment and preparation against the code they replaced.
+"""The claude backend's account environment and preparation against literal copies.
 
-``ClaudeBackend.account_env`` and ``prepare`` took over what ``_account_spawn`` and
-``_task_spawn`` did inline before ADR-0045. The two functions below are that code, copied
-from the last commit before the interface, so a claude-only deployment is checked against
-what it ran, not against expectations written beside the new code. (The argv has the
-same oracle in ``test_backend_claude.py``.)
+``ClaudeBackend.account_env`` and ``prepare`` do what ``_account_spawn`` and
+``_task_spawn`` did inline. The two functions below are that code, copied from the last
+commit before ADR-0045, so a claude-only deployment is checked against what it ran, not
+against expectations written beside the backend. (The argv has the same oracle in
+``test_backend_claude.py``.)
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ from claude_task_runner.usage.oauth_token_file import read_long_lived_token
 def old_account_spawn(
     claude_config_dir: str, linux_user: str | None
 ) -> tuple[dict[str, str] | None, list[str]]:
-    """``_account_spawn`` as it was before the backend interface."""
+    """The oracle: ``_account_spawn`` of ``runner/dispatcher.py`` at the last commit before ADR-0045."""
     spawn_env: dict[str, str] | None = None
     if claude_config_dir:
         try:
@@ -165,8 +165,7 @@ def test_the_worker_environment_and_sudo_prefix_are_what_they_were(
 def test_dispatch_pins_home_for_another_user_before_anything_else_it_exports(
     tmp_path: Path, home: Path, bob_lives_in: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The change from the old code: where the worker's claude keeps its state no longer
-    depends on a sudoers policy (env_reset gives the target user's HOME, but a policy
+    """Where the worker's claude keeps its state does not depend on a sudoers policy (env_reset gives the target user's HOME, but a policy
     that keeps the caller's would not), so what the planner and the readers resolve
     (``~bob/.claude``) is where claude looks."""
     monkeypatch.setattr(dispatcher_mod, "_resolve_self_user", lambda: "alice")
@@ -181,12 +180,12 @@ def test_dispatch_pins_home_for_another_user_before_anything_else_it_exports(
     assert dispatcher_mod._account_spawn(ClaudeBackend(), "", "alice") == (None, [])
 
 
-def test_the_supervisors_own_token_no_longer_crosses_the_sudo_boundary(
+def test_the_supervisors_own_token_does_not_cross_the_sudo_boundary(
     tmp_path: Path, home: Path, bob_lives_in: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The one difference from the code this replaced, and a correction.
+    """The one place the backend differs from the oracle: the supervisor's own token stays home.
 
-    The old code tested ``"CLAUDE_CODE_OAUTH_TOKEN" in spawn_env`` on a copy of the
+    The oracle tests ``"CLAUDE_CODE_OAUTH_TOKEN" in spawn_env`` on a copy of the
     supervisor's whole environment, so a supervisor that had the variable set
     forwarded its own token to the worker of another Linux user whenever that account
     had no ``oauth-token`` file of its own: the other user's worker ran on the

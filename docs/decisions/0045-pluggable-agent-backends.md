@@ -418,9 +418,10 @@ the operator's, and this ADR deploys nothing.
   the previous `build_argv` kept in the test as a literal oracle, and asserts the
   new `ClaudeBackend` produces the identical list, and the same environment and
   sudo prefix.
-- `runner.dispatcher.build_argv` stays as a wrapper over the `claude` backend, so
-  the existing `TestBuildArgv` cases run unchanged. The `claude_shim` test
-  executable and every `claude_executable=` keyword keep working.
+- The dispatcher builds the argv through the account's backend; there is no
+  `claude`-only builder beside it. The `TestBuildArgv` cases build it through
+  `ClaudeBackend`. The `claude_shim` test executable and every `claude_executable=`
+  keyword keep working.
 - The `usage` command group, `install-skills`, and `[usage].source` remain
   `claude`-specific and are documented as such; an `agy` account is read by its
   backend's source.

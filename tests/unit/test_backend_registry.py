@@ -43,13 +43,6 @@ class FutureBackend(RecordingBackend):
     api_version: ClassVar[int] = API_VERSION + 1
 
 
-@pytest.fixture(autouse=True)
-def fresh_registry() -> Any:
-    registry.reset()
-    yield
-    registry.reset()
-
-
 def _register(monkeypatch: pytest.MonkeyPatch, *entries: Any) -> None:
     """Make the metadata list exactly ``entries`` for the group."""
 
@@ -78,8 +71,8 @@ class TestBuiltIns:
 
     def test_the_installed_metadata_lists_the_built_ins(self) -> None:
         # CI installs the package fresh, so its metadata carries the entry points.
-        # An editable install made before they existed does not; the supervisor
-        # still loads the built-ins from the table, and the doctor says to reinstall.
+        # An editable install made before the entry points were declared lacks them; the
+        # supervisor loads the built-ins from the table, and the doctor says to reinstall.
         if stale_builtins() and not os.environ.get("CI"):
             pytest.skip("the installed entry-point metadata predates the built-in backends")
         assert stale_builtins() == []
@@ -138,7 +131,7 @@ class TestPlugins:
         # The clash is reported for the name; every other backend and the listing work.
         assert "claude" not in registry._scan()[0]
         assert list(clashes()) == ["claude"]
-        assert "claude" in backend_names()
+        assert backend_names() == sorted(registry.BUILTIN_SPECS)
 
     def test_a_clash_fails_only_a_queue_that_names_the_backend(
         self, monkeypatch: pytest.MonkeyPatch
@@ -282,5 +275,7 @@ class TestSupervisorStart:
         ):
             result = CliRunner().invoke(app, ["supervisor", "start", "--queue", str(queue)])
         assert result.exit_code == 78
-        assert "backend 'broken' from no_such_module_zz:X (bad-plugin)" in result.stdout
+        assert "configuration error: backend 'broken' from no_such_module_zz:X (bad-plugin)" in (
+            result.stdout
+        )
         assert not (queue / ".claude_task_runner").exists()

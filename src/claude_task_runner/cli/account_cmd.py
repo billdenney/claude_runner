@@ -340,7 +340,7 @@ def _print_account(
     util_w_s = f"{row['last_weekly_util_pct']}%" if row["state"] is not None else "—"
     console.print(literal(styled(decl.name, "bold"), paused_tag))
     if decl.backend != "claude":
-        # A claude-only queue's listing stays as it was.
+        # The backend is named only where it is not the default.
         console.print(literal("  backend:         ", decl.backend))
     console.print(literal("  config_dir:      ", decl.config_dir or "(default ~/.claude)"))
     if decl.linux_user:

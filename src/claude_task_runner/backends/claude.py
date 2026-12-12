@@ -1,11 +1,10 @@
 """The ``claude`` backend: Anthropic's Claude Code CLI (ADR-0045).
 
-Its argv is what the runner has always passed to ``claude --print``, an
-account's environment is ``CLAUDE_CONFIG_DIR`` and its long-lived OAuth token,
-and a session is a JSONL under the account's own config directory.
-``tests/unit/test_backend_claude.py`` and ``tests/unit/test_claude_spawn_oracle.py``
-pin all three against literal copies of the code that built them before the
-interface.
+Its argv is ``claude --print`` with the task's flags, an account's environment is
+``CLAUDE_CONFIG_DIR`` and its long-lived OAuth token, and a session is a JSONL under
+the account's own config directory. ``tests/unit/test_backend_claude.py`` and
+``tests/unit/test_claude_spawn_oracle.py`` pin all three against literal copies of
+the inline code of ``runner/dispatcher.py`` at the last commit before ADR-0045.
 """
 
 from __future__ import annotations
@@ -117,7 +116,7 @@ def session_jsonl_exists(session_id: str, *, claude_projects_dir: Path) -> bool:
 
 
 class ClaudeBackend:
-    """Claude Code (``claude``), the runner's original and default backend."""
+    """Claude Code (``claude``), the default backend."""
 
     api_version: ClassVar[int] = API_VERSION
     name: ClassVar[str] = "claude"

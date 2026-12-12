@@ -24,6 +24,7 @@ from unittest.mock import patch
 
 import pytest
 
+from claude_task_runner.backends.claude import ClaudeBackend
 from claude_task_runner.config.schema import (
     DispatchSettings,
     FailureClassifierSettings,
@@ -117,6 +118,7 @@ def task_state() -> TaskState:
 @pytest.fixture
 def settings_kwargs() -> dict[str, object]:
     return {
+        "backend": ClaudeBackend(),
         "settings_caps": TaskCapsSettings(
             max_tokens_per_task=0,
             max_duration_s_per_task=0,
