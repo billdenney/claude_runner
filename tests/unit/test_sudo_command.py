@@ -8,7 +8,8 @@ import pytest
 
 from claude_task_runner.as_user import run_as_user
 from claude_task_runner.config.linux_user import (
-    SECRET_ENV_NAME,
+    ENV_PAIR_NAMES,
+    SECRET_NAMES,
     SudoUnavailable,
     sudo_command,
 )
@@ -48,47 +49,96 @@ class TestNoSecretInTheCommandLine:
         assert got.argv == ["/usr/bin/sudo", "-n", "-u", "bob", "env", "HOME=/home/bob", "true"]
 
     def test_several_secrets_are_read_in_order(self) -> None:
-        got = sudo_command("bob", ["x"], secrets={"A_TOKEN": "1", "B_TOKEN": "2"})
+        got = sudo_command(
+            "bob", ["x"], secrets={"CLAUDE_CODE_OAUTH_TOKEN": "1", "CTR_PROBE_TOKEN": "2"}
+        )
         assert got.stdin == "1\n2\n"
         script = got.argv[got.argv.index("-c") + 1]
-        assert script.index("read -r A_TOKEN") < script.index("read -r B_TOKEN")
+        assert script.index("read -r CLAUDE_CODE_OAUTH_TOKEN") < script.index(
+            "read -r CTR_PROBE_TOKEN"
+        )
+
+    @pytest.mark.parametrize("name", sorted(ENV_PAIR_NAMES))
+    def test_a_listed_name_travels_as_an_argument(self, name: str) -> None:
+        assert sudo_command("bob", ["x"], env={name: "v"}).argv[-2:] == [f"{name}=v", "x"]
 
     @pytest.mark.parametrize(
         "name",
         [
-            "CLAUDE_CODE_OAUTH_TOKEN",
-            "ANTHROPIC_API_KEY",
-            "GITLAB_PAT_TOKEN",
-            "DB_PASSWORD",
-            "client_secret",
-            "AWS_SECRET_ACCESS_KEY",
-            "SSH_PRIVATE_KEY",
+            # What the old substring rule refused for its looks, and the harmless names beside it:
+            # a name does not say what a value is, so only the listed ones travel.
+            "MAX_TOKENS",
+            "TOKENIZERS_PARALLELISM",
+            "LANG",
+            "PATH",
+            # What it let through under a name that does not look secret.
+            "GITLAB_PAT",
+            "DB_PASS",
+            "AWS_ACCESS_KEY_ID",
+            "SESSION",
         ],
     )
-    def test_a_secret_looking_name_is_refused_in_env(self, name: str) -> None:
-        assert SECRET_ENV_NAME.search(name)
-        with pytest.raises(ValueError, match=r"looks like a secret"):
+    def test_any_other_name_is_refused_as_an_argument_and_says_where_a_secret_goes(
+        self, name: str
+    ) -> None:
+        assert name not in ENV_PAIR_NAMES
+        with pytest.raises(ValueError, match=r"may not be given on the command line.*`secrets=`"):
             sudo_command("bob", ["x"], env={name: "v"})
 
-    @pytest.mark.parametrize("name", ["HOME", "CLAUDE_CONFIG_DIR", "PATH", "LANG"])
-    def test_ordinary_names_are_not_taken_for_secrets(self, name: str) -> None:
-        assert not SECRET_ENV_NAME.search(name)
-        assert sudo_command("bob", ["x"], env={name: "v"}).argv[-2:] == [f"{name}=v", "x"]
+    @pytest.mark.parametrize(
+        "name", ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "client_secret", "DB_PASSWORD"]
+    )
+    def test_a_token_name_is_refused_as_an_argument(self, name: str) -> None:
+        with pytest.raises(ValueError, match=r"may not be given on the command line"):
+            sudo_command("bob", ["x"], env={name: "v"})
 
-    @pytest.mark.parametrize("bad", ["a b", "1A", "A=B", "A;B", ""])
-    def test_a_name_that_is_not_a_variable_is_refused(self, bad: str) -> None:
-        with pytest.raises(ValueError, match="not an environment variable name"):
-            sudo_command("bob", ["x"], secrets={bad: "v"})
+    @pytest.mark.parametrize("name", sorted(SECRET_NAMES))
+    def test_a_listed_secret_name_is_handed_over(self, name: str) -> None:
+        got = sudo_command("bob", ["x"], secrets={name: "v"})
+        assert got.stdin == "v\n"
+        assert f"IFS= read -r {name} && export {name}" in got.argv[got.argv.index("-c") + 1]
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            # Names the user's sh or the dynamic loader reads before or while it runs the command.
+            "PATH",
+            "IFS",
+            "ENV",
+            "BASH_ENV",
+            "CDPATH",
+            "PS1",
+            "PS4",
+            "PROMPT_COMMAND",
+            "SHELLOPTS",
+            "BASHOPTS",
+            "GLOBIGNORE",
+            "HOME",
+            "SHELL",
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "BASH_FUNC_x%%",
+            # Not a name at all.
+            "a b",
+            "1A",
+            "A=B",
+            "A;B",
+            "",
+        ],
+    )
+    def test_a_name_a_shell_reads_or_that_is_not_listed_is_never_exported(self, name: str) -> None:
+        with pytest.raises(ValueError, match="may not be handed over as a secret"):
+            sudo_command("bob", ["x"], secrets={name: "v"})
 
     @pytest.mark.parametrize("value", ["a\nb", "a\0b"])
     def test_a_value_that_cannot_be_one_line_is_refused(self, value: str) -> None:
         with pytest.raises(ValueError, match="line break or a NUL"):
-            sudo_command("bob", ["x"], secrets={"A_TOKEN": value})
+            sudo_command("bob", ["x"], secrets={"CTR_PROBE_TOKEN": value})
 
     def test_no_sudo_is_an_error_not_a_bare_sudo(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr("shutil.which", lambda *a, **k: None)
         with pytest.raises(SudoUnavailable):
-            sudo_command("bob", ["x"], secrets={"A_TOKEN": "v"})
+            sudo_command("bob", ["x"], secrets={"CTR_PROBE_TOKEN": "v"})
 
 
 class TestTheHandOffWorks:
@@ -115,14 +165,14 @@ class TestTheHandOffWorks:
     def test_two_secrets_arrive_under_their_names(self) -> None:
         command = sudo_command(
             "bob",
-            ["sh", "-c", 'printf "%s|%s" "$A_TOKEN" "$B_TOKEN"'],
-            secrets={"A_TOKEN": "one two", "B_TOKEN": "t=3"},
+            ["sh", "-c", 'printf "%s|%s" "$CLAUDE_CODE_OAUTH_TOKEN" "$CTR_PROBE_TOKEN"'],
+            secrets={"CLAUDE_CODE_OAUTH_TOKEN": "one two", "CTR_PROBE_TOKEN": "t=3"},
         )
         done = self._run_here(command.argv, command.stdin)
         assert done.stdout == "one two|t=3"
 
     def test_a_missing_secret_stops_the_command_instead_of_running_it_without(self) -> None:
-        command = sudo_command("bob", ["echo", "ran"], secrets={"A_TOKEN": "v"})
+        command = sudo_command("bob", ["echo", "ran"], secrets={"CTR_PROBE_TOKEN": "v"})
         done = self._run_here(command.argv, "")
         assert done.returncode != 0
         assert "ran" not in done.stdout
@@ -134,11 +184,11 @@ class TestTheHandOffWorks:
             seen.append((cmd, kwargs.get("input")))  # type: ignore[arg-type]
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
-        run_as_user("bob", ["true"], secrets={"A_TOKEN": TOKEN}, run=run)
+        run_as_user("bob", ["true"], secrets={"CTR_PROBE_TOKEN": TOKEN}, run=run)
         ((cmd, stdin),) = seen
         assert not any(TOKEN in element for element in cmd)
         assert stdin == f"{TOKEN}\n"
 
     def test_run_as_user_does_not_take_input_and_secrets_together(self) -> None:
         with pytest.raises(ValueError, match="standard input"):
-            run_as_user("bob", ["true"], secrets={"A_TOKEN": "v"}, input="x")
+            run_as_user("bob", ["true"], secrets={"CTR_PROBE_TOKEN": "v"}, input="x")
