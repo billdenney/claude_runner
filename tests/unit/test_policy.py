@@ -105,6 +105,88 @@ class TestResolveOverrides:
         assert r.timezone == "America/Los_Angeles"
 
 
+# Each key a per-account file may override, one at a time, with a value that keeps the queue's
+# orderings (so the file is valid) and differs from the queue's default.
+EACH_OVERRIDE = [
+    ("day", "fivehr_slowdown_pct", 10),
+    ("day", "fivehr_stop_pct", 99),
+    ("night", "fivehr_slowdown_pct", 5),
+    ("night", "fivehr_stop_pct", 95),
+    ("night", "time_start", "20:00"),
+    ("night", "time_end", "05:00"),
+    ("week", "early_pct", 10),
+    ("week", "eow_pct", 99),
+    ("week", "eow_time_switch", "12h"),
+]
+
+
+class TestEveryOverrideIsHonoured:
+    """Ignoring any one override key must fail a test, not only the keys a case happens to set."""
+
+    @staticmethod
+    def _flat(resolved) -> dict[str, object]:
+        return {
+            "day.fivehr_slowdown_pct": resolved.day.fivehr_slowdown_pct,
+            "day.fivehr_stop_pct": resolved.day.fivehr_stop_pct,
+            "night.fivehr_slowdown_pct": resolved.night.fivehr_slowdown_pct,
+            "night.fivehr_stop_pct": resolved.night.fivehr_stop_pct,
+            "night.time_start": resolved.night.time_start,
+            "night.time_end": resolved.night.time_end,
+            "week.early_pct": resolved.week.early_pct,
+            "week.eow_pct": resolved.week.eow_pct,
+            "week.eow_time_switch": resolved.week.eow_time_switch_s,
+        }
+
+    @pytest.mark.parametrize(("band", "key", "value"), EACH_OVERRIDE)
+    def test_one_key_changes_that_value_and_no_other(
+        self, queue_settings, band, key, value
+    ) -> None:
+        classes = {
+            "day": (AccountDispatchPctBand, "day"),
+            "night": (AccountDispatchPctNight, "night"),
+            "week": (AccountDispatchPctWeek, "week"),
+        }
+        model, field_name = classes[band]
+        account = AccountPolicy(
+            dispatch_pct=AccountDispatchPolicy(**{field_name: model(**{key: value})})
+        )
+        before = self._flat(resolve(queue_settings, account_policy_default(), account_name="a"))
+        after = self._flat(resolve(queue_settings, account, account_name="a"))
+        expected = {
+            "night.time_start": time(20, 0),
+            "night.time_end": time(5, 0),
+            "week.eow_time_switch": 12 * 3600,
+        }.get(f"{band}.{key}", value)
+        changed = {name for name in before if before[name] != after[name]}
+        assert changed == {f"{band}.{key}"}
+        assert after[f"{band}.{key}"] == expected
+
+    def test_the_table_names_every_key_of_the_account_side_bands(self) -> None:
+        """A key added to an account-side band fails until this table covers it."""
+        keys = {
+            f"{band}.{name}"
+            for band, model in (
+                ("day", AccountDispatchPctBand),
+                ("night", AccountDispatchPctNight),
+                ("week", AccountDispatchPctWeek),
+            )
+            for name in model.model_fields
+        }
+        assert {f"{band}.{key}" for band, key, _ in EACH_OVERRIDE} == keys
+
+    def test_the_timezone_and_the_concurrency_are_honoured_too(self, queue_settings) -> None:
+        account = AccountPolicy(
+            concurrency=AccountConcurrencyPolicy(max_concurrency=4),
+            dispatch_pct=AccountDispatchPolicy(timezone="Europe/Paris"),
+        )
+        resolved = resolve(queue_settings, account, account_name="a")
+        assert (resolved.max_concurrency, resolved.timezone) == (4, "Europe/Paris")
+
+
+def account_policy_default() -> AccountPolicy:
+    return AccountPolicy()
+
+
 class TestResolvedFrozen:
     def test_resolved_policy_is_frozen(self, queue_settings) -> None:
         r = resolve(queue_settings, AccountPolicy(), account_name="default")
