@@ -305,7 +305,7 @@ class TestABuiltInsNameIsThePackages:
         outer = type("Outer", (), {"Inner": RecordingBackend})
         monkeypatch.setattr(sys.modules[__name__], "Outer", outer, raising=False)
         entry = fake_entry_point(
-            "dotted", RecordingBackend, dist="d", value=f"{__name__}:Outer.Inner"
+            "recording", RecordingBackend, dist="d", value=f"{__name__}:Outer.Inner"
         )
         _register(monkeypatch, _builtin_entry(), entry)
-        assert load_backend("dotted").name == "recording"
+        assert type(load_backend("recording")) is RecordingBackend
