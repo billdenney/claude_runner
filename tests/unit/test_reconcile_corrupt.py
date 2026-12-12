@@ -9,6 +9,7 @@ re-dispatches; a salvageable ``completed`` status is preserved.
 
 from __future__ import annotations
 
+import errno
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -439,12 +440,15 @@ class TestAFileThatStaysStuckIsLoggedOnceAnHour:
     def test_another_errno_is_logged_at_once_and_the_same_one_is_not(
         self, stuck: tuple[Path, Path, dict[str, Any]], caplog: pytest.LogCaptureFixture
     ) -> None:
+        """Only the errno differs: EIO and ENOSPC are both a plain ``OSError`` (an errno such as
+        EACCES makes a ``PermissionError``, whose type alone would tell them apart)."""
         qd, _, why = stuck
+        assert type(OSError(errno.EIO, "x")) is type(OSError(errno.ENOSPC, "x")) is OSError
         with caplog.at_level("ERROR"):
-            for minute, number in enumerate((13, 13, 5, 5)):
+            for minute, number in enumerate((errno.EIO, errno.EIO, errno.ENOSPC, errno.ENOSPC)):
                 why["exc"] = OSError(number, f"error {number} at {minute}")
                 quarantine_corrupt_state_files(qd, now=_NOW + timedelta(minutes=minute))
-        assert len(self._errors(caplog)) == 2  # EACCES once, then EIO once
+        assert len(self._errors(caplog)) == 2  # EIO once, then ENOSPC once
 
     def test_the_kind_of_reason_is_part_of_the_key(
         self,
