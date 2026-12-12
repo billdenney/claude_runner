@@ -938,6 +938,59 @@ class TestUninstall:
         assert [r for r in caplog.records if r.levelname == "WARNING"] == []
 
 
+class TestUninstallOrder:
+    """What systemd is told, and what is on disk each time it is told."""
+
+    @staticmethod
+    def _recording_systemctl(tmp_path: Path, unit_path: Path) -> tuple[Path, Path]:
+        log = tmp_path / "calls.log"
+        script = tmp_path / "systemctl"
+        script.write_text(
+            "#!/usr/bin/env bash\n"
+            f'if [ -e "{unit_path}" ]; then seen=present; else seen=absent; fi\n'
+            f'echo "$* unit=$seen" >> "{log}"\n'
+        )
+        script.chmod(0o755)
+        return script, log
+
+    def test_the_reload_comes_after_the_unit_file_is_gone(self, tmp_path: Path) -> None:
+        unit_path = tmp_path / f"{UNIT_NAME}.service"
+        unit_path.write_text("[Unit]\nDescription=Test\n")
+        script, log = self._recording_systemctl(tmp_path, unit_path)
+        assert uninstall(unit_path=unit_path, systemctl_executable=str(script)) is True
+        assert log.read_text().splitlines() == [
+            f"--user disable --now {UNIT_NAME}.service unit=present",
+            "--user daemon-reload unit=absent",
+        ]
+
+    def test_with_no_unit_file_both_steps_still_run(self, tmp_path: Path) -> None:
+        unit_path = tmp_path / f"{UNIT_NAME}.service"
+        script, log = self._recording_systemctl(tmp_path, unit_path)
+        assert uninstall(unit_path=unit_path, systemctl_executable=str(script)) is False
+        assert log.read_text().splitlines() == [
+            f"--user disable --now {UNIT_NAME}.service unit=absent",
+            "--user daemon-reload unit=absent",
+        ]
+
+    def test_a_file_that_cannot_be_removed_still_gets_the_reload_and_the_error(
+        self, tmp_path: Path
+    ) -> None:
+        unit_path = tmp_path / f"{UNIT_NAME}.service"
+        unit_path.mkdir()  # exists, and unlink() refuses a directory
+        script, log = self._recording_systemctl(tmp_path, unit_path)
+        with pytest.raises(OSError):
+            uninstall(unit_path=unit_path, systemctl_executable=str(script))
+        assert log.read_text().splitlines()[-1] == "--user daemon-reload unit=present"
+
+    def test_without_systemctl_the_file_is_still_removed(self, tmp_path: Path) -> None:
+        unit_path = tmp_path / f"{UNIT_NAME}.service"
+        unit_path.write_text("[Unit]\n")
+        assert (
+            uninstall(unit_path=unit_path, systemctl_executable="no-such-systemctl-12345") is True
+        )
+        assert not unit_path.exists()
+
+
 class TestIsSystemdUserAvailable:
     def test_missing_systemctl_returns_false(self) -> None:
         # An obviously-missing executable name returns False without raising.

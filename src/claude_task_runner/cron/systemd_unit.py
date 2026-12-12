@@ -625,8 +625,12 @@ def uninstall(
     unit_path: Path | None = None,
     systemctl_executable: str = "systemctl",
 ) -> bool:
-    """Disable + stop the unit and remove its file. Returns True if the
+    """Disable + stop the unit, remove its file and reload systemd. Returns True if the
     unit existed and was removed; False if there was nothing to do.
+
+    The reload comes after the file is gone: a reload while it is still there
+    re-reads it, and nothing reloads afterwards, so systemd would keep the
+    definition of a unit that no longer exists until the next reload.
 
     Errors during ``disable``/``daemon-reload`` are tolerated (the unit
     may already be gone) but no longer silent: a non-zero return code is
@@ -637,19 +641,28 @@ def uninstall(
     """
     target = unit_path if unit_path is not None else systemd_unit_path()
     existed = target.exists()
-    if shutil.which(systemctl_executable):
-        for argv in (
-            [systemctl_executable, "--user", "disable", "--now", f"{UNIT_NAME}.service"],
-            [systemctl_executable, "--user", "daemon-reload"],
-        ):
-            proc = subprocess.run(argv, capture_output=True, text=True, check=False)
-            if proc.returncode != 0:
-                logger.warning(
-                    "systemctl uninstall step %r returned %d: %s",
-                    " ".join(argv),
-                    proc.returncode,
-                    (proc.stderr or "").strip(),
-                )
-    if existed:
-        target.unlink()
+    has_systemctl = shutil.which(systemctl_executable) is not None
+    if has_systemctl:
+        _run_uninstall_step(
+            [systemctl_executable, "--user", "disable", "--now", f"{UNIT_NAME}.service"]
+        )
+    try:
+        if existed:
+            target.unlink()
+    finally:
+        # Also when the file could not be removed: the reload then re-reads what is there.
+        if has_systemctl:
+            _run_uninstall_step([systemctl_executable, "--user", "daemon-reload"])
     return existed
+
+
+def _run_uninstall_step(argv: list[str]) -> None:
+    """Run one ``systemctl`` step of :func:`uninstall`; a failure is logged, not raised."""
+    proc = subprocess.run(argv, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        logger.warning(
+            "systemctl uninstall step %r returned %d: %s",
+            " ".join(argv),
+            proc.returncode,
+            (proc.stderr or "").strip(),
+        )
