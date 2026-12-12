@@ -258,6 +258,44 @@ def _emit_state_specific_events(
         actions.append(Notify(level="info", message=decision.message))
 
 
+def _enter_error_drift(
+    snapshot: SupervisorSnapshot, clock: Clock, reading: UsageApiAuthExpired | UsageFormatDrift
+) -> tuple[SupervisorSnapshot, list[Action]]:
+    """The snapshot and actions for a reading that sends the supervisor to ERROR_DRIFT.
+
+    An expired login and a changed ``/usage`` format differ in the drift message, the notice and
+    the event they raise; in ERROR_DRIFT already, only the message changes and no notice is sent.
+    """
+    is_auth = isinstance(reading, UsageApiAuthExpired)
+    message = auth_failure_message(reading) if is_auth else str(reading)
+    actions: list[Action] = []
+    if snapshot.state is SupervisorState.ERROR_DRIFT:
+        new_snap = snapshot.model_copy(
+            update={"consecutive_clean_polls": 0, "last_drift_message": message}
+        )
+    else:
+        new_snap = _entry(
+            SupervisorState.ERROR_DRIFT,
+            snapshot=snapshot,
+            clock=clock,
+            reading=None,
+            target_concurrency=None,
+            consecutive_clean_polls=0,
+            last_drift_message=message,
+        )
+        notice = f"usage login failed: {reading}" if is_auth else f"parser drift: {reading}"
+        actions.append(Notify(level="error", message=notice))
+    actions.append(StopDispatch())
+    actions.append(MonitorInFlight())
+    actions.append(
+        EmitEvent(
+            event_type="oauth_auth_expired" if is_auth else "drift_detected",
+            payload={"message": str(reading)},
+        )
+    )
+    return new_snap, actions
+
+
 def step(
     inp: StepInput,
     clock: Clock,
@@ -278,38 +316,7 @@ def step(
     # UsageCaptureSpawnError, and the broader branch would otherwise
     # swallow it as a transient spawn error and skip the tick.
     if isinstance(inp.reading, UsageApiAuthExpired):
-        if snapshot.state is SupervisorState.ERROR_DRIFT:
-            new_snap = snapshot.model_copy(
-                update={
-                    "consecutive_clean_polls": 0,
-                    "last_drift_message": auth_failure_message(inp.reading),
-                }
-            )
-        else:
-            new_snap = _entry(
-                SupervisorState.ERROR_DRIFT,
-                snapshot=snapshot,
-                clock=clock,
-                reading=None,
-                target_concurrency=None,
-                consecutive_clean_polls=0,
-                last_drift_message=auth_failure_message(inp.reading),
-            )
-            actions.append(
-                Notify(
-                    level="error",
-                    message=f"usage login failed: {inp.reading}",
-                )
-            )
-        actions.append(StopDispatch())
-        actions.append(MonitorInFlight())
-        actions.append(
-            EmitEvent(
-                event_type="oauth_auth_expired",
-                payload={"message": str(inp.reading)},
-            )
-        )
-        return new_snap, actions
+        return _enter_error_drift(snapshot, clock, inp.reading)
 
     # Capture-level errors: skip this tick — utilization unchanged,
     # state unchanged, monitor in-flight only.
@@ -325,38 +332,7 @@ def step(
 
     # Parser drift → enter ERROR_DRIFT.
     if isinstance(inp.reading, UsageFormatDrift):
-        if snapshot.state is SupervisorState.ERROR_DRIFT:
-            new_snap = snapshot.model_copy(
-                update={
-                    "consecutive_clean_polls": 0,
-                    "last_drift_message": str(inp.reading),
-                }
-            )
-        else:
-            new_snap = _entry(
-                SupervisorState.ERROR_DRIFT,
-                snapshot=snapshot,
-                clock=clock,
-                reading=None,
-                target_concurrency=None,
-                consecutive_clean_polls=0,
-                last_drift_message=str(inp.reading),
-            )
-            actions.append(
-                Notify(
-                    level="error",
-                    message=f"parser drift: {inp.reading}",
-                )
-            )
-        actions.append(StopDispatch())
-        actions.append(MonitorInFlight())
-        actions.append(
-            EmitEvent(
-                event_type="drift_detected",
-                payload={"message": str(inp.reading)},
-            )
-        )
-        return new_snap, actions
+        return _enter_error_drift(snapshot, clock, inp.reading)
 
     # From here on, reading is a clean UsageReading.
     reading: UsageReading = inp.reading
