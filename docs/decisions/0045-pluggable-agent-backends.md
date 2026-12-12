@@ -488,32 +488,48 @@ said nothing. So:
   any directory above a protected path, among its operands is denied, since the link it makes
   names the protected path afterwards (`ln -s ~ /tmp/h && echo x > /tmp/h/.gemini/s`). A
   directory option (`-C`, `--chdir`, `--directory`: `env`, `make`, `git`, `tar`) is read as
-  a `cd` (`env -C ~ tee .gemini/s`). A `/proc/<pid or self>/cwd` or `/root` path names the
-  directory of a process, which the guard cannot know, and is denied. **An expansion the guard
-  cannot evaluate (`$(…)`, backticks, any `$name` or `${name}` other than `HOME` and `PWD`) is
-  denied where a path is written**: the target of a `>`, a word that is a path (it starts with
-  `/`, `.`, `~` or the expansion and has a `/`), an argument of a command that writes (`tee`,
-  `cp`, `mv`, `rm`, `touch`, ...), and the directory of a `cd`, `pushd` or `-C` on a line that
-  also writes (`d=.gemini; echo x > ~/$d/s`, `echo x > $(echo ~)/.gemini/s`,
-  `x=.gem; echo > ~/${x}ini/s`). The same expansion as text is left alone
-  (`for f in *.py; do echo $f; done`, a commit message built by `$(cat <<EOF ...)`,
-  `sed "s/$a/$b/"`), and so is a relative path that starts with a letter
-  (`build/$name`), which can reach a protected directory only from one the line has changed
-  to. The path arguments of a write tool are those whose name says a path (`Path`, `TargetFile`, ...) at any depth
-  of the arguments, not the ones that end as a text (`TargetContent`, `FileContent`); a write
-  tool with an argument that is none of a path, a text or a known value (`Overwrite`,
-  `ReplacementChunks`, ...), as read tools already do, one with no argument object or no path
-  in it, and a read or shell tool with no argument object, are denied;
-- `names_protected`, the text check on a shell command, **does not catch**: a chain of
+  a `cd` (`env -C ~ tee .gemini/s`, `tar --directory=~ ...`). A glob is read as a pattern,
+  component by component, against the protected names, so it names a file that does not
+  exist yet (`touch ~/.gemin?/s`, `cp a ~/.g[e]mini/s`); a wildcard does not match a leading
+  dot unless `dotglob` is set on the line. A `/proc/<pid or self>/cwd` or `root` path
+  (`task/<id>/` too) in any spelling (`//`, `.`, `..`, a glob, a brace expression) names the
+  directory of a process, which the guard cannot know, and so does a `cd` into `/proc`:
+  both are denied. **A simple assignment earlier on the line is carried into the words that
+  use it** (`d=.gemini; echo x > ~/$d/s`, `x=.gem; ... ${x}ini`, `export d=...`, through
+  `;`, `&&` and a `cd`), so what the guard judges is what the line writes; a name assigned
+  twice, or to something it cannot evaluate (`d=$(pwd)`), is left as it is. **An expansion
+  it still cannot evaluate** (`$(...)`, backticks, any `$name` or `${name}` that is not
+  `HOME`, `PWD` or an assignment above) **is refused only where a path is written and the
+  path starts near a protected one**: the target of a `>`, a word that is a path (it starts
+  with `/`, `.`, `~` or the expansion and has a `/`) or an argument of a command that
+  writes (`tee`, `cp`, `mv`, `rm`, `touch`, ...), and it starts at the home or at `/proc`,
+  above a protected path, in a directory the line has changed to that is the home or above
+  one, or in a directory the line changed to that the guard cannot evaluate, or the
+  expansion itself stands for the home (`$(echo ~)`). `cp "$src" dst/`, `mkdir -p "$d"`,
+  `rm -rf "$TMPDIR/x"`, `touch $f`, `echo hi > $OUT`, `tar -xf x.tar -C $OUTDIR`,
+  `for f in *.py; do echo $f; done`, a `#` comment, and a commit message built by
+  `$(cat <<EOF ...)` are not near one and pass. Every such refusal names the expansion
+  and says that a literal path works. The path arguments of a write tool are those whose
+  name says a path (`Path`, `TargetFile`, ...) at any depth of the arguments, not the ones
+  that end as a text (`TargetContent`, `FileContent`); a write tool with an argument that is
+  none of a path, a text or a known value (`Overwrite`, `ReplacementChunks`, ...), as read
+  tools already do, one with no argument object or no path in it, and a read or shell tool
+  with no argument object, are denied;
+- `protected_reason`, the text check on a shell command, **does not catch**: a chain of
   relative `cd`s (each target is resolved from the starting directory, not from the one
   before it) and a relative path from there that never names the protected directory
   whole; `~-` (it is read as the working directory, since the directory before a `cd` is
-  not known); a variable or a command substitution that is not in a place a path is written
-  (above), or that is a path word starting with a letter (`d=/var/lib/claude; cat sub/$d`);
-  a `cd` to a place it cannot evaluate on a line that does not write; and a glob whose
-  targets do not exist yet. These are why it is defence in depth and the barrier is the
-  separate user: none of them gives the worker a write to the root, the state directory
-  or the guard's interpreter, which it cannot make as that user;
+  not known); a variable set outside the command line that points at a protected path
+  (`export d=~/.gemini` in an earlier command, then `echo x > $d/s`: the line does not say
+  what `$d` is, and a path that starts at the working directory is not near one); a `cd` to
+  a place it cannot evaluate followed by a relative path that names no expansion
+  (`cd $d && echo x > .gemini/s`); a command that runs something it does not read
+  (`find ~ -exec ...`, `find ~/.gemini -delete`, `xargs sh -c ...`, `sh -c "$c"`,
+  `python -c ...`, `perl -e`, `eval`, a script written by `printf` and then run,
+  `git config alias.x '!...'`), whose effect is in text the guard does not parse. These
+  are why it is defence in depth and the barrier is the separate user: none of them gives
+  the worker a write to the root, the state directory or the guard's interpreter, which it
+  cannot make as that user;
 - after each worker the backend checks **every hook root the account has**, not only
   the current one: a setting changed while the worker ran (a skill edited, the guard
   configuration changed) builds a new root and does not make a false tamper, while a
