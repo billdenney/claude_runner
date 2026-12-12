@@ -116,6 +116,7 @@ def build_argv(
             add_dirs=list(add_dirs or []),
             model=task.model,
             effort=task.effort,
+            config_dir="",
         )
     )
 
