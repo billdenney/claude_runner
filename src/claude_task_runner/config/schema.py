@@ -1243,13 +1243,22 @@ class Settings(_StrictModel):
         tables = data.get("backends") if isinstance(data.get("backends"), dict) else {}
         expanded: list[object] = []
         for acct in data["accounts"]:
+            # Only a block that field validation can then judge is touched: one with no
+            # name, or a name or a backend that is not text, is passed on unchanged, so
+            # the error says what is wrong with it instead of a made-up "None.3p" loading.
             backend_name = acct.get("backend", "claude") if isinstance(acct, dict) else "claude"
             pools: list[str] = []
-            if isinstance(acct, dict) and "pool" not in acct and backend_name != "claude":
+            if (
+                isinstance(acct, dict)
+                and isinstance(acct.get("name"), str)
+                and isinstance(backend_name, str)
+                and "pool" not in acct
+                and backend_name != "claude"
+            ):
                 try:
                     table = tables.get(backend_name, {}) if isinstance(tables, dict) else {}
-                    pools = load_backend(str(backend_name)).pools(table or {})
-                except (BackendLoadError, ValueError):
+                    pools = load_backend(backend_name).pools(table or {})
+                except (BackendLoadError, ValueError, TypeError):
                     pools = []  # reported where the account's backend is validated
             if not pools:
                 expanded.append(acct)
@@ -1328,8 +1337,37 @@ class Settings(_StrictModel):
                     f"account {acct.name!r} uses backend {acct.backend!r}, which is off: "
                     f"set enabled = true in [backends.{acct.backend}]"
                 )
+            self._check_pool(acct, self.backends.get(acct.backend))
             self._check_separate_user(acct)
         return self
+
+    @staticmethod
+    def _check_pool(acct: AccountSettings, table: object) -> None:
+        """An account's ``pool`` is one its backend has, and a backend with pools has no
+        account without one (a block is expanded into one per pool when the settings load).
+
+        A misspelt pool (``gemni``) loaded and then refused every task by the pool test,
+        silently never running anything; a ``pool`` on a backend with none is the same.
+        """
+        from claude_task_runner.backends.registry import BackendLoadError, load_backend
+
+        try:
+            pools = load_backend(acct.backend).pools(table if isinstance(table, dict) else {})
+        except (BackendLoadError, ValueError):
+            return  # reported where the backend is loaded
+        written = acct.name.removesuffix(f".{acct.pool}") if acct.pool else acct.name
+        if acct.pool is not None and acct.pool not in pools:
+            has = ", ".join(pools) if pools else "none"
+            raise ValueError(
+                f"account {written!r}: pool {acct.pool!r} is not a pool of the "
+                f"{acct.backend!r} backend (its pools: {has})"
+            )
+        if acct.pool is None and pools:
+            raise ValueError(
+                f"account {acct.name!r} uses backend {acct.backend!r}, which keeps its quota "
+                f"per pool ({', '.join(pools)}): it needs a pool, or an [[accounts]] block "
+                "that names none, which stands for one account per pool"
+            )
 
     @staticmethod
     def _check_separate_user(acct: AccountSettings) -> None:

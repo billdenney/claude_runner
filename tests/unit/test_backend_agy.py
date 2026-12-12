@@ -472,6 +472,81 @@ class TestPoolsAndExpansion:
         data["backends"] = {"agy": {"enabled": True}}
         assert [a.name for a in Settings.model_validate(data).accounts] == ["only"]
 
+    @staticmethod
+    def _load(account: dict[str, Any]) -> Settings:
+        data = load_defaults()
+        data["accounts"] = [account]
+        data["backends"] = {"agy": {"enabled": True}}
+        return Settings.model_validate(data)
+
+    @pytest.mark.parametrize("name", [None, 1, ["a"], ""])
+    def test_a_block_without_a_usable_name_is_refused_not_given_a_made_up_one(
+        self, name: object
+    ) -> None:
+        account: dict[str, Any] = {
+            "config_dir": "/home/agyuser",
+            "backend": "agy",
+            "linux_user": "agyuser",
+        }
+        if name is not None:
+            account["name"] = name
+        with pytest.raises(ValueError, match=r"name|Input should be"):
+            self._load(account)
+
+    @pytest.mark.parametrize("backend", [["agy"], {"a": 1}, 3, None])
+    def test_a_backend_that_is_not_text_is_a_validation_error_not_a_crash(
+        self, backend: object
+    ) -> None:
+        with pytest.raises(ValueError, match=r"backend|Input should be"):
+            self._load(
+                {
+                    "name": "ag",
+                    "config_dir": "/home/agyuser",
+                    "backend": backend,
+                    "linux_user": "agyuser",
+                }
+            )
+
+    def test_a_pool_the_backend_does_not_have_is_refused_naming_the_pools(self) -> None:
+        with pytest.raises(
+            ValueError,
+            match=r"pool 'gemni' is not a pool of the 'agy' backend \(its pools: 3p, gemini\)",
+        ):
+            self._load(
+                {
+                    "name": "ag",
+                    "config_dir": "/home/agyuser",
+                    "backend": "agy",
+                    "pool": "gemni",
+                    "linux_user": "agyuser",
+                }
+            )
+
+    def test_a_pool_on_a_backend_that_has_none_is_refused(self) -> None:
+        data = load_defaults()
+        data["accounts"] = [{"name": "c", "config_dir": "", "pool": "gemini"}]
+        with pytest.raises(
+            ValueError,
+            match=r"pool 'gemini' is not a pool of the 'claude' backend \(its pools: none\)",
+        ):
+            Settings.model_validate(data)
+
+    def test_an_account_of_a_pooled_backend_with_no_pool_is_refused_when_built_unexpanded(
+        self,
+    ) -> None:
+        # A block is expanded before validation; this is one handed over already built.
+        from claude_task_runner.config.schema import AccountSettings
+
+        data = load_defaults()
+        data["backends"] = {"agy": {"enabled": True}}
+        data["accounts"] = [
+            AccountSettings(
+                name="ag", backend="agy", config_dir="/home/agyuser", linux_user="agyuser"
+            )
+        ]
+        with pytest.raises(ValueError, match=r"keeps its quota per pool \(3p, gemini\)"):
+            Settings.model_validate(data)
+
     def test_a_claude_account_is_never_expanded(self) -> None:
         data = load_defaults()
         data["accounts"] = [{"name": "c", "config_dir": ""}]
