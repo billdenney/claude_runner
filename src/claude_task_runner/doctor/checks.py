@@ -470,11 +470,15 @@ def check_dispatch_pct_legacy(settings: Settings, queue_dir: Path) -> CheckResul
 SUDO_PROBES: list[tuple[str, list[str]]] = [
     ("true", ["/bin/true"]),
     ("sh", ["sh", "-c", "exit 0"]),
+    ("kill", ["kill", "-l"]),
 ]
 """What the supervisor runs as an account's user, each ``(name, argv)``: the worker itself
 (``true`` stands for it, since a probe must not start a worker), and ``sh``, through which it
 reads and replaces the user's ``.claude.json`` and asks yes/no questions of its files. A
-``sudoers`` rule that lists commands has to list each."""
+``sudoers`` rule that lists commands has to list each. ``kill`` is how a worker is stopped as
+its user: the runner's own ``killpg`` reaches the ``sudo`` wrapper and not the command, so
+without it every cap kill ends as a task that could not be stopped. ``kill -l`` lists the
+signals and so asks for the command without signalling anything."""
 
 
 def _refused_sudo_probe(target: str) -> str | None:

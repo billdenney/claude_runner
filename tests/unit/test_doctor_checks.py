@@ -2180,6 +2180,39 @@ def test_check_account_sudo_asks_for_every_command_the_supervisor_runs_as_the_us
         patch("claude_task_runner.as_user.subprocess.run", run),
     ):
         result = check_account_sudo(s)
-    assert [argv[0] for argv in asked] == ["/bin/true", "sh"]
+    assert [argv[0] for argv in asked] == ["/bin/true", "sh"]  # it stops at the first refused
     assert result.status == CheckStatus.FAIL
     assert "sudo -n -u bill-work sh failed (rc=1): sudo: command not allowed" in result.remediation
+
+
+def test_check_account_sudo_asks_for_kill_too_and_names_it_when_refused(
+    settings: Settings,
+) -> None:
+    """A worker is stopped as its user with ``kill``: a rule that lacks it turns every cap kill
+    into a task that could not be stopped, which is found here instead."""
+    from types import SimpleNamespace
+
+    s = _set_accounts(
+        settings, [AccountSettings(name="work", config_dir="", linux_user="bill-work")]
+    )
+    asked: list[list[str]] = []
+
+    def run(cmd: list[str], **kw: object) -> SimpleNamespace:
+        asked.append(cmd[4:])
+        refuse = cmd[4] == "kill"
+        return SimpleNamespace(
+            returncode=1 if refuse else 0, stderr="sudo: a terminal is required\n" if refuse else ""
+        )
+
+    with (
+        patch("claude_task_runner.doctor.checks._current_username", return_value="me"),
+        patch("claude_task_runner.doctor.checks.shutil.which", return_value="/usr/bin/sudo"),
+        patch("claude_task_runner.as_user.subprocess.run", run),
+    ):
+        result = check_account_sudo(s)
+    assert [argv[0] for argv in asked] == ["/bin/true", "sh", "kill"]
+    assert asked[-1] == ["kill", "-l"]
+    assert result.status == CheckStatus.FAIL
+    assert "sudo -n -u bill-work kill failed (rc=1): sudo: a terminal is required" in (
+        result.remediation
+    )

@@ -93,6 +93,11 @@ def _account(ctx: typer.Context) -> AccountSettings:
             + "); name the one to read with --account",
             param_hint="'--account'",
         )
+    return _claude_only(account)
+
+
+def _claude_only(account: AccountSettings) -> AccountSettings:
+    """``account``, or a usage error (exit 2) when it is not a ``claude`` account."""
     if account.backend != "claude":
         raise typer.BadParameter(
             f"account {account.name!r} uses the {account.backend!r} backend; the usage "
@@ -445,7 +450,8 @@ def whoami(
 def refresh(ctx: typer.Context) -> None:
     """Refresh the OAuth token of every configured account.
 
-    With ``--account``, only that account's.
+    With ``--account``, only that account's. Accounts of another backend are left out; one
+    named with ``--account`` is a usage error (exit 2).
 
     Each refresh spawns ``claude /usage`` in a PTY against the account's
     ``config_dir``. The TUI's OAuth-backed call rewrites the credentials
@@ -473,7 +479,11 @@ def refresh(ctx: typer.Context) -> None:
     # refresh helper transitively pulls in pexpect via capture.py.
     from claude_task_runner.usage.oauth_refresh import refresh_all_accounts
 
-    # The callback has refused an --account that names no account.
+    # The callback has refused an --account that names no account. One that is named and is
+    # not a claude account is refused here, as every other subcommand does: it is not left
+    # out and reported as a success.
+    if ctx.obj["account"] is not None:
+        _claude_only(_named_account(settings, ctx.obj["account"]))
     accounts = [
         a
         for a in settings.accounts
