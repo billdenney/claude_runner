@@ -19,15 +19,34 @@ aren't directories).
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from claude_task_runner.queue.schema import Task
+from claude_task_runner.runner import add_dirs as add_dirs_mod
 from claude_task_runner.runner.add_dirs import (
     _detect_paths_in_prompt,
+    _home_directories,
+    _is_a_home_directory,
     resolve_add_dirs,
 )
+
+
+@pytest.fixture(autouse=True)
+def _fresh_home_directories() -> Iterator[None]:
+    """The home directories are read once per process; each test reads them anew."""
+    _home_directories.cache_clear()
+    yield
+    _home_directories.cache_clear()
+
+
+def _accounts(monkeypatch: pytest.MonkeyPatch, *homes: Path | str) -> None:
+    """Make the system list one account per ``homes`` entry."""
+    entries = [SimpleNamespace(pw_dir=str(home)) for home in homes]
+    monkeypatch.setattr(add_dirs_mod.pwd, "getpwall", lambda: entries)
 
 
 def _task(
@@ -280,9 +299,54 @@ class TestResolveAddDirs:
         ],
     )
     def test_is_a_home_directory(self, path: str, expected: bool) -> None:
-        from claude_task_runner.runner.add_dirs import _is_a_home_directory
-
         assert _is_a_home_directory(Path(path)) is expected
+
+    @pytest.mark.parametrize("home", ["/srv/users/bob", "/export/home/u", "/data/people/ann"])
+    def test_a_home_an_account_lists_is_one_wherever_it_is(
+        self, monkeypatch: pytest.MonkeyPatch, home: str
+    ) -> None:
+        _accounts(monkeypatch, home)
+        assert _is_a_home_directory(Path(home)) is True
+        assert _is_a_home_directory(Path(home) / "projects") is False
+        assert _is_a_home_directory(Path("/srv/users/carol")) is False
+
+    def test_a_home_directory_reached_through_a_symlink_is_one(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        real = tmp_path / "srv" / "users" / "bob"
+        real.mkdir(parents=True)
+        link = tmp_path / "home-link"
+        link.symlink_to(real)
+        _accounts(monkeypatch, link)
+        assert _is_a_home_directory(real) is True
+        assert _is_a_home_directory(link) is True
+
+    def test_the_running_users_home_counts_when_no_account_list_exists(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def broken() -> list[object]:
+            raise OSError("no account database")
+
+        monkeypatch.setattr(add_dirs_mod.pwd, "getpwall", broken)
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "me"))
+        assert _is_a_home_directory(tmp_path / "me") is True
+        assert _is_a_home_directory(tmp_path / "other") is False
+
+    def test_auto_detect_never_adds_a_home_directory_an_account_lists(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A home outside ``/home`` is still a home: not through a path to it, to a file in
+        it, or to a directory in it that does not exist yet."""
+        queue = tmp_path / "queue"
+        queue.mkdir()
+        bob = tmp_path / "srv" / "users" / "bob"
+        (bob / "work").mkdir(parents=True)
+        _accounts(monkeypatch, bob)
+
+        prompt = f"See {bob}/notes.txt and {bob} and {bob}/new_dir, then write {bob}/work/out.md"
+        result = resolve_add_dirs(_task(prompt=prompt), queue, auto_detect=True)
+
+        assert result == [queue.resolve(), (bob / "work").resolve()]
 
     def test_auto_detect_adds_a_named_directory_itself(self, tmp_path: Path) -> None:
         queue = tmp_path / "queue"

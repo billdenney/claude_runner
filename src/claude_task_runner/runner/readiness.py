@@ -5,7 +5,9 @@ The supervisor's candidate selector (:func:`runner.orchestrator
 otherwise-eligible task on each tick. Every check here is a cheap, pure,
 in-process probe — a filesystem ``exists()`` or a set membership test — so it
 is safe to run for the whole pending pool every tick. Nothing here spawns a
-worker, runs a hook subprocess, writes state, or consults an LLM.
+worker, runs a hook subprocess, writes state, or consults an LLM. The one
+thing it remembers is which unreadable files it has already logged (see
+:func:`unmet_details`), so a file that stays unreadable is not logged every tick.
 
 The gate binds on EVERY dispatch decision, not just the first. Three call
 sites enforce it, and each exists because a task can reach a spawn without
@@ -49,6 +51,13 @@ from claude_task_runner.queue.sidecar import list_open_sidecars
 
 logger = logging.getLogger(__name__)
 
+_LOGGED_UNREADABLE: set[tuple[str, Path]] = set()
+"""The (task id, path) pairs whose unreadable file has been logged; a file that stays
+unreadable is logged once, not on every tick."""
+_LOGGED_UNREADABLE_LIMIT = 10_000
+"""Past this many pairs the set starts again, so a long-running supervisor cannot grow it
+without bound; the cost is one repeated line."""
+
 
 def _resolve(queue_dir: Path, raw: str) -> Path:
     """Resolve a requirement path: absolute as-is, relative against the queue."""
@@ -67,7 +76,7 @@ class UnmetRequirement(NamedTuple):
     category: str
     """What kind of element is missing, one snake_case word that is the same
     for every requirement of a kind (``missing_file``,
-    ``awaiting_sidecar_response``). The selector groups held tasks by it in
+    ``unreadable_file``, ``awaiting_sidecar_response``). The selector groups held tasks by it in
     its "no eligible tasks" summary."""
     description: str
     """The operator-facing reason for this one requirement, naming the
@@ -110,12 +119,16 @@ def unmet_details(
                 # The requirement is unmet, in a category of its own, since the file may well
                 # exist; it is logged with the reason, and it must not abort the pass over every
                 # other task.
-                logger.warning(
-                    "task %s: cannot check whether required file %s exists: %s",
-                    task.id,
-                    target,
-                    exc,
-                )
+                if (task.id, target) not in _LOGGED_UNREADABLE:
+                    if len(_LOGGED_UNREADABLE) >= _LOGGED_UNREADABLE_LIMIT:
+                        _LOGGED_UNREADABLE.clear()
+                    _LOGGED_UNREADABLE.add((task.id, target))
+                    logger.warning(
+                        "task %s: cannot check whether required file %s exists: %s",
+                        task.id,
+                        target,
+                        exc,
+                    )
                 unmet.append(
                     UnmetRequirement(
                         "unreadable_file",

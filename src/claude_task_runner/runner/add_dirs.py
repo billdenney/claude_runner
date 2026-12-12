@@ -30,7 +30,10 @@ error path than refuse to dispatch and stall the queue.
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import logging
+import pwd
 import re
 from pathlib import Path
 
@@ -167,15 +170,39 @@ def _existing_file(path: Path) -> bool:
         return False
 
 
-def _is_a_home_directory(path: Path) -> bool:
-    """Whether ``path`` is a user's home directory: the running user's, ``/root``, or one
-    directly under ``/home`` or ``/Users``."""
+def _resolved(path: Path) -> Path:
     try:
-        if path == Path.home():
-            return True
-    except RuntimeError:  # no home directory can be determined
-        pass
-    return path == Path("/root") or path.parent in (Path("/home"), Path("/Users"))
+        return path.resolve(strict=False)
+    except OSError:
+        return path.absolute()
+
+
+@functools.cache
+def _home_directories() -> frozenset[Path]:
+    """The home directory of every account the system lists, and the running user's, resolved
+    (a home that is a symlink, or lies under one, is compared by where it leads).
+
+    Read once per process: the accounts a supervisor started with are the ones it protects.
+    """
+    homes: list[str] = []
+    with contextlib.suppress(RuntimeError):  # no home directory can be determined
+        homes.append(str(Path.home()))
+    with contextlib.suppress(OSError):  # nothing lists the accounts; the running user's counts
+        homes.extend(entry.pw_dir for entry in pwd.getpwall())
+    return frozenset(_resolved(Path(home)) for home in homes if Path(home).is_absolute())
+
+
+def _is_a_home_directory(path: Path) -> bool:
+    """Whether ``path`` is a user's home directory: one an account lists (see
+    :func:`_home_directories`), or, for the accounts a directory service does not list,
+    ``/root`` or a directory directly under ``/home`` or ``/Users``."""
+    resolved = _resolved(path)
+    if resolved in _home_directories():
+        return True
+    return any(
+        candidate == Path("/root") or candidate.parent in (Path("/home"), Path("/Users"))
+        for candidate in (path, resolved)
+    )
 
 
 def _directory_named_by(path: Path) -> Path | None:

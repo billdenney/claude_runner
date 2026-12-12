@@ -11,6 +11,7 @@ selector-gating tests.
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,7 @@ from pydantic import ValidationError
 
 from claude_task_runner.queue.schema import ReadinessRequirement, Task
 from claude_task_runner.queue.store import queue_runtime_dir
+from claude_task_runner.runner import readiness as readiness_mod
 from claude_task_runner.runner.readiness import (
     HOLD_REASON_PREFIX,
     UnmetRequirement,
@@ -28,6 +30,14 @@ from claude_task_runner.runner.readiness import (
 )
 
 from ._sidecar_files import make_request, write_request
+
+
+@pytest.fixture(autouse=True)
+def _nothing_logged_yet() -> Iterator[None]:
+    """Which unreadable files have been logged is kept for the process; each test starts without."""
+    readiness_mod._LOGGED_UNREADABLE.clear()
+    yield
+    readiness_mod._LOGGED_UNREADABLE.clear()
 
 
 def _task(**overrides: object) -> Task:
@@ -133,6 +143,80 @@ def test_file_that_cannot_be_checked_is_unmet_not_an_error(
             f"task t1: cannot check whether required file {locked} exists: {reason}",
         )
     ]
+
+
+class TestAnUnreadableFileIsLoggedOnce:
+    """The selector checks every held task each tick: a file that stays unreadable must not
+    fill the log."""
+
+    @staticmethod
+    def _refusing(monkeypatch: pytest.MonkeyPatch, *names: str) -> None:
+        real_exists = Path.exists
+
+        def refuse(self: Path, **kwargs: object) -> bool:
+            if self.name in names:
+                raise PermissionError(13, "Permission denied", str(self))
+            return real_exists(self, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(Path, "exists", refuse)
+
+    @staticmethod
+    def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+        return [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+
+    def test_the_same_task_and_path_over_many_ticks_is_one_warning(
+        self, queue_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        self._refusing(monkeypatch, "locked.md")
+        task = _task(requires=[ReadinessRequirement(kind="file", path="locked.md")])
+        with caplog.at_level(logging.WARNING, logger="claude_task_runner.runner.readiness"):
+            details = [unmet_details(task, queue_dir) for _ in range(5)]
+        assert all(d == details[0] for d in details), "every tick still reports it as unmet"
+        assert details[0][0].category == "unreadable_file"
+        assert self._warnings(caplog) == [
+            f"task t1: cannot check whether required file {queue_dir / 'locked.md'} exists: "
+            f"[Errno 13] Permission denied: {str(queue_dir / 'locked.md')!r}"
+        ]
+
+    def test_another_path_or_another_task_is_logged_in_its_own_right(
+        self, queue_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        self._refusing(monkeypatch, "locked.md", "other.md")
+        first = _task(requires=[ReadinessRequirement(kind="file", path="locked.md")])
+        second_path = _task(requires=[ReadinessRequirement(kind="file", path="other.md")])
+        second_task = first.model_copy(update={"id": "t2"})
+        with caplog.at_level(logging.WARNING, logger="claude_task_runner.runner.readiness"):
+            for task in (first, second_path, second_task, first, second_path, second_task):
+                unmet_details(task, queue_dir)
+        assert [m.split(":")[0] for m in self._warnings(caplog)] == [
+            "task t1",
+            "task t1",
+            "task t2",
+        ]
+        assert [
+            m.split(" required file ")[1].split(" exists")[0] for m in self._warnings(caplog)
+        ] == [
+            str(queue_dir / "locked.md"),
+            str(queue_dir / "other.md"),
+            str(queue_dir / "locked.md"),
+        ]
+
+    def test_the_record_of_what_was_logged_is_bounded(
+        self, queue_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Past the limit it starts again, which costs one repeated line, not memory."""
+        self._refusing(monkeypatch, "a.md", "b.md", "c.md")
+        monkeypatch.setattr(readiness_mod, "_LOGGED_UNREADABLE_LIMIT", 2)
+        tasks = [
+            _task(requires=[ReadinessRequirement(kind="file", path=name)])
+            for name in ("a.md", "b.md", "c.md")
+        ]
+        with caplog.at_level(logging.WARNING, logger="claude_task_runner.runner.readiness"):
+            for task in tasks:
+                unmet_details(task, queue_dir)
+            assert len(readiness_mod._LOGGED_UNREADABLE) == 1
+            unmet_details(tasks[0], queue_dir)
+        assert len(self._warnings(caplog)) == 4
 
 
 def test_an_unreadable_file_is_not_grouped_with_a_missing_one(queue_dir: Path) -> None:
