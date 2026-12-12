@@ -1432,17 +1432,21 @@ def _maybe_refresh_from_filesystem(
         )
         return False
     mtime_dt = utc_from_timestamp(latest_mtime)
-    if state.last_started_at is not None and mtime_dt < state.last_started_at:
+    started_at = state.last_started_at
+    if started_at is not None and mtime_dt < started_at - _FUTURE_MTIME_SLACK:
         # The newest file is from before this attempt started, so it is not a sign of
         # life of this worker (see Heartbeat baseline correction): writing it down as the
-        # heartbeat would hide a hung worker for up to the activity window.
+        # heartbeat would hide a hung worker for up to the activity window. The slack is the
+        # skew tolerated between a shared file system's clock and this host's, as for an
+        # mtime ahead of now.
         return False
     # FS-confirmed activity. Refresh last_heartbeat_at from the mtime
     # so the next reaper pass measures silence from the most-recent
-    # confirmed activity (NOT from the prior stale stream-json event).
-    # An mtime a little ahead of now (clock skew on a shared file system) is kept at now: a
-    # heartbeat in the future makes the liveness verdict raise until now catches up.
-    refreshed = state.model_copy(update={"last_heartbeat_at": min(mtime_dt, now)})
+    # confirmed activity (NOT from the prior stale stream-json event). The heartbeat is kept
+    # between the attempt's start and now: one before the start would be read as an earlier
+    # attempt's, and one in the future makes the liveness verdict raise until now catches up.
+    heartbeat = mtime_dt if started_at is None else max(mtime_dt, started_at)
+    refreshed = state.model_copy(update={"last_heartbeat_at": min(heartbeat, now)})
 
     outcome = _demote_if_still_running(state_path, refreshed, require_recheck=require_recheck)
     if outcome != "demoted":

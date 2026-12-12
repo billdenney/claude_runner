@@ -41,6 +41,7 @@ from claude_task_runner.queue.store import (
 )
 from claude_task_runner.runner.heartbeat import HeartbeatVerdict
 from claude_task_runner.supervisor.reconcile_silent import (
+    _FUTURE_MTIME_SLACK,
     KILL_STOP_REASON,
     STEADY_SILENT_STOP_REASON,
     ReapResult,
@@ -472,23 +473,30 @@ def test_fs_mtime_exactly_window_old_counts_as_activity(tmp_path: Path) -> None:
     )
 
 
-def test_fs_mtime_from_before_this_attempt_is_not_activity(tmp_path: Path) -> None:
-    """A file last written 60 s before the attempt started is within the 600 s window, but it
-    is an earlier attempt's: it must neither hide the silent worker nor become its heartbeat."""
+def _seed_fs_attempt(tmp_path: Path, task_id: str, started: datetime) -> Path:
+    """A running task started at ``started`` with no heartbeat of its own, and its queue."""
     qd = _queue(tmp_path)
     work = tmp_path / "work"
     work.mkdir()
-    started = _now() - timedelta(seconds=400)
     _seed_task_and_state(
         qd,
-        "t-fs-before-start",
+        task_id,
         started_at=started,
         last_heartbeat_at=None,
         dispatcher_alive_at=None,
         pid=42,
         working_dir=work,
     )
-    mtime = started - timedelta(seconds=60)
+    return qd
+
+
+def test_fs_mtime_from_before_this_attempt_is_not_activity(tmp_path: Path) -> None:
+    """A file last written more than the clock-skew slack before the attempt started, though
+    within the 600 s window, is an earlier attempt's: it must neither hide the silent worker
+    nor become its heartbeat."""
+    started = _now() - timedelta(seconds=400)
+    qd = _seed_fs_attempt(tmp_path, "t-fs-before-start", started)
+    mtime = started - _FUTURE_MTIME_SLACK - timedelta(seconds=1)
 
     results = reap_silent_orphans_tick(
         qd,
@@ -507,33 +515,34 @@ def test_fs_mtime_from_before_this_attempt_is_not_activity(tmp_path: Path) -> No
     assert after.last_heartbeat_at is None
 
 
-def test_fs_mtime_exactly_at_the_attempt_start_is_activity(tmp_path: Path) -> None:
-    """The boundary is inclusive, as it is for a heartbeat: ``_read_liveness`` keeps a
-    timestamp equal to ``last_started_at``."""
-    qd = _queue(tmp_path)
-    work = tmp_path / "work"
-    work.mkdir()
+@pytest.mark.parametrize(
+    ("offset", "id_"),
+    [
+        (timedelta(0), "at-start"),
+        (-timedelta(seconds=1), "one-second-before"),
+        (-_FUTURE_MTIME_SLACK, "exactly-the-slack-before"),
+    ],
+)
+def test_fs_mtime_up_to_the_slack_before_the_start_is_activity_dated_at_the_start(
+    tmp_path: Path, offset: timedelta, id_: str
+) -> None:
+    """The slack that lets an mtime run ahead of now lets one trail the start: a shared file
+    system's clock may be that far behind. The heartbeat is the start, never earlier, since an
+    earlier one would be read as an earlier attempt's."""
     started = _now() - timedelta(seconds=400)
-    _seed_task_and_state(
-        qd,
-        "t-fs-at-start",
-        started_at=started,
-        last_heartbeat_at=None,
-        dispatcher_alive_at=None,
-        pid=42,
-        working_dir=work,
-    )
+    qd = _seed_fs_attempt(tmp_path, f"t-fs-{id_}", started)
+    mtime = started + offset
 
     results = reap_silent_orphans_tick(
         qd,
-        {"t-fs-at-start"},
+        {f"t-fs-{id_}"},
         settings=_settings(alert=300, kill=0, fs_window=600),
         clock=FakeClock(_now()),
-        fs_mtime_fn=lambda _path, _now: started.timestamp(),
+        fs_mtime_fn=lambda _path, _now: mtime.timestamp(),
     )
 
     assert results == []
-    assert load_state(state_path_for(qd, "t-fs-at-start")).last_heartbeat_at == started
+    assert load_state(state_path_for(qd, f"t-fs-{id_}")).last_heartbeat_at == started
 
 
 def test_fs_mtime_a_little_ahead_of_now_is_a_heartbeat_of_now(tmp_path: Path) -> None:
