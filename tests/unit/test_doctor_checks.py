@@ -742,7 +742,7 @@ def test_check_queue_perms_unknown_linux_user(settings: Settings, queue_dir: Pat
             AccountSettings(
                 name="work",
                 config_dir="",
-                linux_user="user-that-does-not-exist-on-any-host",
+                linux_user="no-such-user-on-any-host",
             )
         ],
     )
