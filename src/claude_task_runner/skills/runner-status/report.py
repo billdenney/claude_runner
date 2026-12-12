@@ -77,9 +77,10 @@ the package, so tests/unit/test_snapshot_script.py seeds a state file for
 every TaskStatus and fails until each has its row."""
 
 # ``status: pending``, as a state file written by the runner has it, and as a person may edit it:
-# quoted, or with a trailing comment.
+# quoted, or with a trailing comment. YAML starts a comment at a ``#`` that follows whitespace
+# (``a#b`` is the scalar ``a#b``), and a plain value does not start with one.
 _STATUS_RE = re.compile(
-    r"""^status:[ \t]*(?:"([^"\n]*)"|'([^'\n]*)'|([^\s#]+))[ \t]*(?:\#.*)?$""", re.M
+    r"""^status:[ \t]*(?:"([^"\n]*)"|'([^'\n]*)'|([^\s#]\S*))[ \t]*(?:\#.*)?$""", re.M
 )
 
 CONFIG_ERROR_LEAD = "configuration error: "
@@ -354,11 +355,13 @@ def _cell(value: object, empty: str = "—") -> str:
 
 
 def _nullable(record: dict[str, Any], key: str, missing: str) -> object:
-    """``record[key]`` for a table cell: ``missing`` when the key is absent, an em dash when it
-    is ``null`` or empty (a JSON ``null`` is not the word ``None``)."""
+    """``record[key]`` for a table cell, which ``_cell`` still has to escape: ``missing`` when the
+    key is absent, an em dash when it is ``null`` or empty (a JSON ``null`` is not the word
+    ``None``)."""
     if key not in record:
         return missing
-    return _cell(record[key])
+    value = record[key]
+    return "—" if value is None or value == "" else value
 
 
 def parse_idle_line(line: str, source: str) -> IdleLine | None:
@@ -1420,7 +1423,7 @@ def supervisor_json_section(facts: Facts) -> str:
         ("scheduled_wakeup", _nullable(d, "scheduled_wakeup_at", "-")),
         ("5h reset_at", _nullable(d, "last_5h_reset_at", "?")),
         ("weekly reset_at", _nullable(d, "last_weekly_reset_at", "?")),
-        ("drift", _cell(d.get("last_drift_message"), empty="-")),
+        ("drift", d.get("last_drift_message") or "-"),
         ("last saved", saved),
     ]
     out = [
@@ -1437,7 +1440,7 @@ def supervisor_json_section(facts: Facts) -> str:
         "| field | value |",
         "|---|---|",
     ]
-    out += [f"| {k} | `{v}` |" for k, v in fields]
+    out += [f"| {k} | `{_cell(v)}` |" for k, v in fields]
     return "\n".join(out) + "\n"
 
 
@@ -1468,10 +1471,10 @@ def accounts_section(facts: Facts) -> str:
         error = _cell(row.get("policy_error"), empty="")
         catch_up = _parse_time(row.get("weekly_catch_up_at"))
         out.append(
-            f"| {row.get('name')} | {'—' if limit is None else limit} "
-            f"| {row.get('dispatch_cap', 0)} | {row.get('in_flight_count', 0)} "
+            f"| {_cell(row.get('name'))} | {_cell(limit)} "
+            f"| {_cell(row.get('dispatch_cap', 0))} | {_cell(row.get('in_flight_count', 0))} "
             f"| {'yes' if row.get('paused') else ''} | {_when(catch_up) if catch_up else '—'} "
-            f"| {row.get('policy_file') or '—'} | {error or '—'} |"
+            f"| {_cell(row.get('policy_file'))} | {error or '—'} |"
         )
     ceiling = data.get("queue_ceiling")
     if isinstance(ceiling, dict):
@@ -1548,16 +1551,16 @@ def per_account_section(facts: Facts) -> str:
         is_paused = (name in markers) if markers is not None else a.get("paused")
         target = a.get("target_concurrency")
         out.append(
-            f"| {name} | `{a.get('state', '?')}` "
-            f"| {_util(a.get('last_5h_util_pct', '?'))} "
-            f"| {a.get('last_weekly_util_pct', '?')}% "
+            f"| {_cell(name)} | `{_cell(a.get('state', '?'))}` "
+            f"| {_cell(_util(a.get('last_5h_util_pct', '?')))} "
+            f"| {_cell(str(a.get('last_weekly_util_pct', '?')) + '%')} "
             f"| {'yes' if is_paused else ''} "
             f"| {in_flight_by_account.get(name, 0)} "
-            f"| {'—' if target is None else target} "
-            f"| {a.get('last_5h_reset_at') or '—'} "
-            f"| {a.get('last_weekly_reset_at', '—')} "
-            f"| {a.get('scheduled_wakeup_at') or '—'} "
-            f"| {a.get('last_capture_at') or '—'} |"
+            f"| {_cell(target)} "
+            f"| {_cell(a.get('last_5h_reset_at'))} "
+            f"| {_cell(a.get('last_weekly_reset_at', '—'))} "
+            f"| {_cell(a.get('scheduled_wakeup_at'))} "
+            f"| {_cell(a.get('last_capture_at'))} |"
         )
     if pause_note:
         out += ["", pause_note]
@@ -1571,7 +1574,7 @@ def per_account_section(facts: Facts) -> str:
         for name, msg in drift_rows:
             # Pipe-escaped so a markdown renderer does not cut the bullet short.
             safe = _cell(msg, empty="")
-            out.append(f"- `{name}`: {safe}")
+            out.append(f"- `{_cell(name)}`: {safe}")
     return "\n".join(out) + "\n"
 
 
@@ -1610,10 +1613,14 @@ def holds_section(facts: Facts) -> str:
     eligible = data.get("eligible") or {}
     statuses = ", ".join(f"{k} {v}" for k, v in sorted((eligible.get("by_status") or {}).items()))
     out += ["| category | tasks |", "|---|---:|"]
-    out.append(f"| can start ({statuses or 'none'}) | {eligible.get('count', 0)} |")
-    out += [f"| {name} | {n} |" for name, n in sorted((data.get("held") or {}).items())]
-    out.append(f"| completed | {data.get('completed', 0)} |")
-    out.append(f"| todo/ tasks (total) | {data.get('todo_tasks', 0)} |")
+    out.append(
+        f"| {_cell('can start (' + (statuses or 'none') + ')')} | {_cell(eligible.get('count', 0))} |"
+    )
+    out += [
+        f"| {_cell(name)} | {_cell(n)} |" for name, n in sorted((data.get("held") or {}).items())
+    ]
+    out.append(f"| completed | {_cell(data.get('completed', 0))} |")
+    out.append(f"| todo/ tasks (total) | {_cell(data.get('todo_tasks', 0))} |")
     retrying = [r for r in data.get("retrying") or [] if isinstance(r, dict)]
     if retrying:
         counts: Counter[str] = Counter()
@@ -1639,7 +1646,7 @@ def holds_section(facts: Facts) -> str:
             "|---|---:|---|:-:|:-:|",
         ]
         out += [
-            f"| {w.get('task_id')} | {w.get('pid')} | {w.get('started_at') or '—'} "
+            f"| {_cell(w.get('task_id'))} | {_cell(w.get('pid'))} | {_cell(w.get('started_at'))} "
             f"| {'yes' if w.get('running') else 'no'} | {'yes' if w.get('past_cap') else 'no'} |"
             for w in parked
         ]
@@ -1653,7 +1660,10 @@ def holds_section(facts: Facts) -> str:
             "| task | since | files |",
             "|---|---|---|",
         ]
-        out += [f"| {r.get('task_id')} | {r.get('since')} | {_input_files(r)} |" for r in waiting]
+        out += [
+            f"| {_cell(r.get('task_id'))} | {_cell(r.get('since'))} | {_cell(_input_files(r))} |"
+            for r in waiting
+        ]
     review = _hook_hold_rows(data, "review_holds")
     if review:
         out += [
@@ -1665,7 +1675,8 @@ def holds_section(facts: Facts) -> str:
             "|---|---|---|",
         ]
         out += [
-            f"| {r.get('task_id')} | {r.get('since')} | {_cell(r.get('reason'), empty='')} |"
+            f"| {_cell(r.get('task_id'))} | {_cell(r.get('since'))} "
+            f"| {_cell(r.get('reason'), empty='')} |"
             for r in review
         ]
     turned_back = turned_back_words(facts)
@@ -1681,7 +1692,7 @@ def holds_section(facts: Facts) -> str:
             "| task | missing dependencies |",
             "|---|---|",
         ]
-        out += [f"| {task_id} | {', '.join(ids)} |" for task_id, ids in missing]
+        out += [f"| {_cell(task_id)} | {_cell(', '.join(ids))} |" for task_id, ids in missing]
     unmeetable = _unmeetable_dependency_rows(data)
     if unmeetable:
         out += [
@@ -1692,7 +1703,7 @@ def holds_section(facts: Facts) -> str:
             "| task | dependencies that cannot finish |",
             "|---|---|",
         ]
-        out += [f"| {task_id} | {'; '.join(deps)} |" for task_id, deps in unmeetable]
+        out += [f"| {_cell(task_id)} | {_cell('; '.join(deps))} |" for task_id, deps in unmeetable]
     if data.get("supervisor_json_error"):
         out += ["", f"_in-flight tasks unknown: {data['supervisor_json_error']}_"]
     return "\n".join(out) + "\n"

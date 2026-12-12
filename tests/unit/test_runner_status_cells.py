@@ -6,6 +6,7 @@ report.py is a standalone script (it runs under the system python3), so it is im
 from __future__ import annotations
 
 import importlib.util
+import re
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -44,6 +45,11 @@ class TestTheStatusAStateFileNames:
             ("status: pending # parked by hand", "pending"),
             ("status:   awaiting_sidecar   ", "awaiting_sidecar"),
             ('status: "failed_circuit_breaker" # note', "failed_circuit_breaker"),
+            ("status: pending\t# tab before the comment", "pending"),
+            ("status: pending #no space after the hash", "pending"),
+            ("status: a#b", "a#b"),
+            ("status: a#b # a comment", "a#b"),
+            ('status: "a # b"', "a # b"),
         ],
     )
     def test_the_forms_yaml_reads_the_same(
@@ -62,7 +68,9 @@ class TestTheStatusAStateFileNames:
         path.write_bytes(b"task_id: t\nnote: caf\xe9 \xff\nstatus: completed\n")
         assert report._status_of(str(path)) == "completed"
 
-    @pytest.mark.parametrize("text", ["task_id: t\n", "status:\n", "status: # nothing\n", ""])
+    @pytest.mark.parametrize(
+        "text", ["task_id: t\n", "status:\n", "status: # nothing\n", "status: two words\n", ""]
+    )
     def test_a_file_that_names_no_status_gives_none(
         self, report: ModuleType, tmp_path: Path, text: str
     ) -> None:
@@ -120,6 +128,11 @@ class TestHowLongAnAffinityLasts:
             (20, "20 seconds"),
             (1, "1 second"),
             (29.6, "30 seconds"),
+            (0, "0 seconds"),
+            (0.4, "0 seconds"),
+            (0.6, "1 second"),
+            (59, "59 seconds"),
+            (60.4, "60 seconds"),
         ],
     )
     def test_whole_minutes_stay_minutes_and_the_rest_is_seconds(
@@ -138,6 +151,137 @@ def _facts(
         saved_at=None,
         accounts=report.CommandResult(accounts, None if accounts is not None else "none"),
     )
+
+
+TRICKY = "a | b\nsecond line | c"
+FLAT = "a \\| b second line \\| c"
+
+
+def _pipes_in(row: str) -> int:
+    """The unescaped ``|`` of a table row: its cell separators."""
+    return len(re.findall(r"(?<!\\)\|", row))
+
+
+def _tricky_snapshot() -> dict:
+    return {
+        "state": TRICKY,
+        "schema_version": 3,
+        "last_5h_util_pct": TRICKY,
+        "last_weekly_util_pct": TRICKY,
+        "in_flight": [{"account": "a", "task_id": TRICKY}],
+        "since": TRICKY,
+        "scheduled_wakeup_at": TRICKY,
+        "last_5h_reset_at": TRICKY,
+        "last_weekly_reset_at": TRICKY,
+        "last_drift_message": TRICKY,
+        "accounts": {
+            TRICKY: {
+                "state": TRICKY,
+                "last_5h_util_pct": TRICKY,
+                "last_weekly_util_pct": TRICKY,
+                "target_concurrency": TRICKY,
+                "last_5h_reset_at": TRICKY,
+                "last_weekly_reset_at": TRICKY,
+                "scheduled_wakeup_at": TRICKY,
+                "last_capture_at": TRICKY,
+                "last_drift_message": TRICKY,
+            }
+        },
+    }
+
+
+def _tricky_accounts() -> dict:
+    return {
+        "accounts": [
+            {
+                "name": TRICKY,
+                "max_concurrency": TRICKY,
+                "dispatch_cap": TRICKY,
+                "in_flight_count": TRICKY,
+                "paused": True,
+                "policy_file": TRICKY,
+                "policy_error": TRICKY,
+                "weekly_catch_up_at": None,
+            }
+        ]
+    }
+
+
+def _tricky_holds() -> dict:
+    return {
+        "eligible": {"count": TRICKY, "by_status": {TRICKY: TRICKY}},
+        "held": {TRICKY: TRICKY},
+        "completed": TRICKY,
+        "todo_tasks": TRICKY,
+        "parked_workers": [
+            {
+                "task_id": TRICKY,
+                "pid": TRICKY,
+                "started_at": TRICKY,
+                "running": True,
+                "past_cap": True,
+            }
+        ],
+        "input_holds": [
+            {"task_id": TRICKY, "since": TRICKY, "inputs": [{"path": TRICKY}, {"path": TRICKY}]}
+        ],
+        "review_holds": [{"task_id": TRICKY, "since": TRICKY, "reason": TRICKY}],
+        "missing_dependencies": [{"task_id": TRICKY, "missing": [TRICKY, TRICKY]}],
+        "unmeetable_dependencies": [{"task_id": TRICKY, "unmeetable": [{"id": TRICKY}]}],
+    }
+
+
+class TestEveryTableKeepsItsShapeWhateverItsFieldsHold:
+    """Each table row has the columns of its header, however long the lines in a field are, and
+    however many ``|`` and line breaks. Every field the tables interpolate holds the same hostile
+    value, so a cell that is written without ``_cell`` splits its row or adds a column."""
+
+    def _tables(self, report: ModuleType, tmp_path: Path) -> dict[str, list[str]]:
+        facts = SimpleNamespace(
+            runtime=tmp_path,
+            snapshot=_tricky_snapshot(),
+            snapshot_error=None,
+            saved_at=None,
+            accounts=report.CommandResult(_tricky_accounts(), None),
+            holds=report.CommandResult(_tricky_holds(), None),
+        )
+        sections = {
+            "supervisor.json": report.supervisor_json_section(facts),
+            "accounts": report.accounts_section(facts),
+            "per-account": report.per_account_section(facts),
+            "holds": report.holds_section(facts),
+        }
+        return {name: text.splitlines() for name, text in sections.items()}
+
+    def test_each_table_row_has_its_headers_columns(
+        self, report: ModuleType, tmp_path: Path
+    ) -> None:
+        tables = 0
+        for name, lines in self._tables(report, tmp_path).items():
+            index = 0
+            while index < len(lines):
+                if not (lines[index].startswith("|") and index + 1 < len(lines)):
+                    index += 1
+                    continue
+                header, divider = lines[index], lines[index + 1]
+                assert re.fullmatch(r"\|[-:| ]+\|", divider), (name, header)
+                tables += 1
+                columns = _pipes_in(header)
+                assert _pipes_in(divider) == columns, (name, header)
+                index += 2
+                while index < len(lines) and lines[index].startswith("|"):
+                    assert _pipes_in(lines[index]) == columns, (name, header, lines[index])
+                    index += 1
+        assert tables == 9
+
+    def test_every_hostile_field_appears_once_flattened_and_escaped(
+        self, report: ModuleType, tmp_path: Path
+    ) -> None:
+        """The value itself must not be lost on the way: it is in the cell, on one line."""
+        for name, lines in self._tables(report, tmp_path).items():
+            rows = [line for line in lines if line.startswith("|") and FLAT in line]
+            assert rows, name
+            assert not any(TRICKY.split("\n")[1] in line for line in lines), name
 
 
 class TestTheTablesTheReportDraws:
