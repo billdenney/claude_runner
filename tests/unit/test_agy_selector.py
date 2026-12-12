@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,9 @@ def _agy_only(tmp_path: Path) -> Settings:
     )
 
 
+NOW = datetime(2026, 12, 12, 12, 0, tzinfo=UTC)
+
+
 def _task(**fields: Any) -> Task:
     return Task(id="t", title="t", prompt="p", needs_capabilities=[], **fields)
 
@@ -31,10 +35,10 @@ class TestSelectorCheck:
     def test_a_claude_only_queue_keeps_its_effort_table_as_the_whole_check(self) -> None:
         data = load_defaults()
         data["accounts"] = [{"name": "a", "config_dir": ""}]
-        assert _servable_by(Settings.model_validate(data)) is None
+        assert _servable_by(Settings.model_validate(data), queue_dir=Path(), now=NOW) is None
 
     def test_a_task_some_backend_serves_is_admitted(self, tmp_path: Path) -> None:
-        reason = _servable_by(_settings(tmp_path))
+        reason = _servable_by(_settings(tmp_path), queue_dir=tmp_path, now=NOW)
         assert reason is not None
         assert reason(_task(model="claude-opus-5-5", effort="xhigh")) is None  # claude has it
         assert reason(_task(model="gemini-4-hydrogen", effort="high")) is None  # agy has it
@@ -43,7 +47,7 @@ class TestSelectorCheck:
     def test_a_task_no_backend_serves_is_parked_with_every_backends_reason(
         self, tmp_path: Path
     ) -> None:
-        reason = _servable_by(_settings(tmp_path))
+        reason = _servable_by(_settings(tmp_path), queue_dir=tmp_path, now=NOW)
         assert reason is not None
         text = reason(_task(model="no-such-model-zz", effort="high"))
         assert text is not None
@@ -52,7 +56,7 @@ class TestSelectorCheck:
         assert "claude: model 'no-such-model-zz' has no effort levels configured" in text
 
     def test_a_queue_with_only_agy_parks_an_xhigh_claude_task(self, tmp_path: Path) -> None:
-        reason = _servable_by(_agy_only(tmp_path))
+        reason = _servable_by(_agy_only(tmp_path), queue_dir=tmp_path, now=NOW)
         assert reason is not None
         text = reason(_task(model="claude-opus-5-5", effort="xhigh"))
         assert text is not None and "not 'xhigh'" in text

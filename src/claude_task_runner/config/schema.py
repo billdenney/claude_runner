@@ -1293,8 +1293,11 @@ class Settings(_StrictModel):
                 raise ValueError(f"[backends.{table}]: {clashing[table]}")
             try:
                 model = load_backend(table).settings_model
-            except BackendLoadError as exc:
-                raise ValueError(str(exc)) from exc
+            except BackendLoadError:
+                # A backend that does not load is reported where it is loaded (supervisor
+                # start, the doctor, dispatch), naming its distribution; its table cannot
+                # be checked without it.
+                continue
             if model is not None:
                 try:
                     model.model_validate(values)
@@ -1328,8 +1331,11 @@ class Settings(_StrictModel):
 
         try:
             backend = load_backend(acct.backend)
-        except BackendLoadError as exc:
-            raise ValueError(f"account {acct.name!r}: {exc}") from exc
+        except BackendLoadError:
+            # Reported where the backend is loaded (supervisor start, the doctor,
+            # dispatch), which names its distribution; whether it needs a user of its
+            # own cannot be asked of a backend that does not load.
+            return
         if not backend.requires_linux_user:
             return
         written = acct.name.removesuffix(f".{acct.pool}") if acct.pool else acct.name

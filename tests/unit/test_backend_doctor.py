@@ -91,13 +91,11 @@ def test_another_backend_in_use_is_listed_with_who_receives_the_data(
 def test_a_backend_that_will_not_load_fails_naming_its_accounts_and_distribution(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # The settings refuse a backend that does not load, so the doctor sees one only
-    # when it stopped loading after the settings were read: build them with the
-    # plugin sound, then break it.
+    # Build the settings with the plugin sound, then break it, as an upgrade would.
     sound = fake_entry_point("broken", BrokenNamed, dist="bad-plugin")
     _install(monkeypatch, *_fresh_metadata(sound))
     settings = _settings("claude", "broken", "broken")
-    registry.reset()
+    monkeypatch.setattr(registry, "_loaded", {})
     gone = fake_entry_point(
         "broken", RecordingBackend, dist="bad-plugin", value="no_such_module_zz:X"
     )
@@ -111,12 +109,18 @@ def test_a_backend_that_will_not_load_fails_naming_its_accounts_and_distribution
     assert _names(settings) == ["backends", "claude_binary", "effort_levels_cli"]
 
 
-def test_the_settings_refuse_a_backend_that_will_not_load(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_settings_load_with_a_backend_that_will_not_load(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The settings do not load backends to judge them: a backend that does not load is
+    reported where it is loaded (supervisor start, the doctor, dispatch), naming its
+    distribution, and fails only the queue that names it."""
     broken = fake_entry_point(
         "broken", RecordingBackend, dist="bad-plugin", value="no_such_module_zz:X"
     )
     _install(monkeypatch, *_fresh_metadata(broken))
-    with pytest.raises(
-        ValueError, match=r"backend 'broken' from no_such_module_zz:X \(bad-plugin\)"
-    ):
-        _settings("claude", "broken")
+    settings = _settings("claude", "broken")
+    assert [a.backend for a in settings.accounts] == ["claude", "broken"]
+    result = check_backends(settings)
+    assert result.status is CheckStatus.FAIL
+    assert "bad-plugin" in result.remediation

@@ -3566,11 +3566,13 @@ def _account_spawn(
         # and so where the planner and the readers look (config.paths.effective_config_dir),
         # then does not depend on how sudo is configured. A backend whose account is that
         # user's home says so itself and its HOME wins.
-        try:
-            worker_home = user_home(linux_user)
-        except ConfigDirError as exc:
-            raise DispatchError(str(exc)) from exc
-        pinned = {"HOME": str(worker_home), **additions}
+        worker_home = additions.get("HOME")
+        if worker_home is None:
+            try:
+                worker_home = str(user_home(linux_user))
+            except ConfigDirError as exc:
+                raise DispatchError(str(exc)) from exc
+        pinned = {"HOME": worker_home, **additions}
         prefix = [
             sudo_path,
             "-n",

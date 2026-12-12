@@ -20,6 +20,7 @@ from claude_task_runner.backends import claude as claude_backend
 from claude_task_runner.backends.claude import ClaudeBackend
 from claude_task_runner.claude_init import ensure_initialized
 from claude_task_runner.config import linux_user as linux_user_mod
+from claude_task_runner.config.schema import AccountSettings
 from claude_task_runner.usage import api_source, whoami
 from claude_task_runner.usage.api_source import ApiUsageSource, _read_oauth_token
 from claude_task_runner.usage.drift import UsageApiAuthExpired
@@ -113,6 +114,8 @@ class TestTheTrustPreSeed:
 
 
 class TestTheSupervisorsSourceBuilders:
+    _bob = AccountSettings(name="a", config_dir="", linux_user="bob")
+
     def _settings(self, mode: str) -> Any:
         return SimpleNamespace(
             usage=SimpleNamespace(source=mode, api_probe_model="m", api_timeout_s=1.0)
@@ -125,7 +128,7 @@ class TestTheSupervisorsSourceBuilders:
         monkeypatch.setattr(
             claude_backend, "ApiUsageSource", lambda clock, **kw: built.append(kw) or "api"
         )
-        got = ClaudeBackend().usage_source(self._settings("api"), tmp_path, "", "bob")
+        got = ClaudeBackend().usage_source(self._settings("api"), tmp_path, self._bob)
         assert got == "api"
         assert (built[0]["config_dir"], built[0]["linux_user"]) == ("", "bob")
 
@@ -136,7 +139,7 @@ class TestTheSupervisorsSourceBuilders:
         monkeypatch.setattr(claude_backend, "ApiUsageSource", lambda clock, **kw: "api-only")
         # api_then_tty drops the composite for an account on a long-lived token.
         assert (
-            ClaudeBackend().usage_source(self._settings("api_then_tty"), tmp_path, "", "bob")
+            ClaudeBackend().usage_source(self._settings("api_then_tty"), tmp_path, self._bob)
             == "api-only"
         )
 

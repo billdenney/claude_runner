@@ -88,6 +88,7 @@ def test_the_dispatch_gives_the_pre_dispatch_hook_its_backend_account_and_user(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Through ``dispatch``: the real call that runs the hook ahead of a worker."""
+    from claude_task_runner.backends.claude import ClaudeBackend
     from claude_task_runner.clock import FakeClock
     from claude_task_runner.config.schema import FailureClassifierSettings, TaskCapsSettings
     from claude_task_runner.queue.schema import TaskState
@@ -126,5 +127,6 @@ def test_the_dispatch_gives_the_pre_dispatch_hook_its_backend_account_and_user(
             ),
             account="personal",
             linux_user=None,
+            backend=ClaudeBackend(),
         )
     assert (seen["backend"], seen["account"], seen["linux_user"]) == ("claude", "personal", "None")
