@@ -1,14 +1,17 @@
 """``claude-task-runner install-skills`` — install, list and remove the skills.
 
 * ``install-skills`` (no subcommand) — symlink or copy every packaged
-  skill into ``~/.claude/skills/``.
+  skill into the ``skills/`` directory of each Claude config directory.
 * ``install-skills list``      — show which packaged skills are installed.
 * ``install-skills uninstall`` — remove the packaged skills.
 
 Skills are markdown files inside the package
 (``src/claude_task_runner/skills/<name>/SKILL.md``). To activate them
 in Claude Code we copy or symlink each skill directory into
-``~/.claude/skills/<name>/``.
+``<config dir>/skills/<name>/``. A worker reads the skills of its own
+account's ``CLAUDE_CONFIG_DIR``, so every directory is a target:
+:func:`skills_dirs` names the operator's default ``~/.claude`` and the
+effective config directory of each account in the queue's settings.
 
 Symlinks are preferred when available (a ``pip install -e`` of the
 package means edits flow through immediately). Operators on systems
@@ -34,7 +37,15 @@ import typer
 from rich.console import Console
 from rich.prompt import Confirm
 
-from claude_task_runner.cli._helpers import literal, styled
+from claude_task_runner.cli._helpers import (
+    CWD_DEFAULT_LABEL,
+    literal,
+    load_settings_or_exit,
+    resolve_per_queue_config,
+    styled,
+)
+from claude_task_runner.config.paths import ConfigDirError, effective_config_dir
+from claude_task_runner.config.schema import Settings
 
 app = typer.Typer(no_args_is_help=False, invoke_without_command=False, rich_markup_mode=None)
 
@@ -71,13 +82,67 @@ loudly if a directory is missing rather than silently skipping.
 ``skills_installed`` check all iterate this union."""
 
 
-def skills_dir() -> Path:
-    """``~/.claude/skills/``. Only an install creates it."""
-    return Path.home() / ".claude" / "skills"
+DEFAULT_TARGET = "default"
+"""What :func:`skills_dirs` calls the operator's own ``~/.claude``."""
+
+
+def skills_dirs(settings: Settings | None = None) -> list[tuple[str, Path]]:
+    """Every ``skills/`` directory the skills go into, as ``(label, path)``.
+
+    The first is the operator's default ``~/.claude/skills/``, where an
+    interactive session reads the operator skills. Then one per account in
+    ``settings``, in declaration order: the account's own config directory
+    (:func:`config.paths.effective_config_dir`), where its workers read the
+    agent skills. Accounts that share a directory, or one on the default,
+    appear once, under the first label. Only an install creates a directory.
+
+    Raises :class:`ConfigDirError`, naming the account, when an account's
+    directory cannot be worked out.
+    """
+    found: list[tuple[str, Path]] = []
+    seen: set[Path] = set()
+    wanted: list[tuple[str, str, str | None]] = [(DEFAULT_TARGET, "", None)]
+    for acct in settings.accounts if settings is not None else ():
+        wanted.append((f"account {acct.name}", acct.config_dir, acct.linux_user))
+    for label, config_dir, linux_user in wanted:
+        try:
+            path = effective_config_dir(config_dir, linux_user) / "skills"
+        except ConfigDirError as exc:
+            raise ConfigDirError(f"{label}: {exc}") from exc
+        if path not in seen:
+            seen.add(path)
+            found.append((label, path))
+    return found
+
+
+def _targets_or_exit(console: Console, config: Path | None, queue_dir: Path) -> list[Path]:
+    """The skills directories for the queue at ``queue_dir``, or exit 2 naming why."""
+    settings = load_settings_or_exit(resolve_per_queue_config(config, queue_dir), console)
+    try:
+        return [path for _label, path in skills_dirs(settings)]
+    except ConfigDirError as exc:
+        console.print(
+            f"cannot work out where to install the skills: {exc}",
+            style="bold red",
+            markup=False,
+            emoji=False,
+            highlight=False,
+            soft_wrap=True,
+        )
+        raise typer.Exit(code=2) from exc
+
+
+CONFIG_OPTION = typer.Option(None, "--config", "-c", help="Per-queue claude_runner.toml.")
+QUEUE_OPTION = typer.Option(
+    Path.cwd,
+    "--queue",
+    help="Queue directory whose accounts' config directories get the skills.",
+    show_default=CWD_DEFAULT_LABEL,
+)
 
 
 class SkillState(StrEnum):
-    """What :func:`skill_state` finds at a skill's path in ``~/.claude/skills/``."""
+    """What :func:`skill_state` finds at a skill's path in a ``skills/`` directory."""
 
     MISSING = "missing"
     """Nothing is there."""
@@ -113,7 +178,7 @@ def _stat_if_present(path: Path, *, follow_symlinks: bool = True) -> os.stat_res
 
 
 def skill_state(path: Path) -> SkillState:
-    """Classify what is at ``path``, a skill's directory in ``~/.claude/skills/``.
+    """Classify what is at ``path``, a skill's directory in a ``skills/`` directory.
 
     Raises OSError when ``path`` cannot be checked, for instance when a
     directory above it cannot be read.
@@ -254,6 +319,10 @@ def _plan_note(dst: Path, *, overwrite: bool) -> str:
     assert_never(state)  # pragma: no cover — mypy checks every state is handled above
 
 
+def _say(console: Console, text: str, style: str = "") -> None:
+    console.print(text, style=style, markup=False, emoji=False, highlight=False, soft_wrap=True)
+
+
 @app.callback(invoke_without_command=True)
 def install_skills(
     ctx: typer.Context,
@@ -265,13 +334,19 @@ def install_skills(
         "--overwrite",
         help="Replace existing skill directories of the same name.",
     ),
+    config: Path | None = CONFIG_OPTION,
+    queue_dir: Path = QUEUE_OPTION,
 ) -> None:
-    """Install the task-runner skills into ``~/.claude/skills/``.
+    """Install the task-runner skills into each account's Claude config directory.
+
+    The targets are the default ``~/.claude/skills/`` and the ``skills/``
+    of every account in the queue's settings (``--queue``, ``--config``),
+    which is where that account's workers read them.
 
     Installs both the operator-facing skills (``runner-*``) and the
-    worker-facing agent skills (``agent-*``) — dispatched workers read
-    the same ``~/.claude/skills/`` as the operator, so the agent skills
-    must be installed here for a worker to load them.
+    worker-facing agent skills (``agent-*``). A worker reads the skills of
+    its own account's ``CLAUDE_CONFIG_DIR`` and nowhere else, so the agent
+    skills must be installed there for a worker to load them.
 
     Symlinks by default (so edits to the source tree are picked up
     automatically); use ``--copy`` to materialize independent copies.
@@ -280,91 +355,73 @@ def install_skills(
         return
 
     console = Console()
-    target = skills_dir()
-    try:
-        target.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        console.print(
-            f"cannot create {target}: {exc}",
-            style="bold red",
-            markup=False,
-            emoji=False,
-            highlight=False,
-            soft_wrap=True,
-        )
-        raise typer.Exit(code=2) from exc
-    use_symlinks = (not copy) and _supports_symlinks(target)
+    targets = _targets_or_exit(console, config, queue_dir)
 
     plan: list[tuple[str, Path]] = []
     for name in SKILL_NAMES:
         try:
             src = _packaged_skill_dir(name)
         except FileNotFoundError as exc:
-            console.print(
-                f"missing skill: {exc}",
-                style="bold red",
-                markup=False,
-                emoji=False,
-                highlight=False,
-                soft_wrap=True,
-            )
+            _say(console, f"missing skill: {exc}", "bold red")
             raise typer.Exit(code=2) from exc
         plan.append((name, src))
 
-    console.print(
-        literal(
-            styled("Skills target:", "bold"),
-            f" {target}    ",
-            styled(f"mode: {'symlink' if use_symlinks else 'copy'}", "dim"),
-        )
-    )
-    for name, src in plan:
-        console.print(
-            f"  • {name}: {src}{_plan_note(target / name, overwrite=overwrite)}",
-            markup=False,
-            emoji=False,
-            highlight=False,
-            soft_wrap=True,
-        )
+    # A target that cannot be set up does not stop the rest, so every
+    # failure is reported; the exit code then says the install is incomplete.
+    modes: dict[Path, bool] = {}
+    failed_targets = 0
+    for target in targets:
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            failed_targets += 1
+            _say(console, f"cannot create {target}: {exc}", "bold red")
+            continue
+        modes[target] = (not copy) and _supports_symlinks(target)
 
-    if not yes and not Confirm.ask("\nInstall these skills?", default=True):
+    for target, use_symlinks in modes.items():
+        console.print(
+            literal(
+                styled("Skills target:", "bold"),
+                f" {target}    ",
+                styled(f"mode: {'symlink' if use_symlinks else 'copy'}", "dim"),
+            )
+        )
+        for name, src in plan:
+            _say(console, f"  • {name}: {src}{_plan_note(target / name, overwrite=overwrite)}")
+
+    if modes and not yes and not Confirm.ask("\nInstall these skills?", default=True):
         console.print("[yellow]Aborted.[/]")
         raise typer.Exit(code=1)
 
-    # A failed skill does not stop the rest, so every failure is
-    # reported; the exit code then says the install is incomplete.
     failed = 0
-    for name, _src in plan:
-        try:
-            installed, detail = _install_one(
-                name,
-                target_dir=target,
-                use_symlinks=use_symlinks,
-                overwrite=overwrite,
+    for target, use_symlinks in modes.items():
+        if len(modes) > 1:
+            _say(console, f"{target}:")
+        for name, _src in plan:
+            try:
+                installed, detail = _install_one(
+                    name,
+                    target_dir=target,
+                    use_symlinks=use_symlinks,
+                    overwrite=overwrite,
+                )
+            except OSError as exc:
+                failed += 1
+                _say(console, f"  failed to install {name}: {exc}", "bold red")
+                continue
+            _say(
+                console,
+                f"  {'installed' if installed else 'skipped'} {name}: {detail}",
+                "green" if installed else "dim",
             )
-        except OSError as exc:
-            failed += 1
-            console.print(
-                f"  failed to install {name}: {exc}",
-                style="bold red",
-                markup=False,
-                emoji=False,
-                highlight=False,
-                soft_wrap=True,
-            )
-            continue
-        console.print(
-            f"  {'installed' if installed else 'skipped'} {name}: {detail}",
-            style="green" if installed else "dim",
-            markup=False,
-            emoji=False,
-            highlight=False,
-            soft_wrap=True,
-        )
     if failed:
         console.print(
-            literal(f"Failed to install {failed} of {len(plan)} skills.", style="bold red")
+            literal(
+                f"Failed to install {failed} of {len(plan) * len(modes)} skills.", style="bold red"
+            )
         )
+    if failed or failed_targets:
         raise typer.Exit(code=2)
 
 
@@ -381,61 +438,57 @@ _REMOVAL_KINDS = {
 def uninstall_skills(
     *,
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip the y/N confirmation."),
+    config: Path | None = CONFIG_OPTION,
+    queue_dir: Path = QUEUE_OPTION,
 ) -> None:
-    """Remove the packaged skills from ``~/.claude/skills/``.
+    """Remove the packaged skills from every target.
 
-    Only removes the packaged names; never touches user skills
-    that share a directory.
+    The targets are the ones ``install-skills`` installs into. Only
+    removes the packaged names; never touches user skills that share a
+    directory.
     """
     console = Console()
-    target = skills_dir()
+    targets = _targets_or_exit(console, config, queue_dir)
+    total = len(SKILL_NAMES) * len(targets)
 
-    present: list[tuple[str, SkillState]] = []
+    present: list[tuple[Path, str, SkillState]] = []
     unchecked = 0
-    for name in SKILL_NAMES:
-        try:
-            state = skill_state(target / name)
-        except OSError as exc:
-            unchecked += 1
-            console.print(
-                f"  cannot check {name}: {exc}",
-                style="bold red",
-                markup=False,
-                emoji=False,
-                highlight=False,
-                soft_wrap=True,
-            )
-            continue
-        if state is not SkillState.MISSING:
-            present.append((name, state))
+    for target in targets:
+        for name in SKILL_NAMES:
+            try:
+                state = skill_state(target / name)
+            except OSError as exc:
+                unchecked += 1
+                _say(console, f"  cannot check {name}: {exc}", "bold red")
+                continue
+            if state is not SkillState.MISSING:
+                present.append((target, name, state))
     if not present:
         if unchecked:
             console.print(
-                literal(
-                    f"Could not check {unchecked} of {len(SKILL_NAMES)} skills.", style="bold red"
-                )
+                literal(f"Could not check {unchecked} of {total} skills.", style="bold red")
             )
             raise typer.Exit(code=2)
-        console.print(
-            f"No task-runner skills found under {target}",
-            style="dim",
-            markup=False,
-            emoji=False,
-            highlight=False,
-            soft_wrap=True,
+        _say(
+            console,
+            f"No task-runner skills found under {', '.join(str(t) for t in targets)}",
+            "dim",
         )
         return
 
-    console.print(literal(styled("Will remove:", "bold"), " ", target))
-    for name, state in present:
-        console.print(literal(f"  • {name} ({_REMOVAL_KINDS[state]})"))
+    for target in targets:
+        here = [(name, state) for t, name, state in present if t == target]
+        if here:
+            console.print(literal(styled("Will remove:", "bold"), " ", target))
+            for name, state in here:
+                console.print(literal(f"  • {name} ({_REMOVAL_KINDS[state]})"))
 
     if not yes and not Confirm.ask("\nRemove?", default=False):
         console.print("[yellow]Aborted.[/]")
         raise typer.Exit(code=1)
 
     failed = 0
-    for name, _state in present:
+    for target, name, _state in present:
         path = target / name
         try:
             if path.is_symlink() or path.is_file():
@@ -444,14 +497,7 @@ def uninstall_skills(
                 shutil.rmtree(path)
         except OSError as exc:
             failed += 1
-            console.print(
-                f"  failed to remove {name}: {exc}",
-                style="red",
-                markup=False,
-                emoji=False,
-                highlight=False,
-                soft_wrap=True,
-            )
+            _say(console, f"  failed to remove {name}: {exc}", "red")
             continue
         console.print(literal("  ", styled("removed", "green"), " ", name))
     if failed:
@@ -459,9 +505,7 @@ def uninstall_skills(
             literal(f"Failed to remove {failed} of {len(present)} skills.", style="bold red")
         )
     if unchecked:
-        console.print(
-            literal(f"Could not check {unchecked} of {len(SKILL_NAMES)} skills.", style="bold red")
-        )
+        console.print(literal(f"Could not check {unchecked} of {total} skills.", style="bold red"))
     if failed or unchecked:
         raise typer.Exit(code=2)
 
@@ -486,20 +530,29 @@ def _list_line(name: str, path: Path) -> tuple[str, str]:
 
 
 @app.command("list")
-def list_installed() -> None:
-    """Show which task-runner skills are in ``~/.claude/skills/``."""
+def list_installed(
+    config: Path | None = CONFIG_OPTION,
+    queue_dir: Path = QUEUE_OPTION,
+) -> None:
+    """Show which task-runner skills are installed."""
     console = Console()
-    target = skills_dir()
+    targets = _targets_or_exit(console, config, queue_dir)
     unchecked = 0
-    for name in SKILL_NAMES:
-        try:
-            line, style = _list_line(name, target / name)
-        except OSError as exc:
-            unchecked += 1
-            line, style = f"  ? {name}: cannot check: {exc}", "bold red"
-        console.print(line, style=style, markup=False, emoji=False, highlight=False, soft_wrap=True)
+    for target in targets:
+        if len(targets) > 1:
+            _say(console, f"{target}:")
+        for name in SKILL_NAMES:
+            try:
+                line, style = _list_line(name, target / name)
+            except OSError as exc:
+                unchecked += 1
+                line, style = f"  ? {name}: cannot check: {exc}", "bold red"
+            _say(console, line, style)
     if unchecked:
         console.print(
-            literal(f"Could not check {unchecked} of {len(SKILL_NAMES)} skills.", style="bold red")
+            literal(
+                f"Could not check {unchecked} of {len(SKILL_NAMES) * len(targets)} skills.",
+                style="bold red",
+            )
         )
         raise typer.Exit(code=2)

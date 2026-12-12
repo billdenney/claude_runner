@@ -16,13 +16,24 @@ The `dev` extras add the test and lint tools (`pytest`, `ruff`, `mypy`,
 `pre-commit`). The runner and the doctor need none of them. The
 constraints file holds mypy and types-PyYAML at the versions CI uses.
 
-Then install the skills into `~/.claude/skills/`:
+Then install the skills:
 
 ```sh
 claude-task-runner install-skills --yes
 ```
 
-This installs two kinds of skill (symlinked by default, so edits to the
+A worker reads skills from the `skills/` directory of its own account's
+`CLAUDE_CONFIG_DIR` and from nowhere else. So this installs into the default
+`~/.claude/skills/`, where an interactive session reads the operator skills,
+and into the `skills/` of every account in the queue's settings (`--queue`,
+default the current directory; `--config` names the settings file). An
+account on a custom `config_dir` (for example `~/.claude_personal`) gets its
+own copy; two accounts that share a directory get one. With no
+`claude_runner.toml` in the current directory only `~/.claude/skills/` is
+installed, so run it in the queue directory once the TOML names the accounts,
+and again whenever you add an account or a skill.
+
+It installs two kinds of skill (symlinked by default, so edits to the
 source tree flow through):
 
 - **Operator skills** (`runner-status`, `runner-usage`, `runner-add-task`,
@@ -31,18 +42,11 @@ source tree flow through):
 - **Agent skills** (`agent-stop-and-ask`, `agent-bash-patterns`) — consulted
   by the *dispatched worker*, not by you. A worker's prompt is just
   `task.prompt` with no skill injection, so a worker discovers skills the
-  same way any `claude` session does: from `~/.claude/skills/`. Because the
-  worker runs as the same Linux user, installing here is what lets it load
-  these. They no-op in interactive use, so installing them globally is
+  same way any `claude` session does: from its config directory's `skills/`.
+  They no-op in interactive use, so installing them in every directory is
   harmless.
 
-> **Custom `config_dir` caveat.** `install-skills` writes to
-> `~/.claude/skills/`. If a queue sets `[claude] config_dir` to a non-default
-> `CLAUDE_CONFIG_DIR` (e.g. `~/.claude_personal`), its dispatched workers
-> read skills from *that* dir's `skills/` — mirror the skills there too
-> (symlink or `--copy`) or the agent skills won't reach those workers.
-
-`claude-task-runner doctor` reports any skills that aren't installed.
+`claude-task-runner doctor` reports any skills that aren't installed, in each of those directories.
 
 ## 2. Create the queue directory
 
