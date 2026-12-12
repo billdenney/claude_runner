@@ -1431,11 +1431,18 @@ def _maybe_refresh_from_filesystem(
             problem,
         )
         return False
+    mtime_dt = utc_from_timestamp(latest_mtime)
+    if state.last_started_at is not None and mtime_dt < state.last_started_at:
+        # The newest file is from before this attempt started, so it is not a sign of
+        # life of this worker (see Heartbeat baseline correction): writing it down as the
+        # heartbeat would hide a hung worker for up to the activity window.
+        return False
     # FS-confirmed activity. Refresh last_heartbeat_at from the mtime
     # so the next reaper pass measures silence from the most-recent
     # confirmed activity (NOT from the prior stale stream-json event).
-    mtime_dt = utc_from_timestamp(latest_mtime)
-    refreshed = state.model_copy(update={"last_heartbeat_at": mtime_dt})
+    # An mtime a little ahead of now (clock skew on a shared file system) is kept at now: a
+    # heartbeat in the future makes the liveness verdict raise until now catches up.
+    refreshed = state.model_copy(update={"last_heartbeat_at": min(mtime_dt, now)})
 
     outcome = _demote_if_still_running(state_path, refreshed, require_recheck=require_recheck)
     if outcome != "demoted":

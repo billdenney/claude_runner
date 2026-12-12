@@ -472,6 +472,98 @@ def test_fs_mtime_exactly_window_old_counts_as_activity(tmp_path: Path) -> None:
     )
 
 
+def test_fs_mtime_from_before_this_attempt_is_not_activity(tmp_path: Path) -> None:
+    """A file last written 60 s before the attempt started is within the 600 s window, but it
+    is an earlier attempt's: it must neither hide the silent worker nor become its heartbeat."""
+    qd = _queue(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    started = _now() - timedelta(seconds=400)
+    _seed_task_and_state(
+        qd,
+        "t-fs-before-start",
+        started_at=started,
+        last_heartbeat_at=None,
+        dispatcher_alive_at=None,
+        pid=42,
+        working_dir=work,
+    )
+    mtime = started - timedelta(seconds=60)
+
+    results = reap_silent_orphans_tick(
+        qd,
+        {"t-fs-before-start"},
+        settings=_settings(alert=300, kill=0, fs_window=600),
+        clock=FakeClock(_now()),
+        fs_mtime_fn=lambda _path, _now: mtime.timestamp(),
+        worker_probe_fn=worker_gone,
+    )
+
+    assert [(r.task_id, r.verdict, r.silence_s) for r in results] == [
+        ("t-fs-before-start", HeartbeatVerdict.SILENT, 400.0)
+    ]
+    after = load_state(state_path_for(qd, "t-fs-before-start"))
+    assert after.status == "possibly_hung"
+    assert after.last_heartbeat_at is None
+
+
+def test_fs_mtime_exactly_at_the_attempt_start_is_activity(tmp_path: Path) -> None:
+    """The boundary is inclusive, as it is for a heartbeat: ``_read_liveness`` keeps a
+    timestamp equal to ``last_started_at``."""
+    qd = _queue(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    started = _now() - timedelta(seconds=400)
+    _seed_task_and_state(
+        qd,
+        "t-fs-at-start",
+        started_at=started,
+        last_heartbeat_at=None,
+        dispatcher_alive_at=None,
+        pid=42,
+        working_dir=work,
+    )
+
+    results = reap_silent_orphans_tick(
+        qd,
+        {"t-fs-at-start"},
+        settings=_settings(alert=300, kill=0, fs_window=600),
+        clock=FakeClock(_now()),
+        fs_mtime_fn=lambda _path, _now: started.timestamp(),
+    )
+
+    assert results == []
+    assert load_state(state_path_for(qd, "t-fs-at-start")).last_heartbeat_at == started
+
+
+def test_fs_mtime_a_little_ahead_of_now_is_a_heartbeat_of_now(tmp_path: Path) -> None:
+    """A heartbeat dated after now makes the liveness verdict raise until now catches up."""
+    qd = _queue(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    _seed_task_and_state(
+        qd,
+        "t-fs-ahead",
+        started_at=_now() - timedelta(seconds=3600),
+        last_heartbeat_at=_now() - timedelta(seconds=2000),
+        dispatcher_alive_at=None,
+        pid=42,
+        working_dir=work,
+    )
+    ahead = _now() + timedelta(seconds=5)
+
+    results = reap_silent_orphans_tick(
+        qd,
+        {"t-fs-ahead"},
+        settings=_settings(alert=300, kill=0, fs_window=600),
+        clock=FakeClock(_now()),
+        fs_mtime_fn=lambda _path, _now: ahead.timestamp(),
+    )
+
+    assert results == []
+    assert load_state(state_path_for(qd, "t-fs-ahead")).last_heartbeat_at == _now()
+
+
 def test_fs_mtime_one_second_past_window_is_not_activity(tmp_path: Path) -> None:
     """One second older than ``zombie_verify_fs_activity_window_s``, the
     mtime proves nothing: the heartbeat verdict (SILENT) applies and
