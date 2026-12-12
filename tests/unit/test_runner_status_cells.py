@@ -6,6 +6,7 @@ report.py is a standalone script (it runs under the system python3), so it is im
 from __future__ import annotations
 
 import importlib.util
+import json
 import re
 import sys
 from pathlib import Path
@@ -166,8 +167,8 @@ def _tricky_snapshot() -> dict:
     return {
         "state": TRICKY,
         "schema_version": 3,
-        "last_5h_util_pct": TRICKY,
-        "last_weekly_util_pct": TRICKY,
+        "last_5h_util_pct": 12,
+        "last_weekly_util_pct": 30,
         "in_flight": [{"account": "a", "task_id": TRICKY}],
         "since": TRICKY,
         "scheduled_wakeup_at": TRICKY,
@@ -177,9 +178,9 @@ def _tricky_snapshot() -> dict:
         "accounts": {
             TRICKY: {
                 "state": TRICKY,
-                "last_5h_util_pct": TRICKY,
-                "last_weekly_util_pct": TRICKY,
-                "target_concurrency": TRICKY,
+                "last_5h_util_pct": 12,
+                "last_weekly_util_pct": 30,
+                "target_concurrency": 1,
                 "last_5h_reset_at": TRICKY,
                 "last_weekly_reset_at": TRICKY,
                 "scheduled_wakeup_at": TRICKY,
@@ -195,9 +196,9 @@ def _tricky_accounts() -> dict:
         "accounts": [
             {
                 "name": TRICKY,
-                "max_concurrency": TRICKY,
-                "dispatch_cap": TRICKY,
-                "in_flight_count": TRICKY,
+                "max_concurrency": 2,
+                "dispatch_cap": 1,
+                "in_flight_count": 0,
                 "paused": True,
                 "policy_file": TRICKY,
                 "policy_error": TRICKY,
@@ -209,14 +210,14 @@ def _tricky_accounts() -> dict:
 
 def _tricky_holds() -> dict:
     return {
-        "eligible": {"count": TRICKY, "by_status": {TRICKY: TRICKY}},
-        "held": {TRICKY: TRICKY},
-        "completed": TRICKY,
-        "todo_tasks": TRICKY,
+        "eligible": {"count": 3, "by_status": {TRICKY: 3}},
+        "held": {TRICKY: 2},
+        "completed": 4,
+        "todo_tasks": 5,
         "parked_workers": [
             {
                 "task_id": TRICKY,
-                "pid": TRICKY,
+                "pid": 4242,
                 "started_at": TRICKY,
                 "running": True,
                 "past_cap": True,
@@ -231,57 +232,108 @@ def _tricky_holds() -> dict:
     }
 
 
+def _tables_of(text: str) -> list[tuple[str, list[str]]]:
+    """Every markdown table in ``text``: its header line and its row lines. A table is a run of
+    lines that start with ``|``; the second is the divider."""
+    tables: list[tuple[str, list[str]]] = []
+    lines = text.splitlines()
+    index = 0
+    while index < len(lines):
+        if not lines[index].startswith("|"):
+            index += 1
+            continue
+        start = index
+        while index < len(lines) and lines[index].startswith("|"):
+            index += 1
+        run = lines[start:index]
+        assert len(run) >= 2 and re.fullmatch(r"\|[-:| ]+\|", run[1]), run
+        # A row closes with its own pipe on the same line, and a table ends at a blank line: a
+        # cell with a line break in it leaves the rest of the row on a line of its own, and the
+        # cell's own pipe can stand in for the row's closing one in a count of pipes.
+        for line in run:
+            assert line.endswith("|") and not line.endswith("\\|"), line
+        assert index == len(lines) or lines[index] == "", (run[-1], lines[index])
+        tables.append((run[0], run[2:]))
+    return tables
+
+
 class TestEveryTableKeepsItsShapeWhateverItsFieldsHold:
-    """Each table row has the columns of its header, however long the lines in a field are, and
-    however many ``|`` and line breaks. Every field the tables interpolate holds the same hostile
-    value, so a cell that is written without ``_cell`` splits its row or adds a column."""
+    """Runs the whole report on a queue directory in which every string it reads from a file
+    holds ``TRICKY``, and parses every table in what it prints: each row has its header's number
+    of columns. A table or a field added later is covered without a list to update."""
 
-    def _tables(self, report: ModuleType, tmp_path: Path) -> dict[str, list[str]]:
-        facts = SimpleNamespace(
-            runtime=tmp_path,
-            snapshot=_tricky_snapshot(),
-            snapshot_error=None,
-            saved_at=None,
-            accounts=report.CommandResult(_tricky_accounts(), None),
-            holds=report.CommandResult(_tricky_holds(), None),
+    @pytest.fixture
+    def printed(
+        self, report: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+    ) -> str:
+        queue = tmp_path / "q"
+        runtime = queue / ".claude_task_runner"
+        (runtime / "state").mkdir(parents=True)
+        (queue / "todo").mkdir()
+        (queue / "todo" / "a.yaml").write_text("id: a\n")
+        (runtime / "supervisor.json").write_text(json.dumps(_tricky_snapshot()))
+        # A status that is not one the runner knows, with a pipe: a row of the counts table.
+        for name, status in (("1", "a|b"), ("2", "pending"), ("3", '"a | b"'), ("4", "x|y|z")):
+            (runtime / "state" / f"{name}.yaml").write_text(f"task_id: {name}\nstatus: {status}\n")
+        (runtime / "supervisor.log").write_text(
+            f"2026-12-01T00:00:00Z no eligible tasks: {TRICKY}\n"
         )
-        sections = {
-            "supervisor.json": report.supervisor_json_section(facts),
-            "accounts": report.accounts_section(facts),
-            "per-account": report.per_account_section(facts),
-            "holds": report.holds_section(facts),
+        outputs = {
+            "ACCOUNTS": _tricky_accounts(),
+            "HOLDS": {**_tricky_holds(), "retrying": [{"deferred_reason": TRICKY}]},
+            "SIDECARS": {"sidecars": [{"task_id": TRICKY, "sequence": 1, "outstanding": [TRICKY]}]},
         }
-        return {name: text.splitlines() for name, text in sections.items()}
+        for prefix, data in outputs.items():
+            path = tmp_path / f"{prefix}.json"
+            path.write_text(json.dumps(data))
+            monkeypatch.setenv(f"RS_{prefix}_OUT", str(path))
+            monkeypatch.setenv(f"RS_{prefix}_RC", "0")
+        monkeypatch.setenv("RS_QUEUE", str(queue))
+        monkeypatch.setenv("RS_NOW", "2026-12-01T00:10:00Z")
+        monkeypatch.setenv("RS_PID_STATE", "alive")
+        monkeypatch.setenv("RS_PID", "123")
+        monkeypatch.setenv("RS_PSLINE", TRICKY)
+        monkeypatch.setenv("RS_JOURNAL_STATE", "unavailable")
+        assert report.main() == 0
+        return capsys.readouterr().out
 
-    def test_each_table_row_has_its_headers_columns(
-        self, report: ModuleType, tmp_path: Path
-    ) -> None:
-        tables = 0
-        for name, lines in self._tables(report, tmp_path).items():
-            index = 0
-            while index < len(lines):
-                if not (lines[index].startswith("|") and index + 1 < len(lines)):
-                    index += 1
-                    continue
-                header, divider = lines[index], lines[index + 1]
-                assert re.fullmatch(r"\|[-:| ]+\|", divider), (name, header)
-                tables += 1
-                columns = _pipes_in(header)
-                assert _pipes_in(divider) == columns, (name, header)
-                index += 2
-                while index < len(lines) and lines[index].startswith("|"):
-                    assert _pipes_in(lines[index]) == columns, (name, header, lines[index])
-                    index += 1
-        assert tables == 9
+    def test_no_section_fell_over(self, printed: str) -> None:
+        """A section that raises is replaced by one line and its tables are not drawn."""
+        assert ": unavailable: " not in printed
 
-    def test_every_hostile_field_appears_once_flattened_and_escaped(
-        self, report: ModuleType, tmp_path: Path
+    def test_each_table_row_has_its_headers_columns(self, printed: str) -> None:
+        tables = _tables_of(printed)
+        for header, rows in tables:
+            assert rows, header
+            for row in rows:
+                assert _pipes_in(row) == _pipes_in(header), (header, row)
+        # Every table the report draws is in the run (the drift bullet and the idle line are
+        # not tables): the count would drop if a section stopped being reached.
+        assert len(tables) == 10, [header for header, _ in tables]
+
+    def test_the_hostile_values_reach_the_tables_flattened_and_escaped(self, printed: str) -> None:
+        """Guards the test itself: a baseline that no longer feeds a table would pass the shape
+        check with nothing in it."""
+        reached = [
+            header
+            for header, rows in _tables_of(printed)
+            if any(FLAT in row or "a\\|b" in row for row in rows)
+        ]
+        assert len(reached) == 10, reached
+
+    def test_a_drift_bullet_is_one_line_whatever_the_account_and_message_hold(
+        self, printed: str
     ) -> None:
-        """The value itself must not be lost on the way: it is in the cell, on one line."""
-        for name, lines in self._tables(report, tmp_path).items():
-            rows = [line for line in lines if line.startswith("|") and FLAT in line]
-            assert rows, name
-            assert not any(TRICKY.split("\n")[1] in line for line in lines), name
+        """The bullets that follow the per-account table carry the account name and its message."""
+        assert f"- `{FLAT}`: {FLAT}" in printed.splitlines()
+
+    def test_a_status_with_a_pipe_is_one_row_of_the_counts_table(self, printed: str) -> None:
+        rows = [line for line in printed.splitlines() if "(unknown status)" in line]
+        assert sorted(rows) == [
+            "| state.a \\| b (unknown status) | 1 |",
+            "| state.a\\|b (unknown status) | 1 |",
+            "| state.x\\|y\\|z (unknown status) | 1 |",
+        ]
 
 
 class TestTheTablesTheReportDraws:

@@ -1735,7 +1735,7 @@ def counts_section(facts: Facts) -> str:
     ]
     out += [f"| state.{k} | {counts[k]} |" for k in STATUSES]
     out += [
-        f"| state.{k} (unknown status) | {counts[k]} |"
+        f"| {_cell('state.' + k + ' (unknown status)')} | {counts[k]} |"
         for k in sorted(k for k in counts if k is not None and k not in STATUSES)
     ]
     out.append(f"| state files unreadable or without a status | {counts[None]} |")
