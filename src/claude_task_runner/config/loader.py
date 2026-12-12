@@ -30,7 +30,7 @@ from typing import Any, Literal
 
 from pydantic import ValidationError
 
-from claude_task_runner.config.linux_user import sudo_problem
+from claude_task_runner.config.linux_user import needs_sudo, sudo_problem
 from claude_task_runner.config.paths import ConfigDirError, expand_config_dir
 from claude_task_runner.config.schema import (
     AccountPolicy,
@@ -594,6 +594,33 @@ class AccountResolution:
         return bool(self.broken) and all(b.transient for b in self.broken)
 
 
+def _same_user_problem(settings: Settings, account: str) -> str | None:
+    """Why the account cannot start a worker for want of a user of its own, or ``None``.
+
+    A backend that runs its workers as their own Linux user (``requires_linux_user``) needs
+    a ``linux_user`` that is not the supervisor's: its guard is a hook the worker's own user
+    runs, which only holds when that user cannot write what the hook runs. Dispatch refuses
+    such an account too; refusing it here shows the error when the supervisor starts and
+    keeps the account out of the choice, instead of every task parking at its dispatch.
+    Whether the settings load does not depend on who loads them (the same file is fine on
+    another host), so this is not a validation error.
+    """
+    from claude_task_runner.backends.registry import BackendLoadError
+    from claude_task_runner.backends.routing import backend_of
+
+    declared = next(a for a in settings.accounts if a.name == account)
+    try:
+        backend = backend_of(settings, account)
+    except BackendLoadError:
+        return None  # reported where the backend is loaded
+    if backend.requires_linux_user and not needs_sudo(declared.linux_user):
+        return (
+            f"the {backend.name} backend runs its workers as their own Linux user, and "
+            f"linux_user={declared.linux_user!r} is none or the supervisor's own"
+        )
+    return None
+
+
 def resolve_accounts(settings: Settings) -> AccountResolution:
     """Compose each account's queue-side declaration with its per-account policy.
 
@@ -628,7 +655,7 @@ def resolve_accounts(settings: Settings) -> AccountResolution:
                 )
             )
             continue
-        problem = sudo_problem(acct.linux_user)
+        problem = sudo_problem(acct.linux_user) or _same_user_problem(settings, acct.name)
         if problem is not None:
             broken.append(
                 BrokenAccount(

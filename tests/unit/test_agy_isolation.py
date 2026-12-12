@@ -658,3 +658,72 @@ class TestAnEntryThatNamesNoPath:
         assert got.status is CheckStatus.FAIL
         assert "operator_repos entry cannot be resolved" in got.remediation
         assert "operator_repos is empty" not in got.remediation  # one was given
+
+
+class TestASameUserAccountIsBroken:
+    """No worker ever runs as the supervisor's own user for a backend that needs its own;
+    the account says so when the supervisor starts, and is not chosen."""
+
+    def test_resolve_accounts_marks_it_broken_naming_why(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from claude_task_runner.config.loader import resolve_accounts
+
+        monkeypatch.setattr(linux_user_mod, "current_username", lambda: "agyuser")
+        got = resolve_accounts(_settings(tmp_path))
+        assert got.accounts == ()
+        assert {b.name for b in got.broken} == {"ag.3p", "ag.gemini"}
+        [first, *_] = got.broken
+        assert first.cause == "sudo" and first.transient is False
+        assert first.error == (
+            "the agy backend runs its workers as their own Linux user, and "
+            "linux_user='agyuser' is none or the supervisor's own"
+        )
+
+    def test_another_user_is_fine(self, tmp_path: Path) -> None:
+        from claude_task_runner.config.loader import resolve_accounts
+
+        got = resolve_accounts(_settings(tmp_path))  # the supervisor is "alice" here
+        assert got.broken == () and len(got.accounts) == 2
+
+    def test_the_same_file_loads_whoever_loads_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(linux_user_mod, "current_username", lambda: "agyuser")
+        assert len(_settings(tmp_path).accounts) == 2  # settings do not depend on the user
+
+    def test_a_claude_account_run_as_the_supervisors_own_user_is_not_broken(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from claude_task_runner.config.loader import resolve_accounts
+
+        monkeypatch.setattr(linux_user_mod, "current_username", lambda: "svc")
+        data = load_defaults()
+        data["accounts"] = [{"name": "c", "config_dir": "", "linux_user": "svc"}]
+        got = resolve_accounts(Settings.model_validate(data))
+        assert got.broken == () and len(got.accounts) == 1
+
+    def test_supervisor_start_refuses_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from typer.testing import CliRunner
+
+        from claude_task_runner.cli import app
+
+        monkeypatch.setattr(linux_user_mod, "current_username", lambda: "agyuser")
+        queue = tmp_path / "q"
+        queue.mkdir()
+        (tmp_path / "agyhome").mkdir()
+        (queue / "claude_runner.toml").write_text(
+            f'[backends.agy]\nenabled = true\nstate_dir = "{tmp_path / "state"}"\n\n'
+            f'[[accounts]]\nname = "ag"\nbackend = "agy"\nconfig_dir = "{tmp_path / "agyhome"}"\n'
+            'linux_user = "agyuser"\n',
+            encoding="utf-8",
+        )
+        with patch(
+            "claude_task_runner.cli.supervisor_cmd.start_daemon",
+            side_effect=AssertionError("start_daemon reached"),
+        ):
+            result = CliRunner().invoke(app, ["supervisor", "start", "--queue", str(queue)])
+        assert result.exit_code == 78, result.output
+        assert "ag.3p: the agy backend runs its workers as their own Linux user" in result.stdout
