@@ -392,6 +392,10 @@ def _rotate_captures(captures_dir: Path, keep: int) -> None:
         return
     caps = sorted(captures_dir.glob("*.cap"))
     excess = len(caps) - keep
+    if excess <= 0:
+        # A negative count would slice from the end and drop the oldest files of a directory
+        # that is not over the limit.
+        return
     for old in caps[:excess]:
         # Don't let rotation failure break a capture.
         with contextlib.suppress(OSError):

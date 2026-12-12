@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -199,6 +200,55 @@ def _stop_command_from(supervisor_command: str) -> str:
 # still lets `systemctl restart` be near-instant instead of waiting out
 # the drain's ceiling, the task cap.
 _ADOPT_TIMEOUT_STOP_SEC = 30
+
+
+# What systemd reads in an ExecStart= argument other than as literal text: whitespace splits the
+# command into arguments, quotes and backslash quote and escape, ``$`` expands a variable, and ``%``
+# starts a specifier. (``;`` is a command separator only as a word of its own, so inside a path
+# it is literal.) In a value such as WorkingDirectory= the rest of the line is the value, so only the
+# specifier ``%`` is read, and a trailing backslash joins the next line to it. A control character
+# is refused in both: a newline ends the directive and starts another, so a path holding one would
+# write any directive into the unit.
+_CONTROL = r"\x00-\x1f\x7f"
+_NOT_PLAIN_IN_AN_ARGUMENT = re.compile(rf"""[\s%$"'\\{_CONTROL}]""")
+_NOT_PLAIN_IN_A_VALUE = re.compile(rf"[%{_CONTROL}]")
+
+
+def require_plain_unit_path(path: Path | str, what: str, *, argument: bool) -> str:
+    """``path`` as text, fit for the unit line it goes into, or :class:`UnitSettingError`.
+
+    The unit writes ``what`` without quoting or escaping it, so a path holding a character
+    systemd reads there would reach it as several arguments, as another path, or as another
+    directive. ``argument`` is True for a word of an ExecStart= command (the supervisor binary,
+    ``--queue``, ``--config``) and False for a value such as WorkingDirectory=. A path that
+    would be misread is refused and not written wrongly, which would fail to start on every run
+    with exit status 2 or, with a newline in it, would write a directive of the caller's choosing.
+    """
+    text = str(path)
+    pattern = _NOT_PLAIN_IN_AN_ARGUMENT if argument else _NOT_PLAIN_IN_A_VALUE
+    if (bad := pattern.search(text)) is not None:
+        forbidden = (
+            "whitespace, a control character or any of % $ \" ' \\"
+            if argument
+            else "% or a control character"
+        )
+        line = "an ExecStart= argument" if argument else "a unit value"
+        raise UnitSettingError(
+            f"{what} {text!r} holds {bad.group(0)!r}, which the unit file cannot carry unquoted "
+            f"in {line}; use a path without {forbidden}"
+        )
+    if not argument:
+        if text.endswith("\\"):
+            raise UnitSettingError(
+                f"{what} {text!r} ends with a backslash, which a unit file reads as a line "
+                "continuation; use a path that does not end with one"
+            )
+        if text != text.strip():
+            raise UnitSettingError(
+                f"{what} {text!r} starts or ends with whitespace, which a unit file strips from "
+                "a value; use a path without it"
+            )
+    return text
 
 
 def _timespan(seconds: float, setting: str) -> str:
@@ -394,7 +444,7 @@ def build_unit_text(
         # ExecStop still runs and exits 1 ("No PID file"). Without the
         # prefix that marks the unit failed after every clean exit.
         f"ExecStop=-{stop_command}\n"
-        f"WorkingDirectory={queue_dir}\n"
+        f"WorkingDirectory={require_plain_unit_path(queue_dir, 'the queue directory', argument=False)}\n"
         # Stop wiring (see docstring): KillMode=process so dispatched
         # claude subprocesses are never signalled on supervisor stop —
         # essential for the adoption path where they must survive.

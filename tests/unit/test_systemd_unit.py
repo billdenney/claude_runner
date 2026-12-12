@@ -33,6 +33,7 @@ from claude_task_runner.cron.systemd_unit import (
     changed_start_directives,
     is_systemd_user_available,
     is_unit_active,
+    require_plain_unit_path,
     uninstall,
     unit_exec_start,
     unit_queue,
@@ -292,6 +293,138 @@ def _unit(watchdog: WatchdogSettings) -> str:
     return build_unit_text(
         supervisor_command=_START, queue_dir=Path("/q"), watchdog=watchdog, task_caps=_CAPS
     )
+
+
+_CONTROL_CHARS = ["\n", "\r", "\t", "\x00", "\x0b", "\x1b", "\x1f", "\x7f"]
+_ARGUMENT_CHARS = [" ", "%", "$", '"', "'", "\\", *_CONTROL_CHARS]
+_ARGUMENT_FORBIDDEN = "whitespace, a control character or any of % $ \" ' \\"
+_VALUE_FORBIDDEN = "% or a control character"
+
+
+def _refusal(what: str, text: str, char: str, *, argument: bool) -> str:
+    """The exact message for ``char`` in ``text``: the character, the line and what to use."""
+    line = "an ExecStart= argument" if argument else "a unit value"
+    forbidden = _ARGUMENT_FORBIDDEN if argument else _VALUE_FORBIDDEN
+    return (
+        f"{what} {text!r} holds {char!r}, which the unit file cannot carry unquoted in {line}; "
+        f"use a path without {forbidden}"
+    )
+
+
+class TestPlainUnitPaths:
+    """The unit writes paths without quoting or escaping them; what is refused depends on the line."""
+
+    @pytest.mark.parametrize("argument", [True, False])
+    @pytest.mark.parametrize(
+        "path", ["/q", "/home/u/queues/a-b_c.d", "/home/u/@x/+y/~z", "/q/\u00e9", "/q;x", "/q&x|y"]
+    )
+    def test_a_plain_path_is_returned_unchanged(self, path: str, argument: bool) -> None:
+        """``;`` is a separator only as a word of its own, so inside a path it is literal."""
+        assert require_plain_unit_path(Path(path), "the queue directory", argument=argument) == path
+
+    @pytest.mark.parametrize("char", _ARGUMENT_CHARS)
+    def test_an_argument_with_a_character_systemd_reads_is_refused_naming_it(
+        self, char: str
+    ) -> None:
+        text = f"/q{char}x"
+        with pytest.raises(UnitSettingError) as excinfo:
+            require_plain_unit_path(text, "--queue", argument=True)
+        assert str(excinfo.value) == _refusal("--queue", text, char, argument=True)
+
+    @pytest.mark.parametrize("char", [" ", "$", '"', "'", "\\"])
+    def test_a_value_takes_what_is_literal_in_it(self, char: str) -> None:
+        """WorkingDirectory= takes the rest of the line: a space, a quote or a backslash inside
+        the path is literal there."""
+        assert (
+            require_plain_unit_path(f"/q{char}x", "the queue directory", argument=False)
+            == f"/q{char}x"
+        )
+
+    @pytest.mark.parametrize("char", ["%", *_CONTROL_CHARS])
+    def test_a_value_is_refused_for_the_specifier_and_control_characters(self, char: str) -> None:
+        text = f"/q{char}x"
+        with pytest.raises(UnitSettingError) as excinfo:
+            require_plain_unit_path(text, "the queue directory", argument=False)
+        assert str(excinfo.value) == _refusal("the queue directory", text, char, argument=False)
+
+    @pytest.mark.parametrize("argument", [True, False])
+    @pytest.mark.parametrize(
+        "directive", ["ExecStartPre=/bin/evil", "User=root\nExecStart=/bin/evil"]
+    )
+    def test_a_newline_cannot_write_a_directive_into_the_unit(
+        self, argument: bool, directive: str
+    ) -> None:
+        """A newline ends the directive: a path holding one would add any directive it names."""
+        text = f"/q\n{directive}"
+        with pytest.raises(UnitSettingError) as excinfo:
+            require_plain_unit_path(text, "the queue directory", argument=argument)
+        assert str(excinfo.value) == _refusal("the queue directory", text, "\n", argument=argument)
+
+    def test_the_unit_text_never_holds_a_directive_the_queue_path_named(self) -> None:
+        with pytest.raises(UnitSettingError, match=r"holds '\\n'"):
+            build_unit_text(
+                supervisor_command="/usr/bin/claude-task-runner supervisor start",
+                queue_dir=Path("/q\nExecStartPre=/bin/evil"),
+                watchdog=_DEFAULTS,
+                task_caps=_CAPS,
+            )
+
+    def test_a_value_ending_with_a_backslash_is_refused(self) -> None:
+        """A trailing backslash joins the next line to the value."""
+        with pytest.raises(UnitSettingError) as excinfo:
+            require_plain_unit_path("/q/dir\\", "the queue directory", argument=False)
+        assert str(excinfo.value) == (
+            "the queue directory '/q/dir\\\\' ends with a backslash, which a unit file reads as "
+            "a line continuation; use a path that does not end with one"
+        )
+
+    @pytest.mark.parametrize("text", [" /q", "/q ", " /q "])
+    def test_a_value_with_whitespace_at_either_end_is_refused(self, text: str) -> None:
+        """A unit file strips a value, so the path would not be the one given."""
+        with pytest.raises(UnitSettingError) as excinfo:
+            require_plain_unit_path(text, "the queue directory", argument=False)
+        assert str(excinfo.value) == (
+            f"the queue directory {text!r} starts or ends with whitespace, which a unit file "
+            "strips from a value; use a path without it"
+        )
+
+    @pytest.mark.parametrize("argument", [True, False])
+    def test_the_percent_sign_is_refused_for_every_line_naming_it(self, argument: bool) -> None:
+        with pytest.raises(UnitSettingError) as excinfo:
+            require_plain_unit_path("/q%h", "the queue directory", argument=argument)
+        assert repr("%") in str(excinfo.value)
+        assert "the queue directory '/q%h'" in str(excinfo.value)
+
+    def test_the_unit_text_refuses_a_queue_directory_with_a_percent_sign(self) -> None:
+        with pytest.raises(UnitSettingError, match=r"the queue directory .* holds '%'"):
+            build_unit_text(
+                supervisor_command="/usr/bin/claude-task-runner supervisor start",
+                queue_dir=Path("/my%queue"),
+                watchdog=_DEFAULTS,
+                task_caps=_CAPS,
+            )
+
+    def test_the_unit_text_takes_a_queue_directory_with_a_space_in_its_value(self) -> None:
+        text = build_unit_text(
+            supervisor_command="/usr/bin/claude-task-runner supervisor start",
+            queue_dir=Path("/my queue"),
+            watchdog=_DEFAULTS,
+            task_caps=_CAPS,
+        )
+        assert "WorkingDirectory=/my queue\n" in text
+
+    def test_the_install_plan_refuses_it_before_reading_or_writing_anything(
+        self, tmp_path: Path
+    ) -> None:
+        with pytest.raises(UnitSettingError, match="the queue directory"):
+            build_install_plan(
+                supervisor_command="/usr/bin/claude-task-runner supervisor start",
+                queue_dir=Path("/q%h"),
+                watchdog=_DEFAULTS,
+                task_caps=_CAPS,
+                unit_path=tmp_path / "ctr.service",
+            )
+        assert list(tmp_path.iterdir()) == []
 
 
 class TestRestartPolicyFromWatchdog:

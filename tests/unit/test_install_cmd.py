@@ -33,6 +33,7 @@ from claude_task_runner.cron.registry import (
     queues_registry_path,
     register_queue,
 )
+from claude_task_runner.cron.systemd_unit import UnitSettingError
 from claude_task_runner.supervisor.pidfile import acquire_global_lock
 
 
@@ -91,14 +92,82 @@ def test_supervisor_command_with_config() -> None:
     assert "--config /home/u/queue/claude_runner.toml" in cmd
 
 
-def test_supervisor_command_raises_when_not_on_path() -> None:
-    """Missing binary → typer.Exit code 2."""
+def test_supervisor_command_raises_when_not_on_path(capsys: pytest.CaptureFixture[str]) -> None:
+    """Missing binary → typer.Exit code 2, and a message saying why."""
     import typer
 
     with patch("claude_task_runner.cli.install_cmd.shutil.which", return_value=None):
         with pytest.raises(typer.Exit) as exc_info:
             _supervisor_command(Path("/queue"))
         assert exc_info.value.exit_code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "claude-task-runner not found on PATH; is the package installed?\n"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "My Queue",
+        "q%h",
+        "q$HOME",
+        'q"x',
+        "q'x",
+        "q\\x",
+        "q\tx",
+        "q\nExecStartPre=/bin/evil",
+        "q\rx",
+        "q\x00x",
+        "q\x7fx",
+    ],
+)
+def test_supervisor_command_refuses_a_path_the_unit_cannot_carry(bad: str) -> None:
+    """Each path becomes a word of ExecStart=, which systemd splits on whitespace and reads for
+    quotes, backslash, ``$`` and ``%``."""
+    exe = "/usr/local/bin/claude-task-runner"
+    with patch("claude_task_runner.cli.install_cmd.shutil.which", return_value=exe):
+        with pytest.raises(UnitSettingError, match="--queue") as queue_error:
+            _supervisor_command(Path("/home/u") / bad)
+        with pytest.raises(UnitSettingError, match="--config"):
+            _supervisor_command(Path("/q"), Path("/home/u") / bad / "c.toml")
+    assert repr(next(c for c in bad if c in " %$\"'\\\t\n\r\x00\x7f")) in str(queue_error.value)
+    with (
+        patch("claude_task_runner.cli.install_cmd.shutil.which", return_value=f"/opt/{bad}/ctr"),
+        pytest.raises(UnitSettingError, match="the claude-task-runner executable"),
+    ):
+        _supervisor_command(Path("/q"))
+
+
+def test_supervisor_command_takes_a_semicolon_in_a_path() -> None:
+    """``;`` separates commands only as a word of its own; inside a path it is literal."""
+    with patch(
+        "claude_task_runner.cli.install_cmd.shutil.which",
+        return_value="/usr/local/bin/claude-task-runner",
+    ):
+        command = _supervisor_command(Path("/home/u/q;x"))
+    assert command == "/usr/local/bin/claude-task-runner supervisor start --queue /home/u/q;x"
+
+
+def test_install_refuses_a_queue_path_the_unit_cannot_carry(
+    runner: CliRunner, tmp_path: Path
+) -> None:
+    """A queue called ``My Queue`` made ExecStart= split ``--queue`` in two, so the unit
+    failed on every start with exit status 2. `install` now says so and writes nothing."""
+    queue = tmp_path / "My Queue"
+    queue.mkdir()
+    with (
+        patch("claude_task_runner.cli.install_cmd._detect_init_system", return_value="systemd"),
+        patch("claude_task_runner.cli.install_cmd.systemd_mod.apply_plan") as mock_apply,
+        patch(
+            "claude_task_runner.cli.install_cmd.shutil.which",
+            return_value="/usr/local/bin/claude-task-runner",
+        ),
+    ):
+        result = runner.invoke(app, ["--yes", "--queue", str(queue)])
+    assert result.exit_code == 2
+    assert "systemd install failed: --queue" in result.output
+    assert "Nothing was written." in result.output
+    mock_apply.assert_not_called()
 
 
 def test_detect_init_system_systemd_explicit() -> None:
@@ -496,6 +565,31 @@ def test_install_cron_apply_failure(runner: CliRunner, tmp_path: Path) -> None:
         result = runner.invoke(app, ["--yes", "--queue", str(tmp_path)])
     assert result.exit_code == 2
     assert "crontab install failed" in result.stdout
+
+
+def test_install_cron_plan_failure_is_reported_not_a_traceback(
+    runner: CliRunner, tmp_path: Path
+) -> None:
+    """With crontab missing or refusing, reading it raised CrontabError out of install, uncaught
+    (exit 1 and a traceback). Nothing has been written by then, and the message says so."""
+    from claude_task_runner.cron.install import CrontabError
+
+    with (
+        patch("claude_task_runner.cli.install_cmd._detect_init_system", return_value="cron"),
+        patch(
+            "claude_task_runner.cli.install_cmd.cron_install.build_install_plan",
+            side_effect=CrontabError("'crontab' not found on PATH"),
+        ),
+        patch("claude_task_runner.cli.install_cmd.cron_install.apply_plan") as mock_apply,
+        patch("claude_task_runner.cli.install_cmd.registry_mod.register_queue") as mock_register,
+    ):
+        result = runner.invoke(app, ["--yes", "--queue", str(tmp_path)])
+    assert result.exit_code == 2
+    assert "crontab install failed: 'crontab' not found on PATH Nothing was written." in " ".join(
+        result.stdout.split()
+    )
+    mock_apply.assert_not_called()
+    mock_register.assert_not_called()
 
 
 def test_install_cron_empty_diff_branch(runner: CliRunner, tmp_path: Path) -> None:
@@ -1154,6 +1248,34 @@ def test_uninstall_systemd_unit_present(runner: CliRunner, tmp_path: Path) -> No
     ):
         result = runner.invoke(app, ["uninstall", "--yes"])
     assert result.exit_code == 0
+    assert "systemd unit removed" in result.stdout
+
+
+@pytest.mark.parametrize("init_system", ["cron", "systemd"])
+def test_uninstall_removes_a_systemd_unit_whatever_init_system_is_preferred(
+    runner: CliRunner, tmp_path: Path, init_system: str
+) -> None:
+    """The command says both are checked. With ``preferred_init_system = "cron"`` it used to
+    skip the unit, which stayed behind and kept restarting the supervisor."""
+    fake_unit = tmp_path / "ctr.service"
+    fake_unit.write_text("", encoding="utf-8")
+    with (
+        patch("claude_task_runner.cli.install_cmd._detect_init_system", return_value=init_system),
+        patch(
+            "claude_task_runner.cli.install_cmd.systemd_mod.systemd_unit_path",
+            return_value=fake_unit,
+        ),
+        patch(
+            "claude_task_runner.cli.install_cmd.systemd_mod.uninstall", return_value=True
+        ) as mock_uninstall,
+        patch(
+            "claude_task_runner.cli.install_cmd.cron_install.build_uninstall_plan",
+            return_value=MagicMock(block_existed=False),
+        ),
+    ):
+        result = runner.invoke(app, ["uninstall", "--yes"])
+    assert result.exit_code == 0
+    mock_uninstall.assert_called_once()
     assert "systemd unit removed" in result.stdout
 
 
