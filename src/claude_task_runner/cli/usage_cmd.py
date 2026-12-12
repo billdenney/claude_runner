@@ -149,7 +149,8 @@ def _root(
 def render(ctx: typer.Context) -> None:
     """Print a colored snapshot of the current 5h and 7d windows."""
     settings = ctx.obj["settings"]
-    config_dir = _account(ctx).config_dir
+    account = _account(ctx)
+    config_dir = account.config_dir
     captures_dir: Path = ctx.obj["captures_dir"]
     console = Console()
     clock = RealClock()
@@ -160,6 +161,7 @@ def render(ctx: typer.Context) -> None:
             captures_dir=captures_dir,
             claude_executable=settings.claude.executable,
             claude_config_dir=config_dir,
+            linux_user=account.linux_user,
         )
         reading = parser_mod.parse(raw, clock.now(), clock)
     except UsageCaptureSpawnError as exc:
@@ -212,7 +214,8 @@ def render(ctx: typer.Context) -> None:
 def to_json(ctx: typer.Context) -> None:
     """Print machine-readable JSON of the current windows."""
     settings = ctx.obj["settings"]
-    config_dir = _account(ctx).config_dir
+    account = _account(ctx)
+    config_dir = account.config_dir
     captures_dir: Path = ctx.obj["captures_dir"]
     clock = RealClock()
     try:
@@ -222,6 +225,7 @@ def to_json(ctx: typer.Context) -> None:
             captures_dir=captures_dir,
             claude_executable=settings.claude.executable,
             claude_config_dir=config_dir,
+            linux_user=account.linux_user,
         )
         reading = parser_mod.parse(raw, clock.now(), clock)
     except (UsageCaptureSpawnError, UsageCaptureTimeout) as exc:
@@ -261,7 +265,8 @@ def healthcheck(ctx: typer.Context) -> None:
       4  unexpected
     """
     settings = ctx.obj["settings"]
-    config_dir = _account(ctx).config_dir
+    account = _account(ctx)
+    config_dir = account.config_dir
     captures_dir: Path = ctx.obj["captures_dir"]
     console = Console()
     clock = RealClock()
@@ -272,6 +277,7 @@ def healthcheck(ctx: typer.Context) -> None:
             captures_dir=captures_dir,
             claude_executable=settings.claude.executable,
             claude_config_dir=config_dir,
+            linux_user=account.linux_user,
         )
         reading = parser_mod.parse(raw, clock.now(), clock)
     except UsageCaptureSpawnError as exc:
@@ -317,7 +323,8 @@ def capture_only(
 ) -> None:
     """Capture raw `claude /usage` output to a file (no parsing)."""
     settings = ctx.obj["settings"]
-    config_dir = _account(ctx).config_dir
+    account = _account(ctx)
+    config_dir = account.config_dir
     captures_dir: Path = ctx.obj["captures_dir"]
     clock = RealClock()
     try:
@@ -327,6 +334,7 @@ def capture_only(
             captures_dir=captures_dir,
             claude_executable=settings.claude.executable,
             claude_config_dir=config_dir,
+            linux_user=account.linux_user,
         )
     except UsageCaptureSpawnError as exc:
         sys.stderr.write(f"spawn error: {exc}\n")
@@ -377,6 +385,7 @@ def whoami(
                 captures_dir=captures_dir,
                 claude_executable=settings.claude.executable,
                 claude_config_dir=config_dir,
+                linux_user=linux_user,
             )
         except UsageCaptureSpawnError as exc:
             console.print(literal(styled("spawn error:", "bold red"), " ", exc))

@@ -185,6 +185,26 @@ Before a first task completes in the queue, a set
 4. Keep `max_concurrency` only as a deliberate global cap. The warning
    repeats on each reload while it binds.
 
+## An account that runs as another Linux user is not read through the TTY capture
+
+**Symptom:** the settings do not load, with an error that names the account and says the TTY
+usage capture runs claude as the supervisor, not as the account's user; or the doctor's
+`usage_capture_accounts` check FAILs; or `claude-task-runner usage render` (or `json`,
+`healthcheck`, `capture`, `whoami`, `refresh`) says the same for the account.
+
+**Cause:** an account with a `linux_user` other than the supervisor's own runs its workers
+through `sudo -n -u <user>`, but the TTY capture (`[usage].source = "tty"` or
+`"api_then_tty"`) runs `claude /usage` as the supervisor. For an account with an empty
+`config_dir` that reports the supervisor's own usage under the account's name; for one
+with a `config_dir` it prepares and reads another user's directory as the supervisor. The
+runner refuses both rather than throttle on the wrong numbers.
+
+**Fix:** read such an account through the API source, which reads that user's own token:
+`[usage].source = "api"` in the queue's `claude_runner.toml`. The account's token is the
+`oauth-token` file of its `config_dir` (a `claude setup-token` token) or its
+`.credentials.json`. `usage whoami --quick` still works for it; the form that captures does
+not.
+
 ## An account file is broken
 
 A broken account file is fatal when the supervisor starts and non-fatal

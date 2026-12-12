@@ -14,6 +14,7 @@ from typing import Any, Final, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from claude_task_runner.config.duration import DurationParseError, parse_duration
+from claude_task_runner.config.linux_user import capture_refusal
 from claude_task_runner.config.paths import (
     ConfigDirError,
     TaskPathError,
@@ -1245,6 +1246,29 @@ class Settings(_StrictModel):
                 raise ValueError(
                     f"account {acct.name!r} uses backend {acct.backend!r}, which is off: "
                     f"set enabled = true in [backends.{acct.backend}]"
+                )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_the_capture_source_is_not_for_another_users_account(self) -> Settings:
+        """Refuse the TTY capture for an account that runs as another Linux user.
+
+        ``[usage].source`` of ``tty`` or ``api_then_tty`` captures ``claude /usage`` as
+        the supervisor, which for such an account reports the supervisor's own usage under
+        its name (or writes the other user's directory as the supervisor). The API source
+        reads that user's own token and has neither problem. Only the ``claude`` backend
+        reads its usage through ``[usage].source``; another backend has a source of its own.
+        """
+        if self.usage.source == "api":
+            return self
+        for acct in self.accounts:
+            if acct.backend != "claude":
+                continue
+            refusal = capture_refusal(acct.linux_user)
+            if refusal is not None:
+                raise ValueError(
+                    f"account {acct.name!r} runs as {acct.linux_user!r} and "
+                    f"[usage].source = {self.usage.source!r}: {refusal}"
                 )
         return self
 

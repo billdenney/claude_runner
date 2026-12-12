@@ -42,7 +42,7 @@ passes, whether to open the PR) stay interactive.
 
 ```bash
 bash "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/runner-merge-claude-branches/merge_branches.sh" \
-    --repo /home/bill/github/nlmixr2/nlmixr2lib \
+    --repo <path to the repo> \
     --base origin/main \
     --pattern 'origin/claude/*' \
     --exclude-ref origin/claude/<branch-with-its-own-pr> \
@@ -1050,7 +1050,7 @@ not included in that run. Fold them into the same branch with `--fold-in`
 
 ```bash
 bash "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/runner-merge-claude-branches/merge_branches.sh" \
-    --repo /home/bill/github/nlmixr2/nlmixr2lib \
+    --repo <path to the repo> \
     --branch-name merge-all-claude-branches-<date> --fold-in --yes
 ```
 
