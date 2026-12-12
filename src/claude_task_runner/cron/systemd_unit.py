@@ -32,6 +32,7 @@ from pathlib import Path
 
 from claude_task_runner.config.loader import CONFIG_ERROR_EXIT_STATUS
 from claude_task_runner.config.schema import TaskCapsSettings, WatchdogSettings
+from claude_task_runner.cron.command_env import c_locale_env
 
 logger = logging.getLogger(__name__)
 
@@ -141,6 +142,7 @@ def is_systemd_user_available(systemctl_executable: str = "systemctl") -> bool:
             text=True,
             timeout=5,
             check=False,
+            env=c_locale_env(),
         )
     except (subprocess.TimeoutExpired, OSError):
         return False
@@ -571,6 +573,7 @@ def is_unit_active(systemctl_executable: str = "systemctl") -> bool:
         capture_output=True,
         text=True,
         check=False,
+        env=c_locale_env(),
     )
     return proc.returncode == 0 and proc.stdout.strip() == "active"
 
@@ -673,7 +676,7 @@ def _disable_unit(argv: list[str]) -> None:
     Raises :class:`SystemdError` naming systemctl's message, unless the message says the unit
     is not there (it is then already as uninstalling wants it).
     """
-    proc = subprocess.run(argv, capture_output=True, text=True, check=False)
+    proc = subprocess.run(argv, capture_output=True, text=True, check=False, env=c_locale_env())
     if proc.returncode == 0:
         return
     message = (proc.stderr or "").strip()

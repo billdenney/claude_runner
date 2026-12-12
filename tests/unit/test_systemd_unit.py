@@ -1067,6 +1067,56 @@ class TestUninstallOrder:
         assert not unit_path.exists()
 
 
+class TestWhatSystemctlSaysInAnotherLanguage:
+    """The wording of systemctl follows the locale; what is matched is read in English.
+
+    Each stub answers in German unless it is run with ``LC_ALL=C``, as the real one does when
+    the user's locale is German."""
+
+    @staticmethod
+    def _german_unless_c(tmp_path: Path, body: str) -> Path:
+        script = tmp_path / "systemctl"
+        script.write_text("#!/usr/bin/env bash\n" + body)
+        script.chmod(0o755)
+        return script
+
+    def test_an_unknown_unit_reads_as_not_installed_whatever_the_users_locale(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("LC_ALL", "de_DE.UTF-8")
+        script = self._german_unless_c(
+            tmp_path,
+            'if [ "$2" = disable ]; then\n'
+            '  if [ "${LC_ALL:-}" = C ]; then\n'
+            f'    echo "Failed to disable unit: Unit file {UNIT_NAME}.service does not exist." >&2\n'
+            "  else\n"
+            f'    echo "Deaktivieren der Unit fehlgeschlagen: Unit-Datei {UNIT_NAME}.service existiert nicht." >&2\n'
+            "  fi\n  exit 1\nfi\n",
+        )
+        unit_path = tmp_path / f"{UNIT_NAME}.service"
+        unit_path.write_text("[Unit]\n")
+        assert uninstall(unit_path=unit_path, systemctl_executable=str(script)) is True
+        assert not unit_path.exists()
+
+    def test_a_unit_that_is_active_reads_as_active(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("LC_ALL", "de_DE.UTF-8")
+        script = self._german_unless_c(
+            tmp_path, 'if [ "${LC_ALL:-}" = C ]; then echo active; else echo aktiv; fi\n'
+        )
+        assert is_unit_active(systemctl_executable=str(script)) is True
+
+    def test_a_running_user_manager_reads_as_running(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("LC_ALL", "de_DE.UTF-8")
+        script = self._german_unless_c(
+            tmp_path, 'if [ "${LC_ALL:-}" = C ]; then echo running; else echo laeuft; fi\n'
+        )
+        assert is_systemd_user_available(systemctl_executable=str(script)) is True
+
+
 class TestIsSystemdUserAvailable:
     def test_missing_systemctl_returns_false(self) -> None:
         # An obviously-missing executable name returns False without raising.
