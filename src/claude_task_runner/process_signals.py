@@ -204,7 +204,9 @@ _NO_SUCH_GROUP = "No such process"
 def signal_group_as_user(
     linux_user: str, pgid: int, sig: int, *, run: Callable[..., Any] | None = None
 ) -> None:
-    """Send ``sig`` to process group ``pgid`` as ``linux_user``: ``sudo -n -u <user> kill -s SIG -- -<pgid>``.
+    """Send ``sig`` to process group ``pgid`` as ``linux_user``.
+
+    The command is ``sudo -n -u <user> kill -s SIG -- -<pgid>``.
 
     A group that is gone is not an error. Raises :class:`UnsafeSignalTarget` (nothing run)
     for a group the runner must never signal, and :class:`UserSignalFailed` when the

@@ -2159,8 +2159,9 @@ def dispatch(
 ) -> DispatchOutcome:
     """Run one attempt for ``task`` and return the resulting state delta.
 
-    ``backend`` is the agent CLI the account runs (ADR-0045). ``resolution`` is how that backend serves the task's (model,
-    effort) (:meth:`backends.base.Backend.resolve_model`), which the worker is
+    ``backend`` is the agent CLI the account runs (ADR-0045). ``resolution`` is how that
+    backend serves the task's (model, effort)
+    (:meth:`backends.base.Backend.resolve_model`), which the worker is
     started with and the log names when it differs from the task's; ``None`` is
     the task's own pair. ``claude_executable`` and ``claude_config_dir`` keep their names
     and mean the backend's executable and the account's state root.

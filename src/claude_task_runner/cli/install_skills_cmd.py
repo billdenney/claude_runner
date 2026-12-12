@@ -96,8 +96,9 @@ def skills_dirs(settings: Settings | None = None) -> list[tuple[str, Path]]:
     ``settings``, in declaration order: the account's own config directory
     (:func:`config.paths.effective_config_dir`), where its workers read the
     agent skills. Accounts of another backend than ``claude`` are left out: they
-    do not keep skills in a Claude config directory. Accounts that share a directory, or one on the default,
-    appear once, under the first label. Only an install creates a directory.
+    do not keep skills in a Claude config directory. Accounts that share a directory,
+    or one on the default, appear once, under the first label. Only an install
+    creates a directory.
 
     Raises :class:`ConfigDirError`, naming the account, when an account's
     directory cannot be worked out.
