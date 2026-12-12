@@ -7,6 +7,7 @@ coverage) to hit the lines that handle malformed inputs.
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -242,6 +243,88 @@ def test_answer_entry_missing_keys(runner: CliRunner, queue_dir: Path) -> None:
         ],
     )
     assert result.exit_code == 2
+
+
+def _answer(runner: CliRunner, queue_dir: Path, answers: str):
+    return runner.invoke(
+        app,
+        ["answer", "t1", "1", "--queue", str(queue_dir), "--answers", answers, "--allow-partial"],
+    )
+
+
+def _written_answers(queue_dir: Path) -> list[dict[str, object]]:
+    path = queue_dir / ".claude_task_runner" / "sidecar" / "t1" / "response-001.json"
+    return json.loads(path.read_text())["answers"]
+
+
+@pytest.mark.parametrize(
+    "answers",
+    [
+        '[{"id": "encoding", "value": 123}]',
+        '[{"id": "encoding", "value": null}]',
+        '[{"id": "encoding", "value": ["A", 2]}]',
+        '[{"id": "encoding", "value": {"x": "A"}}]',
+        '[{"id": null, "value": "A"}]',
+        '[{"id": ["encoding"], "value": "A"}]',
+        '[{"id": true, "value": "A"}]',
+        '[{"id": "encoding", "value": "A", "notes": 5}]',
+        '[{"id": "encoding", "value": "A", "notes": ["x"]}]',
+    ],
+)
+def test_answer_entry_of_the_wrong_type_exits_2_with_the_reason_not_a_traceback(
+    runner: CliRunner, queue_dir: Path, answers: str
+) -> None:
+    """These used to exit 1 with a pydantic ValidationError, or write the text "None" as notes."""
+    _seed_request(queue_dir, task_id="t1", sequence=1)
+    result = _answer(runner, queue_dir, answers)
+    assert result.exit_code == 2
+    assert "must be" in result.output
+    assert not (queue_dir / ".claude_task_runner" / "sidecar" / "t1" / "response-001.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("entry", "expected"),
+    [
+        (
+            '{"id": "encoding", "value": "A", "notes": null}',
+            {"id": "encoding", "value": "A", "notes": ""},
+        ),
+        ('{"id": "encoding", "value": "A"}', {"id": "encoding", "value": "A", "notes": ""}),
+        (
+            '{"id": "encoding", "value": ["A", "B"], "notes": "both"}',
+            {"id": "encoding", "value": ["A", "B"], "notes": "both"},
+        ),
+        ('{"id": "encoding", "value": []}', {"id": "encoding", "value": [], "notes": ""}),
+    ],
+)
+def test_answer_entries_that_are_well_formed_are_written_as_given(
+    runner: CliRunner, queue_dir: Path, entry: str, expected: dict[str, object]
+) -> None:
+    _seed_request(queue_dir, task_id="t1", sequence=1)
+    result = _answer(runner, queue_dir, f"[{entry}]")
+    assert result.exit_code == 0, result.output
+    assert _written_answers(queue_dir) == [expected]
+
+
+def test_answer_id_given_as_a_whole_number_is_its_text(runner: CliRunner, queue_dir: Path) -> None:
+    _seed_request(queue_dir, task_id="t1", sequence=1)
+    assert _answer(runner, queue_dir, '[{"id": 7, "value": "A"}]').exit_code == 0
+    assert [a["id"] for a in _written_answers(queue_dir)] == ["7"]
+
+
+@pytest.mark.parametrize("summary", ["   ", "\n", " \n\t\n ", ""])
+def test_a_blank_summary_lists_as_an_empty_one_line_summary(
+    runner: CliRunner, queue_dir: Path, summary: str
+) -> None:
+    """``"   "`` and ``"\n"`` raised IndexError, so one such request broke the whole listing."""
+    from claude_task_runner.cli.sidecar_cmd import _one_line
+
+    assert _one_line(summary) == ""
+    _seed_request(queue_dir, task_id="t1", sequence=1, summary=summary)
+    _seed_request(queue_dir, task_id="t2", sequence=1, summary="A real summary")
+    result = runner.invoke(app, ["list", "--queue", str(queue_dir)])
+    assert result.exit_code == 0, result.output
+    assert "A real summary" in result.output
 
 
 def test_answer_entry_non_object(runner: CliRunner, queue_dir: Path) -> None:

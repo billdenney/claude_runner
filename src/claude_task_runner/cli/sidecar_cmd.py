@@ -54,11 +54,12 @@ def _one_line(summary: object) -> str:
     thing the listing exists to show. ``--json`` and ``sidecar show`` still
     carry the whole text.
     """
-    if not isinstance(summary, str) or not summary:
+    text = summary.strip() if isinstance(summary, str) else ""
+    if not text:
         return ""
-    first = summary.strip().splitlines()[0].strip()
+    first = text.splitlines()[0].strip()
     if len(first) <= _SUMMARY_WIDTH:
-        return first if first == summary.strip() else first + " […]"
+        return first if first == text else first + " […]"
     return first[: _SUMMARY_WIDTH - 1].rstrip() + "…"
 
 
@@ -306,18 +307,7 @@ def answer_sidecar(
         sys.stderr.write("answers must be a JSON array\n")
         raise typer.Exit(code=2)
 
-    answers: list[SidecarAnswer] = []
-    for entry in raw:
-        if not isinstance(entry, dict) or "id" not in entry or "value" not in entry:
-            sys.stderr.write("each answer must be an object with 'id' and 'value' keys\n")
-            raise typer.Exit(code=2)
-        answers.append(
-            SidecarAnswer(
-                id=str(entry["id"]),
-                value=entry["value"],
-                notes=str(entry.get("notes", "")),
-            )
-        )
+    answers = [_answer_from_entry(entry) for entry in raw]
 
     if merge:
         answers = _merge_existing_answers(qd, task_id, sequence, answers)
@@ -339,6 +329,35 @@ def answer_sidecar(
     )
     path = write_response(qd, response)
     print(_json.dumps({"wrote": str(path), "task_id": task_id, "sequence": sequence}))
+
+
+def _answer_from_entry(entry: object) -> SidecarAnswer:
+    """The answer one ``--answers`` entry holds, or exit 2 with the reason it is not one.
+
+    ``id`` is a string (a whole number is taken as its text), ``value`` a string or a list of
+    strings, and ``notes`` a string, or absent or null for none.
+    """
+    if not isinstance(entry, dict) or "id" not in entry or "value" not in entry:
+        sys.stderr.write("each answer must be an object with 'id' and 'value' keys\n")
+        raise typer.Exit(code=2)
+    ident, value, notes = entry["id"], entry["value"], entry.get("notes")
+    if isinstance(ident, int) and not isinstance(ident, bool):
+        ident = str(ident)
+    if not isinstance(ident, str):
+        sys.stderr.write(f"an answer's 'id' must be a string, got {ident!r}\n")
+        raise typer.Exit(code=2)
+    if not (
+        isinstance(value, str)
+        or (isinstance(value, list) and all(isinstance(v, str) for v in value))
+    ):
+        sys.stderr.write(
+            f"answer {ident!r}: 'value' must be a string or a list of strings, got {value!r}\n"
+        )
+        raise typer.Exit(code=2)
+    if notes is not None and not isinstance(notes, str):
+        sys.stderr.write(f"answer {ident!r}: 'notes' must be a string, got {notes!r}\n")
+        raise typer.Exit(code=2)
+    return SidecarAnswer(id=ident, value=value, notes=notes or "")
 
 
 def _merge_existing_answers(
