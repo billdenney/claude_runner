@@ -75,7 +75,7 @@ from claude_task_runner.backends.base import (
 )
 from claude_task_runner.clock import Clock, utc_from_timestamp
 from claude_task_runner.config.linux_user import (
-    SECRET_ENV_NAME,
+    SECRET_NAMES,
     SudoUnavailable,
     needs_sudo,
     sudo_command,
@@ -3783,8 +3783,8 @@ def _account_spawn(
     The variables of the account that hold a secret (``claude``: its long-lived OAuth token)
     are the standard input of a worker run as another user: a ``sudo`` wrapper that carries
     them in its arguments shows them to every local user in ``/proc/<pid>/cmdline`` for as
-    long as the worker runs (:func:`config.linux_user.sudo_command`, which refuses a secret
-    among its arguments).
+    long as the worker runs (:func:`config.linux_user.sudo_command`, which carries only the
+    names it lists as arguments and only the secret names it lists on the input).
 
     Raises :class:`DispatchError` when the account cannot start a worker:
     the backend refuses its state root (for ``claude``, its
@@ -3811,7 +3811,7 @@ def _account_spawn(
         additions = backend.account_env(config_dir)
     except BackendUnavailable as exc:
         raise DispatchError(str(exc)) from exc
-    secrets = {k: v for k, v in additions.items() if SECRET_ENV_NAME.search(k)}
+    secrets = {k: v for k, v in additions.items() if k in SECRET_NAMES}
     worker_env = {"TASK_ID": task_id, **{k: v for k, v in additions.items() if k not in secrets}}
     spawn_env: dict[str, str] | None = {**os.environ, **worker_env, **secrets}
 
@@ -3842,7 +3842,9 @@ def _account_spawn(
         env_pairs = {k: v for k, v in worker_env.items() if k != "HOME"}
         try:
             command = sudo_command(linux_user, [], home=worker_home, env=env_pairs, secrets=secrets)
-        except SudoUnavailable as exc:
+        except (SudoUnavailable, ValueError) as exc:
+            # ValueError: a name the builder does not carry (it says which, and where a secret
+            # goes) or a secret that cannot be one line; the task is parked with the reason.
             raise DispatchError(str(exc)) from exc
         prefix = command.argv
         stdin_text = command.stdin

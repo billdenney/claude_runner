@@ -941,7 +941,9 @@ class TestForceDispatchCLI:
         _make_task(queue_dir, "t1")
         state_path_for(queue_dir, "t1").write_text("not yaml: ][", encoding="utf-8")
         monkeypatch.setattr(queue_cmd, "_supervisor_is_alive", lambda qd: supervisor_alive)
-        args = ["force-dispatch", "t1", "--queue", str(queue_dir)]
+        # No wait: the supervised path polls for the task to start (60 s by default), so a
+        # regression that wrote the request would hang here instead of failing the exit code.
+        args = ["force-dispatch", "t1", "--queue", str(queue_dir), "--wait-seconds", "0"]
         result = runner_cli.invoke(app, [*args, "--json"] if as_json else args)
         assert result.exit_code == 2, result.output
         if as_json:
@@ -971,7 +973,16 @@ class TestForceDispatchCLI:
         for alive in (False, True):
             monkeypatch.setattr(queue_cmd, "_supervisor_is_alive", lambda qd, alive=alive: alive)
             result = runner_cli.invoke(
-                app, ["force-dispatch", "t1", "--queue", str(queue_dir), "--json"]
+                app,
+                [
+                    "force-dispatch",
+                    "t1",
+                    "--queue",
+                    str(queue_dir),
+                    "--wait-seconds",
+                    "0",
+                    "--json",
+                ],
             )
             assert result.exit_code == 2
             errors.append(json.loads(result.stdout)["error"])

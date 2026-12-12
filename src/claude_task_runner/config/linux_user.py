@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 import shutil
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -44,11 +43,20 @@ class SudoUnavailable(RuntimeError):
     """``sudo`` is not on ``PATH``, so a command cannot be run as another user."""
 
 
-SECRET_ENV_NAME = re.compile(r"TOKEN|SECRET|PASSW(?:OR)?D|API_?KEY|CREDENTIAL|PRIVATE_?KEY", re.I)
-"""Environment variable names that hold a secret. A secret is never put on a command line, where
-``/proc/<pid>/cmdline`` shows it to every local user for as long as ``sudo`` runs."""
+ENV_PAIR_NAMES = frozenset({"HOME", "TASK_ID", "CLAUDE_CONFIG_DIR"})
+"""The only names that travel as ``NAME=value`` arguments of the ``env`` wrapper. They are on the
+command line, where ``/proc/<pid>/cmdline`` shows them to every local user for as long as
+``sudo`` runs, so what they hold is a path or an id and never a secret. A name is judged exactly:
+one that merely looks harmless (``MAX_TOKENS``) is refused like one that looks secret, because
+the builder cannot tell from a name what a value is. A backend that needs another one adds it
+here, with the reason."""
 
-_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+SECRET_NAMES = frozenset({"CLAUDE_CODE_OAUTH_TOKEN", "CTR_PROBE_TOKEN"})
+"""The only names a secret is handed over under (``secrets=``). The user's own ``sh`` exports
+each one before it ``exec``s the command, so a name that ``sh`` or the dynamic loader reads
+(``PATH``, ``IFS``, ``ENV``, ``BASH_ENV``, ``LD_PRELOAD``, ``BASH_FUNC_*``, ...) would change what
+runs as that user: nothing outside this set is exported. ``CTR_PROBE_TOKEN`` is the doctor's
+check that the hand-off works."""
 
 
 @dataclass(frozen=True)
@@ -78,9 +86,10 @@ def sudo_command(
     ``find``) and so needs no user lookup. Raises :class:`SudoUnavailable` when ``sudo`` is not
     on ``PATH``; there is no fallback to a bare ``sudo``.
 
-    ``env`` holds what is safe to show: it is on the command line. A name that looks like a
-    secret (:data:`SECRET_ENV_NAME`) there is a :class:`ValueError`. A secret is passed in
-    ``secrets`` and travels on the command's standard input: the user's own ``sh`` reads one line
+    ``env`` holds what is safe to show: it is on the command line. A name outside
+    :data:`ENV_PAIR_NAMES` there is a :class:`ValueError` saying a secret goes through
+    ``secrets``. A secret is passed in ``secrets``, under one of :data:`SECRET_NAMES`, and
+    travels on the command's standard input: the user's own ``sh`` reads one line
     per name, exports it, and ``exec``s the command, so it is in neither ``sudo``'s arguments nor
     its environment, only in the environment of the command, which is the user's. The caller writes
     :attr:`SudoCommand.stdin` to the pipe. This needs ``sudo`` to let the supervisor run ``sh``
@@ -91,9 +100,11 @@ def sudo_command(
         raise SudoUnavailable(f"linux_user={linux_user!r} requested but sudo not on PATH")
     pairs = dict(env or {})
     for name in pairs:
-        if SECRET_ENV_NAME.search(name):
+        if name not in ENV_PAIR_NAMES:
             raise ValueError(
-                f"{name} looks like a secret: pass it as `secrets`, not in the command line"
+                f"{name} may not be given on the command line (only {sorted(ENV_PAIR_NAMES)} "
+                "travel there, and the value of one is shown to every local user); "
+                "a secret goes through `secrets=`"
             )
     if home is not None:
         pairs = {"HOME": home, **pairs}
@@ -103,8 +114,11 @@ def sudo_command(
     if not secrets:
         return SudoCommand([*prefix, *argv])
     for name, value in secrets.items():
-        if not _ENV_NAME.fullmatch(name):
-            raise ValueError(f"{name!r} is not an environment variable name")
+        if name not in SECRET_NAMES:
+            raise ValueError(
+                f"{name!r} may not be handed over as a secret (only {sorted(SECRET_NAMES)}: "
+                "the user's shell exports the name before it runs the command)"
+            )
         if "\n" in value or "\0" in value:
             raise ValueError(f"the value of {name} holds a line break or a NUL")
     reads = " && ".join(f"IFS= read -r {n} && export {n}" for n in secrets)
