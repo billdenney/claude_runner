@@ -420,6 +420,9 @@ Unix permissions, and so the separate user:
   is a FAIL. So is a probe that could not be made (sudo refused, a timeout, an answer that
   is not yes or no), a repository that is not there, and an empty `operator_repos`: an
   isolation that was checked in part is not known to hold.
+  When no `unreadable_paths` entry matches a file (or none is configured) the credential
+  check asked about nothing, and the result is a WARN; when only some do not match, the PASS
+  names them, since the shipped defaults name credentials a host may lack.
 
 The textual self-protection below, and the restriction of the read tools, are
 **defence in depth**, not the barrier. They make the obvious ways round the guard
@@ -475,11 +478,17 @@ said nothing. So:
   `..`, a glob, a brace expression (`~/{.gemini,x}`), `mv`, `chmod -R`, quote-splitting, or
   a bare name taken from the working directory or from the directory of a `cd` in the
   command (`cd ~ && rm -rf .gemini`) is denied. A command whose brace expressions make more
-  than 512 words is denied, since the guard cannot say what it names. The path arguments
+  than 512 words is denied, since the guard cannot say what it names. So is a command with a
+  word it cannot read: ANSI-C or locale quoting (`$'\056gemini'`, `$"..."`), whose text is
+  not what it spells, and a `${...}` that is not a plain `${name}` (`${HOME:-/x}`,
+  `${HOME%/}`), whose value it cannot evaluate. A `ln` or symbolic `cp` with the home, or
+  any directory above a protected path, among its operands is denied, since the link it makes
+  names the protected path afterwards (`ln -s ~ /tmp/h && echo x > /tmp/h/.gemini/s`). The path arguments
   of a write tool are those whose name says a path (`Path`, `TargetFile`, ...) at any depth
   of the arguments, not the ones that end as a text (`TargetContent`, `FileContent`); a write
-  tool with no argument object, or with no path in it, and a read or shell tool with no
-  argument object, are denied;
+  tool with an argument that is none of a path, a text or a known value (`Overwrite`,
+  `ReplacementChunks`, ...), as read tools already do, one with no argument object or no path
+  in it, and a read or shell tool with no argument object, are denied;
 - `names_protected`, the text check on a shell command, **does not catch**: a chain of
   relative `cd`s (each target is resolved from the starting directory, not from the one
   before it) and a relative path from there that never names the protected directory

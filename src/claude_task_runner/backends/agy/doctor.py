@@ -12,12 +12,12 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from claude_task_runner.as_user import AS_USER_TIMEOUT_S, AsUserError, Runner, can, run_as_user
 from claude_task_runner.backends.agy import guard as guard_module
-from claude_task_runner.backends.agy.probe import PROBE_TIMEOUT_S, Runner, as_user, can
 from claude_task_runner.backends.agy.root import RootError, account_dir, state_root
 from claude_task_runner.backends.agy.settings import AgySettings, agy_settings
 from claude_task_runner.backends.agy.workdir import empty_workdir
-from claude_task_runner.config.linux_user import needs_sudo
+from claude_task_runner.config.linux_user import SudoUnavailable, needs_sudo, sudo_argv
 from claude_task_runner.config.paths import ConfigDirError, expand_config_dir, expand_task_path
 from claude_task_runner.process_output import said
 
@@ -50,8 +50,8 @@ def check_agy_binary(settings: Settings) -> CheckResult:
     from claude_task_runner.doctor.checks import CheckResult, CheckStatus
 
     cfg = agy_settings(settings.backends.get("agy"))
-    exe = shutil.which(cfg.executable)
-    if exe is None:
+    exe = cfg.resolved_executable()
+    if shutil.which(exe) is None:
         return CheckResult(
             name="agy_binary",
             status=CheckStatus.FAIL,
@@ -60,7 +60,7 @@ def check_agy_binary(settings: Settings) -> CheckResult:
         )
     user = _first_user(settings)
     if needs_sudo(user):
-        got = can(user, "-x", exe)
+        got = can(str(user), "-x", exe)
         if got is None:
             return CheckResult(
                 name="agy_binary",
@@ -91,8 +91,8 @@ def check_agy_models(settings: Settings) -> CheckResult:
     from claude_task_runner.doctor.checks import CheckResult, CheckStatus
 
     cfg = agy_settings(settings.backends.get("agy"))
-    exe = shutil.which(cfg.executable)
-    if exe is None:
+    exe = cfg.resolved_executable()
+    if shutil.which(exe) is None:
         return CheckResult(
             name="agy_models",
             status=CheckStatus.WARN,
@@ -106,7 +106,7 @@ def check_agy_models(settings: Settings) -> CheckResult:
         if home:
             home_path = str(expand_config_dir(home))
             if needs_sudo(user):
-                argv = as_user(user, "env", f"HOME={home_path}", *argv)
+                argv = sudo_argv(str(user), argv, home=home_path)
             else:
                 env["HOME"] = home_path
         with empty_workdir("agy-doctor-") as empty:
@@ -119,7 +119,7 @@ def check_agy_models(settings: Settings) -> CheckResult:
                 cwd=empty,
                 env=env,
             )
-    except (ConfigDirError, OSError, subprocess.SubprocessError) as exc:
+    except (ConfigDirError, SudoUnavailable, OSError, subprocess.SubprocessError) as exc:
         return CheckResult(
             name="agy_models",
             status=CheckStatus.WARN,
@@ -224,7 +224,7 @@ def check_agy_guard(settings: Settings) -> CheckResult:
     )
 
 
-def _writable_below(user: str | None, directory: str, run: Runner) -> str | bool | None:
+def _writable_below(user: str | None, directory: str, run: Runner | None) -> str | bool | None:
     """The first path under ``directory`` that ``user`` can write, ``False`` if there is
     none, ``None`` when that cannot be asked.
 
@@ -233,14 +233,13 @@ def _writable_below(user: str | None, directory: str, run: Runner) -> str | bool
     about it is not a failure to ask.
     """
     try:
-        done = run(
-            as_user(user, "find", directory, "-writable", "-print", "-quit"),
-            capture_output=True,
-            text=True,
-            timeout=PROBE_TIMEOUT_S * 4,
-            check=False,
+        done = run_as_user(
+            str(user),
+            ["find", directory, "-writable", "-print", "-quit"],
+            timeout=AS_USER_TIMEOUT_S * 4,
+            run=run,
         )
-    except (OSError, subprocess.SubprocessError):
+    except AsUserError:
         return None
     hit = done.stdout.strip()
     if hit:
@@ -251,21 +250,15 @@ def _writable_below(user: str | None, directory: str, run: Runner) -> str | bool
     return None
 
 
-def _canary(user: str | None, run: Runner) -> str | None:
+def _canary(user: str | None, run: Runner | None) -> str | None:
     """Why ``sudo -n -u <user> true`` does not work, or ``None``: no probe means anything
     until it does."""
     try:
-        done = run(
-            as_user(user, "true"),
-            capture_output=True,
-            text=True,
-            timeout=PROBE_TIMEOUT_S,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        return f"sudo -n -u {user} true did not answer in {PROBE_TIMEOUT_S} s"
-    except (OSError, subprocess.SubprocessError) as exc:
-        return f"sudo -n -u {user} true could not run: {exc}"
+        done = run_as_user(str(user), ["true"], run=run)
+    except AsUserError as exc:
+        if isinstance(exc.__cause__, subprocess.TimeoutExpired):
+            return f"sudo -n -u {user} true did not answer in {AS_USER_TIMEOUT_S} s"
+        return f"sudo -n -u {user} true could not run: {exc.__cause__ or exc}"
     if done.returncode != 0:
         why = said(done.stdout, done.stderr)[:200]
         return f"sudo -n -u {user} true exited {done.returncode}: {why or '(no message)'}"
@@ -310,7 +303,7 @@ def _what_runs(cfg: AgySettings) -> list[tuple[str, str]]:
     """The interpreter, the shell and the ``agy`` binary the worker's hook and the worker
     itself run, each with its resolved path and the directory of both: ``(what, path)``."""
     found: list[tuple[str, str]] = []
-    exe = shutil.which(cfg.executable)
+    exe = cfg.resolved_executable()
     for what, path in (
         ("the hook's python", cfg.guard_python),
         ("the guard's bash", cfg.guard_bash),
@@ -325,7 +318,7 @@ def _what_runs(cfg: AgySettings) -> list[tuple[str, str]]:
     return found
 
 
-def check_agy_isolation(settings: Settings, *, run: Runner = subprocess.run) -> CheckResult:
+def check_agy_isolation(settings: Settings, *, run: Runner | None = None) -> CheckResult:
     """The ``agy`` user cannot reach what the guard cannot protect it from (ADR-0045 §8).
 
     The guard is a hook the worker's own user runs; the barrier is the Unix permissions
@@ -396,7 +389,7 @@ def check_agy_isolation(settings: Settings, *, run: Runner = subprocess.run) -> 
             continue
 
         def ask(flag: str, path: str, user: str | None = user) -> bool | None:
-            return can(user, flag, path, run)
+            return can(str(user), flag, path, run)
 
         watched = _ancestors(state)
         reached = [str(state)]
@@ -467,9 +460,26 @@ def check_agy_isolation(settings: Settings, *, run: Runner = subprocess.run) -> 
         f"{', '.join(sorted({str(u) for u, _ in users}))} reads the hook roots, writes none of "
         "them or of what leads to them, and reads none of the operator's credentials"
     )
+    if not secrets:
+        # Not one file was asked about, so the credential check checked nothing.
+        why = (
+            "no entry matched a file: " + ", ".join(unmatched)
+            if unmatched
+            else "none is configured"
+        )
+        return CheckResult(
+            name="agy_isolation",
+            status=CheckStatus.WARN,
+            detail=f"{detail}, but no credential was checked ([backends.agy].unreadable_paths: {why})",
+            remediation=(
+                "Name the operator's credentials and keys (globs allowed) in "
+                "[backends.agy].unreadable_paths, so the doctor can show the agy user cannot "
+                "read them."
+            ),
+        )
     if unmatched:
-        # Not a WARN: the shipped defaults name credentials a host may not have (no
-        # ``oauth-token``), and a WARN that is always there is not read. The detail names them.
+        # Some entries matched, so the check did look. The shipped defaults name credentials
+        # a host may not have (no ``oauth-token``): the detail names the ones that matched nothing.
         detail += "; [backends.agy].unreadable_paths matched nothing for: " + ", ".join(unmatched)
     return CheckResult(name="agy_isolation", status=CheckStatus.PASS, detail=detail)
 

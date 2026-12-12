@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 import sys
 from collections.abc import Callable
@@ -473,9 +474,13 @@ class TestWhenTheUserCannotBeAsked:
 
     def _settings_with_repo(self, tmp_path: Path) -> Settings:
         (tmp_path / "repo").mkdir(exist_ok=True)
+        creds = tmp_path / "operator" / ".claude" / ".credentials.json"
+        creds.parent.mkdir(parents=True, exist_ok=True)
+        creds.write_text("{}")
         settings = _settings(tmp_path)
         table = dict(settings.backends["agy"])
         table["operator_repos"] = [str(tmp_path / "repo")]
+        table["unreadable_paths"] = ["~/.claude/.credentials.json"]
         return settings.model_copy(update={"backends": {"agy": table}})
 
     @pytest.mark.parametrize(
@@ -528,9 +533,8 @@ class TestWhenTheUserCannotBeAsked:
                 return subprocess.CompletedProcess(
                     cmd, 1, "", "find: '/r/private': Permission denied\n"
                 )
-            return subprocess.CompletedProcess(
-                cmd, 0, "yes\n" if tail[-2] in ("-r", "-x") else "no\n", ""
-            )
+            reads = tail[-2] in ("-r", "-x") and not tail[-1].endswith(".credentials.json")
+            return subprocess.CompletedProcess(cmd, 0, "yes\n" if reads else "no\n", "")
 
         got = check_agy_isolation(self._settings_with_repo(tmp_path), run=run)
         assert got.status is CheckStatus.PASS, got.remediation
@@ -542,9 +546,8 @@ class TestWhenTheUserCannotBeAsked:
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             if tail[0] == "find":
                 return subprocess.CompletedProcess(cmd, 1, "", "sudo: a password is required\n")
-            return subprocess.CompletedProcess(
-                cmd, 0, "yes\n" if tail[-2] in ("-r", "-x") else "no\n", ""
-            )
+            reads = tail[-2] in ("-r", "-x") and not tail[-1].endswith(".credentials.json")
+            return subprocess.CompletedProcess(cmd, 0, "yes\n" if reads else "no\n", "")
 
         got = check_agy_isolation(self._settings_with_repo(tmp_path), run=run)
         assert got.status is CheckStatus.FAIL
@@ -564,7 +567,21 @@ class TestTheCredentialPatterns:
         table["unreadable_paths"] = ["~/.claude*/.credentials.json", "~/nothing-here/*"]
         return settings.model_copy(update={"backends": {"agy": table}})
 
-    def test_a_pattern_that_matches_nothing_is_reported(
+    def test_a_pattern_that_matches_nothing_is_named_while_another_was_checked(
+        self, tmp_path: Path, passing: Settings
+    ) -> None:
+        creds = tmp_path / "operator" / ".claude" / ".credentials.json"
+        creds.parent.mkdir(parents=True)
+        creds.write_text("{}")
+        state = str(tmp_path / "state")
+        got = check_agy_isolation(
+            passing,
+            run=_Asked({}, reach=lambda p: p.startswith(state) or state.startswith(p.rstrip("/"))),
+        )
+        assert got.status is CheckStatus.PASS, got.remediation
+        assert "unreadable_paths matched nothing for: ~/nothing-here/*" in got.detail
+
+    def test_when_no_pattern_matches_the_credential_check_checked_nothing(
         self, tmp_path: Path, passing: Settings
     ) -> None:
         state = str(tmp_path / "state")
@@ -572,9 +589,22 @@ class TestTheCredentialPatterns:
             passing,
             run=_Asked({}, reach=lambda p: p.startswith(state) or state.startswith(p.rstrip("/"))),
         )
-        assert got.status is CheckStatus.PASS, got.remediation
-        assert "unreadable_paths matched nothing for: ~/.claude*/.credentials.json, " in got.detail
-        assert "~/nothing-here/*" in got.detail
+        assert got.status is CheckStatus.WARN
+        assert "no credential was checked" in got.detail
+        assert "no entry matched a file: ~/.claude*/.credentials.json, ~/nothing-here/*" in (
+            got.detail
+        )
+
+    def test_no_pattern_at_all_is_the_same_warning(self, tmp_path: Path, passing: Settings) -> None:
+        table = {**passing.backends["agy"], "unreadable_paths": []}
+        settings = passing.model_copy(update={"backends": {"agy": table}})
+        state = str(tmp_path / "state")
+        got = check_agy_isolation(
+            settings,
+            run=_Asked({}, reach=lambda p: p.startswith(state) or state.startswith(p.rstrip("/"))),
+        )
+        assert got.status is CheckStatus.WARN
+        assert "none is configured" in got.detail
 
     def test_a_pattern_that_matches_is_not(self, tmp_path: Path, passing: Settings) -> None:
         creds = tmp_path / "operator" / ".claude" / ".credentials.json"
@@ -814,7 +844,9 @@ class TestTheUserMustReachItsRoots:
         settings = _settings(tmp_path)
         table = dict(settings.backends["agy"])
         table["operator_repos"] = [str(tmp_path / "repo")]
-        table["unreadable_paths"] = []
+        creds = tmp_path / "creds"
+        creds.write_text("{}")
+        table["unreadable_paths"] = [str(creds)]
         return settings.model_copy(update={"backends": {"agy": table}}), accounts, root
 
     @staticmethod
@@ -874,7 +906,7 @@ class TestTheBinaryCheckSeparatesNoFromCannotAsk:
                 raise reply
             return reply
 
-        with patch("claude_task_runner.backends.agy.probe.subprocess.run", run):
+        with patch("claude_task_runner.as_user.subprocess.run", run):
             return check_agy_binary(_settings(tmp_path))
 
     def test_a_yes_passes(self, tmp_path: Path) -> None:
@@ -946,3 +978,67 @@ class TestTheModelsCheckShowsBothStreams:
             got = check_agy_models(_settings(tmp_path))
         assert got.status is CheckStatus.WARN
         assert "Please sign in" in got.detail
+
+
+class TestOneSudoBuilderAndOneProbe:
+    """No second wrapper, and no quiet fall back to a bare ``sudo`` that is not on the PATH."""
+
+    @pytest.fixture
+    def no_sudo(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(
+            shutil,
+            "which",
+            lambda name, *a, **k: None if name == "sudo" else f"/usr/local/bin/{name}",
+        )
+
+    def test_the_module_is_gone(self) -> None:
+        import importlib.util
+
+        assert importlib.util.find_spec("claude_task_runner.backends.agy.probe") is None
+
+    def test_with_no_sudo_the_binary_check_could_not_ask_and_fails(
+        self, tmp_path: Path, no_sudo: None
+    ) -> None:
+        got = check_agy_binary(_settings(tmp_path))
+        assert got.status is CheckStatus.FAIL
+        assert "could not ask whether agyuser can execute" in got.detail
+
+    def test_with_no_sudo_a_session_is_not_found_and_nothing_is_run(
+        self, tmp_path: Path, no_sudo: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def never(*a: Any, **k: Any) -> Any:
+            raise AssertionError("a command was run")
+
+        monkeypatch.setattr(subprocess, "run", never)
+        assert AgyBackend().session_exists("sess-1", str(tmp_path), "agyuser") is False
+
+    def test_with_no_sudo_the_models_check_says_so(
+        self, tmp_path: Path, no_sudo: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def never(*a: Any, **k: Any) -> Any:
+            raise AssertionError("a command was run")
+
+        monkeypatch.setattr(subprocess, "run", never)
+        got = check_agy_models(_settings(tmp_path))
+        assert got.status is CheckStatus.WARN
+        assert "sudo not on PATH" in got.detail
+
+    def test_with_no_sudo_the_isolation_check_fails_on_its_canary(
+        self, tmp_path: Path, no_sudo: None
+    ) -> None:
+        got = check_agy_isolation(_settings(tmp_path))
+        assert got.status is CheckStatus.FAIL
+        assert "sudo not on PATH" in got.remediation
+
+    def test_the_doctor_and_the_backend_run_the_resolved_executable(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "shutil.which", lambda name, *a, **k: f"/opt/agy/bin/{name}" if name == "agy" else None
+        )
+        monkeypatch.setattr(
+            AgySettings, "resolved_executable", lambda self: "/opt/agy/bin/agy", raising=True
+        )
+        from claude_task_runner.backends.agy.doctor import _what_runs
+
+        assert ("the agy binary", "/opt/agy/bin/agy") in _what_runs(AgySettings())

@@ -32,8 +32,8 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
+from claude_task_runner.as_user import can
 from claude_task_runner.backends.agy.guard import self_test
-from claude_task_runner.backends.agy.probe import can
 from claude_task_runner.backends.agy.root import (
     RootError,
     _skill_files,
@@ -321,7 +321,7 @@ class AgyBackend:
                 return target.is_file()
             except OSError:
                 return False
-        found = can(linux_user, "-f", str(target))
+        found = can(str(linux_user), "-f", str(target))
         if found is None:
             logger.debug("no session %s: %s's user could not be asked", session_id, linux_user)
         return found is True

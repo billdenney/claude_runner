@@ -1346,8 +1346,9 @@ class Settings(_StrictModel):
         """An account's ``pool`` is one its backend has, and a backend with pools has no
         account without one (a block is expanded into one per pool when the settings load).
 
-        A misspelt pool (``gemni``) loaded and then refused every task by the pool test,
-        silently never running anything; a ``pool`` on a backend with none is the same.
+        A pool the backend does not have (``gemni``), and a ``pool`` on a backend with none, are
+        refused when the settings load, naming the pools the backend has: the pool test at
+        dispatch would otherwise refuse every task of such an account and run nothing.
         """
         from claude_task_runner.backends.registry import BackendLoadError, load_backend
 
