@@ -149,7 +149,8 @@ class TestPreDispatchHookDeferral:
         """The breaker counts trailing *failure runs*; a deferral must not
         append one, and must not consume an ``attempts`` slot."""
         task = _make_task()
-        prior = TaskState(task_id=task.id, status="pending", attempts=3, runs=[])
+        history = [_deferral_run(attempt=n, when=when) for n in (1, 2, 3)]
+        prior = TaskState(task_id=task.id, status="pending", attempts=3, runs=history)
         outcome = _record_pre_dispatch_deferral(
             task=task,
             state=prior,
@@ -160,7 +161,7 @@ class TestPreDispatchHookDeferral:
             persist_state=False,
             settings_failure_classifier=settings_threshold_5,
         )
-        assert outcome.new_state.runs == []
+        assert outcome.new_state.runs == history  # not grown, and not cleared
         assert outcome.new_state.attempts == 3  # unchanged
 
     def test_many_deferrals_never_trip_circuit_breaker(
@@ -177,12 +178,15 @@ class TestPreDispatchHookDeferral:
         by attempt 5; the deferral path keeps it ``deferred`` forever (it
         re-checks until the file arrives or an operator removes it)."""
         task = _make_task()
+        # Failure runs right at the breaker's threshold (5): had the deferral added to them, or
+        # looked at them, the task would fail here.
+        history = [_deferral_run(attempt=n, when=when) for n in range(1, 6)]
         prior = TaskState(
             task_id=task.id,
             status="deferred",
-            attempts=0,
+            attempts=5,
             deferral_count=70,
-            runs=[],  # deferrals never appended runs
+            runs=history,
         )
         outcome = _record_pre_dispatch_deferral(
             task=task,
@@ -196,6 +200,8 @@ class TestPreDispatchHookDeferral:
         )
         assert outcome.new_state.status == "deferred"
         assert outcome.new_state.deferral_count == 71
+        assert outcome.new_state.runs == history
+        assert outcome.new_state.attempts == 5
 
     def test_deferral_sets_cooldown_from_settings(
         self,

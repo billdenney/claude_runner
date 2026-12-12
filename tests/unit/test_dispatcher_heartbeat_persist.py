@@ -162,53 +162,45 @@ def test_persist_rate_limited_by_interval() -> None:
 
 
 def test_persist_fires_again_after_interval_elapses() -> None:
-    """When wall-clock advances past the rate-limit interval, a
-    subsequent event re-persists. Verified with a clock that
-    advances by 31s between events (1s past the 30s interval)."""
+    """Events 31 s apart against a 30 s interval: each is a full interval after the last
+    persist, so each persists, with the time it arrived."""
     lines = [_system_init_line(), _assistant_message_line(), _result_line()]
-    process = _FakeProcess(lines)
     clock = FakeClock(datetime(2026, 6, 12, 12, 0, tzinfo=UTC))
     started = clock.now()
-
     persists: list[datetime] = []
-    event_counter = {"n": 0}
 
-    def persist(when: datetime) -> None:
-        persists.append(when)
+    _dispatch_loop(
+        lines=_arriving_every(clock, 31, lines),
+        terminate=lambda: None,
+        settings_caps=_caps(persist_s=30.0),
+        clock=clock,
+        task=_task(),
+        started_at=started,
+        heartbeat_persist_fn=persists.append,
+    )
 
-    # Wrap parse_lines so the clock advances between events.
-    # We do this by monkey-patching clock.now via the FakeClock's
-    # advance() — but we need to hook into the iteration. Simpler:
-    # advance the clock inside the persist callback's iteration
-    # boundary by tracking event count. Each event picks up the
-    # advanced clock when _dispatch_loop calls clock.now() for the
-    # next event's last_heartbeat.
-    original_now = clock.now
+    assert persists == [started + timedelta(seconds=s) for s in (31, 62, 93)]
 
-    def advancing_now() -> datetime:
-        n = event_counter["n"]
-        event_counter["n"] = n + 1
-        # Each event-step costs 31 seconds of wall-clock relative to start.
-        return started + timedelta(seconds=31 * n)
 
-    clock.now = advancing_now  # type: ignore[method-assign]
+def test_persist_waits_a_full_interval_and_not_longer() -> None:
+    """Events 10 s apart against a 30 s interval persist the first event and then every third:
+    an event exactly one interval after the last persist counts, one 20 s after does not."""
+    lines = [_system_init_line(), *[_assistant_message_line()] * 5, _result_line()]
+    clock = FakeClock(datetime(2026, 6, 12, 12, 0, tzinfo=UTC))
+    started = clock.now()
+    persists: list[datetime] = []
 
-    try:
-        _dispatch_loop(
-            lines=process.stdout,
-            terminate=lambda: None,
-            settings_caps=_caps(persist_s=30.0),
-            clock=clock,
-            task=_task(),
-            started_at=started,
-            heartbeat_persist_fn=persist,
-        )
-    finally:
-        clock.now = original_now  # type: ignore[method-assign]
+    _dispatch_loop(
+        lines=_arriving_every(clock, 10, lines),
+        terminate=lambda: None,
+        settings_caps=_caps(persist_s=30.0),
+        clock=clock,
+        task=_task(),
+        started_at=started,
+        heartbeat_persist_fn=persists.append,
+    )
 
-    # With three events and a 30s interval, every event qualifies (each
-    # is +31s past the prior persist). All three events trigger a persist.
-    assert len(persists) == 3
+    assert persists == [started + timedelta(seconds=s) for s in (10, 40, 70)]
 
 
 def test_persist_fn_omitted_does_not_break() -> None:
