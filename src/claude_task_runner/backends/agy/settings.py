@@ -112,6 +112,8 @@ class AgySettings(_Strict):
     guard's rules live there and nowhere else; the adapter only translates. Empty
     means no guard is configured, and ``agy`` then refuses every task that needs
     ``git_guard``, which is every task by default."""
+    state_dir: str = "~/.claude_task_runner/agy"
+    """Where the per-account hook roots are built, one directory per account."""
     skills: list[str] = Field(default_factory=lambda: list(DEFAULT_SKILLS))
     """The skills copied, read-only, into the per-account root ``agy`` loads."""
     skills_source: str = "~/.claude/skills"
