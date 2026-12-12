@@ -666,7 +666,32 @@ supervisor):
    The mirror (`git clone --mirror`, updated by you) is world-readable and written only
    by you. If the hook still makes a worktree, the dispatch is refused with the
    reason above, so isolation never breaks silently.
-9. Choose the order the backends are tried in, if you want one. With no
+
+   **Any hook that runs git in that clone must run it as `TASK_LINUX_USER`**, never as
+   you: the clone's `.git/config` is the user's to write, and git runs the commands it
+   names (`core.fsmonitor`, hooks, an external diff), which would then run as you. The
+   post-dispatch hook gets `TASK_BACKEND`, `TASK_ACCOUNT` and `TASK_LINUX_USER` too, for
+   this. The runner's own git calls on the clone (the HEAD snapshot before the run, and
+   the checks after it for a new commit, uncommitted paths and unpushed commits) already
+   run as that user; when they cannot, the dispatch is deferred or the run is failed as
+   `workspace_git_failed`, with git's message, instead of the run being called complete.
+9. **Run the live tests as the user, and see the guard ones pass, before the account is
+   enabled on any queue.** They send fixed trivial prompts from an empty directory, and
+   nothing from a repository. With `agy` on the user's PATH:
+
+   ```sh
+   CTR_RUN_LIVE_TESTS=1 CTR_AGY_TEST_USER=agy-worker \
+     CTR_GIT_GUARD=~/src/claude-setup/bin/git-guard.sh \
+     pytest -m live tests/unit/test_agy_live.py -rs
+   ```
+
+   `agy` is then run as `agy-worker`, so what is tried is the guard under the isolation
+   the runner requires: a force-push is denied, a `hooks.json` in the workspace (of the
+   guard's name or another) does not replace the guard's, the worker cannot write its
+   root, and the user can read the root and not write it. Nothing about the guard may be
+   skipped for want of the user (`-rs` lists the skips; "the model did not attempt" is a
+   skip to run again, not a pass). Do the same after an `agy` update.
+10. Choose the order the backends are tried in, if you want one. With no
    `backend_order`, the least-utilised account that may take a task wins:
 
    ```toml
@@ -676,12 +701,15 @@ supervisor):
 
    means a native `claude` account takes a task while one can, and an `agy` account
    when they are throttled, paused, at capacity or unread.
-10. Run `claude-task-runner doctor`: it checks the binary (and that the user can run it),
+11. Run `claude-task-runner doctor`: it checks the binary (and that the user can run it),
     that every model row is one `agy models` lists, that the guard passes its self-test
-    (one harmless command allowed, one forbidden command denied), and `agy_isolation`: as
-    the user, that it can read the hook roots and cannot write them, their parents or
-    your repositories' `.git`, and cannot read your credentials. Then `account list`
-    shows both pool accounts and their backend.
+    (one harmless command allowed, one forbidden command denied), and `agy_isolation`:
+    that `sudo -n -u agy-worker true` works, and then, as the user, that it can read the
+    hook roots and cannot write them or any directory above them up to `/`, the
+    interpreter, shell and `agy` binary the hook runs, or anything under the repositories
+    in `operator_repos` (which must not be empty), and cannot read your credentials. A
+    check that could not be made is a FAIL, not a warning. Then `account list` shows both
+    pool accounts and their backend.
 
 **What a task needs, and why one is refused.** `account list` and the dispatch log say
 why an account was not used for a task:

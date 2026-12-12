@@ -139,9 +139,10 @@ class AgySettings(_Strict):
     """The operator's files and directories (globs allowed) the doctor checks the ``agy``
     user cannot read: the credentials a worker's prompt could be asked to send to Google."""
     operator_repos: list[str] = Field(default_factory=list)
-    """The operator's repositories. The doctor checks the ``agy`` user can write neither
-    their ``.git`` nor its ``hooks`` and ``config``, which a worker could use to run
-    code as the operator. Empty means that check does not run, and the doctor says so."""
+    """The operator's repositories. The doctor searches each, as the ``agy`` user, for
+    anything that user can write: the ``.git``, its ``hooks`` and ``config`` are how a
+    worker could run code as the operator. Name every repository the operator works in;
+    empty is a FAIL of the doctor's ``agy_isolation`` check, since it would check none."""
     skills: list[str] = Field(default_factory=lambda: list(DEFAULT_SKILLS))
     """The skills copied, read-only, into the per-account root ``agy`` loads."""
     skills_source: str = "~/.claude/skills"

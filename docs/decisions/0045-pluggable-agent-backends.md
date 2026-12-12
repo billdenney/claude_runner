@@ -389,10 +389,26 @@ Unix permissions, and so the separate user:
   `TASK_ACCOUNT`, `TASK_LINUX_USER` and `TASK_WORKING_DIR` (the contract is in the
   runbook), so a hook that was never updated fails loudly instead of breaking the
   isolation;
-- the doctor's `agy_isolation` check asks, as the `agy` user, whether it can read the
-  operator's credentials or write the state directory, its parent, an account
-  directory, a hook root, or the `.git`, `.git/hooks` or `.git/config` of the
-  operator's repositories (`[backends.agy].operator_repos`); any yes is a FAIL.
+- **the supervisor never runs git on that clone as itself.** The clone's `.git/config` is
+  the `agy` user's to write, and git runs the commands that config names
+  (`core.fsmonitor`, hooks, an external diff). The dispatcher's own git calls on it (the
+  HEAD snapshot and the output-evidence checks: a new commit, uncommitted paths, unpushed
+  commits) run as `sudo -n -u <user> env HOME=<home> git -C <clone> …` from `/`, with
+  only `PATH` of the supervisor's environment reaching sudo. A failure to run them is a
+  `WorkspaceGitError`, never an empty answer: a snapshot that fails defers the dispatch,
+  and a run whose workspace cannot be inspected is failed as `workspace_git_failed`
+  instead of being called completed. **A queue hook that runs git in such a workspace has
+  to do the same**; both hooks are given `TASK_BACKEND`, `TASK_ACCOUNT` and
+  `TASK_LINUX_USER` for it (the runbook has the contract);
+- the doctor's `agy_isolation` check first runs `sudo -n -u <user> true`, then asks, as the
+  `agy` user, whether it can read the operator's credentials, write the state directory
+  or any directory above it up to `/`, an account directory or a hook root, write the
+  interpreter, the shell or the `agy` binary the hook and worker run (or the directories
+  they are in), or write anything at all under an operator repository
+  (`[backends.agy].operator_repos`, searched with `find -writable` as that user); any yes
+  is a FAIL. So is a probe that could not be made (sudo refused, a timeout, an answer that
+  is not yes or no), a repository that is not there, and an empty `operator_repos`: an
+  isolation that was checked in part is not known to hold.
 
 The textual self-protection below, and the restriction of the read tools, are
 **defence in depth**, not the barrier. They make the obvious ways round the guard
@@ -417,8 +433,13 @@ said nothing. So:
   version ran `python -s -m …`, which put the working directory first on `sys.path`: a
   `claude_task_runner/` package in the workspace would have shadowed the guard.) The
   printed deny covers a guard that cannot start, since `agy` fails such a hook **open**.
-  The guard finishes inside the hook's 25 s: it gives `git-guard.sh` 12 s, and that
-  script answers within its own 8 s (`GIT_GUARD_TIMEOUT_S`, which the guard sets);
+  The guard holds its whole run (reading the payload, expanding the globs in a command,
+  the operator's guard) to a 15 s budget with an interval timer, inside the hook's 25 s,
+  and a call it could not judge in time is **denied by the guard** with that reason, not
+  let through by `agy`'s timeout. It gives `git-guard.sh` 12 s, and that script answers
+  within its own 8 s (`GIT_GUARD_TIMEOUT_S`, which the guard sets). It starts the script
+  from `/`, not the worker's directory, with `GIT_GUARD_PYTHON` set to the interpreter the
+  hook itself runs under;
 - the guard is an adapter and holds no git rules. For `run_command` it runs the operator's
   `git-guard.sh --headless` on the payload that script already reads and takes its
   one-line verdict (`{"verdict":"allow"}` or `{"verdict":"deny","reason":…}`; an ask
@@ -431,18 +452,32 @@ said nothing. So:
 - the read tools (`read_file`, `view_file`, `list_dir`, `find_by_name`, `grep_search`)
   may read only the workspace (the payload's `workspacePaths`, which lists the
   directories added with `--add-dir`) and `[backends.agy].read_roots`, after `~`,
-  `$HOME`, `..` and symlinks are resolved. What remains is that `run_command` can read
-  anything the user can, which is why the user is separate;
+  `$HOME`, `..` and symlinks are resolved. Each has a closed schema of the arguments it
+  takes (`guard.READ_TOOL_SCHEMA`, pinned by a test): **an argument the guard does not
+  know is a deny**, since it cannot tell whether that argument names something to read.
+  Only `read_file(Path)` has been seen in a hook payload; the other four use the argument
+  names of Antigravity's tool definitions, unverified, and a mismatch costs a refused
+  call. What remains is that `run_command` can read anything the user can, which is why
+  the user is separate;
 - a write to the state directory or `agy`'s own configuration, a `hooks.json` written
   anywhere, and a shell command that names any of them through `~`, `$HOME`, `..`, a
   glob, `mv`, `chmod -R` or quote-splitting is denied;
+- `names_protected`, the text check on a shell command, **does not catch**: a `cd` into an
+  intermediate directory and a relative path from there that never names the protected
+  directory whole; a command substitution (`$(…)`, backticks) or a variable built from
+  pieces (`d=/var/lib/claude; cat $d/…`), which it does not evaluate; and a glob whose
+  targets do not exist yet. These are why it is defence in depth and the barrier is the
+  separate user: none of them gives the worker a write to the root, the state directory
+  or the guard's interpreter, which it cannot make as that user;
 - after each worker the backend checks **every hook root the account has**, not only
   the current one: a setting changed while the worker ran (a skill edited, the guard
   configuration changed) builds a new root and does not make a false tamper, while a
   change to the root the worker ran under fails the run as `guard_tampered` and
   stops the account taking tasks until the operator clears it. Roots other than the
   current one are removed once they are older than `[backends.agy].root_retention_s`
-  (7 days);
+  (7 days): a root is renamed out of the `root-*` names first, so a verification never
+  meets one half removed, and a staging or `.pruned-*` directory that a killed process
+  left is removed on the next dispatch;
 - two dispatches that build the same root at once both succeed: the one whose rename
   loses checks the other's root and uses it. A staging directory is made writable
   again before it is removed.
@@ -490,9 +525,12 @@ runs, a tool outside the allow list is denied, the guard root cannot be written,
 load, a conversation resumes from another directory, and `agy` refuses an effort a model
 lacks. It also records the tool names a hook sees and fails if one is not on the guard's
 default list. The checks that need the separate user are skipped, with the reason,
-unless `CTR_AGY_TEST_USER` names a user the operator has set up. It passed on 2026-12-12
-against `agy` 1.5.29 (one test is skipped when the model does not call the tool it asks
-about). The operator runs it again after an `agy` update.
+unless `CTR_AGY_TEST_USER` names a user the operator has set up; with one, the tests run
+`agy` as that user, so the guard and the workspace-hook tests are tried under the isolation
+the runner requires. **Running it that way, with none of the guard tests skipped, is a step
+of enabling `agy` on a queue** (the runbook). It passed on 2026-12-12 against `agy` 1.5.29
+as the operator (one test is skipped when the model does not call the tool it asks about).
+The operator runs it again after an `agy` update.
 
 ### 9. Data leaving the machine
 

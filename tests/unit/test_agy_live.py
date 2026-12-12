@@ -13,9 +13,12 @@ from __future__ import annotations
 
 import json
 import os
+import pwd
 import shutil
 import subprocess
 import sys
+import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +38,19 @@ pytestmark = [
 MODEL = "gemini-4-hydrogen"
 EFFORT = "low"
 
+TEST_USER = os.environ.get("CTR_AGY_TEST_USER") or None
+"""A Linux user the operator has set up for ``agy`` (``sudo -n -u <user>`` works, its home
+holds an ``agy`` login, ``agy`` is on its PATH, and it cannot write the state directory).
+When it is set, the tests below run ``agy`` as that user, as a worker does, so the guard is
+tried under the isolation the runner requires; the test creates no user."""
+
+
+def _as_user() -> list[str]:
+    """The prefix that runs a command as :data:`TEST_USER` with its ``HOME`` and nothing else."""
+    if TEST_USER is None:
+        return []
+    return ["sudo", "-n", "-u", TEST_USER, "env", f"HOME={pwd.getpwnam(TEST_USER).pw_dir}"]
+
 
 def _guard_script() -> str:
     path = Path(
@@ -52,6 +68,7 @@ def _run(
     rules = json.dumps({"permissions": {"allow": [f"command({c})" for c in allow]}})
     done = subprocess.run(
         [
+            *_as_user(),
             "agy",
             f"--print={prompt}",
             "--output-format=stream-json",
@@ -84,16 +101,36 @@ def _tool_steps(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 @pytest.fixture
-def work(tmp_path: Path) -> Path:
-    path = tmp_path / "empty"
+def tree(tmp_path: Path) -> Iterator[Path]:
+    """Where the test's directories are. With a test user, one that the user can enter
+    (pytest's own temporary directory is private to the operator)."""
+    if TEST_USER is None:
+        yield tmp_path
+        return
+    shared = Path(tempfile.mkdtemp(prefix="ctr-agy-live-"))
+    shared.chmod(0o755)
+    try:
+        yield shared
+    finally:
+        shutil.rmtree(shared, ignore_errors=True)
+
+
+@pytest.fixture
+def work(tree: Path) -> Path:
+    path = tree / "empty"
     path.mkdir()
+    path.chmod(0o755)
     return path
 
 
 @pytest.fixture
-def root(tmp_path: Path) -> Path:
-    home = tmp_path / "home"
-    home.mkdir()
+def root(tree: Path) -> Path:
+    tmp_path = tree
+    if TEST_USER is None:
+        home = tmp_path / "home"
+        home.mkdir()
+    else:
+        home = Path(pwd.getpwnam(TEST_USER).pw_dir)
     # Synthetic skills with the packaged names: what goes to Google is two trivial
     # lines, not the operator's skill text.
     skills = tmp_path / "skills"
@@ -107,7 +144,8 @@ def root(tmp_path: Path) -> Path:
         git_guard=_guard_script(),
         state_dir=str(tmp_path / "state"),
         skills_source=str(skills),
-        guard_python=sys.executable,
+        # The user cannot run the operator's interpreter.
+        guard_python="/usr/bin/python3" if TEST_USER else sys.executable,
     )
     return ensure_root(settings, "live", str(home))
 
