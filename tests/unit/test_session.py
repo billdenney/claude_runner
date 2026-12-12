@@ -154,7 +154,7 @@ class TestClaudeSessionsLiveInTheAccountsDir:
             TaskState(task_id=task.id, session_id="sess-1"),
             settings=_settings(),
             session_exists=lambda session_id: ClaudeBackend().session_exists(
-                session_id, config_dir
+                session_id, config_dir, None
             ),
         )
         return plan.strategy

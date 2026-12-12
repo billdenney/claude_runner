@@ -28,7 +28,7 @@ from claude_task_runner.config.loader import (
     per_account_toml_path,
     resolve_accounts,
 )
-from claude_task_runner.config.paths import expand_config_dir
+from claude_task_runner.config.paths import ConfigDirError, expand_config_dir
 from claude_task_runner.config.schema import Settings
 from claude_task_runner.cron import registry as registry_mod
 from claude_task_runner.cron import systemd_unit as systemd_mod
@@ -1115,43 +1115,67 @@ def check_supervisor_state(settings: Settings, queue_dir: Path) -> CheckResult:
     )
 
 
-def check_skills_installed(_settings: Settings) -> CheckResult:
-    """Every skill should be in ``~/.claude/skills/``, with its ``SKILL.md``.
+def check_skills_installed(settings: Settings) -> CheckResult:
+    """Every skill should be in the ``skills/`` of each account's config directory.
 
-    A symlink to nothing or a directory without a ``SKILL.md`` counts as
-    broken, not installed. A skill that cannot be checked, for instance
-    because ``~/.claude`` is not readable, is reported instead of raised,
-    so the rest of the doctor still runs.
+    The directories are those ``install-skills`` installs into
+    (:func:`cli.install_skills_cmd.skills_dirs`): the default
+    ``~/.claude/skills/`` and one per account, where that account's workers
+    read the agent skills. A symlink to nothing or a directory without a
+    ``SKILL.md`` counts as broken, not installed. A skill that cannot be
+    checked, for instance because the config directory is not readable, is
+    reported instead of raised, so the rest of the doctor still runs.
     """
     from claude_task_runner.cli.install_skills_cmd import (
         SKILL_NAMES,
         SkillState,
         skill_state,
-        skills_dir,
+        skills_dirs,
     )
 
-    target = skills_dir()
-    found: dict[SkillState, list[str]] = {state: [] for state in SkillState}
+    try:
+        targets = [path for _label, path in skills_dirs(settings)]
+    except ConfigDirError as exc:
+        return CheckResult(
+            name="skills_installed",
+            status=CheckStatus.WARN,
+            detail=f"cannot work out where the skills belong: {exc}",
+            remediation="Fix the account's config_dir or linux_user, then re-run the doctor.",
+        )
+    many = len(targets) > 1
+    missing: list[str] = []
+    dangling: list[str] = []
+    incomplete: list[str] = []
     unchecked: list[str] = []
-    for name in SKILL_NAMES:
-        try:
-            found[skill_state(target / name)].append(name)
-        except OSError as exc:
-            unchecked.append(f"  {name}: {exc}")
-    missing = found[SkillState.MISSING]
-    dangling = found[SkillState.DANGLING]
-    incomplete = found[SkillState.INCOMPLETE]
+    for target in targets:
+        where = f"{target}: " if many else ""
+        for name in SKILL_NAMES:
+            try:
+                state = skill_state(target / name)
+            except OSError as exc:
+                unchecked.append(f"  {where}{name}: {exc}")
+                continue
+            if state is SkillState.MISSING:
+                missing.append(f"{where}{name}")
+            elif state is SkillState.DANGLING:
+                dangling.append(f"{where}{name}")
+            elif state is SkillState.INCOMPLETE:
+                incomplete.append(f"{where}{name}")
+    total = len(SKILL_NAMES) * len(targets)
     bad = len(missing) + len(dangling) + len(incomplete)
     if not bad and not unchecked:
         return CheckResult(
             name="skills_installed",
             status=CheckStatus.PASS,
-            detail=f"all {len(SKILL_NAMES)} task-runner skills present at {target}",
+            detail=(
+                f"all {len(SKILL_NAMES)} task-runner skills present at "
+                f"{', '.join(str(t) for t in targets)}"
+            ),
         )
     details: list[str] = []
     remediation: list[str] = []
     if bad:
-        details.append(f"{bad} of {len(SKILL_NAMES)} skills missing or broken")
+        details.append(f"{bad} of {total} skills missing or broken")
         # install-skills replaces a broken symlink by itself, but only
         # --overwrite replaces something without a SKILL.md. Both commands
         # are written out so test_docs_cli_refs.py checks them.
@@ -1160,6 +1184,11 @@ def check_skills_installed(_settings: Settings) -> CheckResult:
             if incomplete
             else "Run `claude-task-runner install-skills --yes`."
         )
+        if many:
+            remediation.append(
+                "It reads the accounts from the queue in the current directory; "
+                "from elsewhere, add --queue DIR."
+            )
         for label, names in (
             ("Missing", missing),
             ("Broken symlink", dangling),
@@ -1168,7 +1197,7 @@ def check_skills_installed(_settings: Settings) -> CheckResult:
             if names:
                 remediation.append(f"{label}: {', '.join(names)}")
     if unchecked:
-        details.append(f"could not check {len(unchecked)} of {len(SKILL_NAMES)} skills")
+        details.append(f"could not check {len(unchecked)} of {total} skills")
         remediation.append("Could not check these; fix the error, then re-run the doctor:")
         remediation.extend(unchecked)
     return CheckResult(

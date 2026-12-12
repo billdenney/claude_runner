@@ -59,7 +59,7 @@ import logging
 import stat
 from pathlib import Path
 
-from claude_task_runner.config.paths import expand_config_dir
+from claude_task_runner.config.paths import effective_config_dir
 
 logger = logging.getLogger(__name__)
 
@@ -79,8 +79,7 @@ def oauth_token_path(config_dir: str) -> Path:
     source then passes the expanded path), and the supervisor's usage
     source builder catches it.
     """
-    base = expand_config_dir(config_dir) if config_dir else Path.home() / ".claude"
-    return base / OAUTH_TOKEN_FILENAME
+    return effective_config_dir(config_dir) / OAUTH_TOKEN_FILENAME
 
 
 def read_long_lived_token(config_dir: str) -> str | None:

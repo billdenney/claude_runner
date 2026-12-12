@@ -97,7 +97,7 @@ app.add_typer(
 app.add_typer(
     install_skills_cmd.app,
     name="install-skills",
-    short_help="Install the task-runner skills into ~/.claude/skills/.",
+    short_help="Install the task-runner skills into each account's Claude config directory.",
 )
 app.add_typer(
     watchdog_cmd.app,

@@ -28,7 +28,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from claude_task_runner.config.paths import expand_config_dir
+from claude_task_runner.config.paths import effective_config_dir
 from claude_task_runner.usage import render as render_mod
 
 logger = logging.getLogger(__name__)
@@ -89,8 +89,7 @@ def credentials_path(claude_config_dir: str = "") -> Path:
     which ``usage whoami`` cannot reach: it passes an account's
     ``config_dir`` from settings ``load_settings`` validated.
     """
-    base = expand_config_dir(claude_config_dir) if claude_config_dir else Path.home() / ".claude"
-    return base / CREDENTIALS_FILENAME
+    return effective_config_dir(claude_config_dir) / CREDENTIALS_FILENAME
 
 
 def read_credentials(claude_config_dir: str = "") -> dict[str, str | tuple[str, ...]]:

@@ -1244,7 +1244,7 @@ def skills_home(tmp_path: Path) -> Iterator[Path]:
     """An empty ``~/.claude/skills/`` in a HOME of this test's own."""
     home = tmp_path / "homedir"
     (home / ".claude" / "skills").mkdir(parents=True)
-    with patch.object(Path, "home", return_value=home):
+    with patch.object(Path, "home", return_value=home), patch.dict(os.environ, {"HOME": str(home)}):
         yield home / ".claude" / "skills"
 
 
@@ -1264,6 +1264,54 @@ def test_check_skills_installed_some_missing(settings: Settings, skills_home: Pa
     assert result.detail == f"{len(SKILL_NAMES)} of {len(SKILL_NAMES)} skills missing or broken"
     assert result.remediation == (
         f"Run `claude-task-runner install-skills --yes`.\nMissing: {', '.join(SKILL_NAMES)}"
+    )
+
+
+def test_check_skills_installed_checks_each_accounts_directory(
+    tmp_path: Path, skills_home: Path
+) -> None:
+    """A worker reads the skills of its own account's config directory: an account
+    on another one is checked there, and each problem names its directory."""
+    other = tmp_path / "claude_personal"
+    path = tmp_path / "claude_runner.toml"
+    path.write_text(f'[[accounts]]\nname = "personal"\nconfig_dir = "{other}"\n')
+    multi = load_settings(path)
+    for name in SKILL_NAMES:
+        make(SkillState.COPIED, skills_home / name)
+    result = check_skills_installed(multi)
+    assert result.status == CheckStatus.WARN
+    assert result.detail == f"{len(SKILL_NAMES)} of {2 * len(SKILL_NAMES)} skills missing or broken"
+    assert result.remediation == (
+        "Run `claude-task-runner install-skills --yes`.\n"
+        "It reads the accounts from the queue in the current directory; from elsewhere, "
+        "add --queue DIR.\n"
+        "Missing: " + ", ".join(f"{other / 'skills'}: {n}" for n in SKILL_NAMES)
+    )
+    (other / "skills").mkdir(parents=True)
+    for name in SKILL_NAMES:
+        make(SkillState.SYMLINKED, other / "skills" / name)
+    result = check_skills_installed(multi)
+    assert result.status == CheckStatus.PASS
+    assert result.detail == (
+        f"all {len(SKILL_NAMES)} task-runner skills present at {skills_home}, {other / 'skills'}"
+    )
+
+
+def test_check_skills_installed_an_account_directory_that_cannot_be_worked_out(
+    tmp_path: Path, skills_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from claude_task_runner.config import linux_user as linux_user_mod
+
+    monkeypatch.setattr(linux_user_mod, "current_username", lambda: "alice")
+    path = tmp_path / "claude_runner.toml"
+    path.write_text(
+        '[[accounts]]\nname = "ghost"\nconfig_dir = ""\nlinux_user = "no-such-user-zz9"\n'
+    )
+    result = check_skills_installed(load_settings(path))
+    assert result.status == CheckStatus.WARN
+    assert result.detail.startswith("cannot work out where the skills belong: account ghost: ")
+    assert (
+        result.remediation == "Fix the account's config_dir or linux_user, then re-run the doctor."
     )
 
 

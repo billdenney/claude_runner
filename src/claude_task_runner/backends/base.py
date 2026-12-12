@@ -141,8 +141,9 @@ class Backend(Protocol):
         is the queue directory, where a source may keep its captures."""
         ...
 
-    def session_exists(self, session_id: str, config_dir: str) -> bool:
-        """Whether resuming ``session_id`` can work for the account at ``config_dir``."""
+    def session_exists(self, session_id: str, config_dir: str, linux_user: str | None) -> bool:
+        """Whether resuming ``session_id`` can work for the account at ``config_dir``
+        whose workers run as ``linux_user`` (``None``: the supervisor's own user)."""
         ...
 
     def prepare(self, config_dir: str, working_dir: Path) -> None:

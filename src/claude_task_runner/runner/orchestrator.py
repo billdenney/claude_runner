@@ -2209,7 +2209,9 @@ def _dispatch_one_safely(
             task,
             state,
             settings=settings.session,
-            session_exists=lambda session_id: backend.session_exists(session_id, claude_config_dir),
+            session_exists=lambda session_id: backend.session_exists(
+                session_id, claude_config_dir, linux_user
+            ),
         )
         outcome = dispatcher_mod.dispatch(
             task=task,

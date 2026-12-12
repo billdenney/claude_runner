@@ -27,7 +27,11 @@ from claude_task_runner.backends.base import (
 )
 from claude_task_runner.capabilities import Capability
 from claude_task_runner.clock import RealClock
-from claude_task_runner.config.paths import ConfigDirError, claude_projects_dir, existing_config_dir
+from claude_task_runner.config.paths import (
+    ConfigDirError,
+    effective_config_dir,
+    existing_config_dir,
+)
 from claude_task_runner.runner.effort_levels import UnknownEffortLevel, validate_effort
 from claude_task_runner.runner.session import ResumeStrategy
 from claude_task_runner.runner.stream import StreamSummary, parse_lines
@@ -302,15 +306,18 @@ class ClaudeBackend:
             timeout_s=settings.usage.api_timeout_s,
         )
 
-    def session_exists(self, session_id: str, config_dir: str) -> bool:
-        """Whether ``<config_dir>/projects/<slug>/<session_id>.jsonl`` exists.
+    def session_exists(self, session_id: str, config_dir: str, linux_user: str | None) -> bool:
+        """Whether ``<account dir>/projects/<slug>/<session_id>.jsonl`` exists.
 
-        An empty ``config_dir`` is claude's default ``~/.claude``. One that
-        cannot be expanded holds no session.
+        The account dir is :func:`config.paths.effective_config_dir`: an empty
+        ``config_dir`` is the default ``~/.claude`` of the user the worker runs
+        as. One that cannot be expanded holds no session; the dispatch then
+        refuses the same directory with its own reason.
         """
         try:
-            projects = claude_projects_dir(config_dir)
-        except ConfigDirError:
+            projects = effective_config_dir(config_dir, linux_user) / "projects"
+        except ConfigDirError as exc:
+            logger.debug("no session %s: the account's config_dir is unusable: %s", session_id, exc)
             return False
         return session_jsonl_exists(session_id, claude_projects_dir=projects)
 

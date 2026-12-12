@@ -724,7 +724,9 @@ def dispatch_synchronously(
         task,
         state,
         settings=settings.session,
-        session_exists=lambda session_id: backend.session_exists(session_id, picked.config_dir),
+        session_exists=lambda session_id: backend.session_exists(
+            session_id, picked.config_dir, picked.linux_user
+        ),
     )
     outcome = dispatcher_mod.dispatch(
         task=task,
