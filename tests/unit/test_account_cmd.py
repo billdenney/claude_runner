@@ -46,7 +46,11 @@ def _write_queue_config(
     accounts: list[tuple[str, str, str | None]],
 ) -> Path:
     """Write a claude_runner.toml in ``dir_`` with the given (name, config_dir, linux_user) tuples."""
-    lines: list[str] = []
+    # An account that runs as another user is read through the API source (the TTY
+    # capture is refused for it).
+    lines: list[str] = (
+        ["[usage]", 'source = "api"', ""] if any(a[2] is not None for a in accounts) else []
+    )
     for name, config_dir, linux_user in accounts:
         lines.append("[[accounts]]")
         lines.append(f'name = "{name}"')

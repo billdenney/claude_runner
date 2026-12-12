@@ -915,7 +915,9 @@ class TestSkillsDirs:
         monkeypatch.setattr(linux_user_mod, "current_username", lambda: "alice")
         monkeypatch.setattr(pwd, "getpwnam", lambda name: SimpleNamespace(pw_dir=str(bobs)))
         path = tmp_path / "claude_runner.toml"
-        path.write_text('[[accounts]]\nname = "bob"\nconfig_dir = ""\nlinux_user = "bob"\n')
+        path.write_text(
+            '[usage]\nsource = "api"\n\n[[accounts]]\nname = "bob"\nconfig_dir = ""\nlinux_user = "bob"\n'
+        )
         assert skills_dirs(load_settings(path)) == [
             ("default", home_tmp / ".claude" / "skills"),
             ("account bob", bobs / ".claude" / "skills"),
@@ -929,6 +931,7 @@ class TestSkillsDirs:
         monkeypatch.setattr(linux_user_mod, "current_username", lambda: "alice")
         path = tmp_path / "claude_runner.toml"
         path.write_text(
+            '[usage]\nsource = "api"\n\n'
             '[[accounts]]\nname = "ghost"\nconfig_dir = ""\nlinux_user = "no-such-user-zz9"\n'
         )
         with pytest.raises(ConfigDirError, match=r"^account ghost: .*no-such-user-zz9"):

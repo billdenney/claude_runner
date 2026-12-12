@@ -148,7 +148,8 @@ class TestStartRefuses:
         queue = _queue(tmp_path, accounts)
         text = (queue / "claude_runner.toml").read_text(encoding="utf-8")
         (queue / "claude_runner.toml").write_text(
-            text.replace('name = "work"\n', 'name = "work"\nlinux_user = "bill-work"\n'),
+            '[usage]\nsource = "api"\n\n'
+            + text.replace('name = "work"\n', 'name = "work"\nlinux_user = "bill-work"\n'),
             encoding="utf-8",
         )
         with (
