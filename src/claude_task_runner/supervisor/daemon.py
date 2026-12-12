@@ -237,11 +237,14 @@ def run_one_tick(
         # so no decision is made for it, which could need its policy. Record the capture so the
         # round robin moves on; its reading ages as usual.
         new_snapshot = _record_capture_only(snapshot, account_name, clock)
-        return sm_mod.expire_stale_readings(
+        new_snapshot, expiry_actions = sm_mod.expire_stale_readings(
             new_snapshot,
             now=clock.now(),
             max_reading_age_s=ctx.settings.usage.max_reading_age_s,
         )
+        if expiry_actions:
+            new_snapshot = _focus_on_account(new_snapshot, account_name)
+        return new_snapshot, expiry_actions
     focused = _focus_on_account(snapshot, account_name)
 
     account_policy = _resolve_account_policy(ctx, account_name)
