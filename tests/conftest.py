@@ -82,10 +82,19 @@ def _worker_probe_off_host_proc(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _fresh_backend_registry(monkeypatch: pytest.MonkeyPatch) -> None:
+def _fresh_backend_registry() -> Iterator[None]:
     """Each test loads its backends afresh: the registry caches what it loaded, and a
-    test that changes the registered set must not see (or leave) another's."""
-    monkeypatch.setattr(backend_registry, "_loaded", {})
+    test that changes the registered set must not see (or leave) another's.
+
+    Not ``monkeypatch``: as an autouse fixture that sorts before the signal guard it
+    would be torn down after it, and the guard would see a test's patches still applied.
+    """
+    saved = backend_registry._loaded
+    backend_registry._loaded = {}
+    try:
+        yield
+    finally:
+        backend_registry._loaded = saved
 
 
 @pytest.fixture
