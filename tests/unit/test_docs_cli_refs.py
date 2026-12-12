@@ -1078,20 +1078,22 @@ class TestSourcesMatchCli:
         # Comment spans in the header and the queue check, `command -v`, a
         # comment span and the `sidecar list` call, the spans in the
         # heredoc's two "could not list" messages and in a docstring, and
-        # the argv list the heredoc runs `sidecar show` with.
+        # the argv list the heredoc runs `sidecar show` with. Compared in
+        # order by what each mention says, not by line number, so an edit
+        # above one of them does not break the test.
         fetch_all = PACKAGE_DIR / "skills" / "runner-answer-sidecar" / "fetch_all.sh"
-        assert _mentions_in(fetch_all) == [
-            Mention(29, ("sidecar", "answer")),
-            Mention(36, ("sidecar", "list")),
-            Mention(39, ("sidecar", "show")),
-            Mention(61, ("worktree", "reclaim")),
-            Mention(70, ()),
-            Mention(79, ("sidecar", "list", "--json")),
-            Mention(82, ("sidecar", "list", "--queue", "$QUEUE", "--json")),
-            Mention(105, ("sidecar", "list", "--json")),
-            Mention(110, ("sidecar", "list", "--json")),
-            Mention(121, ("sidecar", "list")),
-            Mention(145, ("sidecar", "show", _EXPR, _EXPR, "--queue", _EXPR, "--json")),
+        assert [m.words for m in _mentions_in(fetch_all)] == [
+            ("sidecar", "answer"),
+            ("sidecar", "list"),
+            ("sidecar", "show"),
+            ("worktree", "reclaim"),
+            (),
+            ("sidecar", "list", "--json"),
+            ("sidecar", "list", "--queue", "$QUEUE", "--json"),
+            ("sidecar", "list", "--json"),
+            ("sidecar", "list", "--json"),
+            ("sidecar", "list"),
+            ("sidecar", "show", _EXPR, _EXPR, "--queue", _EXPR, "--json"),
         ]
 
     def test_scan_finds_the_fixed_oauth_refresh_docstring(self) -> None:
