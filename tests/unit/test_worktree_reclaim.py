@@ -628,6 +628,72 @@ class TestWhatTheSupervisorCannotLookAt:
         assert report.errors == ()
         assert not report.ok, "a task the supervisor could not look at is an error, not a skip"
 
+    @staticmethod
+    @contextlib.contextmanager
+    def _unsearchable(method: str, path: Path, *, after: int = 0) -> Iterator[None]:
+        """Within the block ``Path.<method>`` raises as an unsearchable directory does, for ``path``
+        only, from its ``after + 1``-th call on."""
+        real = getattr(Path, method)
+        calls = {"n": 0}
+
+        def patched(self: Path, *args: Any, **kwargs: Any) -> Any:
+            if self == path:
+                calls["n"] += 1
+                if calls["n"] > after:
+                    raise PermissionError(13, "Permission denied", str(self))
+            return real(self, *args, **kwargs)
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(Path, method, patched)
+            yield
+
+    def test_the_screen_keeps_a_task_whose_dot_git_cannot_be_looked_at(self, world: World) -> None:
+        """The pass found a ``.git``; asking whether it is a file, to tell a linked worktree
+        from a main one, is the check that raises."""
+        bad = world.add_task("t-screen")
+        good = world.add_task("t-fine")
+        with self._unsearchable("is_file", bad / ".git"):
+            report = run(world)
+
+        result = only(report, "t-screen")
+        assert (result.outcome, result.reason) == (Outcome.KEPT, KeepReason.GIT_ERROR)
+        assert result.detail.startswith("cannot look for .git: [Errno 13] Permission denied")
+        assert only(report, "t-fine").outcome is Outcome.RECLAIMED
+        assert not good.exists()
+        assert_untouched(world, "t-screen")
+
+    def test_the_cleanliness_check_keeps_a_task_whose_deliverable_cannot_be_looked_at(
+        self, world: World
+    ) -> None:
+        bad = world.add_task("t-deliverable", deliverable_paths=[Path("out")])
+        good = world.add_task("t-fine")
+        with self._unsearchable("exists", bad / "out"):
+            report = run(world)
+
+        result = only(report, "t-deliverable")
+        assert (result.outcome, result.reason) == (Outcome.KEPT, KeepReason.GIT_ERROR)
+        assert result.detail.startswith("cannot look for out: [Errno 13] Permission denied")
+        assert only(report, "t-fine").outcome is Outcome.RECLAIMED
+        assert not good.exists()
+        assert_untouched(world, "t-deliverable")
+
+    def test_the_removal_keeps_a_task_whose_dot_git_cannot_be_looked_at_by_then(
+        self, world: World
+    ) -> None:
+        """Under the lock, just before removing, ``.git`` is looked at again; the screen found it
+        fine, and then the directory became unsearchable."""
+        bad = world.add_task("t-late")
+        good = world.add_task("t-fine")
+        with self._unsearchable("is_file", bad / ".git", after=1):
+            report = run(world)
+
+        result = only(report, "t-late")
+        assert (result.outcome, result.reason) == (Outcome.KEPT, KeepReason.GIT_ERROR)
+        assert result.detail.startswith("cannot look for .git: [Errno 13] Permission denied")
+        assert only(report, "t-fine").outcome is Outcome.RECLAIMED
+        assert not good.exists()
+        assert_untouched(world, "t-late")
+
     def test_a_dry_run_makes_no_directory_in_a_queue_that_has_no_runtime_directory(
         self, world: World
     ) -> None:
