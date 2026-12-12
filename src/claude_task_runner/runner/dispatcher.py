@@ -108,6 +108,7 @@ from claude_task_runner.runner.stream import (
     StreamSummary,
     parse_lines,
 )
+from claude_task_runner.supervisor import account_pause as account_pause_mod
 
 ParseLines = Callable[..., Iterator[Any]]
 """``Backend.parse_lines``: ``(lines, *, summary) -> events``."""
@@ -2656,6 +2657,22 @@ def dispatch(
     )
     run_record = _name_loop_error(run_record, stopped_for, summary)
 
+    # The backend's check that the guard the worker ran under is as it was built
+    # (ADR-0045 §8). A worker that changed it ran its later tool calls under another
+    # guard: the run fails with the reason and the account takes no more tasks until
+    # the operator clears the pause.
+    tampered = backend.after_run(claude_config_dir, account, backend_settings)
+    if tampered is not None:
+        logger.error("task %s: account %s: %s", task.id, account, tampered)
+        run_record = run_record.model_copy(
+            update={"stop_reason": GUARD_TAMPERED_STOP_REASON, "error": tampered}
+        )
+        if account is not None:
+            try:
+                account_pause_mod.set_paused(queue_dir, account, paused=True)
+            except OSError as exc:
+                logger.error("could not pause account %s after a guard change: %s", account, exc)
+
     # Detect open sidecar once and thread it through finalization. The
     # output-evidence gate (ADR-0020) consults it when deciding whether
     # a clean exit really produced anything; the awaiting_sidecar
@@ -3617,6 +3634,10 @@ def _start_error(exc: Exception) -> str:
 _wall_clock_ns = time.time_ns
 """When a pre-dispatch hook starts, as file timestamps count time; tests
 replace it."""
+
+GUARD_TAMPERED_STOP_REASON = "guard_tampered"
+"""``stop_reason`` of a run whose backend found the guard it ran under changed
+(ADR-0045): the run is failed and the account is paused."""
 
 PRE_DISPATCH_DEFERRED_STOP_REASON = "pre_dispatch_deferred"
 """``stop_reason`` of a task the pre-dispatch hook asked to wait (exit 1)."""

@@ -1,0 +1,143 @@
+"""A run whose backend finds its guard changed fails, and the account stops (ADR-0045 §8)."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from typing import Any, ClassVar
+
+import pytest
+
+from claude_task_runner.backends.agy import AgyBackend
+from claude_task_runner.backends.agy.root import ensure_root
+from claude_task_runner.backends.claude import ClaudeBackend
+from claude_task_runner.clock import RealClock
+from claude_task_runner.config.schema import HookSettings, TaskCapsSettings
+from claude_task_runner.queue.schema import Task, TaskState
+from claude_task_runner.queue.store import queue_runtime_dir
+from claude_task_runner.runner.dispatcher import GUARD_TAMPERED_STOP_REASON, dispatch
+from claude_task_runner.runner.session import ResumeStrategy, SpawnPlan
+from claude_task_runner.supervisor.account_pause import paused_names
+
+from ._fake_backend import RecordingBackend
+from .test_backend_agy import _settings as agy_settings_for
+
+SHIM = Path(__file__).parent.parent / "fixtures" / "claude_shim" / "claude"
+
+
+class Tampered(RecordingBackend):
+    """Reports that the guard its worker ran under changed."""
+
+    reason: ClassVar[str | None] = "the hook root changed"
+    seen: ClassVar[list[tuple[str, str | None]]] = []
+
+    def after_run(self, config_dir: str, account: str | None, settings: Any) -> str | None:
+        self.seen.append((config_dir, account))
+        return self.reason
+
+
+@pytest.fixture
+def queue_dir(tmp_path: Path) -> Path:
+    qd = tmp_path / "queue"
+    qd.mkdir()
+    queue_runtime_dir(qd)
+    return qd
+
+
+@pytest.fixture(autouse=True)
+def clean_shim_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in list(os.environ):
+        if key.startswith("SHIM_"):
+            monkeypatch.delenv(key)
+    Tampered.seen.clear()
+
+
+def _dispatch(queue_dir: Path, backend: Any, account: str | None = "acct") -> Any:
+    task = Task(id="t", title="t", prompt="p", model="claude-opus-5-5")
+    return dispatch(
+        task=task,
+        state=TaskState(task_id=task.id),
+        plan=SpawnPlan(ResumeStrategy.FRESH, None, task.prompt, []),
+        queue_dir=queue_dir,
+        clock=RealClock(),
+        settings_caps=TaskCapsSettings(
+            max_tokens_per_task=0,
+            max_duration_s_per_task=0,
+            heartbeat_silence_alert_s=60,
+            heartbeat_silence_kill_s=0,
+        ),
+        settings_hooks=HookSettings(
+            pre_dispatch_command="",
+            pre_dispatch_timeout_s=10,
+            post_dispatch_command="",
+            post_dispatch_timeout_s=10,
+        ),
+        claude_executable=str(SHIM),
+        account=account,
+        backend=backend,
+    )
+
+
+def test_a_changed_guard_fails_the_run_and_pauses_the_account(queue_dir: Path) -> None:
+    outcome = _dispatch(queue_dir, Tampered())
+    assert outcome.run_record.stop_reason == GUARD_TAMPERED_STOP_REASON
+    assert outcome.run_record.error == "the hook root changed"
+    assert outcome.new_state.status == "failed"
+    assert paused_names(queue_dir) == {"acct"}
+    assert Tampered.seen == [("", "acct")]
+
+
+def test_a_run_whose_guard_is_as_built_is_not_touched(queue_dir: Path) -> None:
+    class Sound(Tampered):
+        reason: ClassVar[str | None] = None
+
+    outcome = _dispatch(queue_dir, Sound())
+    assert outcome.run_record.stop_reason == "end_turn"
+    assert outcome.new_state.status == "completed"
+    assert paused_names(queue_dir) == frozenset()
+
+
+def test_with_no_account_the_run_still_fails_and_nothing_is_paused(queue_dir: Path) -> None:
+    outcome = _dispatch(queue_dir, Tampered(), account=None)
+    assert outcome.run_record.stop_reason == GUARD_TAMPERED_STOP_REASON
+    assert paused_names(queue_dir) == frozenset()
+
+
+def test_claude_has_nothing_of_the_runners_to_check() -> None:
+    assert ClaudeBackend().after_run("", "a", None) is None
+
+
+class TestAgyHookRoot:
+    def test_a_fresh_root_is_as_built(self, tmp_path: Path) -> None:
+        settings = agy_settings_for(tmp_path)
+        (tmp_path / "home").mkdir(exist_ok=True)
+        cfg = AgyBackend._cfg(settings)
+        ensure_root(cfg, "ag.3p", str(tmp_path / "home"))
+        assert AgyBackend().after_run(str(tmp_path / "home"), "ag.3p", settings) is None
+
+    def test_a_changed_root_is_reported(self, tmp_path: Path) -> None:
+        settings = agy_settings_for(tmp_path)
+        home = tmp_path / "home"
+        home.mkdir(exist_ok=True)
+        root = ensure_root(AgyBackend._cfg(settings), "ag.3p", str(home))
+        (root / ".agents").chmod(0o755)
+        hooks = root / ".agents" / "hooks.json"
+        hooks.chmod(0o644)
+        hooks.write_text(json.dumps({}))
+        got = AgyBackend().after_run(str(home), "ag.3p", settings)
+        assert got is not None and "hooks.json" in got
+
+    def test_a_root_that_was_never_built_is_reported(self, tmp_path: Path) -> None:
+        settings = agy_settings_for(tmp_path)
+        (tmp_path / "home").mkdir(exist_ok=True)
+        got = AgyBackend().after_run(str(tmp_path / "home"), "ag.3p", settings)
+        assert got is not None and "is gone" in got
+
+    def test_without_settings_there_is_nothing_to_check(self) -> None:
+        assert AgyBackend().after_run("", "a", None) is None
+
+    def test_a_root_that_cannot_be_planned_is_reported_not_trusted(self, tmp_path: Path) -> None:
+        settings = agy_settings_for(tmp_path, git_guard="")
+        got = AgyBackend().after_run("", "ag.3p", settings)
+        assert got is not None and "cannot be checked" in got

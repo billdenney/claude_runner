@@ -190,10 +190,17 @@ def verify_root(root: Path) -> str | None:
     base = RootFiles({k: v for k, v in on_disk.files.items() if k != ".agents/hooks.json"})
     if root.name != f"{_PREFIX}{base.digest()}":
         return f"the hook root {root} no longer matches its digest: something in it changed"
-    hooks = json.loads(on_disk.files[".agents/hooks.json"])
-    command = hooks["guard"]["PreToolUse"][0]["hooks"][0]["command"]
-    if str(root / ".agents" / "guard.json") not in command or not command.endswith(
-        shlex.quote(DENY_ON_ERROR)
+    try:
+        hooks = json.loads(on_disk.files[".agents/hooks.json"])
+        command = hooks["guard"]["PreToolUse"][0]["hooks"][0]["command"]
+        matcher = hooks["guard"]["PreToolUse"][0]["matcher"]
+    except (ValueError, KeyError, IndexError, TypeError):
+        return f"the hooks.json in {root} is not the one that was built"
+    if (
+        matcher != "*"
+        or not isinstance(command, str)
+        or str(root / ".agents" / "guard.json") not in command
+        or not command.endswith(shlex.quote(DENY_ON_ERROR))
     ):
         return f"the hook command in {root} was changed"
     return None

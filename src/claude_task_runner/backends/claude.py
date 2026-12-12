@@ -356,6 +356,13 @@ class ClaudeBackend:
         """``claude`` takes every field a task has."""
         return None
 
+    def after_run(
+        self, config_dir: str, account: str | None, settings: Settings | None
+    ) -> str | None:
+        """Nothing of ``claude``'s guard is the runner's to check: its hook is in the
+        operator's own ``settings.json``."""
+        return None
+
     def pools(self, table: Mapping[str, Any]) -> list[str]:
         """``claude`` has one quota per account."""
         return []

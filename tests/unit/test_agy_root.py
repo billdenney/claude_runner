@@ -171,6 +171,32 @@ class TestVerify:
         hooks.write_text(json.dumps(data))
         assert "hook command" in (verify_root(root) or "")
 
+    @pytest.mark.parametrize(
+        "replacement",
+        ["not json", "[]", '{"guard": {}}', '{"guard": {"PreToolUse": []}}'],
+    )
+    def test_a_hooks_file_of_another_shape_is_found_not_a_crash(
+        self, settings: AgySettings, home: Path, replacement: str
+    ) -> None:
+        root = _build(settings, home)
+        (root / ".agents").chmod(0o755)
+        hooks = root / ".agents" / "hooks.json"
+        hooks.chmod(0o644)
+        hooks.write_text(replacement)
+        assert "is not the one that was built" in (verify_root(root) or "")
+
+    def test_a_hook_that_no_longer_matches_every_tool_is_found(
+        self, settings: AgySettings, home: Path
+    ) -> None:
+        root = _build(settings, home)
+        hooks = root / ".agents" / "hooks.json"
+        data = json.loads(hooks.read_text())
+        data["guard"]["PreToolUse"][0]["matcher"] = "nothing"
+        (root / ".agents").chmod(0o755)
+        hooks.chmod(0o644)
+        hooks.write_text(json.dumps(data))
+        assert "hook command" in (verify_root(root) or "")
+
     def test_a_removed_hook_or_root_is_found(self, settings: AgySettings, home: Path) -> None:
         root = _build(settings, home)
         (root / ".agents").chmod(0o755)

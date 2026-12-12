@@ -193,6 +193,16 @@ class Backend(Protocol):
         """What this backend can give a worker on the account at ``config_dir`` now."""
         ...
 
+    def after_run(
+        self, config_dir: str, account: str | None, settings: Settings | None
+    ) -> str | None:
+        """Why the account may not be trusted after a worker ran, or ``None``: the
+        backend's check that the guard the worker ran under is as it was built (for
+        ``agy``, that the worker did not change the hook root). The run is recorded as
+        failed with the reason and the account takes no more tasks until the operator
+        clears it."""
+        ...
+
     def doctor_checks(self, settings: Settings) -> list[Callable[[], Any]]:
         """Zero-argument doctor checks for this backend, in the order to run them."""
         ...
@@ -222,6 +232,7 @@ def check_backend(backend: object, *, source: str) -> Backend:
             "check_task",
             "pools",
             "capabilities",
+            "after_run",
             "doctor_checks",
             "settings_model",
         )

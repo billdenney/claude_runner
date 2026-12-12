@@ -26,7 +26,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from claude_task_runner.backends.agy.guard import self_test
-from claude_task_runner.backends.agy.root import RootError, ensure_root
+from claude_task_runner.backends.agy.root import (
+    RootError,
+    account_dir,
+    ensure_root,
+    plan_root,
+    verify_root,
+)
 from claude_task_runner.backends.agy.settings import AgyModelRow, AgySettings, agy_settings
 from claude_task_runner.backends.agy.stream import parse_lines as parse_agy_lines
 from claude_task_runner.backends.agy.usage import AgyUsageSource
@@ -209,6 +215,24 @@ class AgyBackend:
             argv.extend(["--resume", plan.session_id])
         argv.extend(plan.extra_args)
         return argv
+
+    def after_run(
+        self, config_dir: str, account: str | None, settings: Settings | None
+    ) -> str | None:
+        """Whether the hook root the worker ran under is still as it was built (ADR-0045 §8).
+
+        The root is read-only and named by a digest of its content; a worker that got
+        past the guard's own protection of it and changed it ran its later tool calls
+        under a different guard, so the run is not trusted.
+        """
+        if settings is None:
+            return None
+        cfg = self._cfg(settings)
+        try:
+            _, root = plan_root(cfg, account_dir(cfg.state_dir, account or "default"), config_dir)
+        except RootError as exc:
+            return f"the hook root cannot be checked: {exc}"
+        return verify_root(root)
 
     def parse_lines(
         self, lines: Iterable[str | bytes], *, summary: StreamSummary | None = None
