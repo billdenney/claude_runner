@@ -55,6 +55,7 @@ from claude_task_runner.queue.store import (
     write_task_atomic,
 )
 
+from ._atomic_write import assert_a_rewrite_replaces_the_file
 from ._deep_nesting import LIBYAML_MAX_NESTING, deep_nesting_error
 from ._digit_limit import PAST_DIGIT_LIMIT, digit_limit_error
 
@@ -234,18 +235,24 @@ class TestRoundTrip:
 
 class TestAtomicity:
     def test_write_uses_replace_not_truncate(self, queue_dir: Path) -> None:
-        """Concurrent reads should never see a partial file. We simulate
-        by writing twice and verifying the file is always loadable as
-        a complete TaskState."""
+        """A reader that has the state file open when it is rewritten keeps reading the old
+        file whole, and the path becomes a new file: the write is a rename, not a truncate."""
         path = state_path_for(queue_dir, "001")
-        # First write
+        assert_a_rewrite_replaces_the_file(
+            path,
+            lambda: write_state_atomic(TaskState(task_id="001", status="pending"), path),
+            lambda: write_state_atomic(
+                TaskState(task_id="001", status="running", attempts=1), path
+            ),
+        )
+        assert load_state(path).status == "running"
+
+    def test_two_writes_load_as_each_state(self, queue_dir: Path) -> None:
+        path = state_path_for(queue_dir, "001")
         write_state_atomic(TaskState(task_id="001", status="pending"), path)
-        first = load_state(path)
-        # Second write with mutation
+        assert load_state(path).status == "pending"
         write_state_atomic(TaskState(task_id="001", status="running", attempts=1), path)
-        second = load_state(path)
-        assert first.status == "pending"
-        assert second.status == "running"
+        assert load_state(path).status == "running"
 
     def test_no_tmp_files_left_behind(self, queue_dir: Path) -> None:
         path = state_path_for(queue_dir, "001")
@@ -416,14 +423,16 @@ class TestListing:
         names = [p.stem for p in lister(queue_dir)]
         assert names == ["001-a", "002-b", "003-c"]
 
-    def test_list_states(self, queue_dir: Path) -> None:
-        for tid in ("001-a", "002-b"):
-            write_state_atomic(
-                TaskState(task_id=tid),
-                state_path_for(queue_dir, tid),
-            )
-        names = [p.stem for p in list_state_files(queue_dir)]
-        assert names == ["001-a", "002-b"]
+    @pytest.mark.parametrize("lister", [list_state_files, iter_state_files])
+    def test_list_states_returns_sorted_state_yaml_only(
+        self, queue_dir: Path, lister: Callable[[Path], Iterator[Path]]
+    ) -> None:
+        for tid in ("003-c", "001-a", "002-b"):
+            write_state_atomic(TaskState(task_id=tid), state_path_for(queue_dir, tid))
+        directory = state_path_for(queue_dir, "001-a").parent
+        (directory / "notes.txt").write_text("not a state file\n")
+        (directory / ".004-d.yaml.abc123.tmp").write_text("half written\n")
+        assert [p.name for p in lister(queue_dir)] == ["001-a.yaml", "002-b.yaml", "003-c.yaml"]
 
 
 class TestLoaderSelection:

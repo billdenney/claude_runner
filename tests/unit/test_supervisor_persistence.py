@@ -21,6 +21,7 @@ from claude_task_runner.supervisor.states import (
     SupervisorState,
 )
 
+from ._atomic_write import assert_a_rewrite_replaces_the_file
 from ._digit_limit import PAST_DIGIT_LIMIT, digit_limit_error
 
 NOT_UTF8 = "'utf-8' codec can't decode byte 0xff in position 0: invalid start byte"
@@ -88,7 +89,21 @@ class TestAtomicity:
         leftovers = list(path.parent.glob(".*tmp*"))
         assert leftovers == []
 
-    def test_concurrent_reads_always_complete(self, queue_dir: Path) -> None:
+    def test_a_rewrite_replaces_the_file_under_a_reader_that_holds_it_open(
+        self, queue_dir: Path
+    ) -> None:
+        """The reader (the status command, a second supervisor's check) keeps reading the old
+        snapshot whole while the path becomes a new file: the write is a rename, not a truncate."""
+        path = supervisor_state_path(queue_dir)
+        assert_a_rewrite_replaces_the_file(
+            path,
+            lambda: write_atomic(_snap(SupervisorState.IDLE), path),
+            lambda: write_atomic(_snap(SupervisorState.DISPATCHING), path),
+        )
+        loaded = load(path)
+        assert loaded is not None and loaded.state is SupervisorState.DISPATCHING
+
+    def test_two_writes_load_as_each_snapshot(self, queue_dir: Path) -> None:
         path = supervisor_state_path(queue_dir)
         write_atomic(_snap(SupervisorState.IDLE), path)
         first = load(path)
