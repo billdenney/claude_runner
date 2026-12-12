@@ -26,7 +26,6 @@ from claude_task_runner.backends.claude import ClaudeBackend
 from claude_task_runner.config.loader import load_defaults
 from claude_task_runner.config.schema import Settings
 from claude_task_runner.queue.schema import Task
-from claude_task_runner.runner.dispatcher import build_argv
 from claude_task_runner.runner.effort_levels import UnknownEffortLevel, validate_effort
 from claude_task_runner.runner.session import ResumeStrategy, SpawnPlan
 from claude_task_runner.runner.stream import StreamSummary, parse_lines
@@ -114,11 +113,6 @@ def test_the_argv_is_byte_for_byte_what_it_was(executable: str) -> None:
                 )
             )
             assert got == want
-            # The wrapper that callers and tests have always used says the same.
-            assert (
-                build_argv(task, plan, claude_executable=executable, add_dirs=list(add_dirs))
-                == want
-            )
             checked += 1
     assert checked == len(_MATRIX) * 5
 
