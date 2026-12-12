@@ -17,10 +17,10 @@ from __future__ import annotations
 import logging
 import os
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
-from claude_task_runner.config.linux_user import SudoUnavailable, sudo_argv
+from claude_task_runner.config.linux_user import SudoUnavailable, sudo_command
 from claude_task_runner.config.paths import ConfigDirError, user_home
 
 logger = logging.getLogger(__name__)
@@ -29,8 +29,6 @@ AS_USER_TIMEOUT_S = 15
 """How long one command run as another user may take."""
 
 Runner = Callable[..., "subprocess.CompletedProcess[str]"]
-
-_TEST_SCRIPT = 'if test "$1" "$2"; then echo yes; else echo no; fi'
 
 
 class AsUserError(RuntimeError):
@@ -44,6 +42,7 @@ def run_as_user(
     argv: list[str],
     *,
     set_home: bool = False,
+    secrets: Mapping[str, str] | None = None,
     input: str | None = None,
     timeout: float = AS_USER_TIMEOUT_S,
     run: Runner | None = None,
@@ -51,15 +50,19 @@ def run_as_user(
     """``argv`` run as ``linux_user`` and its result.
 
     With ``set_home`` the user's home is pinned as ``HOME`` (where the user's own state is
-    read or written); a question that does not read ``HOME`` leaves it out. Raises
+    read or written); a question that does not read ``HOME`` leaves it out. ``secrets`` are
+    handed to the command on its standard input, never on the command line
+    (:func:`config.linux_user.sudo_command`); they exclude ``input``. Raises
     :class:`AsUserError` when the command could not be run at all.
     """
+    if secrets and input is not None:
+        raise ValueError("a command with secrets takes its standard input from them")
     try:
         home = str(user_home(linux_user)) if set_home else None
-        command = sudo_argv(linux_user, argv, home=home)
+        command = sudo_command(linux_user, argv, home=home, secrets=secrets)
         return (run or subprocess.run)(
-            command,
-            input=input,
+            command.argv,
+            input=command.stdin if command.stdin is not None else input,
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -87,8 +90,3 @@ def ask(linux_user: str, script: str, *args: str, run: Runner | None = None) -> 
         )
         return None
     return {"yes": True, "no": False}.get((done.stdout or "").strip())
-
-
-def can(linux_user: str, flag: str, path: str, run: Runner | None = None) -> bool | None:
-    """Whether ``linux_user`` passes ``test <flag> <path>``; ``None`` when that cannot be asked."""
-    return ask(linux_user, _TEST_SCRIPT, flag, path, run=run)
