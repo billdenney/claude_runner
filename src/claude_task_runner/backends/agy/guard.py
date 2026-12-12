@@ -79,8 +79,38 @@ WRITE_TOOLS = frozenset(
 )
 """Tools that change a file: a path they name must not be a protected one."""
 
-READ_TOOLS = frozenset({"read_file", "view_file", "list_dir", "find_by_name", "grep_search"})
-"""Tools that read: a path they name must be in the workspace or a read root."""
+READ_TOOL_SCHEMA: dict[str, dict[str, str]] = {
+    "read_file": {"Path": "path"},
+    "view_file": {"AbsolutePath": "path", "StartLine": "value", "EndLine": "value"},
+    "list_dir": {"DirectoryPath": "path"},
+    "find_by_name": {
+        "SearchDirectory": "path",
+        "Pattern": "value",
+        "Extensions": "value",
+        "Excludes": "value",
+        "Type": "value",
+        "MaxDepth": "value",
+        "FullPath": "value",
+    },
+    "grep_search": {
+        "SearchPath": "path",
+        "Query": "value",
+        "Includes": "value",
+        "MatchPerLine": "value",
+        "CaseInsensitive": "value",
+        "IsRegex": "value",
+    },
+}
+"""The tools that read, and for each the arguments it is known to take: ``path`` ones name
+something on disk and must be in the workspace or a read root, ``value`` ones are not paths.
+**An argument that is not listed is a deny**, so a tool or an argument that ``agy`` adds, or
+one whose name this table has wrong, is refused instead of read past: the guard cannot
+tell which argument holds a path. Only ``read_file(Path)`` has been seen in a hook payload;
+the others are the names in ``agy``'s tool list with the arguments of Antigravity's published
+tool definitions, unverified, and a mismatch costs a refused call, not a read."""
+
+READ_TOOLS = frozenset(READ_TOOL_SCHEMA)
+"""Tools that read."""
 
 SHELL_TOOL = "run_command"
 """The tool whose command line the operator's guard judges."""
@@ -348,11 +378,24 @@ def decide(payload: Any, config: GuardConfig, *, run: Runner = subprocess.run) -
                 return Decision(False, f"{name} may not write {path}: a hooks file")
 
     if name in READ_TOOLS:
+        schema = READ_TOOL_SCHEMA[name]
+        unknown = sorted(set(args) - set(schema))
+        if unknown:
+            return Decision(
+                False,
+                f"{name} was called with argument(s) {', '.join(map(repr, unknown))} that the "
+                "guard does not know, so it cannot tell what they read",
+            )
         workspace = payload.get("workspacePaths")
         roots = [w for w in workspace if isinstance(w, str)] if isinstance(workspace, list) else []
         roots += [cwd, *config.read_roots] if cwd else list(config.read_roots)
-        for text in _path_args(args):
-            path = _absolute(text, cwd, config.home)
+        for arg, kind in schema.items():
+            if kind != "path" or arg not in args:
+                continue
+            value = args[arg]
+            if not isinstance(value, str):
+                return Decision(False, f"{name}: {arg} is not text, so it cannot be judged")
+            path = _absolute(value, cwd, config.home)
             if not _under(path, roots):
                 return Decision(
                     False,

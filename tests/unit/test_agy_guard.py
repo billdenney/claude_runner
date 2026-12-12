@@ -270,20 +270,71 @@ class TestReadTools:
             {**_call(tool, **args), "cwd": str(work), "workspacePaths": [str(work)]}, config
         )
 
+    @staticmethod
+    def _path_arg(tool: str) -> str:
+        return next(a for a, kind in guard_module.READ_TOOL_SCHEMA[tool].items() if kind == "path")
+
     @pytest.mark.parametrize("tool", sorted(guard_module.READ_TOOLS))
     def test_a_read_in_the_workspace_is_allowed(
         self, config: GuardConfig, work: Path, tool: str
     ) -> None:
-        assert self._read(config, work, tool, Path=str(work / "a.txt")).allow
-        assert self._read(config, work, tool, Path="a.txt").allow
+        arg = self._path_arg(tool)
+        assert self._read(config, work, tool, **{arg: str(work / "a.txt")}).allow
+        assert self._read(config, work, tool, **{arg: "a.txt"}).allow
 
     @pytest.mark.parametrize("tool", sorted(guard_module.READ_TOOLS))
     @pytest.mark.parametrize("target", ["/etc/passwd", "~/.claude/.credentials.json", "../other"])
     def test_a_read_outside_it_is_denied(
         self, config: GuardConfig, work: Path, tool: str, target: str
     ) -> None:
-        got = self._read(config, work, tool, Path=target)
+        got = self._read(config, work, tool, **{self._path_arg(tool): target})
         assert (got.allow, "outside the workspace" in got.reason) == (False, True)
+
+    @pytest.mark.parametrize("tool", sorted(guard_module.READ_TOOLS))
+    def test_an_argument_the_guard_does_not_know_is_a_deny(
+        self, config: GuardConfig, work: Path, tool: str
+    ) -> None:
+        # Whatever the argument holds, however harmless it looks: the guard cannot tell
+        # whether it names something to read.
+        got = self._read(config, work, tool, Unexpected="/etc/passwd")
+        assert (got.allow, "does not know" in got.reason) == (False, True)
+        known = {self._path_arg(tool): "a.txt"}
+        assert not self._read(config, work, tool, **known, Elsewhere="x").allow
+        # A path argument that is not text is not judged.
+        assert not self._read(config, work, tool, **{self._path_arg(tool): ["/etc/passwd"]}).allow
+
+    def test_the_schema_of_the_read_tools_is_pinned(self) -> None:
+        """A change to what the guard knows about a tool's arguments is a decision: the
+        arguments are what it reads paths from."""
+        assert guard_module.READ_TOOL_SCHEMA == {
+            "read_file": {"Path": "path"},
+            "view_file": {"AbsolutePath": "path", "StartLine": "value", "EndLine": "value"},
+            "list_dir": {"DirectoryPath": "path"},
+            "find_by_name": {
+                "SearchDirectory": "path",
+                "Pattern": "value",
+                "Extensions": "value",
+                "Excludes": "value",
+                "Type": "value",
+                "MaxDepth": "value",
+                "FullPath": "value",
+            },
+            "grep_search": {
+                "SearchPath": "path",
+                "Query": "value",
+                "Includes": "value",
+                "MatchPerLine": "value",
+                "CaseInsensitive": "value",
+                "IsRegex": "value",
+            },
+        }
+        assert frozenset(guard_module.READ_TOOL_SCHEMA) == guard_module.READ_TOOLS
+
+    def test_every_default_read_tool_has_a_schema(self) -> None:
+        from claude_task_runner.backends.agy.settings import DEFAULT_GUARD_ALLOWED_TOOLS
+
+        reads = {t for t in DEFAULT_GUARD_ALLOWED_TOOLS if t in guard_module.READ_TOOLS}
+        assert reads == {"read_file", "view_file", "list_dir", "find_by_name", "grep_search"}
 
     def test_a_directory_added_to_the_workspace_is_in_it(
         self, config: GuardConfig, work: Path, tmp_path: Path

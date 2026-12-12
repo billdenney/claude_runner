@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -506,3 +507,125 @@ class TestPruning:
         self._age(root, 100 * 86400)
         assert _build(settings, home) == root
         assert root.is_dir()
+
+
+class TestPruneLeftovers:
+    def _accounts(self, settings: AgySettings, home: Path) -> Path:
+        return root_module.account_dir(settings, "acct")
+
+    @staticmethod
+    def _age(path: Path, seconds: float) -> None:
+        when = time.time() - seconds
+        os.utime(path, (when, when))
+
+    def test_a_staging_directory_a_killed_build_left_is_removed(
+        self, settings: AgySettings, home: Path
+    ) -> None:
+        root = _build(settings, home)
+        stale = root.parent / f"{root_module.STAGING_PREFIX}abc123.x1y2"
+        stale.mkdir()
+        (stale / "f").write_text("x")
+        stale.chmod(0o500)  # a build makes it read-only before it renames it
+        self._age(stale, root_module.STAGING_MAX_AGE_S + 60)
+        _build(settings, home)
+        assert not stale.exists()
+
+    def test_a_staging_directory_that_is_young_is_a_build_in_progress(
+        self, settings: AgySettings, home: Path
+    ) -> None:
+        root = _build(settings, home)
+        building = root.parent / f"{root_module.STAGING_PREFIX}abc123.x1y2"
+        building.mkdir()
+        _build(settings, home)
+        assert building.is_dir()
+
+    def test_a_directory_a_killed_prune_left_is_removed(
+        self, settings: AgySettings, home: Path
+    ) -> None:
+        root = _build(settings, home)
+        half = root.parent / f"{root_module.PRUNING_PREFIX}root-old.99"
+        half.mkdir()
+        _build(settings, home)
+        assert not half.exists()
+
+    def test_only_directories_are_taken_for_leftovers(
+        self, settings: AgySettings, home: Path
+    ) -> None:
+        root = _build(settings, home)
+        note = root.parent / f"{root_module.STAGING_PREFIX}notes.txt"
+        note.write_text("keep")
+        self._age(note, 10 * 86400)
+        _build(settings, home)
+        assert note.read_text() == "keep"
+
+    def test_a_root_is_renamed_out_of_the_root_names_before_it_is_removed(
+        self, settings: AgySettings, home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A verification that runs while a root is being removed never meets it."""
+        first = _build(settings, home)
+        self._age(first, 10 * 86400)
+        (Path(settings.skills_source) / "agent-stop-and-ask" / "SKILL.md").write_text("new\n")
+        accounts = first.parent
+        real_remove = root_module._remove
+        seen: list[tuple[list[str], str | None]] = []
+
+        def spy(path: Path) -> None:
+            seen.append(
+                (
+                    sorted(p.name for p in accounts.glob("root-*")),
+                    root_module.verify_account(accounts),
+                )
+            )
+            assert path.name.startswith(root_module.PRUNING_PREFIX), path
+            real_remove(path)
+
+        monkeypatch.setattr(root_module, "_remove", spy)
+        second = _build(settings, home)
+        [(listed, verdict)] = seen
+        assert listed == [second.name]
+        assert verdict is None
+        assert not first.exists()
+
+    def test_a_dispatch_that_finds_the_current_root_prunes_too(
+        self, settings: AgySettings, home: Path
+    ) -> None:
+        first = _build(settings, home)
+        (Path(settings.skills_source) / "agent-stop-and-ask" / "SKILL.md").write_text("new\n")
+        second = _build(settings, home)
+        self._age(first, 10 * 86400)
+        assert _build(settings, home) == second  # nothing to build: the root exists
+        assert not first.exists()
+
+
+class TestVerifyWhileRootsAreRemoved:
+    def test_a_root_that_vanished_after_the_listing_is_skipped(
+        self, settings: AgySettings, home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        root = _build(settings, home)
+        real_glob = Path.glob
+
+        def listing(self: Path, pattern: str) -> Any:
+            found = list(real_glob(self, pattern))
+            if pattern.startswith("root-"):
+                found.append(self / "root-0000000000000000")  # pruned since it was listed
+            return iter(found)
+
+        monkeypatch.setattr(Path, "glob", listing)
+        assert verify_account(root.parent) is None
+
+    def test_a_root_that_exists_with_the_wrong_digest_is_still_found(
+        self, settings: AgySettings, home: Path
+    ) -> None:
+        root = _build(settings, home)
+        wrong = root.parent / "root-0000000000000000"
+        shutil.copytree(root, wrong)
+        assert verify_account(root.parent) is not None
+        assert "no longer matches its digest" in (verify_account(root.parent) or "")
+
+    def test_an_account_whose_every_root_vanished_has_none(
+        self, settings: AgySettings, home: Path
+    ) -> None:
+        root = _build(settings, home)
+        accounts = root.parent
+        root_module._remove(root)
+        assert "has no hook root" in (verify_account(accounts) or "")

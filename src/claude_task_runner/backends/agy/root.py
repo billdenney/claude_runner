@@ -56,6 +56,14 @@ HOOK_TIMEOUT_S = 25
 gives its own subprocess 12 s, so this stays between them."""
 
 ROOT_PREFIX = "root-"
+STAGING_PREFIX = f".{ROOT_PREFIX}"
+"""A root is built in ``.root-<digest>.<random>`` and renamed to ``root-<digest>``."""
+PRUNING_PREFIX = ".pruned-"
+"""A root that is being removed is first renamed to ``.pruned-<name>.<pid>``, out of the
+``root-*`` names the verification reads."""
+STAGING_MAX_AGE_S = 3600
+"""A staging directory older than this is the leftover of a build that was killed (a build
+takes well under a second)."""
 HOOKS_FILE = ".agents/hooks.json"
 GUARD_FILE = ".agents/guard.py"
 CONFIG_FILE = ".agents/guard.json"
@@ -269,26 +277,49 @@ def verify_account(accounts: Path) -> str | None:
         if accounts.is_dir()
         else []
     )
-    if not roots:
-        return f"the account has no hook root under {accounts}"
+    checked = 0
     for root in roots:
+        if not os.path.lexists(root):
+            continue  # pruned since the listing: removal renames a root out of these names first
         problem = verify_root(root)
         if problem is not None:
             return problem
+        checked += 1
+    if not checked:
+        return f"the account has no hook root under {accounts}"
     return None
 
 
 def _prune(accounts: Path, keep: Path, retention_s: int) -> None:
-    """Remove the account's other roots that are older than ``retention_s``; best effort.
+    """Remove what the account no longer needs; best effort.
 
-    A root a run still uses stays until it is that old (which is longer than any task
-    runs); one that is not removed costs a directory.
+    * Other roots older than ``retention_s``: a root a run still uses stays until it is that
+      old (which is longer than any task runs). One is renamed out of the ``root-*`` names
+      first, so that no verification sees a root that is half removed, and then removed.
+    * What a killed process left: ``.pruned-*`` directories, and staging directories older
+      than :data:`STAGING_MAX_AGE_S` (a younger one is a build in progress).
+
+    One that is not removed costs a directory.
     """
-    cutoff = time.time() - retention_s
+    now = time.time()
+    cutoff = now - retention_s
     for other in accounts.glob(f"{ROOT_PREFIX}*"):
         try:
             if other != keep and other.is_dir() and other.stat().st_mtime < cutoff:
-                _remove(other)
+                going = accounts / f"{PRUNING_PREFIX}{other.name}.{os.getpid()}"
+                os.replace(other, going)
+                _remove(going)
+        except OSError:
+            continue
+    for leftover in accounts.glob(".*"):
+        try:
+            if not leftover.is_dir():
+                continue
+            if leftover.name.startswith(PRUNING_PREFIX) or (
+                leftover.name.startswith(STAGING_PREFIX)
+                and leftover.stat().st_mtime < now - STAGING_MAX_AGE_S
+            ):
+                _remove(leftover)
         except OSError:
             continue
 
@@ -307,6 +338,7 @@ def ensure_root(settings: AgySettings, account: str, home: str) -> Path:
     if root.exists():
         problem = verify_root(root)
         if problem is None:
+            _prune(accounts, root, settings.root_retention_s)
             return root
         raise RootError(problem)
     try:
