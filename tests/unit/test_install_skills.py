@@ -34,6 +34,36 @@ class TestPackagedSkillDir:
             assert (path / "SKILL.md").exists()
 
 
+class TestPackagedSkillsNameNoUsersHome:
+    """The installer copies a skill as it is, so a path in its text is read by every user."""
+
+    HOME_PREFIXES = ("/home/", "/Users/", "/root/", "C:\\Users")
+
+    def test_no_packaged_skill_file_names_a_users_home(self) -> None:
+        offenders: list[str] = []
+        files = 0
+        for name in SKILL_NAMES:
+            for path in sorted(_packaged_skill_dir(name).rglob("*")):
+                if not path.is_file() or path.suffix == ".pyc":
+                    continue
+                files += 1
+                for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                    if any(prefix in line for prefix in self.HOME_PREFIXES):
+                        offenders.append(f"{name}/{path.name}:{number}: {line.strip()[:80]}")
+        assert files >= len(SKILL_NAMES)  # the walk found the skills' files
+        assert offenders == [], (
+            "a skill's text must name its directory as ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/..."
+        )
+
+    def test_the_helper_scripts_are_named_relative_to_the_config_dir(self) -> None:
+        for name, helper in (
+            ("runner-status", "snapshot.sh"),
+            ("runner-answer-sidecar", "fetch_all.sh"),
+        ):
+            text = (_packaged_skill_dir(name) / "SKILL.md").read_text(encoding="utf-8")
+            assert f'"${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}/skills/{name}/{helper}"' in text
+
+
 class TestInstall:
     def test_default_yes_installs_all(self, runner: CliRunner, isolated_home: Path) -> None:
         result = runner.invoke(app, ["--yes"])
