@@ -33,6 +33,7 @@ from claude_task_runner.cron.registry import (
     queues_registry_path,
     register_queue,
 )
+from claude_task_runner.cron.systemd_unit import UnitSettingError
 from claude_task_runner.supervisor.pidfile import acquire_global_lock
 
 
@@ -91,14 +92,55 @@ def test_supervisor_command_with_config() -> None:
     assert "--config /home/u/queue/claude_runner.toml" in cmd
 
 
-def test_supervisor_command_raises_when_not_on_path() -> None:
-    """Missing binary → typer.Exit code 2."""
+def test_supervisor_command_raises_when_not_on_path(capsys: pytest.CaptureFixture[str]) -> None:
+    """Missing binary → typer.Exit code 2, and a message saying why."""
     import typer
 
     with patch("claude_task_runner.cli.install_cmd.shutil.which", return_value=None):
         with pytest.raises(typer.Exit) as exc_info:
             _supervisor_command(Path("/queue"))
         assert exc_info.value.exit_code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "claude-task-runner not found on PATH; is the package installed?\n"
+
+
+@pytest.mark.parametrize("bad", ["My Queue", "q%h", "q$HOME", 'q"x', "q'x", "q\\x", "q;x", "q\tx"])
+def test_supervisor_command_refuses_a_path_the_unit_cannot_carry(bad: str) -> None:
+    """The unit does not quote or escape: whitespace and ``% $ " ' \\ ;`` change what systemd reads."""
+    exe = "/usr/local/bin/claude-task-runner"
+    with patch("claude_task_runner.cli.install_cmd.shutil.which", return_value=exe):
+        with pytest.raises(UnitSettingError, match="--queue"):
+            _supervisor_command(Path("/home/u") / bad)
+        with pytest.raises(UnitSettingError, match="--config"):
+            _supervisor_command(Path("/q"), Path("/home/u") / bad / "c.toml")
+    with (
+        patch("claude_task_runner.cli.install_cmd.shutil.which", return_value=f"/opt/{bad}/ctr"),
+        pytest.raises(UnitSettingError, match="the claude-task-runner executable"),
+    ):
+        _supervisor_command(Path("/q"))
+
+
+def test_install_refuses_a_queue_path_the_unit_cannot_carry(
+    runner: CliRunner, tmp_path: Path
+) -> None:
+    """A queue called ``My Queue`` made ExecStart= split ``--queue`` in two, so the unit
+    failed on every start with exit status 2. `install` now says so and writes nothing."""
+    queue = tmp_path / "My Queue"
+    queue.mkdir()
+    with (
+        patch("claude_task_runner.cli.install_cmd._detect_init_system", return_value="systemd"),
+        patch("claude_task_runner.cli.install_cmd.systemd_mod.apply_plan") as mock_apply,
+        patch(
+            "claude_task_runner.cli.install_cmd.shutil.which",
+            return_value="/usr/local/bin/claude-task-runner",
+        ),
+    ):
+        result = runner.invoke(app, ["--yes", "--queue", str(queue)])
+    assert result.exit_code == 2
+    assert "systemd install failed: --queue" in result.output
+    assert "Nothing was written." in result.output
+    mock_apply.assert_not_called()
 
 
 def test_detect_init_system_systemd_explicit() -> None:

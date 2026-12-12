@@ -33,6 +33,7 @@ from claude_task_runner.cron.systemd_unit import (
     changed_start_directives,
     is_systemd_user_available,
     is_unit_active,
+    require_plain_unit_path,
     uninstall,
     unit_exec_start,
     unit_queue,
@@ -292,6 +293,58 @@ def _unit(watchdog: WatchdogSettings) -> str:
     return build_unit_text(
         supervisor_command=_START, queue_dir=Path("/q"), watchdog=watchdog, task_caps=_CAPS
     )
+
+
+class TestPlainUnitPaths:
+    """The unit writes paths without quoting or escaping them."""
+
+    @pytest.mark.parametrize(
+        "path", ["/q", "/home/u/queues/a-b_c.d", "/home/u/@x/+y/~z", "/q/\u00e9"]
+    )
+    def test_a_plain_path_is_returned_unchanged(self, path: str) -> None:
+        assert require_plain_unit_path(Path(path), "the queue directory") == path
+
+    @pytest.mark.parametrize(
+        ("path", "char"),
+        [
+            ("/q /x", "' '"),
+            ("/q\tx", "'\\t'"),
+            ("/q/x\ny", "'\\n'"),
+            ("/q%h", "'%'"),
+            ("/q$x", "'$'"),
+            ('/q"x', "'\"'"),
+            ("/q'x", '"\'"'),
+            ("/q\\x", "'\\\\'"),
+            ("/q;x", "';'"),
+        ],
+    )
+    def test_a_path_systemd_would_split_or_expand_is_refused(self, path: str, char: str) -> None:
+        with pytest.raises(
+            UnitSettingError, match=r"the queue directory .* holds .*cannot carry unquoted"
+        ):
+            require_plain_unit_path(path, "the queue directory")
+
+    def test_the_unit_text_refuses_such_a_queue_directory(self) -> None:
+        with pytest.raises(UnitSettingError, match="the queue directory"):
+            build_unit_text(
+                supervisor_command="/usr/bin/claude-task-runner supervisor start",
+                queue_dir=Path("/my queue"),
+                watchdog=_DEFAULTS,
+                task_caps=_CAPS,
+            )
+
+    def test_the_install_plan_refuses_it_before_reading_or_writing_anything(
+        self, tmp_path: Path
+    ) -> None:
+        with pytest.raises(UnitSettingError, match="the queue directory"):
+            build_install_plan(
+                supervisor_command="/usr/bin/claude-task-runner supervisor start",
+                queue_dir=Path("/q%h"),
+                watchdog=_DEFAULTS,
+                task_caps=_CAPS,
+                unit_path=tmp_path / "ctr.service",
+            )
+        assert list(tmp_path.iterdir()) == []
 
 
 class TestRestartPolicyFromWatchdog:

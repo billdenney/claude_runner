@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -199,6 +200,29 @@ def _stop_command_from(supervisor_command: str) -> str:
 # still lets `systemctl restart` be near-instant instead of waiting out
 # the drain's ceiling, the task cap.
 _ADOPT_TIMEOUT_STOP_SEC = 30
+
+
+# What systemd reads in a unit line other than as the literal text of a path: whitespace
+# splits an ExecStart= command into arguments, and quotes, backslash, ``;`` and ``$`` are
+# syntax in it; ``%`` starts a specifier in every line.
+_NOT_PLAIN_IN_A_UNIT = re.compile(r"""[\s%$"'\\;]""")
+
+
+def require_plain_unit_path(path: Path | str, what: str) -> str:
+    """``path`` as text, fit for a unit line, or :class:`UnitSettingError`.
+
+    The unit writes ``what`` (the supervisor binary, ``--queue`` or ``--config``) without quoting or
+    escaping it, so a path holding a character in :data:`_NOT_PLAIN_IN_A_UNIT` would reach systemd
+    as several arguments or as another path. Such a path is refused, not written wrongly: the
+    unit would otherwise fail to start on every run with exit status 2.
+    """
+    text = str(path)
+    if (bad := _NOT_PLAIN_IN_A_UNIT.search(text)) is not None:
+        raise UnitSettingError(
+            f"{what} {text!r} holds {bad.group(0)!r}, which the unit file cannot carry unquoted; "
+            "use a path without whitespace or any of % $ \" ' \\ ;"
+        )
+    return text
 
 
 def _timespan(seconds: float, setting: str) -> str:
@@ -394,7 +418,7 @@ def build_unit_text(
         # ExecStop still runs and exits 1 ("No PID file"). Without the
         # prefix that marks the unit failed after every clean exit.
         f"ExecStop=-{stop_command}\n"
-        f"WorkingDirectory={queue_dir}\n"
+        f"WorkingDirectory={require_plain_unit_path(queue_dir, 'the queue directory')}\n"
         # Stop wiring (see docstring): KillMode=process so dispatched
         # claude subprocesses are never signalled on supervisor stop —
         # essential for the adoption path where they must survive.

@@ -57,12 +57,16 @@ def _supervisor_command(queue_dir: Path, config: Path | None = None) -> str:
     """
     exe = shutil.which("claude-task-runner")
     if exe is None:
-        raise typer.Exit(
-            code=2,
-        ) from RuntimeError("claude-task-runner not found on PATH; is the package installed?")
-    cmd = f"{exe} supervisor start --queue {queue_dir}"
+        typer.echo("claude-task-runner not found on PATH; is the package installed?", err=True)
+        raise typer.Exit(code=2)
+    # The unit carries these without quoting; a path systemd would split or expand is refused
+    # (UnitSettingError, which `install` reports and exits 2 on).
+    cmd = (
+        f"{systemd_mod.require_plain_unit_path(exe, 'the claude-task-runner executable')}"
+        f" supervisor start --queue {systemd_mod.require_plain_unit_path(queue_dir, '--queue')}"
+    )
     if config is not None:
-        cmd += f" --config {config}"
+        cmd += f" --config {systemd_mod.require_plain_unit_path(config, '--config')}"
     return cmd
 
 
