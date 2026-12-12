@@ -163,21 +163,29 @@ STUCK_LOG_REPEAT = timedelta(hours=1)
 """How long a file that cannot be dealt with is logged once and then left quiet, when the
 reason has not changed."""
 
-_STUCK_LOGGED: dict[str, tuple[str, datetime]] = {}
-"""The state file's path -> the reason last logged for it and when. A file kept for the next
-scan is looked at again every tick, and the reason is the same each time: it is logged at ERROR
-when it first happens, when it changes, and once per :data:`STUCK_LOG_REPEAT` after that."""
+_STUCK_LOGGED: dict[str, tuple[tuple[str, str, int | None], datetime]] = {}
+"""The state file's path -> what was last logged for it (the kind of reason, the exception's type
+and its errno) and when. A file kept for the next scan is looked at again every tick: it is logged
+at ERROR when it first happens, when that changes, and once per :data:`STUCK_LOG_REPEAT` after
+that. The text of the exception is in the line but not in the key, since a message that carries a
+pid or a counter would be new every time and the throttle would never hold."""
 
 
-def _log_stuck(path: Path, reason: str, when: datetime) -> None:
-    """Log ``reason`` (why ``path`` is kept) at ERROR unless it was logged for this file
-    within :data:`STUCK_LOG_REPEAT` and has not changed."""
+def _log_stuck(path: Path, kind: str, exc: BaseException, message: str, when: datetime) -> None:
+    """Log ``message`` (why ``path`` is kept) at ERROR unless this kind of failure was logged for
+    the file within :data:`STUCK_LOG_REPEAT`. A clock that stepped back (``when`` earlier than
+    the last line) makes the line due, so the log is not muted until time catches up."""
     key = str(path)
+    signature = (kind, type(exc).__name__, exc.errno if isinstance(exc, OSError) else None)
     kept = _STUCK_LOGGED.get(key)
-    if kept is not None and kept[0] == reason and when - kept[1] < STUCK_LOG_REPEAT:
+    if (
+        kept is not None
+        and kept[0] == signature
+        and timedelta(0) <= when - kept[1] < STUCK_LOG_REPEAT
+    ):
         return
-    _STUCK_LOGGED[key] = (reason, when)
-    logger.error("%s", reason)
+    _STUCK_LOGGED[key] = (signature, when)
+    logger.error("%s", message)
 
 
 def _live_worker_state(queue_dir: Path, task_id: str, raw: str) -> TaskState | None:
@@ -250,6 +258,8 @@ def quarantine_corrupt_state_files(
             stuck.add(str(sp))
             _log_stuck(
                 sp,
+                "look",
+                exc,
                 f"corrupt-state quarantine: could not look for {task_id}'s worker ({exc}); the "
                 "file is kept and looked at again on the next scan",
                 when,
@@ -280,7 +290,11 @@ def quarantine_corrupt_state_files(
         except OSError as exc:
             stuck.add(str(sp))
             _log_stuck(
-                sp, f"corrupt-state quarantine: FAILED to copy {sp} ({exc}); leaving in place", when
+                sp,
+                "copy",
+                exc,
+                f"corrupt-state quarantine: FAILED to copy {sp} ({exc}); leaving in place",
+                when,
             )
             continue
 
@@ -296,6 +310,8 @@ def quarantine_corrupt_state_files(
                     stuck.add(str(sp))
                     _log_stuck(
                         sp,
+                        "write",
+                        exc,
                         f"corrupt-state quarantine: could not write {task_id}'s rebuilt state "
                         f"({exc}) although its worker pid={parked.pid} runs; the file is kept "
                         "and looked at again on the next scan",
@@ -319,6 +335,8 @@ def quarantine_corrupt_state_files(
                 stuck.add(str(sp))
                 _log_stuck(
                     sp,
+                    "remove",
+                    exc,
                     f"corrupt-state quarantine: copied {sp} to {dest} but could not remove it "
                     f"({exc}); it will be found again",
                     when,
