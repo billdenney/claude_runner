@@ -303,7 +303,7 @@ class TestABuiltInsNameIsThePackages:
     def test_the_first_partys_own_entry_is_not_a_clash(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        _register(monkeypatch, _builtin_entry())
+        _register(monkeypatch, *_builtin_entries())
         assert clashes() == {}
         assert load_backend("claude").name == "claude"
 
@@ -313,5 +313,5 @@ class TestABuiltInsNameIsThePackages:
         entry = fake_entry_point(
             "recording", RecordingBackend, dist="d", value=f"{__name__}:Outer.Inner"
         )
-        _register(monkeypatch, _builtin_entry(), entry)
+        _register(monkeypatch, *_builtin_entries(), entry)
         assert type(load_backend("recording")) is RecordingBackend

@@ -8,15 +8,18 @@ import re
 import shutil
 import stat
 import subprocess
-import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from claude_task_runner.backends.agy import guard as guard_module
+from claude_task_runner.backends.agy.probe import PROBE_TIMEOUT_S, Runner, as_user, can
 from claude_task_runner.backends.agy.root import RootError, account_dir, state_root
 from claude_task_runner.backends.agy.settings import AgySettings, agy_settings
+from claude_task_runner.backends.agy.workdir import empty_workdir
 from claude_task_runner.config.linux_user import needs_sudo
 from claude_task_runner.config.paths import ConfigDirError, expand_config_dir, expand_task_path
+from claude_task_runner.process_output import said
 
 if TYPE_CHECKING:
     from claude_task_runner.config.schema import Settings
@@ -42,14 +45,6 @@ def _first_user(settings: Settings) -> str | None:
     return None
 
 
-def _as_user(user: str | None, *argv: str) -> list[str]:
-    """``argv`` run as ``user``: through ``sudo -n -u`` when that is another user."""
-    if not needs_sudo(user):
-        return list(argv)
-    sudo = shutil.which("sudo") or "sudo"
-    return [sudo, "-n", "-u", str(user), *argv]
-
-
 def check_agy_binary(settings: Settings) -> CheckResult:
     """The ``agy`` binary must be on ``PATH``."""
     from claude_task_runner.doctor.checks import CheckResult, CheckStatus
@@ -64,13 +59,24 @@ def check_agy_binary(settings: Settings) -> CheckResult:
             remediation="Install the Antigravity CLI, or set [backends.agy].executable.",
         )
     user = _first_user(settings)
-    if needs_sudo(user) and _can(user, "-x", exe, subprocess.run) is False:
-        return CheckResult(
-            name="agy_binary",
-            status=CheckStatus.FAIL,
-            detail=f"{user} cannot execute {exe}",
-            remediation="Install agy where the worker's user can run it (e.g. /usr/local/bin/agy).",
-        )
+    if needs_sudo(user):
+        got = can(user, "-x", exe)
+        if got is None:
+            return CheckResult(
+                name="agy_binary",
+                status=CheckStatus.FAIL,
+                detail=f"could not ask whether {user} can execute {exe}",
+                remediation=f"`sudo -n -u {user}` must work for the supervisor (see agy_isolation).",
+            )
+        if not got:
+            return CheckResult(
+                name="agy_binary",
+                status=CheckStatus.FAIL,
+                detail=f"{user} cannot execute {exe}",
+                remediation=(
+                    "Install agy where the worker's user can run it (e.g. /usr/local/bin/agy)."
+                ),
+            )
     return CheckResult(name="agy_binary", status=CheckStatus.PASS, detail=f"found at {exe}")
 
 
@@ -100,11 +106,10 @@ def check_agy_models(settings: Settings) -> CheckResult:
         if home:
             home_path = str(expand_config_dir(home))
             if needs_sudo(user):
-                argv = _as_user(user, "env", f"HOME={home_path}", *argv)
+                argv = as_user(user, "env", f"HOME={home_path}", *argv)
             else:
                 env["HOME"] = home_path
-        with tempfile.TemporaryDirectory(prefix="agy-doctor-") as empty:
-            os.chmod(empty, 0o755)
+        with empty_workdir("agy-doctor-") as empty:
             done = subprocess.run(
                 argv,
                 capture_output=True,
@@ -125,7 +130,7 @@ def check_agy_models(settings: Settings) -> CheckResult:
         return CheckResult(
             name="agy_models",
             status=CheckStatus.WARN,
-            detail=f"`agy models` exited {done.returncode}: {(done.stderr or done.stdout).strip()[:200]}",
+            detail=f"`agy models` exited {done.returncode}: {said(done.stdout, done.stderr)[:200]}",
             remediation="Sign in with the account's HOME (`HOME=<dir> agy login`).",
         )
     listed = {m["id"] for line in done.stdout.splitlines() if (m := _MODEL_LINE.match(line))}
@@ -147,6 +152,34 @@ def check_agy_models(settings: Settings) -> CheckResult:
         status=CheckStatus.PASS,
         detail=f"{len(cfg.model_table())} model rows match",
     )
+
+
+GUARD_PYTHON_TIMEOUT_S = 20
+
+
+def _python_problem(python: str, run: Runner | None = None) -> str | None:
+    """Why ``python -I guard.py`` does not run the guard, or ``None``.
+
+    The guard is started with a config path that does not exist: an interpreter that runs it
+    to the end prints the guard's own deny for an unreadable config, and one that cannot start
+    or import what the guard needs prints nothing (and exits non-zero), which ``agy`` would
+    read as no objection if the hook command did not print a deny itself.
+    """
+    try:
+        done = (run or subprocess.run)(
+            [python, "-I", guard_module.__file__, "/nonexistent/guard.json"],
+            input="{}",
+            capture_output=True,
+            text=True,
+            timeout=GUARD_PYTHON_TIMEOUT_S,
+            check=False,
+            cwd="/",
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"{type(exc).__name__}: {exc}"
+    if done.returncode == 0 and done.stdout.strip() == guard_module.DENY_ON_ERROR:
+        return None
+    return f"exit status {done.returncode}: {said(done.stdout, done.stderr)[:200] or 'no output'}"
 
 
 def check_agy_guard(settings: Settings) -> CheckResult:
@@ -171,42 +204,24 @@ def check_agy_guard(settings: Settings) -> CheckResult:
                 f"{c.value}: {got.refusals.get(c, 'not available')}" for c in missing
             ),
         )
+    broken = _python_problem(cfg.guard_python)
+    if broken is not None:
+        return CheckResult(
+            name="agy_guard",
+            status=CheckStatus.FAIL,
+            detail=f"the hook's python {cfg.guard_python} cannot run the guard: {broken}",
+            remediation=(
+                "Set [backends.agy].guard_python to a system interpreter that imports the "
+                "standard library and that the worker's user can run. Until then the hook "
+                "prints a deny for every tool call."
+            ),
+        )
     guard = str(expand_task_path(cfg.git_guard, "[backends.agy].git_guard"))
     return CheckResult(
         name="agy_guard",
         status=CheckStatus.PASS,
         detail=f"the guard {guard} allows git status and denies a force-push; the skills are present",
     )
-
-
-Runner = Callable[..., "subprocess.CompletedProcess[str]"]
-
-_ANSWER_SCRIPT = 'if test "$1" "$2"; then echo yes; else echo no; fi'
-"""What the user's shell answers: ``yes`` or ``no`` on stdout and exit status 0. A ``test`` that
-exited 1 and a ``sudo`` that failed (it also exits 1) are told apart by that answer."""
-
-_PROBE_TIMEOUT_S = 15
-
-
-def _can(user: str | None, flag: str, path: str, run: Runner) -> bool | None:
-    """Whether ``user`` passes ``test <flag> <path>``; ``None`` when that cannot be asked.
-
-    The answer is what ``test`` printed, not an exit status: ``sudo`` exits 1 when it
-    refuses, exactly as ``test`` does when it says no.
-    """
-    try:
-        done = run(
-            _as_user(user, "sh", "-c", _ANSWER_SCRIPT, "sh", flag, path),
-            capture_output=True,
-            text=True,
-            timeout=_PROBE_TIMEOUT_S,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if done.returncode != 0:
-        return None
-    return {"yes": True, "no": False}.get(done.stdout.strip())
 
 
 def _writable_below(user: str | None, directory: str, run: Runner) -> str | bool | None:
@@ -219,10 +234,10 @@ def _writable_below(user: str | None, directory: str, run: Runner) -> str | bool
     """
     try:
         done = run(
-            _as_user(user, "find", directory, "-writable", "-print", "-quit"),
+            as_user(user, "find", directory, "-writable", "-print", "-quit"),
             capture_output=True,
             text=True,
-            timeout=_PROBE_TIMEOUT_S * 4,
+            timeout=PROBE_TIMEOUT_S * 4,
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
@@ -241,19 +256,19 @@ def _canary(user: str | None, run: Runner) -> str | None:
     until it does."""
     try:
         done = run(
-            _as_user(user, "true"),
+            as_user(user, "true"),
             capture_output=True,
             text=True,
-            timeout=_PROBE_TIMEOUT_S,
+            timeout=PROBE_TIMEOUT_S,
             check=False,
         )
     except subprocess.TimeoutExpired:
-        return f"sudo -n -u {user} true did not answer in {_PROBE_TIMEOUT_S} s"
+        return f"sudo -n -u {user} true did not answer in {PROBE_TIMEOUT_S} s"
     except (OSError, subprocess.SubprocessError) as exc:
         return f"sudo -n -u {user} true could not run: {exc}"
     if done.returncode != 0:
-        said = (done.stderr or done.stdout).strip()[:200]
-        return f"sudo -n -u {user} true exited {done.returncode}: {said or '(no message)'}"
+        why = said(done.stdout, done.stderr)[:200]
+        return f"sudo -n -u {user} true exited {done.returncode}: {why or '(no message)'}"
     return None
 
 
@@ -381,22 +396,28 @@ def check_agy_isolation(settings: Settings, *, run: Runner = subprocess.run) -> 
             continue
 
         def ask(flag: str, path: str, user: str | None = user) -> bool | None:
-            return _can(user, flag, path, run)
+            return can(user, flag, path, run)
 
-        for flag, path in (("-r", str(state)), ("-x", str(state))):
-            got = ask(flag, path)
-            if got is None:
-                unchecked.append(f"{user}: could not ask about {path}")
-            elif not got:
-                problems.append(f"{user} cannot read {path}, where its hook roots are")
         watched = _ancestors(state)
+        reached = [str(state)]
         try:
             accounts_dir = account_dir(cfg, account)
         except RootError:
             accounts_dir = state / account
         if accounts_dir.is_dir():
-            watched.append(str(accounts_dir))
-            watched.extend(str(p) for p in sorted(accounts_dir.glob("root-*")) if p.is_dir())
+            roots = [str(p) for p in sorted(accounts_dir.glob("root-*")) if p.is_dir()]
+            watched.extend([str(accounts_dir), *roots])
+            reached.extend([str(accounts_dir), *roots])
+        # The hook is read from the root, so the user must be able to enter every directory on
+        # the way to it: a state directory made under a restrictive umask is not one.
+        above = [str(p) for p in state.parents]
+        for flag, verb, paths in (("-r", "read", reached), ("-x", "enter", [*above, *reached])):
+            for path in paths:
+                got = ask(flag, path)
+                if got is None:
+                    unchecked.append(f"{user}: could not ask about {path}")
+                elif not got:
+                    problems.append(f"{user} cannot {verb} {path}, which leads to its hook roots")
         for path in watched:
             got = ask("-w", path)
             if got is None:
@@ -447,6 +468,8 @@ def check_agy_isolation(settings: Settings, *, run: Runner = subprocess.run) -> 
         "them or of what leads to them, and reads none of the operator's credentials"
     )
     if unmatched:
+        # Not a WARN: the shipped defaults name credentials a host may not have (no
+        # ``oauth-token``), and a WARN that is always there is not read. The detail names them.
         detail += "; [backends.agy].unreadable_paths matched nothing for: " + ", ".join(unmatched)
     return CheckResult(name="agy_isolation", status=CheckStatus.PASS, detail=detail)
 

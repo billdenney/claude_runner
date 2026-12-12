@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import re
+import shutil
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from claude_task_runner.config.paths import expand_task_path
+
+SKILL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+"""A skill is one directory of the skills source, and ``agy`` loads one directory per skill
+under ``.agents/skills``: a name with a slash or ``..`` names a place outside it."""
 
 AGY_EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
 """The names ``agy --effort`` accepts. Which of them a model has is the model's."""
@@ -160,7 +166,20 @@ class AgySettings(_Strict):
         return value
 
     skills: list[str] = Field(default_factory=lambda: list(DEFAULT_SKILLS))
-    """The skills copied, read-only, into the per-account root ``agy`` loads."""
+    """The skills copied, read-only, into the per-account root ``agy`` loads: each the name
+    of one directory of :attr:`skills_source`."""
+
+    @field_validator("skills")
+    @classmethod
+    def _skills_are_single_names(cls, value: list[str]) -> list[str]:
+        for name in value:
+            if not SKILL_NAME.fullmatch(name) or ".." in name:
+                raise ValueError(
+                    f"skills: {name!r} is not the name of one skill directory (letters, digits, "
+                    "'.', '_' and '-', no '/' and no '..')"
+                )
+        return value
+
     skills_source: str = "~/.claude/skills"
     """Where those skills are read from."""
     allow_commands: list[str] = Field(default_factory=lambda: list(DEFAULT_ALLOW_COMMANDS))
@@ -173,6 +192,17 @@ class AgySettings(_Strict):
     models: dict[str, AgyModelRow] = Field(default_factory=dict)
     """``[backends.agy.models.<name>]``: rows that add to or replace
     :data:`DEFAULT_MODELS`."""
+
+    def resolved_executable(self) -> str:
+        """:attr:`executable` as an absolute path when it is on the supervisor's ``PATH``.
+
+        The ``agy`` binary is always run through ``sudo``, which finds a bare name on its
+        own ``secure_path`` (``/usr/local/bin`` is not on it everywhere) and not on the
+        supervisor's. The doctor, the usage poll and the dispatch all use this one string,
+        so what the doctor finds is what runs. A name that is not found is returned as it is
+        and refused by the caller's own check.
+        """
+        return shutil.which(self.executable) or self.executable
 
     def model_table(self) -> dict[str, AgyModelRow]:
         """The models a task may name: the defaults, then this table's rows."""

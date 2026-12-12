@@ -619,7 +619,10 @@ supervisor):
    doctor's `account_sudo` check runs `sudo -n -u agy-worker /bin/true`.
 3. **Install `agy` where that user can run it** (for example `/usr/local/bin/agy`) and
    sign it in as that user, with its own home: `sudo -u agy-worker -H agy login`.
-   Use that absolute path as `[backends.agy].executable`.
+   Use that absolute path as `[backends.agy].executable`. A bare name is resolved on the
+   supervisor's `PATH` and the absolute path is what the doctor, the usage poll and every
+   dispatch run, since `sudo` finds a bare name on its own `secure_path` (which may not
+   hold `/usr/local/bin`).
 4. **Give it its own git identity and push credentials**, never yours:
    `sudo -u agy-worker -H git config --global user.name ...` and `user.email`, and a
    deploy key of its own (`sudo -u agy-worker -H ssh-keygen -t ed25519`) added to each
@@ -635,8 +638,9 @@ supervisor):
    to read results). It must not be a linked `git worktree` of your repository: a
    worktree's objects, config and hooks are in your `.git`, so write access to it is
    write access to your repository, and a hook planted there would run as you. The
-   runner refuses to start a worker in a workspace that is a linked worktree, is not a
-   plain directory, or is not owned by the user, and says so.
+   runner refuses to start a worker in a workspace that is in a linked worktree (or a
+   subdirectory of one), is not a plain directory, or is not owned by the user, and says
+   so.
    The queue's directory is yours too: give the user only what the sidecar protocol
    needs, for example `setfacl -m u:agy-worker:rwx <queue>/sidecar <queue>/reports`
    (and `--x` on each directory above them, which lets it reach those paths without

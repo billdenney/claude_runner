@@ -387,8 +387,11 @@ Unix permissions, and so the separate user:
   are in the operator's `.git`, so write access to it is write access to the
   operator's repository, including a hook that would run as the operator. The runner
   checks the workspace before it starts a worker (`backends.agy.workspace`) and refuses
-  one that is not a plain directory owned by the `agy` user, whose `.git` is a file
-  (a linked worktree) or a symlink, or is owned by someone else. The queue's
+  one that is not a plain directory owned by the `agy` user, or that is in a working tree
+  whose `.git` is a file (a linked worktree), a symlink, or owned by someone else. The tree
+  is the nearest directory at or above the workspace, by its real path, that holds a
+  `.git`, so a subdirectory of a linked worktree, or a path through a symlinked parent, is
+  refused as the worktree itself is. The queue's
   pre-dispatch hook makes the clone; it is told what it needs through `TASK_BACKEND`,
   `TASK_ACCOUNT`, `TASK_LINUX_USER` and `TASK_WORKING_DIR` (the contract is in the
   runbook), so a hook that was never updated fails loudly instead of breaking the
@@ -405,7 +408,11 @@ Unix permissions, and so the separate user:
   to do the same**; both hooks are given `TASK_BACKEND`, `TASK_ACCOUNT` and
   `TASK_LINUX_USER` for it (the runbook has the contract);
 - the doctor's `agy_isolation` check first runs `sudo -n -u <user> true`, then asks, as the
-  `agy` user, whether it can read the operator's credentials, write the state directory
+  `agy` user, whether it can read and enter the state directory, each account directory
+  and each root in it (and enter every directory above them), which a directory made under
+  a restrictive umask would not allow (the runner creates the ones it makes mode 0755,
+  whatever its umask, and leaves one that exists as the operator set it); whether it can
+  read the operator's credentials, write the state directory
   or any directory above it up to `/`, an account directory or a hook root, write the
   interpreter, the shell or the `agy` binary the hook and worker run (or the directories
   they are in), or write anything at all under an operator repository
@@ -464,11 +471,20 @@ said nothing. So:
   call. What remains is that `run_command` can read anything the user can, which is why
   the user is separate;
 - a write to the state directory or `agy`'s own configuration, a `hooks.json` written
-  anywhere, and a shell command that names any of them through `~`, `$HOME`, `..`, a
-  glob, `mv`, `chmod -R` or quote-splitting is denied;
-- `names_protected`, the text check on a shell command, **does not catch**: a `cd` into an
-  intermediate directory and a relative path from there that never names the protected
-  directory whole; a command substitution (`$(…)`, backticks) or a variable built from
+  anywhere, and a shell command that names any of them through `~`, `~user`, `$HOME`,
+  `..`, a glob, a brace expression (`~/{.gemini,x}`), `mv`, `chmod -R`, quote-splitting, or
+  a bare name taken from the working directory or from the directory of a `cd` in the
+  command (`cd ~ && rm -rf .gemini`) is denied. A command whose brace expressions make more
+  than 512 words is denied, since the guard cannot say what it names. The path arguments
+  of a write tool are those whose name says a path (`Path`, `TargetFile`, ...) at any depth
+  of the arguments, not the ones that end as a text (`TargetContent`, `FileContent`); a write
+  tool with no argument object, or with no path in it, and a read or shell tool with no
+  argument object, are denied;
+- `names_protected`, the text check on a shell command, **does not catch**: a chain of
+  relative `cd`s (each target is resolved from the starting directory, not from the one
+  before it) and a relative path from there that never names the protected directory
+  whole; `~-` (it is read as the working directory, since the directory before a `cd` is
+  not known); a command substitution (`$(…)`, backticks) or a variable built from
   pieces (`d=/var/lib/claude; cat $d/…`), which it does not evaluate; and a glob whose
   targets do not exist yet. These are why it is defence in depth and the barrier is the
   separate user: none of them gives the worker a write to the root, the state directory
@@ -478,8 +494,10 @@ said nothing. So:
   configuration changed) builds a new root and does not make a false tamper, while a
   change to the root the worker ran under fails the run as `guard_tampered` and
   stops the account taking tasks until the operator clears it. Roots other than the
-  current one are removed once they are older than `[backends.agy].root_retention_s`
-  (7 days): a root is renamed out of the `root-*` names first, so a verification never
+  current one are removed once no dispatch has used them for `[backends.agy].root_retention_s`
+  (7 days; a dispatch that finds a root already built sets its time, so a root that has been
+  current for a week is not removed the moment a setting supersedes it, while a worker started
+  under it still runs): a root is renamed out of the `root-*` names first, so a verification never
   meets one half removed, and a staging or `.pruned-*` directory that a killed process
   left is removed on the next dispatch;
 - two dispatches that build the same root at once both succeed: the one whose rename

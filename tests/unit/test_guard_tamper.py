@@ -134,8 +134,10 @@ class TestAgyHookRoot:
         got = AgyBackend().after_run(str(tmp_path / "home"), "ag.3p", settings)
         assert got is not None and "has no hook root" in got
 
-    def test_without_settings_there_is_nothing_to_check(self) -> None:
-        assert AgyBackend().after_run("", "a", None) is None
+    def test_without_settings_the_root_cannot_be_checked_and_that_is_said(self) -> None:
+        """A check that cannot run is not a pass: the run is not trusted."""
+        got = AgyBackend().after_run("", "a", None)
+        assert got == "the hook root cannot be checked: the settings are not available"
 
     def test_a_setting_changed_while_the_worker_ran_is_not_a_tamper(self, tmp_path: Path) -> None:
         """The check is of the roots that exist, not of what today's settings would build:

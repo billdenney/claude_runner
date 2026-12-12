@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import shlex
 import shutil
@@ -55,6 +56,8 @@ from claude_task_runner.config.paths import (
     expand_config_dir,
     expand_task_path,
 )
+
+logger = logging.getLogger(__name__)
 
 HOOK_TIMEOUT_S = 25
 """``agy`` ends a hook at 30 s by default and then lets the call through; the guard
@@ -146,6 +149,15 @@ def account_dir(settings: AgySettings, account: str) -> Path:
     return state_root(settings) / account
 
 
+def _read(path: Path) -> bytes:
+    """``path``'s bytes; a file that cannot be read is a :class:`RootError`, which the
+    callers turn into a typed refusal, not a bare ``OSError``."""
+    try:
+        return path.read_bytes()
+    except OSError as exc:
+        raise RootError(f"cannot read {path}: {exc.strerror or exc}") from exc
+
+
 def _skill_files(settings: AgySettings) -> dict[str, bytes]:
     try:
         source = expand_task_path(settings.skills_source, "[backends.agy].skills_source")
@@ -154,10 +166,15 @@ def _skill_files(settings: AgySettings) -> dict[str, bytes]:
     files: dict[str, bytes] = {}
     for name in settings.skills:
         skill = source / name
-        if not (skill / "SKILL.md").is_file():
+        try:
+            present = (skill / "SKILL.md").is_file()
+            members = sorted(p for p in skill.rglob("*") if p.is_file()) if present else []
+        except OSError as exc:
+            raise RootError(f"skill {name!r} cannot be read from {source}: {exc}") from exc
+        if not present:
             raise RootError(f"skill {name!r} is not in {source} (no {skill / 'SKILL.md'})")
-        for path in sorted(p for p in skill.rglob("*") if p.is_file()):
-            files[f".agents/skills/{name}/{path.relative_to(skill).as_posix()}"] = path.read_bytes()
+        for path in members:
+            files[f".agents/skills/{name}/{path.relative_to(skill).as_posix()}"] = _read(path)
     return files
 
 
@@ -169,7 +186,11 @@ def git_guard_script(settings: AgySettings) -> Path:
         script = expand_task_path(settings.git_guard, "[backends.agy].git_guard")
     except TaskPathError as exc:
         raise RootError(str(exc)) from exc
-    if not script.is_file():
+    try:
+        is_file = script.is_file()
+    except OSError as exc:
+        raise RootError(f"[backends.agy].git_guard {script} cannot be read: {exc}") from exc
+    if not is_file:
         raise RootError(f"[backends.agy].git_guard {script} is not a file")
     return script
 
@@ -207,8 +228,8 @@ def plan_root(settings: AgySettings, accounts: Path, home: str) -> tuple[RootFil
     base = RootFiles(
         {
             CONFIG_FILE: config.to_json().encode(),
-            GUARD_FILE: Path(guard_module.__file__).read_bytes(),
-            GIT_GUARD_FILE: script.read_bytes(),
+            GUARD_FILE: _read(Path(guard_module.__file__)),
+            GIT_GUARD_FILE: _read(script),
             **_skill_files(settings),
         }
     )
@@ -302,12 +323,24 @@ def verify_account(accounts: Path) -> str | None:
     return None
 
 
+def _record_use(root: Path) -> None:
+    """Mark ``root`` as used now: it is pruned by the time since a dispatch last used it, not
+    since it was built, so a root that has been current for a week is not removed the
+    moment a setting supersedes it while a worker started under it still runs. The operator
+    owns the root, and the owner may set a time on a directory it cannot write."""
+    try:
+        os.utime(root)
+    except OSError as exc:
+        logger.warning("could not record the use of the hook root %s: %s", root, exc)
+
+
 def _prune(accounts: Path, keep: Path, retention_s: int) -> None:
     """Remove what the account no longer needs; best effort.
 
-    * Other roots older than ``retention_s``: a root a run still uses stays until it is that
-      old (which is longer than any task runs). One is renamed out of the ``root-*`` names
-      first, so that no verification sees a root that is half removed, and then removed.
+    * Other roots not used for ``retention_s`` (:func:`_record_use`): a root a run still uses
+      stays until it has gone that long unused (which is longer than any task runs). One is
+      renamed out of the ``root-*`` names first, so that no verification sees a root that is
+      half removed, and then removed.
     * What a killed process left: ``.pruned-*`` directories, and staging directories older
       than :data:`STAGING_MAX_AGE_S` (a younger one is a build in progress).
 
@@ -336,6 +369,22 @@ def _prune(accounts: Path, keep: Path, retention_s: int) -> None:
             continue
 
 
+def _make_searchable_dir(path: Path) -> None:
+    """Create ``path`` if it is not there, readable and searchable by everyone.
+
+    ``mkdir(mode=)`` is masked by the umask, and the worker's user enters this directory on
+    the way to its hook root: one made under a restrictive umask (a hardened service's
+    ``UMask=0077``) would be a root it cannot reach, which ``agy`` reads as no hook. A
+    directory that is already there is the operator's to have set as they chose.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        path.mkdir()
+    except FileExistsError:
+        return
+    path.chmod(0o755)
+
+
 def ensure_root(settings: AgySettings, account: str, home: str) -> Path:
     """The root for ``account`` under ``settings``, built if it does not exist.
 
@@ -350,11 +399,13 @@ def ensure_root(settings: AgySettings, account: str, home: str) -> Path:
     if root.exists():
         problem = verify_root(root)
         if problem is None:
+            _record_use(root)
             _prune(accounts, root, settings.root_retention_s)
             return root
         raise RootError(problem)
     try:
-        accounts.mkdir(parents=True, exist_ok=True)
+        _make_searchable_dir(state_root(settings))
+        _make_searchable_dir(accounts)
         staging = Path(tempfile.mkdtemp(prefix=f".{root.name}.", dir=accounts))
     except OSError as exc:
         raise RootError(f"cannot build a hook root under {accounts}: {exc}") from exc
@@ -372,6 +423,7 @@ def ensure_root(settings: AgySettings, account: str, home: str) -> Path:
             if not (root.is_dir() and verify_root(root) is None):
                 raise
             _remove(staging)
+            _record_use(root)
             return root
     except BaseException as exc:
         _remove(staging)

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import subprocess
+import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -10,7 +12,13 @@ from unittest.mock import patch
 import pytest
 
 from claude_task_runner.backends.agy import AgyBackend
-from claude_task_runner.backends.agy.doctor import check_agy_isolation
+from claude_task_runner.backends.agy.doctor import (
+    _python_problem,
+    check_agy_binary,
+    check_agy_guard,
+    check_agy_isolation,
+    check_agy_models,
+)
 from claude_task_runner.backends.agy.settings import AgySettings
 from claude_task_runner.backends.base import BackendUnavailable
 from claude_task_runner.backends.claude import ClaudeBackend
@@ -194,22 +202,35 @@ class TestSessionsOfAnotherUser:
 
         def run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
             calls.append(cmd)
-            return subprocess.CompletedProcess(cmd, 0 if "present-id" in cmd[-1] else 1)
+            answer = "yes" if "present-id" in cmd[-1] else "no"
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{answer}\n", stderr="")
 
         monkeypatch.setattr("shutil.which", lambda name, *a, **k: f"/usr/bin/{name}")
         monkeypatch.setattr(subprocess, "run", run)
         home = tmp_path / "agyhome"
         assert AgyBackend().session_exists("present-id", str(home), "agyuser") is True
         assert AgyBackend().session_exists("absent-id", str(home), "agyuser") is False
-        assert calls[0] == [
-            "/usr/bin/sudo",
-            "-n",
-            "-u",
-            "agyuser",
-            "test",
-            "-f",
-            str(home / ".gemini/antigravity-cli/conversations/present-id.db"),
-        ]
+        target = str(home / ".gemini/antigravity-cli/conversations/present-id.db")
+        assert calls[0][:4] == ["/usr/bin/sudo", "-n", "-u", "agyuser"]
+        assert calls[0][4:6] == ["sh", "-c"]
+        assert calls[0][-3:] == ["sh", "-f", target]
+
+    def test_a_sudo_that_refuses_is_not_read_as_the_answer_no(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """``sudo`` exits 1 when it refuses, as ``test`` does when it says no: only the
+        printed answer is one, so the refusal is logged as not asked."""
+        monkeypatch.setattr("shutil.which", lambda name, *a, **k: f"/usr/bin/{name}")
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda cmd, **k: subprocess.CompletedProcess(
+                cmd, 1, stdout="", stderr="sudo: a password is required\n"
+            ),
+        )
+        with caplog.at_level("DEBUG", logger="claude_task_runner.backends.agy"):
+            assert AgyBackend().session_exists("id", str(tmp_path), "agyuser") is False
+        assert any("could not be asked" in r.getMessage() for r in caplog.records)
 
     @pytest.mark.parametrize("bad", ["", "../etc/passwd", "a/b", "a b", ".x", "x" * 200])
     def test_an_id_that_is_not_an_id_is_not_looked_up(self, tmp_path: Path, bad: str) -> None:
@@ -250,7 +271,9 @@ class _Asked:
         *,
         writable_in: dict[str, str] | None = None,
         canary: subprocess.CompletedProcess[str] | Exception | None = None,
+        reach: Callable[[str], bool] | None = None,
     ) -> None:
+        self.reach = reach
         self.answers = answers
         self.default = default
         self.writable_in = writable_in or {}
@@ -271,7 +294,11 @@ class _Asked:
         assert tail[:2] == ["sh", "-c"], cmd
         flag, path = tail[-2], tail[-1]
         self.asked.append((flag, path))
-        yes = self.answers.get((flag, path), self.default)
+        # The user must read and enter what leads to its roots, so those are yes unless a
+        # table entry says otherwise; every other question is the default's.
+        leads = flag in ("-r", "-x") and self.reach is not None and self.reach(path)
+        fallback = True if leads else self.default
+        yes = self.answers.get((flag, path), fallback)
         return subprocess.CompletedProcess(cmd, 0, "yes\n" if yes else "no\n", "")
 
 
@@ -309,8 +336,12 @@ class TestTheDoctorsIsolationCheck:
         table = dict(settings.backends["agy"])
         table["operator_repos"] = [str(world["repo"])] if repos else []
         settings = settings.model_copy(update={"backends": {"agy": table}})
+        state = str(world["state"])
         ask = _Asked(
-            {("-r", str(world["state"])): True, ("-x", str(world["state"])): True, **answers},
+            {**answers},
+            reach=lambda path: (
+                path.startswith(state) or state.startswith(path.rstrip("/") + "/") or path == "/"
+            ),
             **kwargs,
         )
         return check_agy_isolation(settings, run=ask), ask
@@ -401,6 +432,7 @@ class TestTheDoctorsIsolationCheck:
         got = check_agy_isolation(settings, run=_Asked({}, default=False))
         assert got.status is CheckStatus.FAIL
         assert "cannot read" in got.remediation
+        assert "cannot enter" in got.remediation
 
     def test_the_supervisors_own_user_is_a_fail(
         self, tmp_path: Path, world: dict[str, Path], monkeypatch: pytest.MonkeyPatch
@@ -535,13 +567,12 @@ class TestTheCredentialPatterns:
     def test_a_pattern_that_matches_nothing_is_reported(
         self, tmp_path: Path, passing: Settings
     ) -> None:
+        state = str(tmp_path / "state")
         got = check_agy_isolation(
             passing,
-            run=_Asked(
-                {("-r", str(tmp_path / "state")): True, ("-x", str(tmp_path / "state")): True}
-            ),
+            run=_Asked({}, reach=lambda p: p.startswith(state) or state.startswith(p.rstrip("/"))),
         )
-        assert got.status is CheckStatus.PASS
+        assert got.status is CheckStatus.PASS, got.remediation
         assert "unreadable_paths matched nothing for: ~/.claude*/.credentials.json, " in got.detail
         assert "~/nothing-here/*" in got.detail
 
@@ -768,3 +799,150 @@ class TestTheQueuePermissionCheckLeavesAgyOut:
         text = got.detail + got.remediation
         assert "claudeworker" in text
         assert "agyuser" not in text
+
+
+class TestTheUserMustReachItsRoots:
+    """The hook is read from the root, so every directory on the way must be entered."""
+
+    @pytest.fixture
+    def built(self, tmp_path: Path) -> tuple[Settings, Path, Path]:
+        state = tmp_path / "state"
+        accounts = state / "ag.3p"
+        root = accounts / "root-abc"
+        root.mkdir(parents=True)
+        (tmp_path / "repo").mkdir()
+        settings = _settings(tmp_path)
+        table = dict(settings.backends["agy"])
+        table["operator_repos"] = [str(tmp_path / "repo")]
+        table["unreadable_paths"] = []
+        return settings.model_copy(update={"backends": {"agy": table}}), accounts, root
+
+    @staticmethod
+    def _asker(state: Path, no: set[tuple[str, str]]) -> _Asked:
+        return _Asked(
+            {pair: False for pair in no},
+            reach=lambda path: (
+                path.startswith(str(state)) or str(state).startswith(path.rstrip("/"))
+            ),
+        )
+
+    def test_every_account_directory_and_root_is_asked_about_for_read_and_enter(
+        self, tmp_path: Path, built: tuple[Settings, Path, Path]
+    ) -> None:
+        settings, accounts, root = built
+        ask = self._asker(tmp_path / "state", set())
+        got = check_agy_isolation(settings, run=ask)
+        assert got.status is CheckStatus.PASS, got.remediation
+        for path in (tmp_path / "state", accounts, root):
+            assert ("-r", str(path)) in set(ask.asked), path
+            assert ("-x", str(path)) in set(ask.asked), path
+        for parent in (tmp_path / "state").parents:
+            assert ("-x", str(parent)) in set(ask.asked), parent
+
+    @pytest.mark.parametrize("which", ["accounts", "root"])
+    def test_an_account_directory_or_root_it_cannot_enter_is_a_fail(
+        self, tmp_path: Path, built: tuple[Settings, Path, Path], which: str
+    ) -> None:
+        """A directory made under a restrictive umask: ``agy`` would find no hook there."""
+        settings, accounts, root = built
+        shut = accounts if which == "accounts" else root
+        got = check_agy_isolation(
+            settings, run=self._asker(tmp_path / "state", {("-x", str(shut))})
+        )
+        assert got.status is CheckStatus.FAIL
+        assert f"agyuser cannot enter {shut}, which leads to its hook roots" in got.remediation
+
+    def test_a_parent_it_cannot_enter_is_a_fail(
+        self, tmp_path: Path, built: tuple[Settings, Path, Path]
+    ) -> None:
+        settings, _, _ = built
+        got = check_agy_isolation(
+            settings, run=self._asker(tmp_path / "state", {("-x", str(tmp_path))})
+        )
+        assert got.status is CheckStatus.FAIL
+        assert f"cannot enter {tmp_path}," in got.remediation
+
+
+class TestTheBinaryCheckSeparatesNoFromCannotAsk:
+    @pytest.fixture(autouse=True)
+    def agy_on_the_path(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("shutil.which", lambda name, *a, **k: f"/usr/local/bin/{name}")
+
+    def _result(self, tmp_path: Path, reply: subprocess.CompletedProcess[str] | Exception) -> Any:
+        def run(cmd: list[str], **kwargs: Any) -> Any:
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        with patch("claude_task_runner.backends.agy.probe.subprocess.run", run):
+            return check_agy_binary(_settings(tmp_path))
+
+    def test_a_yes_passes(self, tmp_path: Path) -> None:
+        got = self._result(tmp_path, subprocess.CompletedProcess([], 0, "yes\n", ""))
+        assert got.status is CheckStatus.PASS
+
+    def test_a_no_is_cannot_execute(self, tmp_path: Path) -> None:
+        got = self._result(tmp_path, subprocess.CompletedProcess([], 0, "no\n", ""))
+        assert got.status is CheckStatus.FAIL
+        assert "agyuser cannot execute /usr/local/bin/agy" in got.detail
+
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            subprocess.CompletedProcess([], 1, "", "sudo: a password is required\n"),
+            subprocess.CompletedProcess([], 0, "maybe\n", ""),
+            subprocess.TimeoutExpired("sudo", 15),
+            OSError("no sudo"),
+        ],
+        ids=["sudo-refused", "no-answer", "timeout", "oserror"],
+    )
+    def test_a_sudo_that_refused_is_not_a_pass_and_not_a_no(
+        self, tmp_path: Path, reply: Any
+    ) -> None:
+        got = self._result(tmp_path, reply)
+        assert got.status is CheckStatus.FAIL
+        assert "could not ask whether agyuser can execute" in got.detail
+
+
+class TestTheHooksPythonRunsTheGuard:
+    def test_the_interpreter_that_runs_it_is_fine(self) -> None:
+        assert _python_problem(sys.executable) is None
+
+    def test_an_interpreter_that_is_not_there(self) -> None:
+        assert "FileNotFoundError" in (_python_problem("/nonexistent/python3") or "")
+
+    def test_one_that_cannot_import_what_the_guard_needs_is_found_by_its_silence(self) -> None:
+        got = _python_problem(
+            sys.executable,
+            lambda cmd, **k: subprocess.CompletedProcess(cmd, 1, "", "ImportError: no signal\n"),
+        )
+        assert got is not None and "ImportError" in got
+
+    def test_one_that_exits_0_without_running_the_guard_is_not_believed(self) -> None:
+        got = _python_problem(
+            "/bin/true", lambda cmd, **k: subprocess.CompletedProcess(cmd, 0, "", "")
+        )
+        assert got is not None and "no output" in got
+
+    def test_the_check_fails_naming_it_with_the_way_out(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        settings = _settings(tmp_path)
+        table = {**settings.backends["agy"], "guard_python": "/nonexistent/python3"}
+        settings = settings.model_copy(update={"backends": {"agy": table}})
+        got = check_agy_guard(settings)
+        assert got.status is CheckStatus.FAIL
+        assert "/nonexistent/python3 cannot run the guard" in got.detail
+        assert "guard_python" in got.remediation
+
+
+class TestTheModelsCheckShowsBothStreams:
+    def test_a_failure_shows_stdout_when_stderr_holds_only_a_blank(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("shutil.which", lambda name, *a, **k: f"/usr/local/bin/{name}")
+        done = subprocess.CompletedProcess([], 1, "Please sign in\n", "\n")
+        with patch("claude_task_runner.backends.agy.doctor.subprocess.run", lambda *a, **k: done):
+            got = check_agy_models(_settings(tmp_path))
+        assert got.status is CheckStatus.WARN
+        assert "Please sign in" in got.detail

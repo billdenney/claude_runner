@@ -569,3 +569,30 @@ class TestPoolsAndExpansion:
 
     def test_the_settings_model_is_agys(self) -> None:
         assert AgyBackend.settings_model is AgySettings
+
+
+class TestSkillNames:
+    @pytest.mark.parametrize("name", ["agent-stop-and-ask", "a", "skill_2.1", "A9"])
+    def test_one_directory_name_is_accepted(self, name: str) -> None:
+        assert AgySettings(skills=[name]).skills == [name]
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "../escape",
+            "../../../escape",
+            "team/my-skill",
+            "/abs",
+            "a/../b",
+            "..",
+            "",
+            "-x",
+            ".hidden",
+            "a b",
+        ],
+    )
+    def test_a_name_that_is_not_one_directory_of_the_source_is_refused_when_the_settings_load(
+        self, name: str
+    ) -> None:
+        with pytest.raises(ValueError, match=r"is not the name of one skill directory"):
+            AgySettings(skills=[name])

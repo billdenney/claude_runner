@@ -26,14 +26,14 @@ it (ADR-0045 section 8). Without that the guard would be a request, not a barrie
 from __future__ import annotations
 
 import json
+import logging
 import re
-import shutil
-import subprocess
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from claude_task_runner.backends.agy.guard import self_test
+from claude_task_runner.backends.agy.probe import can
 from claude_task_runner.backends.agy.root import (
     RootError,
     _skill_files,
@@ -77,6 +77,8 @@ if TYPE_CHECKING:
     from claude_task_runner.usage.source import UsageSource
 
 
+logger = logging.getLogger(__name__)
+
 _SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 """What a conversation id looks like; anything else is not looked up as a file name."""
 
@@ -95,8 +97,8 @@ class AgyBackend:
         return agy_settings(settings.backends.get("agy"))
 
     def default_executable(self, settings: Settings) -> str:
-        """``[backends.agy].executable``."""
-        return self._cfg(settings).executable
+        """``[backends.agy].executable``, as an absolute path when it is on the ``PATH``."""
+        return self._cfg(settings).resolved_executable()
 
     def account_env(self, config_dir: str) -> dict[str, str]:
         """The account's ``HOME``, which is its login: ``agy`` keeps its sign-in and its
@@ -173,7 +175,7 @@ class AgyBackend:
         except RootError as exc:
             refusals[Capability.GIT_GUARD] = str(exc)
         else:
-            problem = self_test(str(script), bash=cfg.guard_bash)
+            problem = self_test(str(script), bash=cfg.guard_bash, python=cfg.guard_python)
             if problem is None:
                 provided.add(Capability.GIT_GUARD)
             else:
@@ -270,7 +272,7 @@ class AgyBackend:
         a different guard, so the run is not trusted.
         """
         if settings is None:
-            return None
+            return "the hook root cannot be checked: the settings are not available"
         cfg = self._cfg(settings)
         try:
             accounts = account_dir(cfg, account or "default")
@@ -319,19 +321,10 @@ class AgyBackend:
                 return target.is_file()
             except OSError:
                 return False
-        sudo = shutil.which("sudo")
-        if sudo is None:
-            return False
-        try:
-            done = subprocess.run(
-                [sudo, "-n", "-u", str(linux_user), "test", "-f", str(target)],
-                capture_output=True,
-                timeout=10,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return False
-        return done.returncode == 0
+        found = can(linux_user, "-f", str(target))
+        if found is None:
+            logger.debug("no session %s: %s's user could not be asked", session_id, linux_user)
+        return found is True
 
     def usage_source(
         self, settings: Settings, queue_path: Path, account: AccountSettings
@@ -344,7 +337,7 @@ class AgyBackend:
             )
         return AgyUsageSource(
             RealClock(),
-            executable=self._cfg(settings).executable,
+            executable=self._cfg(settings).resolved_executable(),
             pool=account.pool,
             home=account.config_dir,
             linux_user=account.linux_user,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import subprocess
+import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -359,3 +360,109 @@ class TestRunningAsTheAccountsUser:
 
         AgyUsageSource(FakeClock(NOW), executable="agy", pool="3p", run=spy).read()
         assert seen == [0o755]
+
+
+class TestWhatAgyFailedWith:
+    def _source(self, run: Any) -> AgyUsageSource:
+        return AgyUsageSource(FakeClock(NOW), executable="agy", pool="3p", run=run)
+
+    @pytest.mark.parametrize("stderr", ["", "\n", "warning: slow network\n"])
+    def test_a_sign_in_message_on_stdout_is_found_whatever_stderr_holds(self, stderr: str) -> None:
+        run = _fake_run(
+            stdout="Error: Please sign in to view account usage.", stderr=stderr, code=1
+        )
+        with pytest.raises(UsageApiAuthExpired, match=r"not signed in"):
+            self._source(run).read()
+
+    def test_a_sign_in_message_on_stderr_alone_is_found_as_before(self) -> None:
+        run = _fake_run(stderr="Please sign in", code=1)
+        with pytest.raises(UsageApiAuthExpired):
+            self._source(run).read()
+
+    def test_another_failure_names_both_streams(self) -> None:
+        run = _fake_run(stdout="out text", stderr="err text", code=3)
+        with pytest.raises(UsageCaptureSpawnError, match=r"err text\nout text"):
+            self._source(run).read()
+
+
+class TestTheExecutableIsResolvedOnce:
+    def test_a_bare_name_on_the_supervisors_path_is_the_absolute_path_everywhere(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from claude_task_runner.backends.agy import AgyBackend
+        from claude_task_runner.backends.agy.settings import AgySettings
+
+        monkeypatch.setattr(
+            "shutil.which", lambda name, *a, **k: f"/opt/agy/bin/{name}" if name == "agy" else None
+        )
+        cfg = AgySettings()
+        assert cfg.resolved_executable() == "/opt/agy/bin/agy"
+        assert AgyBackend._cfg(_settings_with(cfg)).resolved_executable() == "/opt/agy/bin/agy"
+
+    def test_a_name_that_is_not_found_is_returned_as_written(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from claude_task_runner.backends.agy.settings import AgySettings
+
+        monkeypatch.setattr("shutil.which", lambda *a, **k: None)
+        assert AgySettings(executable="no-such-agy").resolved_executable() == "no-such-agy"
+
+    def test_the_usage_source_the_backend_builds_runs_the_resolved_path(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from claude_task_runner.backends.agy import AgyBackend
+        from claude_task_runner.config.schema import AccountSettings
+
+        monkeypatch.setattr("shutil.which", lambda name, *a, **k: f"/opt/agy/bin/{name}")
+        account = AccountSettings(
+            name="a.3p", backend="agy", pool="3p", config_dir=str(tmp_path), linux_user="x"
+        )
+        source = AgyBackend().usage_source(_settings_with(None), tmp_path, account)
+        assert source._executable == "/opt/agy/bin/agy"  # type: ignore[attr-defined]
+
+    def test_the_dispatch_default_is_the_resolved_path_too(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from claude_task_runner.backends.agy import AgyBackend
+
+        monkeypatch.setattr("shutil.which", lambda name, *a, **k: f"/opt/agy/bin/{name}")
+        assert AgyBackend().default_executable(_settings_with(None)) == "/opt/agy/bin/agy"
+
+
+def _settings_with(cfg: Any) -> Any:
+    """What the agy backend reads of the settings: ``backends`` (the defaults when empty)."""
+    from types import SimpleNamespace
+
+    return SimpleNamespace(backends={} if cfg is None else {"agy": cfg.model_dump()})
+
+
+class TestTheEmptyDirectoryIsReachable:
+    def test_a_tmpdir_under_a_directory_others_cannot_search_is_not_used(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from claude_task_runner.backends.agy.workdir import empty_workdir
+
+        sealed = tmp_path / "private"
+        (sealed / "tmp").mkdir(parents=True)
+        sealed.chmod(0o700)
+        monkeypatch.setattr(tempfile, "tempdir", str(sealed / "tmp"))
+        with empty_workdir("agy-test-") as made:
+            assert not made.startswith(str(sealed))
+            assert made.startswith("/tmp/agy-test-")
+            assert Path(made).stat().st_mode & 0o777 == 0o755
+        assert not Path(made).exists()
+
+    def test_a_tmpdir_everyone_can_search_is_used(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from claude_task_runner.backends.agy.workdir import empty_workdir
+
+        open_dir = tmp_path / "open"
+        open_dir.mkdir()
+        # The test's own ancestors may be private on a shared host: judge only that this one is.
+        monkeypatch.setattr(
+            "claude_task_runner.backends.agy.workdir._enterable", lambda directory: True
+        )
+        monkeypatch.setattr(tempfile, "tempdir", str(open_dir))
+        with empty_workdir("agy-test-") as made:
+            assert made.startswith(str(open_dir / "agy-test-"))

@@ -678,3 +678,147 @@ class TestVerifyWhileRootsAreRemoved:
         accounts = root.parent
         root_module._remove(root)
         assert "has no hook root" in (verify_account(accounts) or "")
+
+
+class TestAgedFromTheLastUse:
+    def _age(self, root: Path, seconds: float) -> None:
+        old = time.time() - seconds
+        os.utime(root, (old, old))
+
+    def test_a_root_a_dispatch_used_again_is_aged_from_that_use(
+        self, settings: AgySettings, home: Path
+    ) -> None:
+        """A root that has been current for more than the retention is not removed the moment a
+        setting supersedes it: a worker started under it a minute ago still runs."""
+        first = _build(settings, home)
+        self._age(first, 8 * 86400)  # built 8 days ago ...
+        assert _build(settings, home) == first  # ... and used again just now
+        assert time.time() - first.stat().st_mtime < 60
+        (Path(settings.skills_source) / "agent-stop-and-ask" / "SKILL.md").write_text("new\n")
+        second = _build(settings, home)
+        assert second != first
+        assert first.is_dir(), "a root in use was pruned"
+        assert verify_account(first.parent) is None
+
+    def test_a_root_that_was_never_used_again_is_still_removed_when_old(
+        self, settings: AgySettings, home: Path
+    ) -> None:
+        first = _build(settings, home)
+        self._age(first, 8 * 86400)
+        (Path(settings.skills_source) / "agent-stop-and-ask" / "SKILL.md").write_text("new\n")
+        _build(settings, home)
+        assert not first.exists()
+
+    def test_a_root_whose_use_cannot_be_recorded_is_logged_and_still_used(
+        self,
+        settings: AgySettings,
+        home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        first = _build(settings, home)
+
+        def refused(path: Any, *args: Any, **kwargs: Any) -> None:
+            raise PermissionError("not the owner")
+
+        monkeypatch.setattr(os, "utime", refused)
+        with caplog.at_level("WARNING", logger="claude_task_runner.backends.agy.root"):
+            assert _build(settings, home) == first
+        assert any("could not record the use" in r.getMessage() for r in caplog.records)
+
+
+class TestWhatTheWorkersUserEnters:
+    def test_the_directories_made_for_a_root_are_searchable_whatever_the_umask(
+        self, settings: AgySettings, home: Path, tmp_path: Path
+    ) -> None:
+        old = os.umask(0o077)
+        try:
+            root = _build(settings.model_copy(update={"state_dir": str(tmp_path / "fresh")}), home)
+        finally:
+            os.umask(old)
+        for directory in (root.parent.parent, root.parent, root):
+            assert directory.stat().st_mode & 0o555 == 0o555, directory
+
+    def test_a_directory_the_operator_made_is_left_as_they_made_it(
+        self, settings: AgySettings, home: Path, tmp_path: Path
+    ) -> None:
+        state = tmp_path / "state"
+        (state / "acct").mkdir(parents=True)
+        (state / "acct").chmod(0o750)
+        _build(settings, home)
+        assert stat.S_IMODE((state / "acct").stat().st_mode) == 0o750
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads everything")
+class TestWhatCannotBeReadIsARootError:
+    """``capabilities()`` and the dispatch catch ``RootError`` and nothing else."""
+
+    def test_a_skill_file_that_cannot_be_read(self, settings: AgySettings, home: Path) -> None:
+        target = Path(settings.skills_source) / "agent-stop-and-ask" / "references" / "x.md"
+        target.chmod(0)
+        try:
+            with pytest.raises(RootError, match=r"cannot read .*x\.md"):
+                _build(settings, home)
+        finally:
+            target.chmod(0o644)
+
+    def test_a_skill_directory_that_cannot_be_searched(
+        self, settings: AgySettings, home: Path
+    ) -> None:
+        skill = Path(settings.skills_source) / "agent-stop-and-ask"
+        skill.chmod(0)
+        try:
+            with pytest.raises(RootError, match=r"skill 'agent-stop-and-ask' cannot be read"):
+                _build(settings, home)
+        finally:
+            skill.chmod(0o755)
+
+    def test_a_guard_script_that_cannot_be_read(self, settings: AgySettings, home: Path) -> None:
+        script = Path(settings.git_guard)
+        script.chmod(0)
+        try:
+            with pytest.raises(RootError, match=r"cannot read"):
+                _build(settings, home)
+        finally:
+            script.chmod(0o755)
+
+    def test_a_guard_script_in_a_directory_that_cannot_be_searched(
+        self, settings: AgySettings, home: Path, tmp_path: Path
+    ) -> None:
+        sealed = tmp_path / "sealed"
+        sealed.mkdir()
+        script = sealed / "git-guard.sh"
+        script.write_text(STUB_GUARD)
+        sealed.chmod(0)
+        try:
+            with pytest.raises(RootError, match=r"cannot be read"):
+                _build(settings.model_copy(update={"git_guard": str(script)}), home)
+        finally:
+            sealed.chmod(0o755)
+
+    def test_the_backend_reports_the_capability_missing_instead_of_raising(
+        self, settings: AgySettings, home: Path
+    ) -> None:
+        from claude_task_runner.backends.agy import AgyBackend
+        from claude_task_runner.capabilities import Capability
+        from claude_task_runner.config.loader import load_defaults
+        from claude_task_runner.config.schema import Settings
+
+        data = load_defaults()
+        data["backends"] = {"agy": {**settings.model_dump(), "enabled": True}}
+        data["accounts"] = [
+            {"name": "a", "backend": "agy", "config_dir": str(home), "linux_user": "someone-else"}
+        ]
+        target = Path(settings.skills_source) / "agent-stop-and-ask" / "references" / "x.md"
+        target.chmod(0)
+        try:
+            got = AgyBackend().capabilities(str(home), Settings.model_construct(**_valid(data)))
+        finally:
+            target.chmod(0o644)
+        assert Capability.SKILLS not in got.provided
+        assert "cannot read" in got.refusals[Capability.SKILLS]
+
+
+def _valid(data: dict[str, Any]) -> dict[str, Any]:
+    """The settings pieces ``capabilities`` reads (``backends``), without validating the rest."""
+    return {"backends": data["backends"], "accounts": []}

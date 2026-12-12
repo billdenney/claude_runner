@@ -26,14 +26,15 @@ import json
 import os
 import re
 import subprocess
-import tempfile
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
+from claude_task_runner.backends.agy.workdir import empty_workdir
 from claude_task_runner.clock import Clock
 from claude_task_runner.config.linux_user import SudoUnavailable, needs_sudo, sudo_argv
 from claude_task_runner.config.paths import ConfigDirError, expand_config_dir
+from claude_task_runner.process_output import said
 from claude_task_runner.usage.drift import (
     UsageApiAuthExpired,
     UsageCaptureSpawnError,
@@ -194,8 +195,7 @@ class AgyUsageSource:
             # ``agy`` is run from an empty directory: it reads the working directory
             # as its workspace, and a quota query has no use for one. It is readable
             # by the account's user, which a ``mkdtemp`` directory is not.
-            with tempfile.TemporaryDirectory(prefix="agy-usage-") as empty:
-                os.chmod(empty, 0o755)
+            with empty_workdir("agy-usage-") as empty:
                 done = self._run(
                     argv,
                     capture_output=True,
@@ -210,7 +210,7 @@ class AgyUsageSource:
         except OSError as exc:
             raise UsageCaptureSpawnError(f"agy could not be started: {exc}") from exc
         if done.returncode != 0:
-            message = (done.stderr or done.stdout).strip() or f"exit status {done.returncode}"
+            message = said(done.stdout, done.stderr) or f"exit status {done.returncode}"
             if "sign in" in message.lower():
                 raise UsageApiAuthExpired(
                     f"agy is not signed in for this account (OAuth login): {message}"
