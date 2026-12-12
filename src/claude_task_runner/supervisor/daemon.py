@@ -275,6 +275,31 @@ def run_one_tick(
     return new_snapshot, actions + expiry_actions
 
 
+def _emit_stuck_sleep_loop_event(
+    event_callback: Callable[[str, dict[str, object]], None],
+    result: reconcile_silent_mod.ReapResult,
+) -> None:
+    """Emit ``STUCK_SLEEP_LOOP_EVENT`` for a reap that killed a stuck sleep loop; nothing otherwise.
+
+    A stuck-sleep-loop kill rides on the same ``ReapResult`` as any other reap but carries this
+    extra event, so operators can grep for the specific cause and correlate it with the matched
+    bash argv. The startup pass and the per-tick pass both emit it.
+    """
+    if result.stuck_loop_bash_pid is None:
+        return
+    event_callback(
+        reconcile_silent_mod.STUCK_SLEEP_LOOP_EVENT,
+        {
+            "task_id": result.task_id,
+            "claude_pid": result.pid,
+            "bash_pid": result.stuck_loop_bash_pid,
+            "matched_argv": result.stuck_loop_matched_argv,
+            "heartbeat_staleness_s": result.silence_s,
+            "sigtermed": result.sigtermed,
+        },
+    )
+
+
 def _record_capture_only(
     snapshot: SupervisorSnapshot, account_name: str, clock: Clock
 ) -> SupervisorSnapshot:
@@ -1408,6 +1433,7 @@ def start_daemon(
                             "sigtermed": result.sigtermed,
                         },
                     )
+                    _emit_stuck_sleep_loop_event(event_callback, result)
 
             # Startup adoption (ADR-0025): re-attach to still-running
             # file-backed workers BEFORE the demotion sweep. Each adopted
@@ -1654,24 +1680,7 @@ def start_daemon(
                                         "sigtermed": result.sigtermed,
                                     },
                                 )
-                                # A stuck-sleep-loop kill rides on the
-                                # same ReapResult but carries an extra
-                                # event so operators can grep for the
-                                # specific cause and correlate with the
-                                # matched bash argv (see
-                                # ``STUCK_SLEEP_LOOP_EVENT``).
-                                if result.stuck_loop_bash_pid is not None:
-                                    event_callback(
-                                        reconcile_silent_mod.STUCK_SLEEP_LOOP_EVENT,
-                                        {
-                                            "task_id": result.task_id,
-                                            "claude_pid": result.pid,
-                                            "bash_pid": result.stuck_loop_bash_pid,
-                                            "matched_argv": result.stuck_loop_matched_argv,
-                                            "heartbeat_staleness_s": result.silence_s,
-                                            "sigtermed": result.sigtermed,
-                                        },
-                                    )
+                                _emit_stuck_sleep_loop_event(event_callback, result)
 
                 # Reap finished dispatch threads + spawn new ones up to the
                 # target concurrency. tick_dispatch returns the snapshot
