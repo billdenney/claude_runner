@@ -548,8 +548,14 @@ said nothing. So:
   `--LOG-FILE`; `git diff|log|show --output` and `-o`; `rsync --log-file`, `--write-batch`,
   `--only-write-batch`, `--backup-dir`, `--partial-dir`, `--temp-dir`). The value of `git`'s
   `-m` / `--message` is text, not a path (the file of `-F` is a path), and the body of a
-  quoted heredoc (`<<'EOF'`, `<<"EOF"`, `<<\EOF`) is data: neither makes a command stand for
-  the home because it says `$HOME` or `~`. Of `cp`, `install`, `ln` and `rsync` only the
+  quoted heredoc (`<<'EOF'`, `<<"EOF"`, `<<\EOF`, `<<-'EOF'`) is data: neither makes a
+  command stand for the home because it says `$HOME` or `~`. A quoted heredoc that a shell
+  reads (`ash`, `bash`, `csh`, `dash`, `ksh`, `mksh`,
+  `sh`, `tcsh`, `zsh`; `busybox sh`; behind `env` or `sudo` too) is a
+  script, and is judged line by line as a command line of its own, from the directory the
+  outer line had reached and inside the same nesting bound; one fed to another interpreter
+  (`python`, `perl`, `ruby`, `node`) or to `cat` is not read as commands.
+  Of `cp`, `install`, `ln` and `rsync` only the
   last operand, or the one after `-t`, is written (the others are read), of `dd` only `of=`,
   of `mv` every operand (it changes the directory it moves out of too), and a
   `--option=path` or an option with its path attached
@@ -584,8 +590,12 @@ said nothing. So:
   is not such a target. The text of each `$(...)`, backtick and `<(...)` / `>(...)` is
   judged as a command line of its own, recursively, from the directory the outer line had
   reached (`echo $(cp f $d/.gemini/x)`, `>(tee ~/$d/x)`); more than four levels deep is
-  refused at once. Every
-  refusal of an expansion names it and says that a literal path (or a literal cd) works.
+  refused at once. Once `CDPATH` is assigned on the line (plain, `export` or prefix, any
+  value, even empty), a relative `cd` or `pushd` target other than `.`, `..`, `./x` and
+  `../x` is read as a directory the guard cannot evaluate, since bash looks for it in each
+  directory of `CDPATH` (`CDPATH=$HOME cd .gemini && touch x` is refused; `CDPATH= cd build
+  && touch out.txt` is not). Every refusal of an expansion names it and says that a literal
+  path (or a literal cd) works.
   The path arguments of a write tool are those whose
   name says a path (`Path`, `TargetFile`, ...) at any depth of the arguments, not the ones
   that end as a text (`TargetContent`, `FileContent`); a write tool with an argument that is
@@ -594,7 +604,8 @@ said nothing. So:
   with no argument object, are denied;
 - `protected_reason`, the text check on a shell command, **does not catch**: a variable set
   outside the command line that is the whole of a path or its start (`export d=~/.gemini` in
-  an earlier command, then `echo x > $d/s`: the line does not say what `$d` is, and a path
+  an earlier command, then `echo x > $d/s`; a `CDPATH` inherited from the environment, then
+  `cd .gemini && touch x`: the line does not say what `$d` is, and a path
   that starts at the working directory is not near one; `$d` followed by a literal protected
   name is refused whatever it is); a path whose protected part only appears once command
   substitutions or variables are put together with generic literal names (`p=$(echo
@@ -605,7 +616,8 @@ said nothing. So:
   something it does not read (`find ~ -exec ...`, `find ~/.gemini -delete`, `xargs sh -c
   ...`, `sh -c "$c"`, `python -c ...`, `perl -e`, `eval`, a script written by `printf` and
   then run, `git config alias.x '!...'`, `git -c core.pager='tee ~/$d/x' log`, a `GIT_PAGER`
-  or `PAGER` set on the line), whose effect is in text the guard does not parse. These are
+  or `PAGER` set on the line, a heredoc fed to `python`, `perl`, `ruby` or `node`), whose
+  effect is in text the guard does not parse. These are
   why it is defence in depth and the barrier is the separate user: none of them gives the
   worker a write to the root, the state directory or the guard's interpreter, which it
   cannot make as that user;

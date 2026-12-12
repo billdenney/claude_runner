@@ -244,6 +244,10 @@ CONFIGURED_TEXT = re.compile(
 """An assignment on the line of a variable that names a program ``git`` runs; with one, a
 ``git`` that would only read runs configured text, and is not taken for a reader."""
 
+SHELLS = frozenset({"sh", "bash", "dash", "zsh", "ksh", "mksh", "ash", "csh", "tcsh"})
+"""Commands that read a script from their standard input: a quoted heredoc fed to one is a
+script, judged line by line (``busybox sh`` too), where one fed to ``cat`` is data."""
+
 MAX_SUBSTITUTION_DEPTH = 4
 """How deep ``$(...)``, backticks and ``<(...)`` nest before a line is refused at once."""
 
@@ -486,6 +490,9 @@ class _Word:
     follows_directory_change: bool
     """It is the word after one of :data:`DIRECTORY_CHANGES` (past options such as ``cd -P``): it
     names the directory the rest of the line works from."""
+    after_cd: bool
+    """It is that word after ``cd`` or ``pushd`` (not an option such as ``-C``), whose relative
+    target bash looks for through ``CDPATH``."""
 
 
 _UNKNOWN = "\x00"
@@ -512,6 +519,7 @@ class _Lexer:
         self._redirect_this = False
         self._segment = 0
         self._directory_pending = False
+        self._directory_command = ""
 
     def _unknown_expansion(self, start: int, end: int) -> int:
         self._unknown = True
@@ -566,9 +574,12 @@ class _Lexer:
                 self._redirect_this,
                 self._segment,
                 names_the_directory,
+                names_the_directory and self._directory_command in ("cd", "pushd"),
             )
         )
         # The word after cd, pushd, -C, --chdir or --directory (past options such as ``cd -P``).
+        if literal in DIRECTORY_CHANGES:
+            self._directory_command = os.path.basename(literal)
         self._directory_pending = (
             self._directory_pending and not names_the_directory
         ) or literal in DIRECTORY_CHANGES
@@ -1162,12 +1173,23 @@ def _near_protected(
 _QUOTED_HEREDOC = re.compile(r"(?<!<)<<(-?)[ \t]*(?:'([^'\n]+)'|\"([^\"\n]+)\"|\\([A-Za-z_]\w*))")
 
 
-def _without_quoted_heredocs(text: str) -> str:
-    r"""``text`` without the bodies of its quoted heredocs (``<<'EOF'``, ``<<"EOF"``, ``<<\EOF``):
-    the shell expands nothing in one, so what it says (``$HOME``, ``~``, ``$(...)``) is data. The
-    command line around it, and the delimiter lines, stay; an unterminated one is left as it is.
-    The name checks still read the whole text."""
-    out: list[str] = []
+@dataclasses.dataclass
+class _Heredoc:
+    """A quoted heredoc of a command line."""
+
+    start: int
+    """Where its ``<<`` is."""
+    body_start: int
+    body_end: int
+    """Where its closing delimiter line starts: the body is ``text[body_start:body_end]``."""
+    dash: bool
+    """``<<-``: the body's lines may be indented with tabs."""
+
+
+def _quoted_heredocs(text: str) -> list[_Heredoc]:
+    """The quoted heredocs of ``text`` (``<<'EOF'``, ``<<"EOF"``, ``<<\\EOF``, ``<<-'EOF'``) that
+    have a closing delimiter line; an unterminated one is left out."""
+    found: list[_Heredoc] = []
     last = 0
     for match in _QUOTED_HEREDOC.finditer(text):
         if match.start() < last:
@@ -1182,10 +1204,45 @@ def _without_quoted_heredocs(text: str) -> str:
         )
         if closing is None:
             continue
-        out.append(text[last : line_end + 1])
+        found.append(_Heredoc(match.start(), line_end + 1, closing.start(), bool(match.group(1))))
         last = closing.start()
+    return found
+
+
+def _without_quoted_heredocs(text: str) -> str:
+    """``text`` without the bodies of its quoted heredocs (``<<'EOF'``, ``<<"EOF"``, ``<<\\EOF``,
+    ``<<-'EOF'``): the shell expands nothing in one, so what it says (``$HOME``, ``~``,
+    ``$(...)``) is data. The command line around it, and the delimiter lines, stay. The name
+    checks still read the whole text, and a heredoc fed to a shell is judged as a script
+    (:func:`_shell_heredocs`)."""
+    out: list[str] = []
+    last = 0
+    for heredoc in _quoted_heredocs(text):
+        out.append(text[last : heredoc.body_start])
+        last = heredoc.body_end
     out.append(text[last:])
     return "".join(out)
+
+
+def _shell_heredocs(text: str) -> list[tuple[int, str]]:
+    """The quoted heredocs of ``text`` that a shell reads (``sh``, ``bash``, ``busybox sh``,
+    behind ``env`` or ``sudo`` too), each as where its command starts and its body (a script)."""
+    found: list[tuple[int, str]] = []
+    for heredoc in _quoted_heredocs(text):
+        line_start = max(text.rfind(separator, 0, heredoc.start) for separator in ";|&\n(") + 1
+        words = _Lexer(text[line_start : heredoc.start]).words()
+        position = _program(words, range(len(words)))
+        if position is None:
+            continue
+        name = os.path.basename(words[position].literal)
+        following = words[position + 1].literal if position + 1 < len(words) else ""
+        if name not in SHELLS and not (name == "busybox" and following in SHELLS):
+            continue
+        body = text[heredoc.body_start : heredoc.body_end]
+        if heredoc.dash:
+            body = "\n".join(line.lstrip("\t") for line in body.split("\n"))
+        found.append((line_start, body))
+    return found
 
 
 def _closing_parenthesis(text: str, start: int) -> int:
@@ -1261,6 +1318,15 @@ def _directory_changes_before(prefix: str) -> str:
     return "".join(f"{change.strip()}; " for change in changes)
 
 
+CDPATH_ASSIGNMENT = re.compile(r"CDPATH\+?=")
+
+
+def _searched_through_cdpath(target: str) -> bool:
+    """Whether bash looks for the ``cd`` target in the directories of ``CDPATH``: a relative one
+    that is not ``.``, ``..`` or begins with ``./`` or ``../``."""
+    return bool(target) and not target.startswith(("/", "./", "../")) and target not in (".", "..")
+
+
 def _target_could_be_protected(literal: str, roots: Sequence[str], dotglob: bool) -> bool:
     """Whether a directory the guard cannot evaluate (``$H/.gemini``, ``/srv/run/$(echo
     state)``) could be, or be inside, a protected path: literal components after an expansion
@@ -1307,7 +1373,10 @@ def _unevaluable_reason(
     )
     unknown_directory = ""  # the directory an earlier word changed to, which cannot be evaluated
     inside_cd = ""  # such a directory that could be inside a protected path
+    cdpath_set = False
     for index, word in enumerate(words):
+        if CDPATH_ASSIGNMENT.match(word.literal):
+            cdpath_set = True
         if index in written:
             if inside_cd:
                 return (
@@ -1335,6 +1404,16 @@ def _unevaluable_reason(
                 _path_part(word.literal), roots, dotglob or "dotglob" in text
             ):
                 inside_cd = word.first_unknown
+        elif word.after_cd and cdpath_set and _searched_through_cdpath(word.literal):
+            # ``CDPATH=$HOME cd .gemini``: bash looks for a relative target in each directory of
+            # CDPATH, so it is not the directory of that name here, and is read as one the
+            # guard cannot evaluate.
+            target = f"{word.literal} (CDPATH is set on the line)"
+            unknown_directory = unknown_directory or target
+            if not inside_cd and _target_could_be_protected(
+                f"{_UNKNOWN}/{word.literal}", roots, dotglob or "dotglob" in text
+            ):
+                inside_cd = target
     return None
 
 
@@ -1599,7 +1678,12 @@ def _reason_for(command: str, cwd: str, config: GuardConfig, depth: int) -> str 
         )
     if reason := _reason_of_one_line(command, cwd, config):
         return reason
-    for start, body in _substitutions(_without_quoted_heredocs(command)):
+    blanked = _without_quoted_heredocs(command)
+    for start, body in _substitutions(blanked):
+        nested = _directory_changes_before(blanked[:start]) + body
+        if reason := _reason_for(nested, cwd, config, depth + 1):
+            return reason
+    for start, body in _shell_heredocs(command):
         nested = _directory_changes_before(command[:start]) + body
         if reason := _reason_for(nested, cwd, config, depth + 1):
             return reason

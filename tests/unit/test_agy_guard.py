@@ -2319,9 +2319,156 @@ class TestTheDocumentationListsWhatTheCodeHas:
         listed = ", ".join(f"`{name}`" for name in sorted(guard_module.WRAPPERS))
         assert listed in self._adr()
 
+    def test_the_shells_that_read_a_heredoc_as_a_script_are_listed(self) -> None:
+        listed = ", ".join(f"`{name}`" for name in sorted(guard_module.SHELLS))
+        assert listed in self._adr()
+
+    def test_the_heredoc_forms_that_are_data_are_listed(self) -> None:
+        for form in ("<<'EOF'", '<<"EOF"', "<<\\EOF", "<<-'EOF'"):
+            assert f"`{form}`" in self._adr(), form
+
     def test_the_git_reading_subcommands_are_listed(self) -> None:
         listed = ", ".join(f"`{name}`" for name in sorted(guard_module.GIT_READS))
         assert listed in self._adr()
+
+
+class TestARelativeCdIsUnevaluableOnceCdpathIsSet:
+    """Bash resolves a relative ``cd`` through ``CDPATH``, so once the line sets it a relative
+    target is not the directory it names; the rules for a ``cd`` the guard cannot evaluate apply."""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "CDPATH=$HOME cd .gemini && touch x",
+            "export CDPATH=~; cd .gemini; touch x",
+            "CDPATH=~ pushd .gemini && touch x",
+            "CDPATH=/anywhere cd .gemini && touch x",
+            "export CDPATH=$d; cd .gemini; echo hi > x",
+            "CDPATH=$HOME cd .gemin? && touch x",
+            "CDPATH=a:b cd .gemini && touch x",
+        ],
+    )
+    def test_a_relative_cd_to_a_protected_name_is_denied(
+        self, config: GuardConfig, command: str
+    ) -> None:
+        reason = protected_reason(command, "/work", config)
+        assert reason is not None and "cd" in reason, command
+
+    def test_a_relative_cd_that_names_the_state_directory_is_denied(self, tmp_path: Path) -> None:
+        config = _runs_state_config(tmp_path)
+        command = "CDPATH=" + str(tmp_path / "srv") + " cd run/state && touch x"
+        assert names_protected(command, "/work", config), command
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "CDPATH= cd build && touch x",
+            "CDPATH=. cd build && touch out.txt",
+            "export CDPATH=~; cd src; touch out.txt",
+            "CDPATH=$HOME cd /tmp/w && touch .gemini-notes",
+            "CDPATH=$HOME cd ./.gemini-other && touch x",
+            "CDPATH=$HOME cd .. && touch x",
+            "CDPATH=$HOME cd build; ls",
+        ],
+    )
+    def test_an_empty_or_unrelated_cdpath_still_sets_it_but_a_literal_write_after_is_allowed(
+        self, config: GuardConfig, command: str
+    ) -> None:
+        # CDPATH set (even empty) makes the relative target unevaluable, which is fine: only a
+        # target that could be a protected name, or a written expansion after it, is refused.
+        assert protected_reason(command, "/work", config) is None, command
+
+    def test_a_written_expansion_after_such_a_cd_is_refused_like_any_unevaluable_cd(
+        self, config: GuardConfig
+    ) -> None:
+        assert names_protected("CDPATH= cd build && echo x > $f", "/work", config)
+
+
+class TestAHeredocFedToAShellIsJudgedAsAScript:
+    """A quoted heredoc is data for ``cat`` and a script for ``sh``: when the command that reads
+    it is a shell, its lines are judged as command lines, from the directory the line reached."""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "sh <<'EOF'\ncd ~; touch .$(echo gemini)/x\nEOF",
+            "sh <<'EOF'\ncd $(echo ~); touch .gemi*/x\nEOF",
+            'bash <<"EOF"\ncd ~\ntouch .gemini/x\nEOF',
+            "bash <<\\EOF\ncd ~ && echo x > $d/y\nEOF",
+            "env bash <<'EOF'\ncd ~; touch $d\nEOF",
+            "sudo -u bob bash <<'EOF'\ncd ~; touch $d\nEOF",
+            "busybox sh <<'EOF'\ncd ~; touch $d\nEOF",
+            "dash <<'EOF'\ntouch ~/$d/x\nEOF",
+            "zsh <<'EOF'\ntouch ~/$d/x\nEOF",
+            "ksh <<'EOF'\ntouch ~/$d/x\nEOF",
+            "bash -s <<'EOF'\ntouch ~/$d/x\nEOF",
+            "bash -x <<-'EOF'\n\ttouch ~/$d/x\n\tEOF",
+            "cd ~; sh <<'EOF'\ntouch $d\nEOF",
+            "echo x | sh <<'EOF'\ntouch ~/$d/x\nEOF",
+        ],
+    )
+    def test_a_script_that_writes_near_the_home_is_denied(
+        self, config: GuardConfig, command: str
+    ) -> None:
+        assert names_protected(command, "/work", config), command
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "bash <<'EOF'\nmake test\nEOF",
+            "sh <<'EOF'\necho $HOME\nEOF",
+            "bash <<'EOF'\ncd build\ntouch out.txt\nEOF",
+            "sh <<'EOF'\nfor f in *.py; do ruff format $f; done\nEOF",
+            "bash -s <<'EOF'\npytest -q tests/unit\nEOF",
+            "env bash <<'EOF'\nnpm install && npm test\nEOF",
+            "cat <<'EOF' > script.sh\ncd ~; touch $d/x\nEOF",
+            "tee script.sh <<'EOF'\ncd ~; touch $d/x\nEOF",
+            "python3 <<'EOF'\nopen('out.txt', 'w').write('x')\nEOF",
+            "perl <<'EOF'\nprint 1\nEOF",
+        ],
+    )
+    def test_an_ordinary_script_and_data_for_another_command_are_allowed(
+        self, config: GuardConfig, command: str
+    ) -> None:
+        assert protected_reason(command, "/work", config) is None, command
+
+    def test_the_nesting_bound_applies_to_a_script_too(self, config: GuardConfig) -> None:
+        deep = "touch x"
+        for level in range(8):
+            deep = f"sh <<'EOF{level}'\n{deep}\nEOF{level}"  # each level has its own delimiter
+        reason = protected_reason(deep, "/work", config)
+        assert reason is not None and "nested" in reason
+
+
+class TestQuotedHeredocBodiesAreRemovedBeforeExpansionsAreRead:
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "mkdir \"$(cat <<'EOF'\n$HOME/x\nEOF\n)\"",
+            "cp a \"$(cat <<'EOF'\n$(echo ~)\nEOF\n)\"",
+            "touch \"$(cat <<'EOF'\n~/$d\nEOF\n)\"",
+            'mv a "$(cat <<\\EOF\n$(echo ~)/x\nEOF\n)"',
+        ],
+    )
+    def test_what_a_body_says_does_not_make_the_command_stand_for_the_home(
+        self, config: GuardConfig, command: str
+    ) -> None:
+        assert protected_reason(command, "/work", config) is None, command
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("cat <<'EOF'\n$HOME and ~\nEOF\n", "cat <<'EOF'\nEOF\n"),
+            ('cat <<"EOF"\n$(date)\nEOF', 'cat <<"EOF"\nEOF'),
+            ("cat <<\\EOF\n$x\nEOF", "cat <<\\EOF\nEOF"),
+            ("cat <<-'EOF'\n\t$x\n\tEOF", "cat <<-'EOF'\n\tEOF"),
+            ("cat <<EOF\n$HOME\nEOF", "cat <<EOF\n$HOME\nEOF"),
+            ("cat <<'EOF'\nnever closed", "cat <<'EOF'\nnever closed"),
+            ("cat <<<'text'", "cat <<<'text'"),
+        ],
+    )
+    def test_the_function_removes_exactly_the_quoted_bodies(self, text: str, expected: str) -> None:
+        assert guard_module._without_quoted_heredocs(text) == expected
 
 
 class TestAWordThatIsDecodedOrEvaluatedIsJudgedByWhatItSpells:
