@@ -463,6 +463,33 @@ class TestWhatTheMergeResultHasBeyondTheBase:
         )
 
 
+class TestABulletABranchReAdded:
+    def test_a_bullet_main_had_deleted_and_a_branch_adds_again_is_kept(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """What a branch adds is judged against its fork point, not against main's history: a
+        bullet missing from the fork and present in the branch is the branch's news, wherever it
+        came from. It is not one of the bullets a stale copy brings back."""
+        repo = new_repo(tmp_path, monkeypatch, {"NEWS.md": _news("A 2000 a.", "B 2001 b.")})
+        update_main(repo, {"NEWS.md": _news("B 2001 b.")}, "main drops A")
+        push_task_branch(
+            repo,
+            "claude/readd",
+            {"NEWS.md": _news("A 2000 a.", "B 2001 b.")},
+            "Add A back",
+            start="main",
+        )
+        wt = consolidate(repo, ["origin/claude/readd"], "news")
+
+        fixed = run_helper("union_merge_news.py", "--repo", repo, "--branch", "news")
+
+        assert (fixed.returncode, fixed.stderr) == (0, ""), fixed.stdout
+        assert (wt / "NEWS.md").read_text() == _news("A 2000 a.", "B 2001 b.")
+        assert "dropping" not in fixed.stdout
+        again = run_helper("union_merge_news.py", "--repo", repo, "--branch", "news", "--check")
+        assert (again.returncode, again.stderr) == (0, ""), again.stdout
+
+
 class TestABaseWithoutTheFile:
     def test_a_base_without_news_is_an_empty_base(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
