@@ -150,7 +150,7 @@ class TestTheWorkersEnvironment:
     ) -> None:
         from claude_task_runner.backends.agy.root import ensure_root
         from claude_task_runner.backends.agy.settings import agy_settings
-        from claude_task_runner.backends.base import ModelResolution, SpawnRequest
+        from claude_task_runner.backends.base import SpawnRequest
         from claude_task_runner.queue.schema import Task
         from claude_task_runner.runner.session import ResumeStrategy, SpawnPlan
 
@@ -177,10 +177,12 @@ class TestTheWorkersEnvironment:
             settings=settings,
             linux_user="agyuser",
         )
-        assert ModelResolution  # the request carries the resolved pair
         ensure_root(agy_settings(settings.backends["agy"]), "ag.3p", str(tmp_path / "agyhome"))
         argv = AgyBackend().build_argv(request)
         assert not [v for v in SECRETS.values() if v in " ".join(argv)]
+        # The pair the dispatch resolved is the pair the worker is started with.
+        assert argv[argv.index("--model") + 1] == "claude-opus-5-5"
+        assert argv[argv.index("--effort") + 1] == "high"
 
     def test_a_worker_without_a_separate_user_is_not_started(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

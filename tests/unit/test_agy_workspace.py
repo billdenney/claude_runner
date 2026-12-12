@@ -12,6 +12,8 @@ import pytest
 
 from claude_task_runner.backends.agy.workspace import workspace_problem
 
+from ._git_world import isolate_git
+
 ME = pwd.getpwuid(os.getuid()).pw_name
 
 
@@ -29,6 +31,14 @@ def _other_user(monkeypatch: pytest.MonkeyPatch, name: str = "agyuser") -> None:
 
 def _git(work: Path, *args: str) -> None:
     subprocess.run(["git", "-C", str(work), *args], check=True, capture_output=True)
+
+
+@pytest.fixture(autouse=True)
+def _isolated_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every git of these tests runs against a throwaway config: a developer's own
+    (commit.gpgsign, a hooks path, a template directory) must not decide whether the set-up
+    works."""
+    isolate_git(tmp_path, monkeypatch)
 
 
 @pytest.fixture

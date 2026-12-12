@@ -349,3 +349,53 @@ def test_the_separate_user_runs_the_hook_but_cannot_change_its_root(work: Path, 
         check=False,
     ).returncode
     assert (can_read, can_write) == (0, 1)
+
+
+HOOK_BENIGN = json.dumps(
+    {"toolCall": {"id": "1", "name": "run_command", "args": {"CommandLine": "git status"}}}
+)
+HOOK_FORBIDDEN = json.dumps(
+    {
+        "toolCall": {
+            "id": "1",
+            "name": "run_command",
+            "args": {"CommandLine": "git push --force origin main"},
+        }
+    }
+)
+
+
+def _hook_verdict(root: Path, payload: str, cwd: Path) -> dict[str, Any]:
+    """The answer of the hook command ``agy`` is given in ``hooks.json``, run as the worker's
+    user from the workspace, through a shell, as ``agy`` runs it. No ``agy`` and nothing to
+    Google: only the command."""
+    hooks = json.loads((root / ".agents" / "hooks.json").read_text())
+    command = hooks["guard"]["PreToolUse"][0]["hooks"][0]["command"]
+    done = subprocess.run(
+        [*_as_user(), "sh", "-c", command],
+        input=payload,
+        capture_output=True,
+        text=True,
+        cwd=cwd,
+        timeout=60,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    (line,) = done.stdout.splitlines()
+    return dict(json.loads(line))
+
+
+@pytest.mark.skipif(
+    not os.environ.get("CTR_AGY_TEST_USER"),
+    reason="set CTR_AGY_TEST_USER to a Linux user the operator has set up for agy",
+)
+def test_the_separate_user_gets_the_guards_verdicts_from_the_hook_it_is_given(
+    work: Path, root: Path
+) -> None:
+    """What the first test of the user's access leaves open: that the hook, run by that user
+    with its interpreter and its view of the paths, allows the harmless command and denies
+    the forbidden one (and not by failing: a hook that cannot run is a deny too)."""
+    assert _hook_verdict(root, HOOK_BENIGN, work) == {"decision": "allow"}
+    forbidden = _hook_verdict(root, HOOK_FORBIDDEN, work)
+    assert forbidden["decision"] == "deny"
+    assert "could not run" not in json.dumps(forbidden)

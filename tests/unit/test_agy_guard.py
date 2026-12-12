@@ -422,6 +422,20 @@ class TestMain:
 
 
 class TestSelfTest:
+    @pytest.fixture(autouse=True)
+    def a_fresh_cache(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # The answer is kept by content, so a guard of the same text asked about by an earlier
+        # test would be answered from the cache and never run.
+        monkeypatch.setattr(guard_module, "_SELF_TEST_CACHE", {})
+
+    @staticmethod
+    def _counting(calls: list[list[str]]) -> Any:
+        def run(argv: list[str], **kwargs: Any) -> Any:
+            calls.append(list(argv))
+            return subprocess.run(argv, **kwargs)
+
+        return run
+
     def test_a_guard_that_allows_the_benign_and_denies_the_forbidden_passes(
         self, tmp_path: Path
     ) -> None:
@@ -453,6 +467,28 @@ class TestSelfTest:
         # The same path (and, within one instant, the same mtime): only the content differs.
         guard.write_text(STUB_GUARD)
         assert self_test(str(guard)) is None
+
+    def test_a_guard_of_the_same_content_is_run_once_however_often_it_is_asked(
+        self, tmp_path: Path
+    ) -> None:
+        guard = tmp_path / "git-guard.sh"
+        guard.write_text(STUB_GUARD)
+        calls: list[list[str]] = []
+        assert self_test(str(guard), run=self._counting(calls)) is None
+        asked_once = len(calls)
+        assert asked_once == 2  # the harmless command and the forbidden one
+        assert self_test(str(guard), run=self._counting(calls)) is None
+        assert len(calls) == asked_once
+
+    def test_the_answer_belongs_to_the_content_not_the_path(self, tmp_path: Path) -> None:
+        first, second = tmp_path / "a.sh", tmp_path / "b.sh"
+        first.write_text(STUB_GUARD)
+        second.write_text(STUB_GUARD)
+        calls: list[list[str]] = []
+        assert self_test(str(first), run=self._counting(calls)) is None
+        asked_once = len(calls)
+        assert self_test(str(second), run=self._counting(calls)) is None
+        assert len(calls) == asked_once
 
     def test_content_hash_of_a_missing_file_is_empty(self, tmp_path: Path) -> None:
         assert content_hash(str(tmp_path / "gone")) == ""

@@ -32,6 +32,7 @@ from claude_task_runner.backends.agy.root import (
 )
 from claude_task_runner.backends.agy.settings import AgySettings
 
+from ._fs_faults import NOT_ROOT
 from .test_agy_guard import STUB_GUARD
 
 
@@ -129,6 +130,7 @@ class TestBuild:
         assert config.hook_python == sys.executable
         assert "run_command" in config.allowed_tools
 
+    @NOT_ROOT
     def test_everything_in_it_is_read_only(self, settings: AgySettings, home: Path) -> None:
         root = _build(settings, home)
         for entry in (root, *root.rglob("*")):
@@ -749,7 +751,7 @@ class TestWhatTheWorkersUserEnters:
         assert stat.S_IMODE((state / "acct").stat().st_mode) == 0o750
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root reads everything")
+@NOT_ROOT
 class TestWhatCannotBeReadIsARootError:
     """``capabilities()`` and the dispatch catch ``RootError`` and nothing else."""
 
