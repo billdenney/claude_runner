@@ -113,25 +113,26 @@ temporary directories. Fixtures are in `tests/fixtures/agy/`.
 `api_version = 1`, and the runner calls only these methods. Everything in the
 table above that is `claude`-shaped goes behind one of them.
 
-| Method | Replaces | Contract |
+| Member | Replaces | Contract |
 |---|---|---|
-| `settings_model` (class attribute), `default_executable` | `[claude].executable`, `ClaudeSettings` | the pydantic model of this backend's `[backends.<name>]` table (§3) and the executable name |
-| `launch(account, settings) -> Launch` | `_account_spawn`, `_build_spawn_env` | the environment additions for the worker, the variables the `sudo -n -u … env` prefix must carry, the executable, and a preflight that raises `BackendUnavailable` (binary missing, not signed in) |
-| `build_argv(request) -> list[str]` | `build_argv` | the full argv for one attempt (`request` holds task, plan, resolved model, add-dirs, account) |
-| `parse_lines(lines, summary) -> Iterator[Event]` | `stream.parse_lines` | yields the normalised events of §4, mutating a `StreamSummary` |
-| `session_exists(session_id, account) -> bool` | `session_jsonl_exists` | whether a resume of this session id can work for this account |
-| `usage_source(account, settings) -> UsageSource` | `usage/source.py` builders | one `read()` returns one `UsageReading` per quota pool of the account (§6) |
-| `resolve_model(model, effort, settings) -> ModelResolution \| Refusal` | `effort_levels.validate_effort` | the backend's model id, effort flag, quota pool, or a typed refusal (§5, §7) |
-| `capabilities(account, settings) -> Capabilities` | nothing | what the backend can honour for this account now: `skills`, `git_guard` (§8) |
-| `prepare(request) -> Prepared` | `claude_init.ensure_initialized` | per-run setup (the trust and onboarding keys for `claude`; the guard and skills root for `agy`), idempotent |
-| `doctor_checks(settings) -> list[Check]` | `claude_binary`, `effort_levels_cli`, `skills_installed`, `api_usage_source` | the backend's own checks, run for each backend an account uses |
+| `name`, `data_egress`, `api_version`, `settings_model` (class attributes) | `[claude]`, `ClaudeSettings` | the name accounts use, who receives the prompts and files (shown in `account list` and the doctor), the interface version, and the pydantic model of the backend's `[backends.<name>]` table (`None` for `claude`, which keeps `[claude]`) |
+| `default_executable(settings)` | `[claude].executable` | the executable to start |
+| `account_env(config_dir) -> dict` | `_account_spawn`'s environment, `usage/capture._build_spawn_env` | the variables to add to the worker's environment for the account, in the order the `sudo -n -u … env` prefix names them; raises `BackendUnavailable` when the account cannot start a worker (the directory is missing, not signed in) |
+| `build_argv(request) -> list[str]` | `build_argv` | the full argv for one attempt (`SpawnRequest`: task, plan, executable, add-dirs, `config_dir`) |
+| `parse_lines(lines, summary=) -> Iterator[Event]` | `stream.parse_lines` | yields the normalised events of §4, mutating a `StreamSummary` |
+| `session_exists(session_id, config_dir) -> bool` | `session_jsonl_exists` | whether a resume of this session id can work for this account |
+| `usage_source(settings, queue_path, config_dir) -> UsageSource` | `cli/supervisor_cmd` builders | the account's source of quota readings; for a pooled backend one `read()` yields one `UsageReading` per pool (§6) |
+| `resolve_model(model, effort, settings) -> ModelResolution \| Refusal` | `effort_levels.validate_effort` | the backend's model id, effort, quota pool, or a typed refusal (§5, §7) |
+| `capabilities(config_dir, settings) -> Capabilities` | nothing | what the backend can honour for this account now: `skills`, `git_guard` (§8), with a reason for each it cannot |
+| `prepare(config_dir, working_dir)` | `claude_init.ensure_initialized` | per-run setup, idempotent (the trust and onboarding keys for `claude`; the guard and skills root for `agy`) |
+| `doctor_checks(settings) -> list[callable]` | `claude_binary`, `effort_levels_cli` | the backend's own checks, run for each backend an account uses |
 
 The dispatcher, the supervisor and the selector call these; no module outside
 `backends/` names a flag, an environment variable or a stream shape of one
-backend. The normalised types they exchange (`Event`, `StreamSummary`,
-`UsageReading`, `ModelResolution`, `Refusal`, `Capabilities`) live in
-`backends/` and `runner/stream.py` keeps importing the stream types from there,
-so existing imports and tests do not change.
+backend. The normalised stream types (`StreamSummary` and its events) stay in
+`runner/stream.py`, where the dispatcher already reads them, and the interface
+types (`Refusal`, `ModelResolution`, `Capabilities`, `SpawnRequest`) live in
+`backends/base.py`; `UsageReading` gains its `pool` with the second backend.
 
 ### 2. Discovery
 
