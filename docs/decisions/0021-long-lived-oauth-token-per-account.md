@@ -122,10 +122,18 @@ clean polls.
   listing commands does not give, and which behaves differently across `sudo` and `sudo-rs`)
   and over a file the user reads (a path and a permission to get right, and a token left on
   disk): it asks `sudo` for one more thing, `sh`, which the supervisor needs anyway. One
-  builder, `config.linux_user.sudo_command`, makes every `sudo` command line; it refuses a
-  secret-looking name (`TOKEN`, `SECRET`, `PASSWORD`, `API_KEY`, ...) among the arguments it is
-  given, a test enumerates the account environments, and the doctor's `account_sudo` check
-  runs the hand-off as each user.
+  builder, `config.linux_user.sudo_command`, makes every `sudo` command line. The variables that
+  travel as `NAME=value` arguments of its `env` wrapper are an exact list of names (`HOME`,
+  `TASK_ID`, `CLAUDE_CONFIG_DIR`: paths and an id); any other name is refused with a message
+  saying a secret goes through `secrets=`, because a name does not say what a value is (a
+  substring rule refused `MAX_TOKENS` and let a secret under a harmless name through). The names
+  a secret is handed over under are an exact list too (the token's, and the doctor's probe's),
+  since the user's `sh` exports each one before it runs the command, and a name `sh` or the
+  loader reads (`PATH`, `IFS`, `ENV`, `BASH_ENV`, `CDPATH`, `PS4`, `SHELLOPTS`, `LD_*`,
+  `BASH_FUNC_*`) would change what runs as that user. A backend that needs another name of
+  either kind adds it to the list, in the one place. Tests cover an allowed name, a harmless
+  name that is refused, a token name given as an argument, and each name a shell reads; the
+  doctor's `account_sudo` check runs the hand-off as each user.
 - **Limitation:** when a long-lived token is itself revoked
   (e.g. operator-initiated logout from claude.ai), the supervisor
   still requires an interactive `claude setup-token` cycle to
