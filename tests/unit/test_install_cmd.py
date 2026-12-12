@@ -540,6 +540,31 @@ def test_install_cron_apply_failure(runner: CliRunner, tmp_path: Path) -> None:
     assert "crontab install failed" in result.stdout
 
 
+def test_install_cron_plan_failure_is_reported_not_a_traceback(
+    runner: CliRunner, tmp_path: Path
+) -> None:
+    """With crontab missing or refusing, reading it raised CrontabError out of install, uncaught
+    (exit 1 and a traceback). Nothing has been written by then, and the message says so."""
+    from claude_task_runner.cron.install import CrontabError
+
+    with (
+        patch("claude_task_runner.cli.install_cmd._detect_init_system", return_value="cron"),
+        patch(
+            "claude_task_runner.cli.install_cmd.cron_install.build_install_plan",
+            side_effect=CrontabError("'crontab' not found on PATH"),
+        ),
+        patch("claude_task_runner.cli.install_cmd.cron_install.apply_plan") as mock_apply,
+        patch("claude_task_runner.cli.install_cmd.registry_mod.register_queue") as mock_register,
+    ):
+        result = runner.invoke(app, ["--yes", "--queue", str(tmp_path)])
+    assert result.exit_code == 2
+    assert "crontab install failed: 'crontab' not found on PATH Nothing was written." in " ".join(
+        result.stdout.split()
+    )
+    mock_apply.assert_not_called()
+    mock_register.assert_not_called()
+
+
 def test_install_cron_empty_diff_branch(runner: CliRunner, tmp_path: Path) -> None:
     """When diff_lines is empty, the up-to-date branch fires."""
     with (
@@ -1196,6 +1221,34 @@ def test_uninstall_systemd_unit_present(runner: CliRunner, tmp_path: Path) -> No
     ):
         result = runner.invoke(app, ["uninstall", "--yes"])
     assert result.exit_code == 0
+    assert "systemd unit removed" in result.stdout
+
+
+@pytest.mark.parametrize("init_system", ["cron", "systemd"])
+def test_uninstall_removes_a_systemd_unit_whatever_init_system_is_preferred(
+    runner: CliRunner, tmp_path: Path, init_system: str
+) -> None:
+    """The command says both are checked. With ``preferred_init_system = "cron"`` it used to
+    skip the unit, which stayed behind and kept restarting the supervisor."""
+    fake_unit = tmp_path / "ctr.service"
+    fake_unit.write_text("", encoding="utf-8")
+    with (
+        patch("claude_task_runner.cli.install_cmd._detect_init_system", return_value=init_system),
+        patch(
+            "claude_task_runner.cli.install_cmd.systemd_mod.systemd_unit_path",
+            return_value=fake_unit,
+        ),
+        patch(
+            "claude_task_runner.cli.install_cmd.systemd_mod.uninstall", return_value=True
+        ) as mock_uninstall,
+        patch(
+            "claude_task_runner.cli.install_cmd.cron_install.build_uninstall_plan",
+            return_value=MagicMock(block_existed=False),
+        ),
+    ):
+        result = runner.invoke(app, ["uninstall", "--yes"])
+    assert result.exit_code == 0
+    mock_uninstall.assert_called_once()
     assert "systemd unit removed" in result.stdout
 
 

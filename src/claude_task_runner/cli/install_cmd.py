@@ -247,7 +247,15 @@ def install(
         return
 
     # cron path
-    cron_plan = cron_install.build_install_plan(watchdog_path=_watchdog_script_path())
+    try:
+        cron_plan = cron_install.build_install_plan(watchdog_path=_watchdog_script_path())
+    except cron_install.CrontabError as exc:
+        console.print(
+            literal(
+                styled("crontab install failed:", "bold red"), " ", exc, " Nothing was written."
+            )
+        )
+        raise typer.Exit(code=2) from exc
     verb = "replace" if cron_plan.block_existed else "add"
     console.print(
         literal("\n", styled(f"Will {verb} the managed block in your crontab:", "bold"), "\n")
@@ -376,28 +384,25 @@ def uninstall(
     with its own queue.
     """
     console = Console()
-    settings = load_settings_or_exit(config, console)
+    load_settings_or_exit(config, console)  # a config that does not load stops here, as before
 
-    init_system = _detect_init_system(settings.supervisor.preferred_init_system)
-
-    # Always offer to remove cron block — it's harmless if absent.
+    # Both are checked whatever [supervisor].preferred_init_system says: a unit installed
+    # while it said systemd stays behind, and keeps restarting the supervisor, if it was
+    # changed to cron since. Each is harmless to look for when absent.
     console.print("[bold]Uninstalling watchdog:[/] both systemd and cron will be checked.")
 
     # systemd
-    if init_system == "systemd":
-        unit_path = systemd_mod.systemd_unit_path()
-        if unit_path.exists():
-            console.print(
-                literal(styled("systemd unit:", "bold"), f" {unit_path} — will be removed")
-            )
-            if not yes and not Confirm.ask("Remove systemd unit?", default=False):
-                console.print("[yellow]systemd uninstall skipped.[/]")
-            else:
-                removed = systemd_mod.uninstall()
-                if removed:
-                    console.print("[green]systemd unit removed.[/]")
+    unit_path = systemd_mod.systemd_unit_path()
+    if unit_path.exists():
+        console.print(literal(styled("systemd unit:", "bold"), f" {unit_path} — will be removed"))
+        if not yes and not Confirm.ask("Remove systemd unit?", default=False):
+            console.print("[yellow]systemd uninstall skipped.[/]")
         else:
-            console.print("[dim]No systemd unit installed.[/]")
+            removed = systemd_mod.uninstall()
+            if removed:
+                console.print("[green]systemd unit removed.[/]")
+    else:
+        console.print("[dim]No systemd unit installed.[/]")
 
     # cron
     try:
