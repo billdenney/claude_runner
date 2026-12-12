@@ -101,7 +101,14 @@ class TestWhoami:
 
 
 class TestTheTrustPreSeed:
-    def test_it_writes_the_users_claude_json(self, homes: SimpleNamespace, tmp_path: Path) -> None:
+    def test_it_writes_the_users_claude_json(
+        self, homes: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Read and replaced as that user (here the same scripts, run in place), not written as
+        the supervisor."""
+        from ._fake_sudo import install
+
+        fake = install(monkeypatch)
         work = tmp_path / "work"
         work.mkdir()
         (homes.bobs / ".claude.json").write_text("{}")
@@ -109,6 +116,7 @@ class TestTheTrustPreSeed:
         assert ensure_initialized("", work, "bob") is True
         assert json.loads((homes.bobs / ".claude.json").read_text())["projects"]
         assert json.loads((homes.mine / ".claude.json").read_text()) == {}
+        assert {user for user, _argv, _home in fake.calls} == {"bob"}
 
 
 class TestTheSupervisorsSourceBuilders:
