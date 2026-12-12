@@ -208,7 +208,7 @@ not.
 ## The supervisor acts in another user's home as that user
 
 **Symptom:** a task on an account with a `linux_user` is not dispatched, with `could not ask
-'<user>' whether session <id> is under ...` in the supervisor's log (or `claude-task-runner
+'<user>' whether session <id> is under ...` in the supervisor's log (or `claude-task-runner queue
 force-dispatch` says it), or the dispatch is refused with `cannot prepare <home>/.claude.json
 as '<user>'`; the doctor's `account_sudo` check FAILs naming `sh`; the `accounts` check says
 it `cannot check` the account's directory.
