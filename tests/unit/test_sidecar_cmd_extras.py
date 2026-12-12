@@ -274,7 +274,7 @@ def _written_answers(queue_dir: Path) -> list[dict[str, object]]:
 def test_answer_entry_of_the_wrong_type_exits_2_with_the_reason_not_a_traceback(
     runner: CliRunner, queue_dir: Path, answers: str
 ) -> None:
-    """These used to exit 1 with a pydantic ValidationError, or write the text "None" as notes."""
+    """An entry whose id, value or notes has the wrong type exits 2 and names the problem; no response is written."""
     _seed_request(queue_dir, task_id="t1", sequence=1)
     result = _answer(runner, queue_dir, answers)
     assert result.exit_code == 2
@@ -316,7 +316,7 @@ def test_answer_id_given_as_a_whole_number_is_its_text(runner: CliRunner, queue_
 def test_a_blank_summary_lists_as_an_empty_one_line_summary(
     runner: CliRunner, queue_dir: Path, summary: str
 ) -> None:
-    """``"   "`` and ``"\n"`` raised IndexError, so one such request broke the whole listing."""
+    """A summary of whitespace or a newline lists as an empty one, and the listing goes on."""
     from claude_task_runner.cli.sidecar_cmd import _one_line
 
     assert _one_line(summary) == ""

@@ -108,7 +108,7 @@ def test_parse_file_nonexistent(runner: CliRunner, tmp_path: Path) -> None:
 
 
 def test_parse_file_refuses_a_directory(runner: CliRunner, tmp_path: Path) -> None:
-    """A directory passed the existence check and ended in an IsADirectoryError traceback."""
+    """A directory is a usage error (2), not an uncaught IsADirectoryError."""
     result = runner.invoke(app, ["parse-file", str(tmp_path)])
     assert result.exit_code == 2
     assert not isinstance(result.exception, IsADirectoryError)
