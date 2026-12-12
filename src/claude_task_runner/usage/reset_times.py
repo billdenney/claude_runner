@@ -49,34 +49,21 @@ _MONTHS = {
     "december": 12,
 }
 
-# 5-hour: "2:10am (UTC)", "12am (UTC)", "11:59pm (UTC)"
-_FIVE_HOUR_RE = re.compile(
-    r"""
-    ^\s*
+# The clock time both reset strings end with: "2:10am (UTC)", "12am (UTC)", "11:59pm (UTC)".
+_CLOCK_UTC = r"""
     (?P<hour>\d{1,2})
     (?::(?P<minute>\d{2}))?
     \s*(?P<meridiem>am|pm)
-    \s*\((?P<tz>UTC)\)
+    \s*\(UTC\)
     \s*$
-    """,
-    re.IGNORECASE | re.VERBOSE,
-)
+"""
+
+# 5-hour: "2:10am (UTC)"
+_FIVE_HOUR_RE = re.compile(r"^\s*" + _CLOCK_UTC, re.IGNORECASE | re.VERBOSE)
 
 # 7-day: "May 4, 3am (UTC)", "May 4, 3:15am (UTC)"
 _WEEKLY_RE = re.compile(
-    r"""
-    ^\s*
-    (?P<month>[A-Za-z]+)
-    \s+
-    (?P<day>\d{1,2})
-    ,\s*
-    (?P<hour>\d{1,2})
-    (?::(?P<minute>\d{2}))?
-    \s*(?P<meridiem>am|pm)
-    \s*\((?P<tz>UTC)\)
-    \s*$
-    """,
-    re.IGNORECASE | re.VERBOSE,
+    r"^\s*(?P<month>[A-Za-z]+)\s+(?P<day>\d{1,2}),\s*" + _CLOCK_UTC, re.IGNORECASE | re.VERBOSE
 )
 
 
@@ -92,6 +79,16 @@ def _to_24h(hour: int, meridiem: str) -> int | None:
     return None
 
 
+def _clock_time(match: re.Match[str]) -> tuple[int, int] | None:
+    """The 24-hour ``(hour, minute)`` a match of :data:`_CLOCK_UTC` names; ``None`` when the
+    hour is not 1-12 or the minute not 0-59."""
+    minute = int(match.group("minute") or 0)
+    hour24 = _to_24h(int(match.group("hour")), match.group("meridiem"))
+    if hour24 is None or not 0 <= minute <= 59:
+        return None
+    return hour24, minute
+
+
 def parse_five_hour(text: str, clock: Clock) -> datetime | None:
     """Parse a 5-hour-window reset string.
 
@@ -100,18 +97,9 @@ def parse_five_hour(text: str, clock: Clock) -> datetime | None:
     passed today.
     """
     match = _FIVE_HOUR_RE.match(text or "")
-    if match is None:
+    if match is None or (clock_time := _clock_time(match)) is None:
         return None
-    try:
-        hour = int(match.group("hour"))
-        minute = int(match.group("minute") or 0)
-        if not 0 <= minute <= 59:
-            return None
-    except ValueError:
-        return None
-    hour24 = _to_24h(hour, match.group("meridiem"))
-    if hour24 is None:
-        return None
+    hour24, minute = clock_time
 
     now = clock.now()
     candidate = datetime.combine(now.date(), time(hour24, minute, tzinfo=UTC))
@@ -130,20 +118,12 @@ def parse_weekly(text: str, clock: Clock) -> datetime | None:
     match = _WEEKLY_RE.match(text or "")
     if match is None:
         return None
-    try:
-        day = int(match.group("day"))
-        hour = int(match.group("hour"))
-        minute = int(match.group("minute") or 0)
-        if not 0 <= minute <= 59:
-            return None
-    except ValueError:
-        return None
     month = _MONTHS.get(match.group("month").lower())
-    if month is None:
+    clock_time = _clock_time(match)
+    if month is None or clock_time is None:
         return None
-    hour24 = _to_24h(hour, match.group("meridiem"))
-    if hour24 is None:
-        return None
+    hour24, minute = clock_time
+    day = int(match.group("day"))
 
     now = clock.now()
     try:
