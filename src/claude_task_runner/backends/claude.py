@@ -1,0 +1,345 @@
+"""The ``claude`` backend: Anthropic's Claude Code CLI (ADR-0045).
+
+Every behaviour here was inline in the dispatcher, the session planner, the
+effort validator and the doctor before the interface existed, and it is moved
+unchanged: the argv is byte-for-byte what ``dispatcher.build_argv`` built, and
+``tests/unit/test_backend_claude.py`` pins that against the old function kept as
+a literal oracle.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from collections.abc import Callable, Iterable, Iterator
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, ClassVar
+
+from claude_task_runner.backends.base import (
+    API_VERSION,
+    Backend,
+    BackendUnavailable,
+    Capabilities,
+    ModelResolution,
+    Refusal,
+    RefusalCode,
+    SpawnRequest,
+)
+from claude_task_runner.capabilities import Capability
+from claude_task_runner.clock import RealClock
+from claude_task_runner.config.paths import ConfigDirError, claude_projects_dir, existing_config_dir
+from claude_task_runner.runner.effort_levels import UnknownEffortLevel, validate_effort
+from claude_task_runner.runner.session import ResumeStrategy, session_jsonl_exists
+from claude_task_runner.runner.stream import StreamSummary, parse_lines
+from claude_task_runner.usage.api_source import ApiUsageSource
+from claude_task_runner.usage.source import ClaudeUsageSource
+
+if TYPE_CHECKING:
+    from pydantic import BaseModel
+
+    from claude_task_runner.config.schema import Settings
+    from claude_task_runner.usage.source import UsageSource
+
+logger = logging.getLogger(__name__)
+
+# Bash patterns that an autonomous extraction agent must be able to
+# run end-to-end without an interactive operator. ``--permission-mode
+# acceptEdits`` only auto-grants Write/Edit; shell commands still
+# require either a per-invocation interactive grant (impossible in
+# ``--print`` mode) or an explicit allow pattern at session start.
+#
+# Without these, the Lowe 2009 omalizumab agent (observed 2026-05-21)
+# completed Phases 1-5 — read source PDFs, drafted the model + vignette,
+# wrote NEWS.md, wrote the operator-handoff report — then hit "Claude
+# requested permissions to run this command" prompts on the Phase 6
+# steps (``Rscript -e 'nlmixr2lib::buildModelDb()'``, ``git add ...``,
+# ``git commit``, ``git push``) and exited via ``end_turn`` with the
+# work uncommitted and unpushed. The operator then had to rebase,
+# regen registry artifacts, commit, and push by hand — wasteful and
+# defeats the autonomous-dispatch design.
+#
+# The list is conservative: enumerated explicit prefixes only, no
+# wildcards alone (would gate the whole tool). Add patterns here if
+# a queue regularly needs another command; this list is what every
+# dispatched agent sees by default.
+_DEFAULT_BASH_ALLOW_PATTERNS: tuple[str, ...] = (
+    # Version control. Read-only (status, log, diff, branch) and
+    # write (add, commit, push, fetch, rebase, restore) are all here.
+    "Bash(git *)",
+    # R script invocations: package building (``Rscript -e
+    # 'devtools::load_all(); buildModelDb()'``), vignette render
+    # (``Rscript -e 'rmarkdown::render(...)'``), convention check
+    # (``Rscript -e 'nlmixr2lib::checkModelConventions(...)'``), and
+    # the full check pipeline (``Rscript -e 'devtools::check()'``).
+    "Bash(Rscript *)",
+    "Bash(R *)",
+    # Build orchestration (``make check`` etc.).
+    "Bash(make *)",
+)
+
+
+def _bash_allow_settings_json() -> str:
+    """Build the ``--settings`` JSON string used to widen permissions.
+
+    Returns a JSON document (as a string) with a single
+    ``permissions.allow`` list. Claude Code merges this with any
+    project-local ``settings.local.json``, so per-repo allow lists
+    remain in effect — these are the strictly additional patterns
+    the runner injects on every dispatch.
+    """
+    payload = {"permissions": {"allow": list(_DEFAULT_BASH_ALLOW_PATTERNS)}}
+    return json.dumps(payload, separators=(",", ":"))
+
+
+class ClaudeBackend:
+    """Claude Code (``claude``), the runner's original and default backend."""
+
+    api_version: ClassVar[int] = API_VERSION
+    name: ClassVar[str] = "claude"
+    data_egress: ClassVar[str] = "anthropic"
+    settings_model: ClassVar[type[BaseModel] | None] = None
+    """``claude`` keeps its settings in the top-level ``[claude]`` table."""
+
+    def default_executable(self, settings: Settings) -> str:
+        """``[claude].executable``."""
+        return settings.claude.executable
+
+    def account_env(self, config_dir: str) -> dict[str, str]:
+        """``CLAUDE_CONFIG_DIR`` for a non-default account, and its long-lived
+        OAuth token when it has one.
+
+        When ``config_dir`` is set (a non-default Claude account, e.g.
+        ``~/.claude_personal``) the spawned ``claude --print`` must read the
+        credentials the supervisor's ``/usage`` capture uses; without it every
+        dispatched task would hit the default ``~/.claude`` account, which may be
+        at a different or depleted quota. When the account is on a long-lived
+        OAuth token (``<config_dir>/oauth-token``, from ``claude setup-token``)
+        ``CLAUDE_CODE_OAUTH_TOKEN`` is exported as well, so the CLI bypasses
+        ``.credentials.json``, with the same file lookup the usage source uses so
+        both agree on which token an account is on.
+
+        Raises :class:`BackendUnavailable` when ``config_dir`` cannot be expanded
+        or does not exist.
+        """
+        if not config_dir:
+            return {}
+        try:
+            config_path = existing_config_dir(config_dir)
+        except ConfigDirError as exc:
+            raise BackendUnavailable(str(exc)) from exc
+        env = {"CLAUDE_CONFIG_DIR": str(config_path)}
+        # Local import — keeps `oauth_token_file` out of the dispatcher's
+        # cold-start path for single-account deployments.
+        from claude_task_runner.usage.oauth_token_file import read_long_lived_token
+
+        long_lived = read_long_lived_token(config_dir)
+        if long_lived is not None:
+            env["CLAUDE_CODE_OAUTH_TOKEN"] = long_lived
+        return env
+
+    def build_argv(self, request: SpawnRequest) -> list[str]:
+        """Build the argv for ``subprocess.Popen``.
+
+        Always emits ``--print --output-format=stream-json --verbose`` (the
+        combination that produces the NDJSON we parse). The ``--verbose``
+        flag is required by the claude CLI when ``--print`` is paired with
+        stream-json output.
+
+        Always emits ``--effort <task.effort>`` too. ``claude`` does not fail
+        on an effort it does not know; it warns on stderr and uses its default,
+        so the level must be one the CLI accepts. ``[effort_levels]`` is what
+        guarantees that: the supervisor parks a task whose (model, effort) it
+        rejects, and the doctor's ``effort_levels_cli`` check tries every
+        configured level against the installed CLI.
+
+        ``add_dirs`` (when non-empty) widens the spawned agent's sandbox
+        beyond its cwd; each path is forwarded as ``--add-dir <path>``.
+        The caller resolves the list via :mod:`runner.add_dirs` so that
+        the queue dir is always present and per-task entries are
+        validated.
+
+        A ``--settings`` JSON is always emitted to grant the
+        ``Bash(git *)``, ``Bash(Rscript *)``, ``Bash(R *)``, and
+        ``Bash(make *)`` permissions — without these the autonomous
+        agent can read sources and write files but cannot run the Phase 4
+        convention check, the Phase 5 vignette render, or the Phase 6
+        git commit + push, so it exits via ``end_turn`` with the work
+        on disk but uncommitted. See ``_DEFAULT_BASH_ALLOW_PATTERNS``
+        for the full list and rationale.
+        """
+        task, plan = request.task, request.plan
+        argv: list[str] = [
+            request.executable,
+            "--print",
+            "--output-format=stream-json",
+            "--verbose",
+            # Autonomous dispatch can't honour interactive permission grants;
+            # the default permission policy in ``--print`` mode blocks every
+            # first-time Write/Edit/Bash-redirect with "Claude requested
+            # permissions to write to <path>, but you haven't granted it yet".
+            # ``acceptEdits`` auto-grants file edits (Write/Edit and bash
+            # redirects within the allowed-dir scope) while still gating
+            # destructive shell operations and out-of-scope paths. Without
+            # this flag the agent reads sources, drafts the model in
+            # conversation, and exits cleanly via ``end_turn_no_output``
+            # because every Write attempt was blocked (observed 2026-05-21
+            # with task ``130-lowe_2009_omalizumab``).
+            "--permission-mode",
+            "acceptEdits",
+            # See ``_DEFAULT_BASH_ALLOW_PATTERNS`` for why this is always set.
+            "--settings",
+            _bash_allow_settings_json(),
+        ]
+        if task.model:
+            argv.extend(["--model", task.model])
+        # The task's effort, which the supervisor has already checked against
+        # [effort_levels] (ADR-0010). Always passed, resumes included: without it
+        # claude runs at its per-model default (medium for claude-opus-5-5 in
+        # Claude Code 2.1.281), whatever the task asks for.
+        argv.extend(["--effort", task.effort])
+        if task.allowed_tools:
+            argv.extend(["--allowedTools", ",".join(task.allowed_tools)])
+        for extra_dir in request.add_dirs:
+            argv.extend(["--add-dir", str(extra_dir)])
+        if plan.strategy is ResumeStrategy.RESUME and plan.session_id:
+            argv.extend(["--resume", plan.session_id])
+        argv.extend(plan.extra_args)
+        # The "--" separator is required: Claude's CLI parses --allowedTools as
+        # variadic (<tools...>), so without an explicit terminator it greedily
+        # consumes the trailing positional prompt as another tool name and the
+        # subprocess errors out with "Input must be provided either through stdin
+        # or as a prompt argument when using --print".
+        argv.append("--")
+        argv.append(plan.prompt)
+        return argv
+
+    def parse_lines(
+        self, lines: Iterable[str | bytes], *, summary: StreamSummary | None = None
+    ) -> Iterator[Any]:
+        """``claude --output-format=stream-json`` lines, as :func:`runner.stream.parse_lines`."""
+        return parse_lines(lines, summary=summary)
+
+    def usage_source(self, settings: Settings, queue_path: Path, config_dir: str) -> UsageSource:
+        """The account's source for ``[usage].source``: the ``/usage`` panel read
+        through a TTY, the rate-limit headers of a probe request, or the API with
+        the TTY as its fall-back.
+
+        Pinned to the account's ``config_dir``: the only account's source for a
+        one-account queue, one per account inside the multi-account wrapper
+        otherwise.
+
+        When ``<config_dir>/oauth-token`` exists the account is on a
+        ``claude setup-token`` long-lived bearer. The TTY fall-through in
+        ``api_then_tty`` cannot recover a revoked long-lived token (the CLI uses
+        the same bearer and will also 401), so the composite is dropped and the
+        API source is used alone. A 401 then surfaces as
+        :class:`UsageApiAuthExpired` → ``ERROR_DRIFT`` rather than being swallowed
+        by a TTY timeout the supervisor can't act on.
+        """
+        from claude_task_runner.usage.oauth_token_file import oauth_token_path
+        from claude_task_runner.usage.source import ApiThenTtyUsageSource
+
+        mode = settings.usage.source
+        try:
+            long_lived = oauth_token_path(config_dir).exists()
+        except (ConfigDirError, OSError) as exc:
+            # The user behind a ~user config_dir was removed after the settings
+            # loaded, or the file cannot be checked: build the composite source,
+            # whose captures then fail for this account alone, loudly.
+            logger.warning("cannot check %s for a long-lived token: %s", config_dir, exc)
+            long_lived = False
+
+        if mode == "tty":
+            # The TTY capture reads the account's claude.ai login whether or not
+            # a long-lived token exists; without that login it fails with
+            # UsageCaptureLoginRequired (ADR-0039). No composite to undo.
+            return self._tty_source(settings, queue_path, config_dir)
+        if mode == "api":
+            return self._api_source(settings, config_dir)
+        if mode == "api_then_tty":
+            if long_lived:
+                return self._api_source(settings, config_dir)
+            return ApiThenTtyUsageSource(
+                api=self._api_source(settings, config_dir),
+                tty=self._tty_source(settings, queue_path, config_dir),
+            )
+        raise ValueError(f"unknown [usage].source: {mode!r}")
+
+    @staticmethod
+    def _tty_source(settings: Settings, queue_path: Path, config_dir: str) -> ClaudeUsageSource:
+        return ClaudeUsageSource(
+            settings.usage,
+            RealClock(),
+            captures_dir=queue_path / ".claude_task_runner" / "usage_captures",
+            claude_executable=settings.claude.executable,
+            claude_config_dir=config_dir,
+        )
+
+    @staticmethod
+    def _api_source(settings: Settings, config_dir: str) -> ApiUsageSource:
+        return ApiUsageSource(
+            RealClock(),
+            config_dir=config_dir,
+            probe_model=settings.usage.api_probe_model,
+            timeout_s=settings.usage.api_timeout_s,
+        )
+
+    def session_exists(self, session_id: str, config_dir: str) -> bool:
+        """Whether ``<config_dir>/projects/<slug>/<session_id>.jsonl`` exists.
+
+        An empty ``config_dir`` is claude's default ``~/.claude``. One that
+        cannot be expanded holds no session.
+        """
+        try:
+            projects = claude_projects_dir(config_dir)
+        except ConfigDirError:
+            return False
+        return session_jsonl_exists(session_id, claude_projects_dir=projects)
+
+    def prepare(self, config_dir: str, working_dir: Path) -> None:
+        """Pre-trust ``working_dir`` and mark onboarding complete in the account's
+        ``.claude.json`` (ADR-0019). Idempotent: it writes only when a flag changes.
+
+        ``--print`` mode doesn't paint the TUI trust prompt, but the trust state
+        is still consulted; without this entry a fresh ``config_dir`` can bounce
+        the dispatch on first use. Raises ``TaskPathError`` when ``working_dir``
+        cannot be expanded.
+        """
+        from claude_task_runner.claude_init import ensure_initialized
+
+        ensure_initialized(config_dir or None, working_dir)
+
+    def resolve_model(
+        self, model: str, effort: str, settings: Settings
+    ) -> ModelResolution | Refusal:
+        """``[effort_levels]``: the pair is served as written, or refused."""
+        try:
+            validate_effort(model, effort, settings.effort_levels)
+        except UnknownEffortLevel as exc:
+            code = (
+                RefusalCode.MODEL_UNSUPPORTED
+                if exc.accepted is None
+                else RefusalCode.EFFORT_UNSUPPORTED
+            )
+            return Refusal(code, str(exc))
+        return ModelResolution(model=model, effort=effort)
+
+    def capabilities(self, config_dir: str, settings: Settings) -> Capabilities:
+        """Everything: the skills load from ``~/.claude/skills`` and the operator's
+        ``git-guard.sh`` rides in Claude Code's own ``settings.json``."""
+        return Capabilities(provided=frozenset(Capability))
+
+    def doctor_checks(self, settings: Settings) -> list[Callable[[], Any]]:
+        """The ``claude`` binary and the effort levels it accepts."""
+        from claude_task_runner.doctor import checks
+
+        return [
+            lambda: checks.check_claude_binary(settings),
+            lambda: checks.check_effort_levels_cli(settings),
+        ]
+
+
+if TYPE_CHECKING:
+    _satisfies_the_interface: Backend = ClaudeBackend()
+
+__all__ = ["ClaudeBackend"]

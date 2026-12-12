@@ -388,6 +388,19 @@ Operators extend behavior without code changes:
   stdout) until `queue release`; anything else, or a 66 or 79 without its
   lines, a hard failure (ADR-0026, ADR-0042; the runbook's "The
   pre-dispatch hook's exit codes").
+- **Agent backends** (ADR-0045): the agent CLI an account drives is a backend,
+  chosen per account with `backend` in `[[accounts]]` (absent means `claude`).
+  Everything that depends on the CLI sits behind one interface in
+  `claude_task_runner.backends`: its argv and environment, its stream format, where
+  it keeps a session, how its quota is read, which models and efforts it serves,
+  and which capabilities (`skills`, `git_guard`) it can promise a task. A task
+  names what it needs in `needs_capabilities` (the default is both), and a backend
+  that cannot give one is refused the task. A backend is found through the
+  `claude_task_runner.backends` entry-point group, so a new service is a separate
+  package; one other than `claude` must be switched on with `enabled = true` in its
+  `[backends.<name>]` table. `account list` shows each account's backend, and the
+  doctor's `backends` check says when the installed entry-point metadata is out of
+  date.
 - **Worktree reclamation**: `[worktree_reclaim]` sets the branch template,
   parent branch, disposable untracked paths, the hook's lock file, and the
   opt-in periodic supervisor pass (ADR-0034).

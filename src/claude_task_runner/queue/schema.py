@@ -24,8 +24,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from claude_task_runner.capabilities import DEFAULT_CAPABILITIES, Capability, parse_capabilities
 from claude_task_runner.process_signals import PID_T_MAX
 
 CURRENT_SCHEMA_VERSION = 2
@@ -312,6 +313,15 @@ class Task(_StrictBase):
     satisfied. Empty (default) → no mechanical gate; backward compatible
     with task YAMLs that pre-date this field. See ADR-0030 and
     :mod:`claude_task_runner.runner.readiness`."""
+    needs_capabilities: list[Capability] = Field(default_factory=lambda: list(DEFAULT_CAPABILITIES))
+    """What the task needs from the backend that runs it: ``skills`` (the packaged
+    agent skills load) and ``git_guard`` (the forbidden git, gh and glab commands
+    are refused on the worker's shell). The default is both, since every queue
+    task works in a git worktree and may commit and push. A backend that cannot
+    give one is refused the task with a typed reason; it is never run degraded
+    (ADR-0045). ``needs_capabilities: []`` says the task needs neither. A name
+    outside the registry is an error. Not named ``needs`` because ``requires``
+    (above) already holds the readiness gates."""
     allowed_tools: list[str] = Field(default_factory=list)
     """Claude tool names the agent may use (e.g. ``Read``, ``Edit``, ``Write``,
     ``Bash``). Empty = the dispatcher's default tool set."""
@@ -356,6 +366,16 @@ class Task(_StrictBase):
     capacity *and* no other slot is free, the policy logs the conflict
     and defers. Backward compatible with v2 task YAMLs that pre-date
     this field."""
+
+    @field_validator("needs_capabilities", mode="before")
+    @classmethod
+    def _check_capability_names(cls, value: object) -> object:
+        """Read each name through the registry, so an unknown one is
+        :class:`~claude_task_runner.capabilities.UnknownCapability`, which lists
+        the capabilities there are."""
+        if isinstance(value, list):
+            return parse_capabilities(value)
+        return value
 
 
 class TaskState(_StrictBase):

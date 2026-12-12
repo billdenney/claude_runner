@@ -16,11 +16,13 @@ import signal
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import typer
 from rich.console import Console
 
 from claude_task_runner import process_signals
+from claude_task_runner.backends.routing import backend_of
 from claude_task_runner.cli._helpers import (
     CWD_DEFAULT_LABEL,
     broken_accounts_message,
@@ -32,12 +34,10 @@ from claude_task_runner.cli._helpers import (
     resolve_per_queue_config,
     styled,
 )
-from claude_task_runner.clock import RealClock
 from claude_task_runner.config.loader import (
     config_error_exit_status,
     resolve_accounts,
 )
-from claude_task_runner.config.paths import ConfigDirError
 from claude_task_runner.observability import configure_logging
 from claude_task_runner.queue.store import (
     list_pending_tasks,
@@ -50,11 +50,8 @@ from claude_task_runner.supervisor import persistence as persist_mod
 from claude_task_runner.supervisor import pidfile as pidfile_mod
 from claude_task_runner.supervisor.daemon import start_daemon
 from claude_task_runner.supervisor.states import SupervisorSnapshot, SupervisorState
-from claude_task_runner.usage.api_source import ApiUsageSource
 from claude_task_runner.usage.models import utilization_text
 from claude_task_runner.usage.source import (
-    ApiThenTtyUsageSource,
-    ClaudeUsageSource,
     UsageSource,
 )
 
@@ -88,76 +85,9 @@ def _count_in_flight(queue_dir: Path) -> int:
     return n
 
 
-def _build_tty_source(settings: object, queue_path: Path, *, config_dir: str) -> ClaudeUsageSource:
-    """Build a TTY usage source against an account's ``config_dir``."""
-    return ClaudeUsageSource(
-        settings.usage,  # type: ignore[attr-defined]
-        RealClock(),
-        captures_dir=_captures_dir(queue_path),
-        claude_executable=settings.claude.executable,  # type: ignore[attr-defined]
-        claude_config_dir=config_dir,
-    )
-
-
-def _build_api_source(settings: object, *, config_dir: str) -> ApiUsageSource:
-    """Build an API usage source against an account's ``config_dir``."""
-    return ApiUsageSource(
-        RealClock(),
-        config_dir=config_dir,
-        probe_model=settings.usage.api_probe_model,  # type: ignore[attr-defined]
-        timeout_s=settings.usage.api_timeout_s,  # type: ignore[attr-defined]
-    )
-
-
-def _build_per_account_source(
-    settings: object,
-    queue_path: Path,
-    config_dir: str,
-) -> UsageSource:
-    """Build the usage source for one account, honouring ``[usage].source``.
-
-    Pinned to that account's ``config_dir``: the only account's source
-    for a one-account queue, one per account inside the multi-account
-    wrapper otherwise.
-
-    PR 14 long-lived token override: when ``<config_dir>/oauth-token``
-    exists the account is on a ``claude setup-token`` long-lived
-    bearer; the TTY fall-through in ``api_then_tty`` cannot recover
-    a revoked long-lived token (the CLI uses the same bearer and will
-    also 401), so the right behaviour is to drop the composite and
-    use the API source alone. A 401 then surfaces as
-    :class:`UsageApiAuthExpired` → ``ERROR_DRIFT`` rather than being
-    swallowed by a TTY timeout the supervisor can't act on.
-    """
-    mode = settings.usage.source  # type: ignore[attr-defined]
-    # Local import to avoid pulling oauth_token_file into modules that
-    # don't need it (keeps the CLI startup graph slim).
-    from claude_task_runner.usage.oauth_token_file import oauth_token_path
-
-    try:
-        long_lived = oauth_token_path(config_dir).exists()
-    except (ConfigDirError, OSError) as exc:
-        # The user behind a ~user config_dir was removed after the settings
-        # loaded, or the file cannot be checked: build the composite source,
-        # whose captures then fail for this account alone, loudly.
-        logger.warning("cannot check %s for a long-lived token: %s", config_dir, exc)
-        long_lived = False
-
-    if mode == "tty":
-        # The TTY capture reads the account's claude.ai login whether or
-        # not a long-lived token exists; without that login it fails with
-        # UsageCaptureLoginRequired (ADR-0039). No composite to undo.
-        return _build_tty_source(settings, queue_path, config_dir=config_dir)
-    if mode == "api":
-        return _build_api_source(settings, config_dir=config_dir)
-    if mode == "api_then_tty":
-        if long_lived:
-            return _build_api_source(settings, config_dir=config_dir)
-        return ApiThenTtyUsageSource(
-            api=_build_api_source(settings, config_dir=config_dir),
-            tty=_build_tty_source(settings, queue_path, config_dir=config_dir),
-        )
-    raise ValueError(f"unknown [usage].source: {mode!r}")
+def _account_usage_source(settings: Any, queue_path: Path, account: Any) -> UsageSource:
+    """The usage source of ``account``, built by its backend (ADR-0045)."""
+    return backend_of(settings, account.name).usage_source(settings, queue_path, account.config_dir)
 
 
 def _build_usage_source(
@@ -167,7 +97,7 @@ def _build_usage_source(
 ) -> UsageSource:
     """Pick a UsageSource based on ``settings.usage.source`` and account count.
 
-    One account: that account's source (:func:`_build_per_account_source`),
+    One account: that account's source (:func:`_account_usage_source`),
     read from its own ``config_dir``. With no ``[[accounts]]`` the loader
     makes a ``default`` account from ``[claude].config_dir``, so a legacy
     TOML reads that as before; with one explicit ``[[accounts]]`` entry,
@@ -187,12 +117,11 @@ def _build_usage_source(
     """
     accounts = settings.accounts  # type: ignore[attr-defined]
     if len(accounts) == 1:
-        return _build_per_account_source(settings, queue_path, accounts[0].config_dir)
+        return _account_usage_source(settings, queue_path, accounts[0])
 
     # Multi-account: one inner source per account.
     per_account: dict[str, UsageSource] = {
-        acct.name: _build_per_account_source(settings, queue_path, acct.config_dir)
-        for acct in accounts
+        acct.name: _account_usage_source(settings, queue_path, acct) for acct in accounts
     }
     # Local import to keep the CLI module's import graph slim.
     from claude_task_runner.usage.multi_account_source import MultiAccountUsageSource

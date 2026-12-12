@@ -62,12 +62,14 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
-from typing import IO
+from typing import IO, Any
 
 from claude_task_runner import process_signals
+from claude_task_runner.backends.base import Backend, BackendUnavailable, SpawnRequest
+from claude_task_runner.backends.claude import ClaudeBackend
 from claude_task_runner.clock import Clock, utc_from_timestamp
 from claude_task_runner.config.linux_user import current_username as _resolve_self_user
-from claude_task_runner.config.paths import ConfigDirError, TaskPathError, existing_config_dir
+from claude_task_runner.config.paths import TaskPathError
 from claude_task_runner.config.schema import (
     DEFAULT_DEFERRAL_MAX_COOLDOWN_S,
     DispatchSettings,
@@ -106,6 +108,12 @@ from claude_task_runner.runner.stream import (
     parse_lines,
 )
 
+ParseLines = Callable[..., Iterator[Any]]
+"""``Backend.parse_lines``: ``(lines, *, summary) -> events``."""
+
+_DEFAULT_BACKEND: Backend = ClaudeBackend()
+"""The backend of a caller that names none: the runner's original, ``claude``."""
+
 logger = logging.getLogger(__name__)
 
 # After this many heartbeat-persist failures within a single dispatch
@@ -141,57 +149,6 @@ class DispatchOutcome:
     summary: StreamSummary
 
 
-# Bash patterns that an autonomous extraction agent must be able to
-# run end-to-end without an interactive operator. ``--permission-mode
-# acceptEdits`` only auto-grants Write/Edit; shell commands still
-# require either a per-invocation interactive grant (impossible in
-# ``--print`` mode) or an explicit allow pattern at session start.
-#
-# Without these, the Lowe 2009 omalizumab agent (observed 2026-05-21)
-# completed Phases 1-5 — read source PDFs, drafted the model + vignette,
-# wrote NEWS.md, wrote the operator-handoff report — then hit "Claude
-# requested permissions to run this command" prompts on the Phase 6
-# steps (``Rscript -e 'nlmixr2lib::buildModelDb()'``, ``git add ...``,
-# ``git commit``, ``git push``) and exited via ``end_turn`` with the
-# work uncommitted and unpushed. The operator then had to rebase,
-# regen registry artifacts, commit, and push by hand — wasteful and
-# defeats the autonomous-dispatch design.
-#
-# The list is conservative: enumerated explicit prefixes only, no
-# wildcards alone (would gate the whole tool). Add patterns here if
-# a queue regularly needs another command; this list is what every
-# dispatched agent sees by default.
-_DEFAULT_BASH_ALLOW_PATTERNS: tuple[str, ...] = (
-    # Version control. Read-only (status, log, diff, branch) and
-    # write (add, commit, push, fetch, rebase, restore) are all here.
-    "Bash(git *)",
-    # R script invocations: package building (``Rscript -e
-    # 'devtools::load_all(); buildModelDb()'``), vignette render
-    # (``Rscript -e 'rmarkdown::render(...)'``), convention check
-    # (``Rscript -e 'nlmixr2lib::checkModelConventions(...)'``), and
-    # the full check pipeline (``Rscript -e 'devtools::check()'``).
-    "Bash(Rscript *)",
-    "Bash(R *)",
-    # Build orchestration (``make check`` etc.).
-    "Bash(make *)",
-)
-
-
-def _bash_allow_settings_json() -> str:
-    """Build the ``--settings`` JSON string used to widen permissions.
-
-    Returns a JSON document (as a string) with a single
-    ``permissions.allow`` list. Claude Code merges this with any
-    project-local ``settings.local.json``, so per-repo allow lists
-    remain in effect — these are the strictly additional patterns
-    the runner injects on every dispatch.
-    """
-    import json as _json
-
-    payload = {"permissions": {"allow": list(_DEFAULT_BASH_ALLOW_PATTERNS)}}
-    return _json.dumps(payload, separators=(",", ":"))
-
-
 def build_argv(
     task: Task,
     plan: SpawnPlan,
@@ -199,79 +156,21 @@ def build_argv(
     claude_executable: str = "claude",
     add_dirs: list[Path] | None = None,
 ) -> list[str]:
-    """Build the argv for ``subprocess.Popen``.
+    """The ``claude`` worker's argv: :meth:`backends.claude.ClaudeBackend.build_argv`.
 
-    Always emits ``--print --output-format=stream-json --verbose`` (the
-    combination that produces the NDJSON we parse). The ``--verbose``
-    flag is required by the claude CLI when ``--print`` is paired with
-    stream-json output.
-
-    Always emits ``--effort <task.effort>`` too. ``claude`` does not fail
-    on an effort it does not know; it warns on stderr and uses its default,
-    so the level must be one the CLI accepts. ``[effort_levels]`` is what
-    guarantees that: the supervisor parks a task whose (model, effort) it
-    rejects, and the doctor's ``effort_levels_cli`` check tries every
-    configured level against the installed CLI.
-
-    ``add_dirs`` (when non-empty) widens the spawned agent's sandbox
-    beyond its cwd; each path is forwarded as ``--add-dir <path>``.
-    The caller resolves the list via :mod:`runner.add_dirs` so that
-    the queue dir is always present and per-task entries are
-    validated.
-
-    A ``--settings`` JSON is always emitted to grant the
-    ``Bash(git *)``, ``Bash(Rscript *)``, ``Bash(R *)``, and
-    ``Bash(make *)`` permissions — without these the autonomous
-    agent can read sources and write files but cannot run the Phase 4
-    convention check, the Phase 5 vignette render, or the Phase 6
-    git commit + push, so it exits via ``end_turn`` with the work
-    on disk but uncommitted. See ``_DEFAULT_BASH_ALLOW_PATTERNS``
-    for the full list and rationale.
+    Kept so callers and tests that build one attempt's argv directly do not
+    change. The dispatcher builds argv through the account's backend
+    (:func:`_task_spawn`).
     """
-    argv: list[str] = [
-        claude_executable,
-        "--print",
-        "--output-format=stream-json",
-        "--verbose",
-        # Autonomous dispatch can't honour interactive permission grants;
-        # the default permission policy in ``--print`` mode blocks every
-        # first-time Write/Edit/Bash-redirect with "Claude requested
-        # permissions to write to <path>, but you haven't granted it yet".
-        # ``acceptEdits`` auto-grants file edits (Write/Edit and bash
-        # redirects within the allowed-dir scope) while still gating
-        # destructive shell operations and out-of-scope paths. Without
-        # this flag the agent reads sources, drafts the model in
-        # conversation, and exits cleanly via ``end_turn_no_output``
-        # because every Write attempt was blocked (observed 2026-05-21
-        # with task ``130-lowe_2009_omalizumab``).
-        "--permission-mode",
-        "acceptEdits",
-        # See ``_DEFAULT_BASH_ALLOW_PATTERNS`` for why this is always set.
-        "--settings",
-        _bash_allow_settings_json(),
-    ]
-    if task.model:
-        argv.extend(["--model", task.model])
-    # The task's effort, which the supervisor has already checked against
-    # [effort_levels] (ADR-0010). Always passed, resumes included: without it
-    # claude runs at its per-model default (medium for claude-opus-5-5 in
-    # Claude Code 2.1.281), whatever the task asks for.
-    argv.extend(["--effort", task.effort])
-    if task.allowed_tools:
-        argv.extend(["--allowedTools", ",".join(task.allowed_tools)])
-    for extra_dir in add_dirs or []:
-        argv.extend(["--add-dir", str(extra_dir)])
-    if plan.strategy is ResumeStrategy.RESUME and plan.session_id:
-        argv.extend(["--resume", plan.session_id])
-    argv.extend(plan.extra_args)
-    # The "--" separator is required: Claude's CLI parses --allowedTools as
-    # variadic (<tools...>), so without an explicit terminator it greedily
-    # consumes the trailing positional prompt as another tool name and the
-    # subprocess errors out with "Input must be provided either through stdin
-    # or as a prompt argument when using --print".
-    argv.append("--")
-    argv.append(plan.prompt)
-    return argv
+    return ClaudeBackend().build_argv(
+        SpawnRequest(
+            task=task,
+            plan=plan,
+            executable=claude_executable,
+            add_dirs=list(add_dirs or []),
+            config_dir="",
+        )
+    )
 
 
 def _read_lines(stream: Iterable[str | None]) -> Iterable[str | None]:
@@ -517,7 +416,7 @@ def _log_backlog(path: Path) -> tuple[list[bytes], int]:
     return io.BytesIO(data[:end]).readlines(), end
 
 
-def _reparse_stdout_file(path: Path) -> StreamSummary:
+def _reparse_stdout_file(path: Path, parse: ParseLines = parse_lines) -> StreamSummary:
     """Re-parse the complete stdout log into a fresh :class:`StreamSummary`.
 
     Used by the file-backed finalize so the summary reflects every event
@@ -531,7 +430,7 @@ def _reparse_stdout_file(path: Path) -> StreamSummary:
     summary = StreamSummary()
     try:
         with open(path, encoding="utf-8", errors="replace") as handle:
-            for _ in parse_lines(handle, summary=summary):
+            for _ in parse(handle, summary=summary):
                 pass
     except OSError as exc:
         logger.warning("could not re-read stdout log %s for finalize: %s", path, exc)
@@ -1164,6 +1063,7 @@ def _dispatch_loop(
     session_persist_fn: Callable[[str], None] | None = None,
     backlog: Iterable[str | bytes] = (),
     backlog_written_at: datetime | None = None,
+    parse: ParseLines = parse_lines,
 ) -> tuple[StreamSummary, caps_mod.CapViolation | None]:
     """Run the consume-and-monitor loop until the stream ends or we kill it.
 
@@ -1318,11 +1218,11 @@ def _dispatch_loop(
         terminate()
         return True
 
-    for _event in parse_lines(backlog, summary=summary):
+    for _event in parse(backlog, summary=summary):
         if _after_an_event():
             return summary, cap_kill.violation
 
-    for _event in parse_lines(_lines_until_a_time_cap(), summary=summary):
+    for _event in parse(_lines_until_a_time_cap(), summary=summary):
         # Every typed event ticks the in-memory heartbeat; the
         # in-process kill check below uses the un-coalesced value so a
         # KILL fires as soon as the threshold is crossed, even when the
@@ -2198,8 +2098,13 @@ def dispatch(
     adopt_workers: bool = False,
     spawn_gate: SpawnGate | None = None,
     on_park: Callable[[TaskState, str], None] | None = None,
+    backend: Backend | None = None,
 ) -> DispatchOutcome:
     """Run one attempt for ``task`` and return the resulting state delta.
+
+    ``backend`` is the agent CLI the account runs (ADR-0045); ``None`` is
+    ``claude``. ``claude_executable`` and ``claude_config_dir`` keep their names
+    and mean the backend's executable and the account's state root.
 
     Side effects (when ``persist_state=True``, the default):
 
@@ -2258,6 +2163,7 @@ def dispatch(
     # the checks run before the ``running`` write below, and a process that
     # fails to start after it replaces that write, so no task is left
     # ``running`` with no worker.
+    backend = backend if backend is not None else _DEFAULT_BACKEND
     unstartable = _UnstartableContext(
         task=task,
         state=state,
@@ -2269,11 +2175,13 @@ def dispatch(
         account=account,
     )
     if shutil.which(claude_executable) is None:
-        return _defer_unstartable(unstartable, f"claude binary not found: {claude_executable}")
+        return _defer_unstartable(
+            unstartable, f"{backend.name} binary not found: {claude_executable}"
+        )
     # The account's checks run before the pre-dispatch hook, so an account
     # that cannot start a worker does not run the hook for every task.
     try:
-        spawn_env, sudo_prefix = _account_spawn(claude_config_dir, linux_user)
+        spawn_env, sudo_prefix = _account_spawn(backend, claude_config_dir, linux_user)
     except Exception as exc:
         return _defer_unstartable(unstartable, exc)
 
@@ -2353,6 +2261,7 @@ def dispatch(
             claude_executable=claude_executable,
             claude_config_dir=claude_config_dir,
             sudo_prefix=sudo_prefix,
+            backend=backend,
         )
     except Exception as exc:
         return _defer_unstartable(unstartable, exc)
@@ -2624,6 +2533,7 @@ def dispatch(
             summary=summary,
             cap_kill=cap_kill,
             session_persist_fn=session_persist_fn,
+            parse=backend.parse_lines,
         )
     except Exception as exc:
         # Escaping here would leave the worker running unsupervised and its
@@ -2688,7 +2598,7 @@ def dispatch(
         # flush. Reparsing the whole file into a new ``StreamSummary``
         # (rather than appending to the loop's) keeps cumulative usage
         # counted exactly once.
-        summary = _reparse_stdout_file(stdout_log_path)
+        summary = _reparse_stdout_file(stdout_log_path, backend.parse_lines)
         stderr_tail = _read_stderr_tail(stderr_log_path)
     else:
         if loop_error is None and process.returncode is None:
@@ -2718,7 +2628,7 @@ def dispatch(
         if stdout_remainder:
             # Split at newlines only: splitlines() also splits at U+2028 and
             # the other line separators a JSON string may hold unescaped.
-            for _ in parse_lines(stdout_remainder.split("\n"), summary=summary):
+            for _ in backend.parse_lines(stdout_remainder.split("\n"), summary=summary):
                 pass
         stderr_tail = (stderr or "")[-500:] if stderr else ""
 
@@ -2801,8 +2711,12 @@ def adopt_worker(
     account: str | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     on_park: Callable[[TaskState, str], None] | None = None,
+    backend: Backend | None = None,
 ) -> DispatchOutcome:
     """Monitor a worker this supervisor did NOT spawn, to completion.
+
+    ``backend`` is the one that wrote the worker's stream log (``None``:
+    ``claude``); it reads the log back.
 
     ADR-0025 startup adoption. Given a ``state`` that is ``"running"``
     with a live ``pid`` and a present ``log_path``, this re-attaches to
@@ -2958,6 +2872,7 @@ def adopt_worker(
             heartbeat_persist_fn=_persist_heartbeat,
             cap_kill=cap_kill,
             session_persist_fn=_persist_session,
+            parse=(backend if backend is not None else _DEFAULT_BACKEND).parse_lines,
             backlog=backlog,
             backlog_written_at=_last_log_write_at(
                 log_path,
@@ -2993,7 +2908,9 @@ def adopt_worker(
     # The tailer exits once the pid is gone; re-read the full log so the
     # summary reflects the worker's final flush (the live tailer may stop
     # one read short of the terminal result event).
-    summary = _reparse_stdout_file(log_path)
+    summary = _reparse_stdout_file(
+        log_path, (backend if backend is not None else _DEFAULT_BACKEND).parse_lines
+    )
     stderr_tail = _read_stderr_tail(_stderr_path_for_stdout_log(log_path))
     finished_at = clock.now()
 
@@ -3026,8 +2943,12 @@ def finalize_exited_worker(
     account: str | None = None,
     require_result: bool = True,
     cap_violation: caps_mod.CapViolation | None = None,
+    backend: Backend | None = None,
 ) -> DispatchOutcome | None:
     """Record the run of a file-backed worker that exited with no supervisor watching.
+
+    ``backend`` is the one that wrote the worker's stream log (``None``:
+    ``claude``); it reads the log back.
 
     ADR-0025 startup adoption covers a worker that is still alive when the
     next supervisor starts. A worker can also *finish* in the restart gap:
@@ -3054,7 +2975,13 @@ def finalize_exited_worker(
     stopped the worker at its cap passes ``cap_violation``.
     """
     log_path = Path(state.log_path) if state.log_path is not None else None
-    summary = _reparse_stdout_file(log_path) if log_path is not None else StreamSummary()
+    summary = (
+        _reparse_stdout_file(
+            log_path, (backend if backend is not None else _DEFAULT_BACKEND).parse_lines
+        )
+        if log_path is not None
+        else StreamSummary()
+    )
     if require_result and summary.final_result is None:
         return None
 
@@ -3569,79 +3496,48 @@ def _finalize_state(
 
 
 def _account_spawn(
-    claude_config_dir: str, linux_user: str | None
+    backend: Backend, config_dir: str, linux_user: str | None
 ) -> tuple[dict[str, str] | None, list[str]]:
     """The worker's environment (``None``: the supervisor's) and the
     ``sudo`` prefix of its command line (empty: none), for its account.
 
     Raises :class:`DispatchError` when the account cannot start a worker:
-    its ``CLAUDE_CONFIG_DIR`` cannot be expanded, does not exist or cannot
-    be checked, or its ``linux_user`` needs ``sudo`` and it is not on
-    PATH. :func:`config.loader.resolve_accounts` already keeps such an
-    account from being chosen; this is the check at the moment of the
-    dispatch. :func:`dispatch` makes it before the pre-dispatch hook runs.
+    the backend refuses its state root (for ``claude``, its
+    ``CLAUDE_CONFIG_DIR`` cannot be expanded, does not exist or cannot be
+    checked), or its ``linux_user`` needs ``sudo`` and it is not on PATH.
+    :func:`config.loader.resolve_accounts` already keeps such an account from
+    being chosen; this is the check at the moment of the dispatch.
+    :func:`dispatch` makes it before the pre-dispatch hook runs.
     """
-    # Build the subprocess env. When `claude_config_dir` is set (per-queue
-    # config selects a non-default Claude account, e.g. ~/.claude_personal),
-    # propagate it via CLAUDE_CONFIG_DIR so the dispatched `claude --print`
-    # subprocess reads the same credentials the supervisor's /usage capture
-    # uses. Without this, the supervisor sees personal-account utilization
-    # while every dispatched task hits the default ~/.claude account --
-    # which may be at a different / depleted quota.
-    #
-    # PR 14: when the account is on a long-lived OAuth token (file at
-    # `<config_dir>/oauth-token`, produced by `claude setup-token`),
-    # also export `CLAUDE_CODE_OAUTH_TOKEN` so the CLI bypasses
-    # `.credentials.json` and uses the long-lived bearer instead. This
-    # is the same env-var contract documented for GitHub Actions; the
-    # CLI honours it as the auth source when present. The file lookup
-    # is shared with `ApiUsageSource` (PR 14) so the supervisor's
-    # usage capture and the dispatched subprocess always agree on which
-    # token is in use for an account.
-    spawn_env: dict[str, str] | None = None
-    if claude_config_dir:
-        try:
-            config_path = existing_config_dir(claude_config_dir)
-        except ConfigDirError as exc:
-            raise DispatchError(str(exc)) from exc
-        spawn_env = {**os.environ, "CLAUDE_CONFIG_DIR": str(config_path)}
-        # Local import — keeps `oauth_token_file` out of the dispatcher's
-        # cold-start path for single-account / pre-PR-14 deployments.
-        from claude_task_runner.usage.oauth_token_file import read_long_lived_token
-
-        long_lived = read_long_lived_token(claude_config_dir)
-        if long_lived is not None:
-            spawn_env["CLAUDE_CODE_OAUTH_TOKEN"] = long_lived
+    # The variables the backend adds for this account (``claude``:
+    # CLAUDE_CONFIG_DIR, and the long-lived OAuth token of an account that has
+    # one), so the dispatched subprocess reads the same credentials the
+    # supervisor's quota read uses. Without them every dispatched task would hit
+    # the default account, which may be at a different or depleted quota.
+    try:
+        additions = backend.account_env(config_dir)
+    except BackendUnavailable as exc:
+        raise DispatchError(str(exc)) from exc
+    spawn_env: dict[str, str] | None = {**os.environ, **additions} if additions else None
 
     # Multi-Linux-user dispatch: when the resolved account has a
     # `linux_user` set and it differs from the supervisor's own user,
-    # wrap argv with `sudo -n -u <linux_user> env CLAUDE_CONFIG_DIR=...`.
+    # wrap argv with `sudo -n -u <linux_user> env <VAR>=...`.
     # The doctor's check_account_sudo runs `sudo -n -u <linux_user>
     # /bin/true` as a precondition at startup, so we don't re-check
     # here; -n keeps a misconfigured run from hanging on a password
     # prompt. ENV inheritance across sudo's user transition needs the
     # explicit ``env`` wrapper because sudo defaults strip the
-    # supervisor's environment from the target's session.
+    # supervisor's environment from the target's session, the long-lived
+    # OAuth token included.
     prefix: list[str] = []
     if linux_user and _resolve_self_user() != linux_user:
         sudo_path = shutil.which("sudo")
         if sudo_path is None:
             raise DispatchError(f"linux_user={linux_user!r} requested but sudo not on PATH")
-        env_pairs: list[str] = []
-        if spawn_env is not None:
-            env_pairs.append(f"CLAUDE_CONFIG_DIR={spawn_env['CLAUDE_CONFIG_DIR']}")
-            # PR 14: propagate the long-lived OAuth token across the
-            # sudo boundary too — sudo's default env_reset would strip
-            # CLAUDE_CODE_OAUTH_TOKEN. Without this the per-account
-            # token would only affect the supervisor's own dispatches,
-            # not the multi-Linux-user spawn (PR 3) target shells.
-            if "CLAUDE_CODE_OAUTH_TOKEN" in spawn_env:
-                env_pairs.append(f"CLAUDE_CODE_OAUTH_TOKEN={spawn_env['CLAUDE_CODE_OAUTH_TOKEN']}")
-        # Propagate explicit env via `env` so sudo's default
-        # env_reset behaviour doesn't drop CLAUDE_CONFIG_DIR.
         prefix = [sudo_path, "-n", "-u", linux_user]
-        if env_pairs:
-            prefix.extend(["env", *env_pairs])
+        if additions:
+            prefix.extend(["env", *(f"{name}={value}" for name, value in additions.items())])
         # Once the subprocess transitions to <linux_user>, the
         # supervisor's own env stops mattering — the env=... arg to
         # Popen below would only apply to the sudo invocation itself.
@@ -3659,9 +3555,10 @@ def _task_spawn(
     claude_executable: str,
     claude_config_dir: str,
     sudo_prefix: list[str],
+    backend: Backend,
 ) -> tuple[list[str], list[Path]]:
     """The worker's argv, behind ``sudo_prefix``, and its ``--add-dir``
-    list, with the target ``.claude.json`` prepared for the task.
+    list, with the account prepared for the task.
 
     Raises :class:`DispatchError` when the task's ``working_dir`` cannot
     be expanded. :func:`dispatch` calls it after the pre-dispatch hook,
@@ -3678,23 +3575,22 @@ def _task_spawn(
         queue_dir,
         auto_detect=auto_detect,
     )
-    argv = build_argv(
-        task,
-        plan,
-        claude_executable=claude_executable,
-        add_dirs=resolved_add_dirs,
+    argv = backend.build_argv(
+        SpawnRequest(
+            task=task,
+            plan=plan,
+            executable=claude_executable,
+            add_dirs=resolved_add_dirs,
+            config_dir=claude_config_dir,
+        )
     )
 
-    # Pre-trust the task's working_dir (and mark onboarding complete) in the
-    # target .claude.json. Idempotent — only writes when a flag changes.
-    # ``--print`` mode doesn't paint the TUI trust prompt, but the trust
-    # state is still consulted; without this entry a fresh config_dir can
-    # bounce the dispatch on first use.
-    from claude_task_runner.claude_init import ensure_initialized as _ensure_claude_init
-
+    # The backend's per-run setup of the account for the task's working_dir
+    # (``claude``: pre-trust it and mark onboarding complete in the account's
+    # .claude.json, idempotently; see ADR-0019).
     _trust_dir = task.working_dir if task.working_dir else Path.cwd()
     try:
-        _ensure_claude_init(claude_config_dir or None, _trust_dir)
+        backend.prepare(claude_config_dir, _trust_dir)
     except TaskPathError as exc:
         raise DispatchError(str(exc)) from exc
 

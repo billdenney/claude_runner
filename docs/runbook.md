@@ -576,6 +576,23 @@ that status after its questions are answered, until it runs again.
 2. Walk through them; each click resolves one (no typing needed for the
    common case).
 
+## The doctor says `backends` is out of date
+
+**Symptom:** `claude-task-runner doctor` warns that the installed entry-point
+metadata lacks the built-in backend `claude`.
+
+**Cause:** the package was updated (`git pull` on an editable install, or a copy
+over the installed files) without being reinstalled. Python records a package's
+entry points when it is installed. The runner loads its built-in backends from a
+table that matches `pyproject.toml`, so nothing stops, but a backend that a plugin
+package registers is found only from fresh metadata.
+
+**Steps:**
+1. Reinstall the package the way it was installed: `pipx reinstall
+   claude-task-runner`, or `pip install -e .` in the checkout for an editable
+   install.
+2. Restart the supervisor, and run `claude-task-runner doctor` again.
+
 ## A task stays `deferred`
 
 **Symptom:** `claude-task-runner queue states --status deferred` lists a
@@ -592,6 +609,13 @@ task that does not run.
      task's (model, effort) pair (ADR-0010). Fix the task's model or effort,
      or add the pair to `[effort_levels]` and send the supervisor SIGHUP.
      The task goes back to `pending` on the next tick.
+   - `no backend can serve this task:` — the backend of the account the task was
+     dispatched to cannot give a capability the task needs (`needs_capabilities`,
+     which defaults to `skills` and `git_guard`), and the reason names it and why
+     (ADR-0045). The task is never run without it. Give the capability to the
+     backend, or set `needs_capabilities` in the task file to what it really
+     needs (an empty list for a task that needs neither). It goes back to
+     `pending` on the next tick.
    - `missing dependency:` — the task's `depends_on` names a task id that
      has no task file in `todo/` and whose state is not `completed`,
      `running` or `possibly_hung`, so it can never complete (ADR-0036).

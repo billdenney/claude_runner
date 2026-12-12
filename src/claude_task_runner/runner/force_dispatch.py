@@ -53,6 +53,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from claude_task_runner.backends.routing import backend_of, capability_refusal
 from claude_task_runner.config.loader import AccountResolution, resolve_accounts
 from claude_task_runner.queue.schema import Task, TaskState
 from claude_task_runner.queue.store import (
@@ -712,6 +713,15 @@ def dispatch_synchronously(
         raise ForceDispatchError(f"task {task.id}: {pick.reason}")
     picked = pick.account
 
+    backend = backend_of(settings, picked.name)
+    if backend.name != "claude":
+        # The caller's executable is ``[claude].executable`` (or a test's shim);
+        # another backend is started from its own settings.
+        claude_executable = backend.default_executable(settings)
+    refusal = capability_refusal(backend, task, picked.config_dir, settings)
+    if refusal is not None:
+        raise ForceDispatchError(f"task {task.id}: {refusal}")
+
     plan = plan_next_spawn(task, state, settings=settings.session, config_dir=picked.config_dir)
     outcome = dispatcher_mod.dispatch(
         task=task,
@@ -726,5 +736,6 @@ def dispatch_synchronously(
         claude_config_dir=picked.config_dir,
         linux_user=picked.linux_user,
         account=picked.name,
+        backend=backend,
     )
     return outcome.new_state

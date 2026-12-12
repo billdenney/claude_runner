@@ -1,0 +1,138 @@
+"""Finding and loading backends (ADR-0045).
+
+A backend is a class that implements :class:`~claude_task_runner.backends.base.Backend`
+and is registered in the ``claude_task_runner.backends`` entry-point group. The
+built-ins are registered there by this package's own ``pyproject.toml``, the way a
+third-party package registers its own, so a new service is one package with one
+entry and no core edit::
+
+    [project.entry-points."claude_task_runner.backends"]
+    myservice = "my_package.backend:MyBackend"
+
+Two properties keep this safe to deploy:
+
+* **A stale install keeps working.** An editable install records its entry points
+  when it is installed, so a supervisor restarted on newer code without a reinstall
+  would find no ``claude`` backend. :data:`BUILTIN_SPECS` lists the built-ins' specs
+  too, and names the metadata lacks are taken from it. A test fails if the two
+  differ, and the doctor warns (:func:`stale_builtins`).
+* **A bad plugin fails alone.** A backend is imported when an account names it or
+  the doctor lists backends. One that cannot be imported, does not implement the
+  interface, or declares another ``api_version`` raises :class:`BackendLoadError`
+  naming the distribution; accounts on other backends are unaffected.
+"""
+
+from __future__ import annotations
+
+import importlib
+from dataclasses import dataclass
+from importlib import metadata
+
+from claude_task_runner.backends.base import Backend, check_backend
+
+GROUP = "claude_task_runner.backends"
+"""The entry-point group a backend registers in."""
+
+BUILTIN_SPECS: dict[str, str] = {
+    "claude": "claude_task_runner.backends.claude:ClaudeBackend",
+}
+"""The built-in backends, as they are registered in ``pyproject.toml``."""
+
+BUILTIN_DISTRIBUTION = "claude-task-runner"
+"""The distribution that registers the built-ins."""
+
+
+class BackendLoadError(RuntimeError):
+    """A backend could not be found or loaded; the message names where it came from."""
+
+
+@dataclass(frozen=True)
+class BackendSpec:
+    """Where a backend comes from: its name, ``module:attribute`` and distribution."""
+
+    name: str
+    value: str
+    distribution: str
+    """The distribution that registered it, or ``"<built-in table>"`` for a
+    built-in the installed metadata lacks."""
+
+
+_loaded: dict[str, Backend] = {}
+
+
+def reset() -> None:
+    """Forget the backends loaded so far (tests that change the registered set)."""
+    _loaded.clear()
+
+
+def specs() -> dict[str, BackendSpec]:
+    """Every registered backend, by name.
+
+    The entry-point metadata first, then the built-ins it lacks. Two
+    distributions registering one name is a :class:`BackendLoadError` naming both.
+    """
+    found: dict[str, BackendSpec] = {}
+    for entry in metadata.entry_points(group=GROUP):
+        dist = entry.dist.name if entry.dist is not None else "<unknown distribution>"
+        spec = BackendSpec(name=entry.name, value=entry.value, distribution=dist)
+        earlier = found.get(entry.name)
+        if earlier is not None and earlier.value != spec.value:
+            raise BackendLoadError(
+                f"backend {entry.name!r} is registered twice: {earlier.value} by "
+                f"{earlier.distribution} and {spec.value} by {spec.distribution}"
+            )
+        found[entry.name] = spec
+    for name, value in BUILTIN_SPECS.items():
+        found.setdefault(name, BackendSpec(name=name, value=value, distribution="<built-in table>"))
+    return found
+
+
+def stale_builtins() -> list[str]:
+    """The built-in backends the installed entry-point metadata does not list.
+
+    Non-empty means the package was updated without being reinstalled; the
+    backends still load, from :data:`BUILTIN_SPECS`.
+    """
+    registered = {entry.name for entry in metadata.entry_points(group=GROUP)}
+    return sorted(name for name in BUILTIN_SPECS if name not in registered)
+
+
+def backend_names() -> list[str]:
+    """The names of the registered backends, sorted."""
+    return sorted(specs())
+
+
+def load_backend(name: str) -> Backend:
+    """The backend registered as ``name``, loaded once.
+
+    Raises :class:`BackendLoadError` for a name nothing registers (listing those
+    that are registered), a spec that does not import, and a class that does not
+    implement the interface.
+    """
+    cached = _loaded.get(name)
+    if cached is not None:
+        return cached
+    registered = specs()
+    spec = registered.get(name)
+    if spec is None:
+        raise BackendLoadError(
+            f"no backend named {name!r} is registered; the backends are: "
+            f"{', '.join(sorted(registered))}"
+        )
+    where = f"{spec.value} ({spec.distribution})"
+    module_name, _, attribute = spec.value.partition(":")
+    try:
+        cls = getattr(importlib.import_module(module_name), attribute)
+        instance = cls()
+    except Exception as exc:
+        raise BackendLoadError(f"backend {name!r} from {where} did not load: {exc!r}") from exc
+    try:
+        backend = check_backend(instance, source=where)
+    except TypeError as exc:
+        raise BackendLoadError(str(exc)) from exc
+    if backend.name != name:
+        raise BackendLoadError(
+            f"backend registered as {name!r} from {where} calls itself {backend.name!r}"
+        )
+    _loaded[name] = backend
+    return backend

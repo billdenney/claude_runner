@@ -159,6 +159,7 @@ def _account_row(
     dp = policy.dispatch_pct
     return {
         "name": acct.name,
+        "backend": acct.backend,
         "config_dir": acct.config_dir,
         "linux_user": acct.linux_user,
         "policy_error": None,
@@ -207,6 +208,7 @@ def _broken_row(
     """
     return {
         "name": decl.name,
+        "backend": decl.backend,
         "config_dir": decl.config_dir,
         "linux_user": decl.linux_user,
         "policy_error": broken.error,
@@ -337,6 +339,9 @@ def _print_account(
         util_5h_s = f"{util_5h}%"
     util_w_s = f"{row['last_weekly_util_pct']}%" if row["state"] is not None else "—"
     console.print(literal(styled(decl.name, "bold"), paused_tag))
+    if decl.backend != "claude":
+        # A claude-only queue's listing stays as it was.
+        console.print(literal("  backend:         ", decl.backend))
     console.print(literal("  config_dir:      ", decl.config_dir or "(default ~/.claude)"))
     if decl.linux_user:
         console.print(literal("  linux_user:      ", decl.linux_user))

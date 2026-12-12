@@ -1760,6 +1760,15 @@ def test_check_watchdog_cron_queue_behind_an_unsearchable_directory(
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture
+def fresh_install() -> Iterator[None]:
+    """The installed entry-point metadata lists the built-in backends, as a fresh
+    install's does (an editable install made before they existed does not, and the
+    doctor then adds a ``backends`` warning)."""
+    with patch("claude_task_runner.backends.registry.stale_builtins", return_value=[]):
+        yield
+
+
 def test_all_checks_returns_runnable_callables(settings: Settings, queue_dir: Path) -> None:
     checks = list(all_checks(settings, queue_dir))
     # 15 checks as of multi-account PR1 (added accounts, legacy,
@@ -1788,6 +1797,7 @@ _QUEUE_CHECKS = [
 """The checks that read the queue's files, in battery order."""
 
 
+@pytest.mark.usefixtures("fresh_install")
 def test_all_checks_missing_queue_leaves_out_the_queue_checks(
     settings: Settings, tmp_path: Path, watchdog_home: Path
 ) -> None:
@@ -1817,6 +1827,7 @@ def test_all_checks_missing_queue_leaves_out_the_queue_checks(
     assert not gone.exists()
 
 
+@pytest.mark.usefixtures("fresh_install")
 def test_all_checks_existing_queue_runs_the_queue_checks(
     settings: Settings, queue_dir: Path, tmp_path: Path, watchdog_home: Path
 ) -> None:

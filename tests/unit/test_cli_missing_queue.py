@@ -329,7 +329,12 @@ class TestMissingQueue:
         queue = tmp_path / "gone" / "queue"
         # effort_levels_cli would otherwise run the machine's own claude.
         silent = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
-        with patch("claude_task_runner.doctor.checks._run_claude_version", return_value=silent):
+        with (
+            patch("claude_task_runner.doctor.checks._run_claude_version", return_value=silent),
+            # A fresh install's metadata lists the built-in backends; an editable
+            # install older than that makes the doctor add a `backends` warning.
+            patch("claude_task_runner.backends.registry.stale_builtins", return_value=[]),
+        ):
             result = _run(("doctor",), queue, tmp_path, "--json")
         assert result.exit_code == 1, result.output
         payload = json.loads(result.stdout)

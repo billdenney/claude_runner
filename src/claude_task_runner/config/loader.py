@@ -622,6 +622,7 @@ def resolve_accounts(settings: Settings) -> AccountResolution:
                 name=acct.name,
                 config_dir=acct.config_dir,
                 linux_user=acct.linux_user,
+                backend=acct.backend,
                 policy=policy,
             )
         )

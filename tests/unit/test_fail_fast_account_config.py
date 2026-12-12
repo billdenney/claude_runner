@@ -52,7 +52,8 @@ from ._concurrency_fixtures import (
     write_account_cap,
 )
 
-SUPERVISOR_CMD_LOGGER = "claude_task_runner.cli.supervisor_cmd"
+# The usage source is built by the account's backend, which logs the warning.
+SUPERVISOR_CMD_LOGGER = "claude_task_runner.backends.claude"
 
 BAD_TOML = "max_concurrency 5\n"
 PARSE_ERROR = "Expected '=' after a key in a key/value pair (at line 1, column 17)"

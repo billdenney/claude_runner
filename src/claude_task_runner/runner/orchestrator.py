@@ -48,6 +48,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
+from claude_task_runner.backends.routing import backend_of, capability_refusal
 from claude_task_runner.once import first_time
 from claude_task_runner.queue.schema import RunRecord, Task, TaskHold, TaskState
 from claude_task_runner.queue.sidecar import list_open_sidecars
@@ -2175,6 +2176,18 @@ def _dispatch_one_safely(
         _park_deferred(queue_dir, task.id, state, effort_reason)
         return
 
+    backend = backend_of(settings, account)
+    if backend.name != "claude":
+        # The caller's executable is ``[claude].executable`` (or a test's shim);
+        # another backend is started from its own settings.
+        claude_executable = backend.default_executable(settings)
+    refusal = capability_refusal(backend, task, claude_config_dir, settings)
+    if refusal is not None:
+        reason = effort_levels_mod.NO_BACKEND_HOLD_PREFIX + str(refusal)
+        logger.warning("refusing to dispatch task %s: %s", task.id, reason)
+        _park_deferred(queue_dir, task.id, state, reason)
+        return
+
     unmet_reqs = readiness_mod.unmet_requirements(task, queue_dir)
     if unmet_reqs:
         logger.warning(
@@ -2212,6 +2225,7 @@ def _dispatch_one_safely(
             ),
             spawn_gate=spawn_gate,
             on_park=on_park,
+            backend=backend,
         )
     except Exception:
         logger.exception("dispatch failed for task %s", task.id)

@@ -1494,6 +1494,82 @@ def check_watchdog_installed(settings: Settings, queue_dir: Path) -> CheckResult
     )
 
 
+def _backends_in_use(settings: Settings) -> list[str]:
+    """The names of the backends the accounts use, ``claude`` first, then in declaration order."""
+    names = [acct.backend for acct in settings.accounts]
+    ordered = [n for n in ("claude",) if n in names]
+    ordered += [n for n in dict.fromkeys(names) if n != "claude"]
+    return ordered
+
+
+def check_backends(settings: Settings) -> CheckResult:
+    """Every backend an account uses loads, and the built-ins are registered (ADR-0045).
+
+    FAILs naming the account and the distribution when a backend cannot be loaded:
+    its package is not installed, does not import, or does not implement the
+    interface. WARNs when the installed entry-point metadata lacks a built-in
+    (the package was updated without being reinstalled); the built-ins still load,
+    from the table the registry keeps for that case.
+    """
+    from claude_task_runner.backends.registry import BackendLoadError, load_backend, stale_builtins
+
+    problems: list[str] = []
+    notes: list[str] = []
+    for name in _backends_in_use(settings):
+        try:
+            backend = load_backend(name)
+        except BackendLoadError as exc:
+            users = ", ".join(a.name for a in settings.accounts if a.backend == name)
+            problems.append(f"accounts {users}: {exc}")
+            continue
+        if name != "claude":
+            notes.append(f"{name} (prompts and files go to {backend.data_egress})")
+    if problems:
+        return CheckResult(
+            name="backends",
+            status=CheckStatus.FAIL,
+            detail=f"{len(problems)} backend(s) cannot be loaded",
+            remediation="\n".join(problems),
+        )
+    stale = stale_builtins()
+    if stale:
+        return CheckResult(
+            name="backends",
+            status=CheckStatus.WARN,
+            detail=f"the installed entry-point metadata lacks the built-in backend(s) {stale}",
+            remediation=(
+                "The package was updated without being reinstalled. The backends still "
+                "load, but a new plugin is found only from fresh metadata. Reinstall the "
+                "package (e.g. `pipx reinstall claude-task-runner`, or `pip install -e .` "
+                "for an editable install)."
+            ),
+        )
+    return CheckResult(
+        name="backends",
+        status=CheckStatus.PASS,
+        detail="; ".join(notes) if notes else "claude",
+    )
+
+
+def _backend_checks(settings: Settings) -> list[Callable[[], CheckResult]]:
+    """The checks of each backend an account uses, then the registry check when it has news.
+
+    A claude-only queue with a fresh install gets exactly the checks it always had.
+    """
+    from claude_task_runner.backends.registry import BackendLoadError, load_backend, stale_builtins
+
+    checks: list[Callable[[], CheckResult]] = []
+    in_use = _backends_in_use(settings)
+    if stale_builtins() or any(name != "claude" for name in in_use):
+        checks.append(lambda: check_backends(settings))
+    for name in in_use:
+        try:
+            checks.extend(load_backend(name).doctor_checks(settings))
+        except BackendLoadError:
+            continue  # check_backends reports it
+    return checks
+
+
 def all_checks(
     settings: Settings,
     queue_dir: Path,
@@ -1520,8 +1596,7 @@ def all_checks(
     an empty queue.
     """
     checks: list[Callable[[], CheckResult]] = [
-        lambda: check_claude_binary(settings),
-        lambda: check_effort_levels_cli(settings),
+        *_backend_checks(settings),
         lambda: check_accounts(settings),
         lambda: check_legacy_claude_config_dir(settings),
         lambda: check_account_policies(settings),

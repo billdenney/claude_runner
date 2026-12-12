@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 import zoneinfo
-from typing import Final, Literal
+from typing import Any, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -762,6 +762,12 @@ class AccountSettings(_StrictModel):
     this account. ``None`` (the default) spawns as the supervisor's
     own user."""
 
+    backend: str = "claude"
+    """Which agent CLI serves this account: a name registered in the
+    ``claude_task_runner.backends`` entry-point group (ADR-0045). A block with
+    no ``backend`` is ``claude``, so every existing queue TOML reads as before.
+    ``config_dir`` is the account's state root as the backend defines it."""
+
     @model_validator(mode="after")
     def _validate_name(self) -> AccountSettings:
         if not ACCOUNT_NAME_RE.match(self.name):
@@ -1029,6 +1035,7 @@ class ResolvedAccount(_StrictModel):
     name: str
     config_dir: str
     linux_user: str | None = None
+    backend: str = "claude"
     policy: AccountPolicy = Field(default_factory=AccountPolicy)
 
 
@@ -1140,6 +1147,11 @@ class Settings(_StrictModel):
     worktree_reclaim: WorktreeReclaimSettings = Field(default_factory=WorktreeReclaimSettings)
     """``[worktree_reclaim]`` block — reclaiming finished tasks' git
     worktrees (ADR-0034). Defaulted so pre-existing TOMLs keep parsing."""
+    backends: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    """``[backends.<name>]``: each backend's own settings (ADR-0045), kept as
+    tables until the backend validates its own. ``claude`` keeps the top-level
+    ``[claude]`` table; any other backend an account names must be switched on
+    with ``enabled = true`` here."""
     accounts: list[AccountSettings] = Field(default_factory=list)
     """One or more Claude accounts the supervisor may dispatch through.
 
@@ -1194,6 +1206,43 @@ class Settings(_StrictModel):
         dupes = sorted({n for n in names if names.count(n) > 1})
         if dupes:
             raise ValueError(f"duplicate account names: {dupes}")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_account_backends(self) -> Settings:
+        """Every account names a registered backend, and a backend other than
+        ``claude`` is switched on (ADR-0045).
+
+        ``[backends.<name>]`` for a name nothing registers is a typo and is
+        refused too. An account that uses a backend which is off is the operator
+        forgetting the explicit step that says this queue may use it: ``agy``
+        sends its input to Google.
+        """
+        # Local import: the registry reads entry-point metadata, which a settings
+        # model that never names a backend has no need to touch at import.
+        from claude_task_runner.backends.registry import backend_names
+
+        known = backend_names()
+        listed = ", ".join(known)
+        for table in self.backends:
+            if table not in known:
+                raise ValueError(
+                    f"[backends.{table}] names no registered backend; the backends are: {listed}"
+                )
+        for acct in self.accounts:
+            if acct.backend not in known:
+                raise ValueError(
+                    f"account {acct.name!r}: backend {acct.backend!r} is not registered; "
+                    f"the backends are: {listed}"
+                )
+            if (
+                acct.backend != "claude"
+                and self.backends.get(acct.backend, {}).get("enabled") is not True
+            ):
+                raise ValueError(
+                    f"account {acct.name!r} uses backend {acct.backend!r}, which is off: "
+                    f"set enabled = true in [backends.{acct.backend}]"
+                )
         return self
 
     @model_validator(mode="after")

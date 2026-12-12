@@ -59,6 +59,9 @@ dev = [
 [project.scripts]
 claude-task-runner = "claude_task_runner.cli:main"
 
+[project.entry-points."claude_task_runner.backends"]
+claude = "claude_task_runner.backends.claude:ClaudeBackend"
+
 [project.urls]
 Homepage = "https://github.com/billdenney/claude_runner"
 Issues = "https://github.com/billdenney/claude_runner/issues"
