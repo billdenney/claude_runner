@@ -67,7 +67,7 @@ OAUTH_TOKEN_FILENAME = "oauth-token"
 """File name under each account's ``CLAUDE_CONFIG_DIR``."""
 
 
-def oauth_token_path(config_dir: str) -> Path:
+def oauth_token_path(config_dir: str, linux_user: str | None = None) -> Path:
     """Return the absolute path to an account's ``oauth-token`` file.
 
     Empty ``config_dir`` targets ``~/.claude`` to match the
@@ -79,10 +79,10 @@ def oauth_token_path(config_dir: str) -> Path:
     source then passes the expanded path), and the supervisor's usage
     source builder catches it.
     """
-    return effective_config_dir(config_dir) / OAUTH_TOKEN_FILENAME
+    return effective_config_dir(config_dir, linux_user) / OAUTH_TOKEN_FILENAME
 
 
-def read_long_lived_token(config_dir: str) -> str | None:
+def read_long_lived_token(config_dir: str, linux_user: str | None = None) -> str | None:
     """Return the long-lived bearer string, or ``None`` if not configured.
 
     Returns ``None`` for any of:
@@ -100,7 +100,7 @@ def read_long_lived_token(config_dir: str) -> str | None:
     without burning fds or repeatedly stat-ing the file (the cost is
     one stat + small read).
     """
-    path = oauth_token_path(config_dir)
+    path = oauth_token_path(config_dir, linux_user)
     try:
         text = path.read_text(encoding="utf-8")
     except (FileNotFoundError, NotADirectoryError):

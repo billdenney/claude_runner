@@ -74,7 +74,7 @@ from claude_task_runner.backends.base import (
 from claude_task_runner.backends.claude import ClaudeBackend
 from claude_task_runner.clock import Clock, utc_from_timestamp
 from claude_task_runner.config.linux_user import current_username as _resolve_self_user
-from claude_task_runner.config.paths import TaskPathError
+from claude_task_runner.config.paths import ConfigDirError, TaskPathError, user_home
 from claude_task_runner.config.schema import (
     DEFAULT_DEFERRAL_MAX_COOLDOWN_S,
     DispatchSettings,
@@ -2284,6 +2284,7 @@ def dispatch(
             sudo_prefix=sudo_prefix,
             backend=backend,
             resolution=resolution,
+            linux_user=linux_user,
         )
     except Exception as exc:
         return _defer_unstartable(unstartable, exc)
@@ -3560,9 +3561,24 @@ def _account_spawn(
         sudo_path = shutil.which("sudo")
         if sudo_path is None:
             raise DispatchError(f"linux_user={linux_user!r} requested but sudo not on PATH")
-        prefix = [sudo_path, "-n", "-u", linux_user]
-        if additions:
-            prefix.extend(["env", *(f"{name}={value}" for name, value in additions.items())])
+        # HOME is pinned to that user's home, not left to sudo's env_reset (a sudoers
+        # policy may keep the caller's HOME): where the worker's claude keeps its state,
+        # and so where the planner and the readers look (config.paths.effective_config_dir),
+        # then does not depend on how sudo is configured. A backend whose account is that
+        # user's home says so itself and its HOME wins.
+        try:
+            worker_home = user_home(linux_user)
+        except ConfigDirError as exc:
+            raise DispatchError(str(exc)) from exc
+        pinned = {"HOME": str(worker_home), **additions}
+        prefix = [
+            sudo_path,
+            "-n",
+            "-u",
+            linux_user,
+            "env",
+            *(f"{k}={v}" for k, v in pinned.items()),
+        ]
         # Once the subprocess transitions to <linux_user>, the
         # supervisor's own env stops mattering — the env=... arg to
         # Popen below would only apply to the sudo invocation itself.
@@ -3582,6 +3598,7 @@ def _task_spawn(
     sudo_prefix: list[str],
     backend: Backend,
     resolution: ModelResolution,
+    linux_user: str | None = None,
 ) -> tuple[list[str], list[Path]]:
     """The worker's argv, behind ``sudo_prefix``, and its ``--add-dir``
     list, with the account prepared for the task.
@@ -3617,7 +3634,7 @@ def _task_spawn(
     # .claude.json, idempotently; see ADR-0019).
     _trust_dir = task.working_dir if task.working_dir else Path.cwd()
     try:
-        backend.prepare(claude_config_dir, _trust_dir)
+        backend.prepare(claude_config_dir, _trust_dir, linux_user)
     except TaskPathError as exc:
         raise DispatchError(str(exc)) from exc
 

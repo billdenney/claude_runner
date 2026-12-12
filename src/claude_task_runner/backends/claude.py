@@ -242,7 +242,9 @@ class ClaudeBackend:
         """``claude --output-format=stream-json`` lines, as :func:`runner.stream.parse_lines`."""
         return parse_lines(lines, summary=summary)
 
-    def usage_source(self, settings: Settings, queue_path: Path, config_dir: str) -> UsageSource:
+    def usage_source(
+        self, settings: Settings, queue_path: Path, config_dir: str, linux_user: str | None
+    ) -> UsageSource:
         """The account's source for ``[usage].source``: the ``/usage`` panel read
         through a TTY, the rate-limit headers of a probe request, or the API with
         the TTY as its fall-back.
@@ -264,7 +266,7 @@ class ClaudeBackend:
 
         mode = settings.usage.source
         try:
-            long_lived = oauth_token_path(config_dir).exists()
+            long_lived = oauth_token_path(config_dir, linux_user).exists()
         except (ConfigDirError, OSError) as exc:
             # The user behind a ~user config_dir was removed after the settings
             # loaded, or the file cannot be checked: build the composite source,
@@ -278,12 +280,12 @@ class ClaudeBackend:
             # UsageCaptureLoginRequired (ADR-0039). No composite to undo.
             return self._tty_source(settings, queue_path, config_dir)
         if mode == "api":
-            return self._api_source(settings, config_dir)
+            return self._api_source(settings, config_dir, linux_user)
         if mode == "api_then_tty":
             if long_lived:
-                return self._api_source(settings, config_dir)
+                return self._api_source(settings, config_dir, linux_user)
             return ApiThenTtyUsageSource(
-                api=self._api_source(settings, config_dir),
+                api=self._api_source(settings, config_dir, linux_user),
                 tty=self._tty_source(settings, queue_path, config_dir),
             )
         raise ValueError(f"unknown [usage].source: {mode!r}")
@@ -299,10 +301,11 @@ class ClaudeBackend:
         )
 
     @staticmethod
-    def _api_source(settings: Settings, config_dir: str) -> ApiUsageSource:
+    def _api_source(settings: Settings, config_dir: str, linux_user: str | None) -> ApiUsageSource:
         return ApiUsageSource(
             RealClock(),
             config_dir=config_dir,
+            linux_user=linux_user,
             probe_model=settings.usage.api_probe_model,
             timeout_s=settings.usage.api_timeout_s,
         )
@@ -322,7 +325,7 @@ class ClaudeBackend:
             return False
         return session_jsonl_exists(session_id, claude_projects_dir=projects)
 
-    def prepare(self, config_dir: str, working_dir: Path) -> None:
+    def prepare(self, config_dir: str, working_dir: Path, linux_user: str | None) -> None:
         """Pre-trust ``working_dir`` and mark onboarding complete in the account's
         ``.claude.json`` (ADR-0019). Idempotent: it writes only when a flag changes.
 
@@ -333,7 +336,7 @@ class ClaudeBackend:
         """
         from claude_task_runner.claude_init import ensure_initialized
 
-        ensure_initialized(config_dir or None, working_dir)
+        ensure_initialized(config_dir or None, working_dir, linux_user)
 
     def resolve_model(
         self, model: str, effort: str, settings: Settings

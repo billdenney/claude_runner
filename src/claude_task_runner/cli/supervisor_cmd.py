@@ -88,7 +88,9 @@ def _count_in_flight(queue_dir: Path) -> int:
 
 def _account_usage_source(settings: Any, queue_path: Path, account: Any) -> UsageSource:
     """The usage source of ``account``, built by its backend (ADR-0045)."""
-    return backend_of(settings, account.name).usage_source(settings, queue_path, account.config_dir)
+    return backend_of(settings, account.name).usage_source(
+        settings, queue_path, account.config_dir, account.linux_user
+    )
 
 
 def _build_usage_source(

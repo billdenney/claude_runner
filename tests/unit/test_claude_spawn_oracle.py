@@ -12,8 +12,10 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import pwd
 import shutil
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -65,6 +67,10 @@ def old_prepare(claude_config_dir: str, trust_dir: Path) -> None:
         raise DispatchError(str(exc)) from exc
 
 
+def new_prepare(claude_config_dir: str, trust_dir: Path) -> None:
+    ClaudeBackend().prepare(claude_config_dir, trust_dir, None)
+
+
 def _outcome(call: Any, *args: Any) -> tuple[str, Any]:
     try:
         return "returned", call(*args)
@@ -101,10 +107,42 @@ def _config_dirs(tmp_path: Path) -> dict[str, str]:
     }
 
 
+def _without_the_pinned_home(result: tuple[str, Any]) -> tuple[str, Any]:
+    """``result`` of ``_account_spawn`` with the ``HOME`` pair that dispatch adds for another
+    user taken out of the sudo prefix (an ``env`` left with nothing after it goes too)."""
+    kind, value = result
+    if kind != "returned":
+        return result
+    env, prefix = value
+    if len(prefix) > 5 and prefix[4] == "env" and prefix[5].startswith("HOME="):
+        prefix = [*prefix[:5], *prefix[6:]]
+        if prefix[-1] == "env":
+            prefix = prefix[:-1]
+    return kind, (env, prefix)
+
+
+@pytest.fixture
+def bob_lives_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The home the host gives user ``bob``, the only user the grid below runs as."""
+    bobs = tmp_path / "bobs-home"
+    real = pwd.getpwnam
+    monkeypatch.setattr(
+        pwd,
+        "getpwnam",
+        lambda name: SimpleNamespace(pw_dir=str(bobs)) if name == "bob" else real(name),
+    )
+    return bobs
+
+
 @pytest.mark.parametrize("sudo_on_path", [True, False], ids=["sudo", "no-sudo"])
 def test_the_worker_environment_and_sudo_prefix_are_what_they_were(
-    tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch, sudo_on_path: bool
+    tmp_path: Path,
+    home: Path,
+    bob_lives_in: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sudo_on_path: bool,
 ) -> None:
+    """The one difference besides the token below: the sudo prefix pins ``HOME``."""
     (home / ".claude_personal").mkdir()
     monkeypatch.setattr(dispatcher_mod, "_resolve_self_user", lambda: "alice")
     monkeypatch.setattr(
@@ -116,13 +154,35 @@ def test_the_worker_environment_and_sudo_prefix_are_what_they_were(
     checked = 0
     for (label, config_dir), user in itertools.product(dirs.items(), users):
         got = _outcome(dispatcher_mod._account_spawn, backend, config_dir, user)
-        assert got == _outcome(old_account_spawn, config_dir, user), (label, user)
+        assert _without_the_pinned_home(got) == _outcome(old_account_spawn, config_dir, user), (
+            label,
+            user,
+        )
         checked += 1
     assert checked == len(dirs) * len(users)
 
 
+def test_dispatch_pins_home_for_another_user_before_anything_else_it_exports(
+    tmp_path: Path, home: Path, bob_lives_in: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The change from the old code: where the worker's claude keeps its state no longer
+    depends on a sudoers policy (env_reset gives the target user's HOME, but a policy
+    that keeps the caller's would not), so what the planner and the readers resolve
+    (``~bob/.claude``) is where claude looks."""
+    monkeypatch.setattr(dispatcher_mod, "_resolve_self_user", lambda: "alice")
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: f"/usr/bin/{name}")
+    configs = _config_dirs(tmp_path)
+    _, with_dir = dispatcher_mod._account_spawn(ClaudeBackend(), configs["token"], "bob")
+    assert with_dir[:6] == ["/usr/bin/sudo", "-n", "-u", "bob", "env", f"HOME={bob_lives_in}"]
+    assert with_dir[6] == f"CLAUDE_CONFIG_DIR={configs['token']}"
+    _, default = dispatcher_mod._account_spawn(ClaudeBackend(), "", "bob")
+    assert default == ["/usr/bin/sudo", "-n", "-u", "bob", "env", f"HOME={bob_lives_in}"]
+    # Nothing is pinned for the supervisor's own user, which has its own HOME.
+    assert dispatcher_mod._account_spawn(ClaudeBackend(), "", "alice") == (None, [])
+
+
 def test_the_supervisors_own_token_no_longer_crosses_the_sudo_boundary(
-    tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, home: Path, bob_lives_in: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The one difference from the code this replaced, and a correction.
 
@@ -140,14 +200,22 @@ def test_the_supervisors_own_token_no_longer_crosses_the_sudo_boundary(
     _, old_prefix = old_account_spawn(config, "bob")
     _, new_prefix = dispatcher_mod._account_spawn(ClaudeBackend(), config, "bob")
     assert "CLAUDE_CODE_OAUTH_TOKEN=the-supervisors-own-token" in old_prefix
-    assert new_prefix == ["/usr/bin/sudo", "-n", "-u", "bob", "env", f"CLAUDE_CONFIG_DIR={config}"]
+    assert new_prefix == [
+        "/usr/bin/sudo",
+        "-n",
+        "-u",
+        "bob",
+        "env",
+        f"HOME={bob_lives_in}",
+        f"CLAUDE_CONFIG_DIR={config}",
+    ]
     # Without sudo the worker inherits the supervisor's environment exactly as before.
     env, _ = dispatcher_mod._account_spawn(ClaudeBackend(), config, None)
     assert env == old_account_spawn(config, None)[0]
 
 
 def test_an_account_with_a_token_exports_it_in_the_order_sudo_names_it(
-    tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, home: Path, bob_lives_in: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Pins the case the grid above reaches: a literal expectation beside the oracle, so a
     grid that stopped reaching it would show."""
@@ -162,6 +230,7 @@ def test_an_account_with_a_token_exports_it_in_the_order_sudo_names_it(
         "-u",
         "bob",
         "env",
+        f"HOME={bob_lives_in}",
         f"CLAUDE_CONFIG_DIR={config}",
         "CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-abc",
     ]
@@ -189,7 +258,7 @@ def test_preparing_an_account_leaves_what_it_always_left(
     work = tmp_path / "work"
     work.mkdir()
     results: list[tuple[str | None, str]] = []
-    for label, call in (("old", old_prepare), ("new", ClaudeBackend().prepare)):
+    for label, call in (("old", old_prepare), ("new", new_prepare)):
         config = tmp_path / f"cfg-{label}"
         config.mkdir()
         if STARTING_FILES[starting] is not None:
@@ -213,12 +282,12 @@ def test_preparing_the_default_account_and_a_bad_working_dir_match_too(
     old_prepare("", work)
     after_old = (default / ".claude.json").read_text(encoding="utf-8")
     (default / ".claude.json").write_text("{}", encoding="utf-8")
-    ClaudeBackend().prepare("", work)
+    new_prepare("", work)
     assert (default / ".claude.json").read_text(encoding="utf-8") == after_old
     assert json.loads(after_old)["projects"][str(work.resolve())]["hasTrustDialogAccepted"] is True
     gone = Path("~no-such-user-zz9/wt")
     with pytest.raises(TaskPathError) as new_error:
-        ClaudeBackend().prepare("", gone)
+        new_prepare("", gone)
     with pytest.raises(DispatchError) as old_error:
         old_prepare("", gone)
     assert str(old_error.value) == str(new_error.value)

@@ -267,11 +267,13 @@ class TestSessionsAndStreams:
 
     def test_prepare_initialises_the_account_for_the_working_dir(self, tmp_path: Path) -> None:
         with patch("claude_task_runner.claude_init.ensure_initialized") as ensure:
-            ClaudeBackend().prepare("", tmp_path)
-            ClaudeBackend().prepare("/some/dir", tmp_path)
+            ClaudeBackend().prepare("", tmp_path, None)
+            ClaudeBackend().prepare("/some/dir", tmp_path, None)
+            ClaudeBackend().prepare("", tmp_path, "bob")
         assert [c.args for c in ensure.call_args_list] == [
-            (None, tmp_path),
-            ("/some/dir", tmp_path),
+            (None, tmp_path, None),
+            ("/some/dir", tmp_path, None),
+            (None, tmp_path, "bob"),
         ]
 
 

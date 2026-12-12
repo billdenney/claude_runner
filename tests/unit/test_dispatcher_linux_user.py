@@ -14,9 +14,11 @@ real subprocesses.
 
 from __future__ import annotations
 
+import pwd
 import shutil
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import ClassVar
 from unittest.mock import patch
 
@@ -134,6 +136,19 @@ def settings_kwargs() -> dict[str, object]:
     }
 
 
+@pytest.fixture
+def worker_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The home the host gives ``bill-work``; nobody else is known."""
+    home = tmp_path / "bill-work-home"
+    real = pwd.getpwnam
+    monkeypatch.setattr(
+        pwd,
+        "getpwnam",
+        lambda name: SimpleNamespace(pw_dir=str(home)) if name == "bill-work" else real(name),
+    )
+    return home
+
+
 def _plan() -> SpawnPlan:
     return SpawnPlan(strategy=ResumeStrategy.FRESH, session_id=None, prompt="x", extra_args=[])
 
@@ -201,18 +216,14 @@ def test_linux_user_same_as_self_skips_sudo(
     assert argv[0] == "claude"
 
 
-def test_linux_user_different_wraps_with_sudo(
+def _dispatch_as_bill_work(
     queue_dir: Path,
     task: Task,
     task_state: TaskState,
     settings_kwargs: dict[str, object],
-    tmp_path: Path,
-) -> None:
-    """linux_user != supervisor user → argv starts with sudo -n -u <user>."""
+    config_dir: str,
+) -> list[str]:
     _FakePopen.captured_argv.clear()
-    # The dispatcher requires claude_config_dir to exist if non-empty.
-    cfg_dir = tmp_path / "claude_other"
-    cfg_dir.mkdir()
     real_which = shutil.which
 
     def _which(name: str) -> str | None:
@@ -226,7 +237,7 @@ def test_linux_user_different_wraps_with_sudo(
         patch("subprocess.Popen", _FakePopen),
         patch("claude_task_runner.runner.dispatcher.shutil.which", side_effect=_which),
         patch("claude_task_runner.runner.dispatcher._resolve_self_user", return_value="bill"),
-        patch("claude_task_runner.claude_init.ensure_initialized"),
+        patch("claude_task_runner.claude_init.ensure_initialized") as ensure,
     ):
         dispatch(
             task=task,
@@ -235,23 +246,85 @@ def test_linux_user_different_wraps_with_sudo(
             queue_dir=queue_dir,
             clock=_FrozenClock(),
             claude_executable="claude",
-            claude_config_dir=str(cfg_dir),
+            claude_config_dir=config_dir,
             linux_user="bill-work",
             account="work",
             persist_state=False,
             **settings_kwargs,
         )
-    argv = _FakePopen.captured_argv[0]
-    # The sudo prefix wraps the original argv. CLAUDE_CONFIG_DIR is
-    # injected via `env` so sudo's env_reset doesn't drop it.
-    assert argv[0] == "/usr/bin/sudo"
-    assert argv[1] == "-n"
-    assert argv[2] == "-u"
-    assert argv[3] == "bill-work"
-    assert argv[4] == "env"
-    assert f"CLAUDE_CONFIG_DIR={cfg_dir}" in argv[5]
-    # claude executable lives after the env CLAUDE_CONFIG_DIR=... pair.
-    assert "claude" in argv[6]
+    # The trust pre-seed goes to the user's own .claude.json, not the supervisor's.
+    assert [c.args[2] for c in ensure.call_args_list] == ["bill-work"]
+    return _FakePopen.captured_argv[0]
+
+
+def test_linux_user_different_wraps_with_sudo(
+    queue_dir: Path,
+    task: Task,
+    task_state: TaskState,
+    settings_kwargs: dict[str, object],
+    tmp_path: Path,
+    worker_home: Path,
+) -> None:
+    """linux_user != supervisor user → argv starts with sudo -n -u <user>, and the user's
+    HOME is pinned, so where its claude keeps state does not depend on sudoers' env_reset."""
+    # The dispatcher requires claude_config_dir to exist if non-empty.
+    cfg_dir = tmp_path / "claude_other"
+    cfg_dir.mkdir()
+    argv = _dispatch_as_bill_work(queue_dir, task, task_state, settings_kwargs, str(cfg_dir))
+    assert argv[:7] == [
+        "/usr/bin/sudo",
+        "-n",
+        "-u",
+        "bill-work",
+        "env",
+        f"HOME={worker_home}",
+        f"CLAUDE_CONFIG_DIR={cfg_dir}",
+    ]
+    assert "claude" in argv[7]
+
+
+def test_linux_user_with_the_default_config_dir_pins_home_and_nothing_else(
+    queue_dir: Path,
+    task: Task,
+    task_state: TaskState,
+    settings_kwargs: dict[str, object],
+    worker_home: Path,
+) -> None:
+    """An empty config_dir exports no CLAUDE_CONFIG_DIR: the worker's claude uses
+    $HOME/.claude, which is the pinned home's (what the planner and the readers resolve)."""
+    argv = _dispatch_as_bill_work(queue_dir, task, task_state, settings_kwargs, "")
+    assert argv[:6] == ["/usr/bin/sudo", "-n", "-u", "bill-work", "env", f"HOME={worker_home}"]
+    assert argv[6] == "claude"
+
+
+def test_a_linux_user_the_host_does_not_have_is_parked(
+    queue_dir: Path,
+    task: Task,
+    task_state: TaskState,
+    settings_kwargs: dict[str, object],
+) -> None:
+    _FakePopen.captured_argv.clear()
+    with (
+        patch("claude_task_runner.runner.dispatcher.shutil.which", return_value="/usr/bin/x"),
+        patch("claude_task_runner.runner.dispatcher._resolve_self_user", return_value="bill"),
+        patch("claude_task_runner.claude_init.ensure_initialized"),
+    ):
+        outcome = dispatch(
+            task=task,
+            state=task_state,
+            plan=_plan(),
+            queue_dir=queue_dir,
+            clock=_FrozenClock(),
+            claude_executable="claude",
+            claude_config_dir="",
+            linux_user="no-such-user-zz9",
+            account="work",
+            persist_state=False,
+            **settings_kwargs,
+        )
+    assert outcome.new_state.deferred_reason is not None
+    assert "no-such-user-zz9" in outcome.new_state.deferred_reason
+    assert _FakePopen.captured_argv == []
 
 
 def test_linux_user_without_sudo_binary_is_parked(

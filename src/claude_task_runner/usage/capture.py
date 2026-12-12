@@ -465,6 +465,9 @@ def capture(
     # inside the helper) so fresh accounts don't hit the trust dialog.
     from claude_task_runner.claude_init import ensure_initialized as _ensure_claude_init
 
+    # The capture runs claude as the supervisor, so it prepares the supervisor's own
+    # directory; an account that runs as another user would need the capture itself
+    # run as that user.
     _ensure_claude_init(claude_config_dir or None, Path.cwd())
 
     log_buf = io.BytesIO()

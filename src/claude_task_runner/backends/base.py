@@ -146,9 +146,12 @@ class Backend(Protocol):
         each is yielded. The dispatcher ticks its heartbeat once per event."""
         ...
 
-    def usage_source(self, settings: Settings, queue_path: Path, config_dir: str) -> UsageSource:
+    def usage_source(
+        self, settings: Settings, queue_path: Path, config_dir: str, linux_user: str | None
+    ) -> UsageSource:
         """The source of this account's quota readings (ADR-0045). ``queue_path``
-        is the queue directory, where a source may keep its captures."""
+        is the queue directory, where a source may keep its captures; ``linux_user``
+        is the user the account's workers run as, whose state the source reads."""
         ...
 
     def session_exists(self, session_id: str, config_dir: str, linux_user: str | None) -> bool:
@@ -156,8 +159,9 @@ class Backend(Protocol):
         whose workers run as ``linux_user`` (``None``: the supervisor's own user)."""
         ...
 
-    def prepare(self, config_dir: str, working_dir: Path) -> None:
-        """Per-run setup of the account for a task in ``working_dir``. Idempotent."""
+    def prepare(self, config_dir: str, working_dir: Path, linux_user: str | None) -> None:
+        """Per-run setup of the account (whose workers run as ``linux_user``) for a task in
+        ``working_dir``. Idempotent."""
         ...
 
     def resolve_model(
