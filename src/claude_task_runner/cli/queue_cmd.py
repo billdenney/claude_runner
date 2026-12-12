@@ -1495,13 +1495,18 @@ def force_dispatch(
             console.print(literal(msg, style="bold red"))
         raise typer.Exit(code=2) from exc
 
-    state_path = state_path_for(qd, task_id)
-    current_state: TaskState | None = None
-    if state_path.exists():
-        try:
-            current_state = load_state(state_path)
-        except (QueueIOError, QueueSchemaError):
-            current_state = None
+    # A state file that cannot be read is not "no state": the task may be completed or have a
+    # worker, and a request written for it would be dropped by the supervisor, which refuses
+    # the same file. Both paths refuse it here, with the synchronous path's own message.
+    try:
+        current_state = fd_mod.load_state_or_none(qd, task_id)
+    except fd_mod.ForceDispatchError as exc:
+        msg = str(exc)
+        if json:
+            print(_json.dumps({"ok": False, "error": msg}))
+        else:
+            console.print(literal(styled("force-dispatch failed:", "bold red"), " ", msg))
+        raise typer.Exit(code=2) from exc
     current_status = current_state.status if current_state is not None else None
     if current_state is not None and dispatcher_mod.is_parked_live_worker(current_state):
         msg = fd_mod.parked_worker_message(current_state)

@@ -123,7 +123,7 @@ def unstarted_reason(queue_dir: Path, task_id: str, *, since: datetime) -> str |
     """Why a dispatch at or after ``since`` could not start ``task_id``'s
     worker (its ``deferred_reason``), or ``None`` when none did."""
     try:
-        state = _load_state_or_none(queue_dir, task_id)
+        state = load_state_or_none(queue_dir, task_id)
     except ForceDispatchError:
         return None
     if (
@@ -231,7 +231,7 @@ def consume_request(queue_dir: Path, task_id: str) -> None:
         path.unlink()
 
 
-def _load_state_or_none(queue_dir: Path, task_id: str) -> TaskState | None:
+def load_state_or_none(queue_dir: Path, task_id: str) -> TaskState | None:
     """Load the task's state YAML, or ``None`` when it legitimately doesn't exist.
 
     A *missing* state file is normal (the task was never dispatched) and
@@ -481,7 +481,7 @@ def tick_consume(
             continue
 
         try:
-            state = _load_state_or_none(queue_dir, task.id)
+            state = load_state_or_none(queue_dir, task.id)
         except ForceDispatchError as exc:
             # Corrupt state YAML: we cannot tell whether the task is
             # already running/completed, so we must NOT dispatch. Leave
@@ -714,7 +714,7 @@ def dispatch_synchronously(
     except Exception as exc:
         raise ForceDispatchError(f"cannot parse task {task_id}: {exc}") from exc
 
-    state = _load_state_or_none(queue_dir, task.id) or TaskState(task_id=task.id)
+    state = load_state_or_none(queue_dir, task.id) or TaskState(task_id=task.id)
     if dispatcher_mod.is_parked_live_worker(state):
         raise ForceDispatchError(parked_worker_message(state))
     if state.status not in FORCE_DISPATCHABLE:
