@@ -107,6 +107,13 @@ def test_parse_file_nonexistent(runner: CliRunner, tmp_path: Path) -> None:
     assert result.exit_code == 2
 
 
+def test_parse_file_refuses_a_directory(runner: CliRunner, tmp_path: Path) -> None:
+    """A directory passed the existence check and ended in an IsADirectoryError traceback."""
+    result = runner.invoke(app, ["parse-file", str(tmp_path)])
+    assert result.exit_code == 2
+    assert not isinstance(result.exception, IsADirectoryError)
+
+
 # ---------------------------------------------------------------------------
 # `render` — default; goes through capture_mod.capture (mocked)
 # ---------------------------------------------------------------------------
@@ -230,6 +237,17 @@ def test_json_capture_error(runner: CliRunner) -> None:
     ):
         result = runner.invoke(app, ["json"])
     assert result.exit_code == 2  # EXIT_CAPTURE_TIMEOUT
+
+
+def test_json_spawn_error_exits_3_like_the_other_subcommands(runner: CliRunner) -> None:
+    """A missing ``claude`` or a login failure is a spawn error (3), not a timeout (2)."""
+    with patch(
+        "claude_task_runner.cli.usage_cmd.capture_mod.capture",
+        side_effect=UsageCaptureSpawnError("claude not found"),
+    ):
+        result = runner.invoke(app, ["json"])
+    assert result.exit_code == 3  # EXIT_SPAWN_ERROR
+    assert "capture error: claude not found" in result.output
 
 
 def test_json_format_drift(runner: CliRunner, tmp_path: Path) -> None:
