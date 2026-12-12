@@ -219,8 +219,9 @@ def quarantine_corrupt_state_files(
     running), a worker was found and its state could not be written (the task would read
     as pending with that worker running), the copy failed, or the file could not be removed.
     Each is logged at ERROR, and one stuck file does not stop the sweep. A file that stays
-    stuck for the same reason is logged when it first happens, when the reason changes, and
-    once an hour after that (:data:`STUCK_LOG_REPEAT`), not on every scan.
+    stuck is logged when it first happens, when the kind of failure changes (the step that
+    failed, the exception's type or its errno), and once an hour after that
+    (:data:`STUCK_LOG_REPEAT`), not on every scan.
     """
     when = now or datetime.now(UTC)
     stamp = when.strftime("%Y%m%dT%H%M%SZ")
