@@ -207,3 +207,41 @@ class TestAPlaceThatCannotBeSearchedIsNotNoSession:
             fd_mod.dispatch_synchronously(
                 task_id="t1", queue_dir=queue_dir, settings=settings, clock=RealClock()
             )
+
+
+class TestBothEntryPointsGiveDispatchTheSameDispatchSettings:
+    """ADR-0033's auto-gating and the ``--add-dir`` auto-detection read ``settings.dispatch``:
+    a dispatch without it (the synchronous force path had none) does neither."""
+
+    def test_the_dispatch_thread_passes_them(self, queue_dir: Path, home: Path) -> None:
+        task = Task(id="t", title="t", prompt="p")
+        write_state_atomic(TaskState(task_id="t", status="failed"), state_path_for(queue_dir, "t"))
+        settings = _thread_settings()
+        settings.dispatch = SimpleNamespace(marker="the queue's [dispatch]")
+        seen: list[Any] = []
+
+        def fake_dispatch(**kwargs: Any) -> Any:
+            seen.append(kwargs.get("settings_dispatch", "absent"))
+            return SimpleNamespace(run_record=SimpleNamespace(stop_reason="end_turn"))
+
+        with patch.object(dispatcher_mod, "dispatch", side_effect=fake_dispatch):
+            _dispatch_one_safely(task, queue_dir, settings, RealClock(), "claude", "", None, "d")
+        assert seen == [settings.dispatch]
+
+    def test_force_dispatch_passes_the_same(self, queue_dir: Path, home: Path) -> None:
+        _make_task(queue_dir, "t1")
+        _seed_sessioned_state(queue_dir, "t1", session_id=SESSION_ID, session_account="personal")
+        settings = _multi_account_settings(queue_dir)
+        settings.session = SessionSettings(max_resume_attempts=3)
+        seen: list[Any] = []
+
+        def fake_dispatch(**kwargs: Any) -> Any:
+            seen.append(kwargs.get("settings_dispatch", "absent"))
+            return SimpleNamespace(new_state=TaskState(task_id="t1", status="completed"))
+
+        with patch.object(fd_mod.dispatcher_mod, "dispatch", side_effect=fake_dispatch):
+            fd_mod.dispatch_synchronously(
+                task_id="t1", queue_dir=queue_dir, settings=settings, clock=RealClock()
+            )
+        assert seen == [settings.dispatch]
+        assert seen[0] != "absent" and seen[0] is not None

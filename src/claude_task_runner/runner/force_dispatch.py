@@ -731,6 +731,9 @@ def dispatch_synchronously(
         settings_caps=settings.task_caps,
         settings_hooks=settings.hooks,
         settings_failure_classifier=settings.failure_classifier,
+        # As the supervisor's dispatch thread passes it: without it a forced dispatch has no
+        # ADR-0033 terminal-close auto-gating and no --add-dir auto-detection from the prompt.
+        settings_dispatch=settings.dispatch,
         claude_executable=claude_executable,
         claude_config_dir=picked.config_dir,
         linux_user=picked.linux_user,
