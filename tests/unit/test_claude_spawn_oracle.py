@@ -146,6 +146,20 @@ def _without_the_pinned_home(result: tuple[str, Any]) -> tuple[str, Any]:
     return kind, (env, prefix, stdin)
 
 
+def _now_the_worker_knows_its_task(result: tuple[str, Any]) -> tuple[str, Any]:
+    """The oracle's answer with TASK_ID added, as the worker's environment now has it: in the
+    environment of a worker run directly, and as the first ``env`` pair of the ``sudo``
+    command of one run as another user (the pair the wrapper names is all that crosses)."""
+    kind, value = result
+    if kind != "returned":
+        return result
+    env, prefix = value
+    if prefix:
+        pairs = prefix[5:]  # after sudo -n -u <user> [env]
+        return kind, (env, [*prefix[:4], "env", "TASK_ID=t1", *pairs])
+    return kind, ({**(env if env is not None else os.environ), "TASK_ID": "t1"}, prefix)
+
+
 def _as_the_token_now_travels(result: tuple[str, Any]) -> tuple[str, Any]:
     """The oracle's answer with its one intended difference: the token is no longer an
     ``env`` pair of the command line (``/proc/<pid>/cmdline`` shows it to every local user)
@@ -185,7 +199,8 @@ def test_the_worker_environment_and_sudo_prefix_are_what_they_were(
     monkeypatch: pytest.MonkeyPatch,
     sudo_on_path: bool,
 ) -> None:
-    """Two differences: the sudo prefix pins ``HOME``, and the token is the standard input."""
+    """Three differences: the sudo prefix pins ``HOME``, the token is the standard input, and
+    the worker's environment has ``TASK_ID``."""
     (home / ".claude_personal").mkdir()
     monkeypatch.setattr(dispatcher_mod, "_resolve_self_user", lambda: "alice")
     monkeypatch.setattr(
@@ -196,8 +211,10 @@ def test_the_worker_environment_and_sudo_prefix_are_what_they_were(
     users: list[str | None] = [None, "", "alice", "bob"]
     checked = 0
     for (label, config_dir), user in itertools.product(dirs.items(), users):
-        got = _outcome(dispatcher_mod._account_spawn, backend, config_dir, user)
-        old = _as_the_token_now_travels(_outcome(old_account_spawn, config_dir, user))
+        got = _outcome(dispatcher_mod._account_spawn, backend, config_dir, user, "t1")
+        old = _as_the_token_now_travels(
+            _now_the_worker_knows_its_task(_outcome(old_account_spawn, config_dir, user))
+        )
         assert _without_the_pinned_home(got) == old, (label, user)
         checked += 1
     assert checked == len(dirs) * len(users)
@@ -214,13 +231,18 @@ def test_dispatch_pins_home_for_another_user_before_anything_else_it_exports(
     monkeypatch.setattr(dispatcher_mod, "_resolve_self_user", lambda: "alice")
     monkeypatch.setattr(shutil, "which", lambda name, *a, **k: f"/usr/bin/{name}")
     configs = _config_dirs(tmp_path)
-    _, with_dir, _ = dispatcher_mod._account_spawn(ClaudeBackend(), configs["token"], "bob")
-    assert with_dir[:6] == ["/usr/bin/sudo", "-n", "-u", "bob", "env", f"HOME={bob_lives_in}"]
-    assert with_dir[6] == f"CLAUDE_CONFIG_DIR={configs['token']}"
-    _, default, _ = dispatcher_mod._account_spawn(ClaudeBackend(), "", "bob")
-    assert default == ["/usr/bin/sudo", "-n", "-u", "bob", "env", f"HOME={bob_lives_in}"]
+    _, with_dir, _ = dispatcher_mod._account_spawn(ClaudeBackend(), configs["token"], "bob", "t1")
+    assert with_dir[:7] == [
+        "/usr/bin/sudo", "-n", "-u", "bob", "env", f"HOME={bob_lives_in}", "TASK_ID=t1",
+    ]  # fmt: skip
+    assert with_dir[7] == f"CLAUDE_CONFIG_DIR={configs['token']}"
+    _, default, _ = dispatcher_mod._account_spawn(ClaudeBackend(), "", "bob", "t1")
+    assert default == [
+        "/usr/bin/sudo", "-n", "-u", "bob", "env", f"HOME={bob_lives_in}", "TASK_ID=t1",
+    ]  # fmt: skip
     # Nothing is pinned for the supervisor's own user, which has its own HOME.
-    assert dispatcher_mod._account_spawn(ClaudeBackend(), "", "alice") == (None, [], None)
+    env, prefix, stdin = dispatcher_mod._account_spawn(ClaudeBackend(), "", "alice", "t1")
+    assert (env, prefix, stdin) == ({**os.environ, "TASK_ID": "t1"}, [], None)
 
 
 def test_the_supervisors_own_token_does_not_cross_the_sudo_boundary(
@@ -240,7 +262,7 @@ def test_the_supervisors_own_token_does_not_cross_the_sudo_boundary(
     monkeypatch.setattr(shutil, "which", lambda name, *a, **k: f"/usr/bin/{name}")
     config = _config_dirs(tmp_path)["plain"]
     _, old_prefix = old_account_spawn(config, "bob")
-    _, new_prefix, new_stdin = dispatcher_mod._account_spawn(ClaudeBackend(), config, "bob")
+    _, new_prefix, new_stdin = dispatcher_mod._account_spawn(ClaudeBackend(), config, "bob", "t1")
     assert "CLAUDE_CODE_OAUTH_TOKEN=the-supervisors-own-token" in old_prefix
     assert new_prefix == [
         "/usr/bin/sudo",
@@ -249,12 +271,13 @@ def test_the_supervisors_own_token_does_not_cross_the_sudo_boundary(
         "bob",
         "env",
         f"HOME={bob_lives_in}",
+        "TASK_ID=t1",
         f"CLAUDE_CONFIG_DIR={config}",
     ]
     assert new_stdin is None
-    # Without sudo the worker inherits the supervisor's environment exactly as before.
-    env, _, _ = dispatcher_mod._account_spawn(ClaudeBackend(), config, None)
-    assert env == old_account_spawn(config, None)[0]
+    # Without sudo the worker inherits the supervisor's environment, and its task id.
+    env, _, _ = dispatcher_mod._account_spawn(ClaudeBackend(), config, None, "t1")
+    assert env == {**(old_account_spawn(config, None)[0] or {}), "TASK_ID": "t1"}
 
 
 def test_an_account_with_a_token_hands_it_over_on_standard_input_not_in_the_command_line(
@@ -265,7 +288,7 @@ def test_an_account_with_a_token_hands_it_over_on_standard_input_not_in_the_comm
     monkeypatch.setattr(dispatcher_mod, "_resolve_self_user", lambda: "alice")
     monkeypatch.setattr(shutil, "which", lambda name, *a, **k: f"/usr/bin/{name}")
     config = _config_dirs(tmp_path)["token"]
-    env, prefix, stdin = dispatcher_mod._account_spawn(ClaudeBackend(), config, "bob")
+    env, prefix, stdin = dispatcher_mod._account_spawn(ClaudeBackend(), config, "bob", "t1")
     assert env is None
     assert prefix == [
         "/usr/bin/sudo",
@@ -274,6 +297,7 @@ def test_an_account_with_a_token_hands_it_over_on_standard_input_not_in_the_comm
         "bob",
         "env",
         f"HOME={bob_lives_in}",
+        "TASK_ID=t1",
         f"CLAUDE_CONFIG_DIR={config}",
         *TOKEN_HAND_OFF,
     ]
@@ -353,7 +377,7 @@ def test_no_backends_account_spawn_has_a_secret_in_its_command_line(
         backend = load_backend(name)
         if getattr(backend, "requires_linux_user", False):
             continue  # exercised in test_agy_isolation with the agy account
-        _, prefix, _ = dispatcher_mod._account_spawn(backend, config, "bob")
+        _, prefix, _ = dispatcher_mod._account_spawn(backend, config, "bob", "t1")
         for element in prefix:
             key, sep, _value = element.partition("=")
             assert not (sep and SECRET_ENV_NAME.search(key)), (name, element)

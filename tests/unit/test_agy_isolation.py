@@ -118,18 +118,21 @@ class TestAnAccountNeedsItsOwnUser:
 
 
 class TestTheWorkersEnvironment:
-    """The supervisor's tokens must not cross to the worker: only ``HOME`` does."""
+    """The supervisor's tokens must not cross to the worker: only ``HOME`` and ``TASK_ID`` do."""
 
     def _spawn(self, tmp_path: Path, linux_user: str | None) -> Any:
-        return dispatcher_mod._account_spawn(AgyBackend(), str(tmp_path / "agyhome"), linux_user)
+        return dispatcher_mod._account_spawn(
+            AgyBackend(), str(tmp_path / "agyhome"), linux_user, "t1"
+        )
 
     def test_only_home_crosses_sudo(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         (tmp_path / "agyhome").mkdir()
         for name, value in SECRETS.items():
             monkeypatch.setenv(name, value)
         monkeypatch.setattr("shutil.which", lambda name, *a, **k: f"/usr/bin/{name}")
-        env, prefix = self._spawn(tmp_path, "agyuser")
+        env, prefix, stdin = self._spawn(tmp_path, "agyuser")
         assert env is None
+        assert stdin is None
         assert prefix == [
             "/usr/bin/sudo",
             "-n",
@@ -137,6 +140,7 @@ class TestTheWorkersEnvironment:
             "agyuser",
             "env",
             f"HOME={tmp_path / 'agyhome'}",
+            "TASK_ID=t1",
         ]
         everything = " ".join(prefix)
         assert not [v for v in SECRETS.values() if v in everything]
@@ -188,8 +192,9 @@ class TestTheWorkersEnvironment:
                 self._spawn(tmp_path, user)
 
     def test_claude_is_unchanged_by_the_check(self, tmp_path: Path) -> None:
-        env, prefix = dispatcher_mod._account_spawn(ClaudeBackend(), "", None)
-        assert (env, prefix) == (None, [])
+        env, prefix, stdin = dispatcher_mod._account_spawn(ClaudeBackend(), "", None, "t1")
+        assert (prefix, stdin) == ([], None)
+        assert env is not None and env["TASK_ID"] == "t1"
 
     def test_a_home_that_is_not_there_is_refused(self, tmp_path: Path) -> None:
         with pytest.raises(BackendUnavailable, match=r"does not exist"):

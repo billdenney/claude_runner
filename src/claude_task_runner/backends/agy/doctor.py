@@ -17,7 +17,7 @@ from claude_task_runner.backends.agy import guard as guard_module
 from claude_task_runner.backends.agy.root import RootError, account_dir, state_root
 from claude_task_runner.backends.agy.settings import AgySettings, agy_settings
 from claude_task_runner.backends.agy.workdir import empty_workdir
-from claude_task_runner.config.linux_user import SudoUnavailable, needs_sudo, sudo_argv
+from claude_task_runner.config.linux_user import SudoUnavailable, needs_sudo, sudo_command
 from claude_task_runner.config.paths import ConfigDirError, expand_config_dir, expand_task_path
 from claude_task_runner.process_output import said
 
@@ -106,7 +106,7 @@ def check_agy_models(settings: Settings) -> CheckResult:
         if home:
             home_path = str(expand_config_dir(home))
             if needs_sudo(user):
-                argv = sudo_argv(str(user), argv, home=home_path)
+                argv = sudo_command(str(user), argv, home=home_path).argv
             else:
                 env["HOME"] = home_path
         with empty_workdir("agy-doctor-") as empty:

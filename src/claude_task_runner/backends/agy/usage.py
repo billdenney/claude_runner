@@ -32,7 +32,7 @@ from typing import Any
 
 from claude_task_runner.backends.agy.workdir import empty_workdir
 from claude_task_runner.clock import Clock
-from claude_task_runner.config.linux_user import SudoUnavailable, needs_sudo, sudo_argv
+from claude_task_runner.config.linux_user import SudoUnavailable, needs_sudo, sudo_command
 from claude_task_runner.config.paths import ConfigDirError, expand_config_dir
 from claude_task_runner.process_output import said
 from claude_task_runner.usage.drift import (
@@ -186,7 +186,7 @@ class AgyUsageSource:
                 # The account's user reads its own login; the supervisor's environment
                 # does not go with it.
                 try:
-                    argv = sudo_argv(str(self._linux_user), argv, home=home)
+                    argv = sudo_command(str(self._linux_user), argv, home=home).argv
                 except SudoUnavailable as exc:
                     raise UsageCaptureSpawnError(str(exc)) from exc
             else:

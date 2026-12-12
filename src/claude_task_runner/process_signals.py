@@ -41,7 +41,7 @@ import subprocess
 from collections.abc import Callable
 from typing import Any
 
-from claude_task_runner.config.linux_user import SudoUnavailable, sudo_argv
+from claude_task_runner.config.linux_user import SudoUnavailable, sudo_command
 from claude_task_runner.config.paths import ConfigDirError, user_home
 
 logger = logging.getLogger(__name__)
@@ -180,9 +180,9 @@ def _kill_as_user(
         name = signal.Signals(sig).name.removeprefix("SIG")
         flags = ["-s", name]
     try:
-        argv = sudo_argv(
+        argv = sudo_command(
             linux_user, ["kill", *flags, "--", f"-{pgid}"], home=str(user_home(linux_user))
-        )
+        ).argv
         return (run or subprocess.run)(
             argv,
             capture_output=True,

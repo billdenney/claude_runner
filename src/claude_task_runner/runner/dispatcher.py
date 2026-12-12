@@ -44,6 +44,7 @@ ProcessPoolExecutor) when ``target_concurrency > 1``.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import io
 import json
@@ -58,7 +59,7 @@ import tempfile
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -77,7 +78,6 @@ from claude_task_runner.config.linux_user import (
     SECRET_ENV_NAME,
     SudoUnavailable,
     needs_sudo,
-    sudo_argv,
     sudo_command,
     sudo_problem,
 )
@@ -112,6 +112,7 @@ from claude_task_runner.runner import holds as holds_mod
 from claude_task_runner.runner import hooks as hooks_mod
 from claude_task_runner.runner import retry as retry_mod
 from claude_task_runner.runner import terminal_gate as terminal_gate_mod
+from claude_task_runner.runner.git_as import WorkspaceGitError, run_git
 from claude_task_runner.runner.session import (
     ResumeStrategy,
     SpawnPlan,
@@ -138,18 +139,6 @@ _HEARTBEAT_PERSIST_FAIL_ESCALATE_AFTER = 5
 
 class DispatchError(RuntimeError):
     """Dispatcher could not produce a usable RunRecord."""
-
-
-class WorkspaceGitError(RuntimeError):
-    """``git`` could not be run, or failed, in a workspace that its worker's user owns.
-
-    A clone the worker's own Linux user owns is that user's to configure: its
-    ``.git/config`` can name a command that git runs (``core.fsmonitor``, a hook, an
-    external diff). The supervisor's git calls on it therefore run as that user
-    (:func:`_git`), and a failure to do so is this error, never an empty answer: an
-    answer of "nothing changed" that was really "could not look" would mark a run
-    completed.
-    """
 
 
 WORKSPACE_GIT_STOP_REASON = "workspace_git_failed"
@@ -1788,63 +1777,11 @@ def _terminate_supervisors_group_by_pid(
         raise TerminateFailed(f"adopted worker pid {pid} survived SIGKILL to its group")
 
 
-def _git(
-    working_dir: Path,
-    args: Sequence[str],
-    *,
-    timeout: float,
-    git_user: str | None,
-    ok_codes: Sequence[int] = (0,),
-) -> subprocess.CompletedProcess[str]:
-    """``git <args>`` in ``working_dir``.
-
-    With ``git_user`` (the account's user, for a backend whose worker owns its
-    workspace) the command runs as that user: ``sudo -n -u <user> env HOME=<home> git
-    -C <dir> <args>``, started from ``/`` so that the supervisor never runs git with
-    that directory as its working directory, and with no more of the supervisor's
-    environment than ``HOME``. Any failure to run it, and any exit status not in
-    ``ok_codes``, is a :class:`WorkspaceGitError`. Without one the command runs as the
-    supervisor in ``working_dir``, and the caller judges the result.
-    """
-    if git_user is None:
-        return subprocess.run(
-            ["git", *args],
-            cwd=str(working_dir),
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=timeout,
-        )
-    what = f"git {args[0]} as {git_user!r} in {working_dir}"
-    try:
-        argv = sudo_argv(
-            git_user, ["git", "-C", str(working_dir), *args], home=str(user_home(git_user))
-        )
-        completed = subprocess.run(
-            argv,
-            cwd="/",
-            # Of the supervisor's environment only PATH reaches sudo: what the user's git
-            # sees is sudo's own, plus the HOME that sudo_argv sets.
-            env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=timeout,
-        )
-    except (SudoUnavailable, ConfigDirError, OSError, subprocess.SubprocessError) as exc:
-        raise WorkspaceGitError(f"{what} could not run: {exc}") from exc
-    if completed.returncode not in ok_codes:
-        raise WorkspaceGitError(
-            f"{what} exited {completed.returncode}: {completed.stderr.strip() or '(no message)'}"
-        )
-    return completed
-
-
 def _git_user(backend: Backend, linux_user: str | None) -> str | None:
     """The user the supervisor's git calls on a task's workspace run as, or ``None``.
 
     A backend whose worker owns its workspace (``requires_linux_user``) is judged as
-    that user (:func:`_git`); any other backend's workspace is the supervisor's own.
+    that user (:func:`runner.git_as.run_git`); any other backend's workspace is the supervisor's own.
     Raises :class:`DispatchError` for such a backend with no user, since the only
     alternative is to run git on the worker's clone as the supervisor.
     """
@@ -1870,14 +1807,14 @@ def _snapshot_pre_dispatch_sha(
     falls back to skipping the commit check rather than blocking
     dispatch.
 
-    With ``git_user`` (:func:`_git`) a failure is a :class:`WorkspaceGitError` and
+    With ``git_user`` (:func:`runner.git_as.run_git`) a failure is a :class:`WorkspaceGitError` and
     dispatch is deferred: the one answer that is not an error is a repository with no
     commit yet, which has no ``HEAD`` to compare against.
     """
     if working_dir is None:
         return None
     if git_user is not None:
-        completed = _git(
+        completed = run_git(
             working_dir,
             ["rev-parse", "--verify", "--quiet", "HEAD"],
             timeout=5,
@@ -1893,7 +1830,7 @@ def _snapshot_pre_dispatch_sha(
             return None  # no commit yet
         return completed.stdout.strip() or None
     try:
-        completed = _git(working_dir, ["rev-parse", "HEAD"], timeout=5, git_user=None)
+        completed = run_git(working_dir, ["rev-parse", "HEAD"], timeout=5, git_user=None)
     except (OSError, subprocess.SubprocessError) as exc:
         logger.warning("pre-dispatch SHA snapshot failed for %s: %s", working_dir, exc)
         return None
@@ -1912,7 +1849,7 @@ def _snapshot_pre_dispatch_sha(
 def _new_commit_since(working_dir: Path, pre_sha: str, *, git_user: str | None = None) -> bool:
     """True iff ``HEAD`` has moved past ``pre_sha`` since dispatch start."""
     try:
-        completed = _git(
+        completed = run_git(
             working_dir,
             ["rev-list", "--count", f"{pre_sha}..HEAD"],
             timeout=5,
@@ -2138,7 +2075,7 @@ def _uncommitted_paths(working_dir: Path, *, git_user: str | None = None) -> lis
     (2026-07-30), every one of them marked ``completed``.
     """
     try:
-        completed = _git(
+        completed = run_git(
             working_dir,
             ["status", "--porcelain", "--untracked-files=normal"],
             timeout=10,
@@ -2166,7 +2103,7 @@ def _unpushed_commits(working_dir: Path, *, git_user: str | None = None) -> list
     every run in local-only queues.
     """
     try:
-        remotes = _git(
+        remotes = run_git(
             working_dir,
             ["for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes/"],
             timeout=10,
@@ -2181,7 +2118,7 @@ def _unpushed_commits(working_dir: Path, *, git_user: str | None = None) -> list
         return []
 
     try:
-        completed = _git(
+        completed = run_git(
             working_dir,
             ["rev-list", "--oneline", "HEAD", "--not", "--remotes"],
             timeout=15,
@@ -2399,7 +2336,7 @@ def dispatch(
     # that cannot start a worker does not run the hook for every task.
     try:
         spawn_env, sudo_prefix, secret_stdin = _account_spawn(
-            backend, claude_config_dir, linux_user
+            backend, claude_config_dir, linux_user, task.id
         )
     except Exception as exc:
         return _defer_unstartable(unstartable, exc)
@@ -3802,8 +3739,10 @@ def _hand_over_secrets(process: subprocess.Popen[str], text: str) -> None:
     """Write ``text`` to the worker's standard input and close it.
 
     The worker's ``sh`` reads the secrets and then ``exec``s the command, so the pipe is closed
-    at once and the command runs with an empty standard input. A worker that has already gone
-    (the pipe is broken) is reaped as any other exit, with the reason in its own log.
+    at once and the command runs with an empty standard input. ``process.stdin`` is dropped
+    with it: ``communicate`` flushes a standard input it still holds, which is an error once it
+    is closed. A worker that has already gone (the pipe is broken) is reaped as any other exit,
+    with the reason in its own log.
     """
     stdin = process.stdin
     if stdin is None:  # pragma: no cover - Popen was given a pipe
@@ -3815,14 +3754,23 @@ def _hand_over_secrets(process: subprocess.Popen[str], text: str) -> None:
         logger.warning(
             "could not hand the account's secrets to the worker (pid %s): %s", process.pid, exc
         )
+        with contextlib.suppress(OSError, ValueError):
+            stdin.close()
+    process.stdin = None
 
 
 def _account_spawn(
-    backend: Backend, config_dir: str, linux_user: str | None
+    backend: Backend, config_dir: str, linux_user: str | None, task_id: str
 ) -> tuple[dict[str, str] | None, list[str], str | None]:
-    """The worker's environment (``None``: the supervisor's), the ``sudo`` prefix of its
-    command line (empty: none), and what goes on its standard input (``None``: nothing), for
-    its account.
+    """The worker's environment (``None``: the one ``sudo`` builds), the ``sudo`` prefix of
+    its command line (empty: none), and what goes on its standard input (``None``: nothing),
+    for its account and task.
+
+    The worker's own environment is the supervisor's plus ``TASK_ID`` (the ``agent-stop-and-ask``
+    skill needs it to know it runs under the runner, and for the sidecar request's task id)
+    and what the backend adds for the account (``claude``: ``CLAUDE_CONFIG_DIR`` and its
+    token). For a worker run as another user it is the ``env`` pairs of the ``sudo`` command,
+    which is all that crosses.
 
     The variables of the account that hold a secret (``claude``: its long-lived OAuth token)
     are the standard input of a worker run as another user: a ``sudo`` wrapper that carries
@@ -3855,7 +3803,9 @@ def _account_spawn(
         additions = backend.account_env(config_dir)
     except BackendUnavailable as exc:
         raise DispatchError(str(exc)) from exc
-    spawn_env: dict[str, str] | None = {**os.environ, **additions} if additions else None
+    secrets = {k: v for k, v in additions.items() if SECRET_ENV_NAME.search(k)}
+    worker_env = {"TASK_ID": task_id, **{k: v for k, v in additions.items() if k not in secrets}}
+    spawn_env: dict[str, str] | None = {**os.environ, **worker_env, **secrets}
 
     # Multi-Linux-user dispatch: when the resolved account has a
     # `linux_user` set and it differs from the supervisor's own user,
@@ -3881,10 +3831,7 @@ def _account_spawn(
                 worker_home = str(user_home(linux_user))
             except ConfigDirError as exc:
                 raise DispatchError(str(exc)) from exc
-        env_pairs = {
-            k: v for k, v in additions.items() if k != "HOME" and not SECRET_ENV_NAME.search(k)
-        }
-        secrets = {k: v for k, v in additions.items() if SECRET_ENV_NAME.search(k)}
+        env_pairs = {k: v for k, v in worker_env.items() if k != "HOME"}
         try:
             command = sudo_command(linux_user, [], home=worker_home, env=env_pairs, secrets=secrets)
         except SudoUnavailable as exc:

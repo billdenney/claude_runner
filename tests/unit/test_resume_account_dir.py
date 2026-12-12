@@ -230,7 +230,9 @@ class TestBothEntryPointsGiveDispatchTheSameDispatchSettings:
             return SimpleNamespace(run_record=SimpleNamespace(stop_reason="end_turn"))
 
         with patch.object(dispatcher_mod, "dispatch", side_effect=fake_dispatch):
-            _dispatch_one_safely(task, queue_dir, settings, RealClock(), "claude", "", None, "d")
+            _dispatch_one_safely(
+                task, queue_dir, settings, RealClock(), "claude", "", None, "default"
+            )
         assert seen == [settings.dispatch]
 
     def test_force_dispatch_passes_the_same(self, queue_dir: Path, home: Path) -> None:

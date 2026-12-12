@@ -17,19 +17,19 @@ from unittest.mock import patch
 
 import pytest
 
+from claude_task_runner import as_user as as_user_mod
 from claude_task_runner.backends.claude import ClaudeBackend
 from claude_task_runner.queue.schema import Task, TaskState
 from claude_task_runner.runner import dispatcher as dispatcher_mod
 from claude_task_runner.runner.dispatcher import (
     WORKSPACE_GIT_STOP_REASON,
-    WorkspaceGitError,
-    _git,
     _new_commit_since,
     _snapshot_pre_dispatch_sha,
     _uncommitted_paths,
     _unpushed_commits,
     _verify_output_evidence,
 )
+from claude_task_runner.runner.git_as import WorkspaceGitError, run_git
 
 from ._fake_backend import RecordingBackend
 from .test_dispatch_unstartable import (
@@ -68,6 +68,7 @@ class FakeRun:
 @pytest.fixture(autouse=True)
 def _user_and_sudo(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(dispatcher_mod, "user_home", lambda user: Path(f"/home/{user}"))
+    monkeypatch.setattr(as_user_mod, "user_home", lambda user: Path(f"/home/{user}"))
     monkeypatch.setattr("shutil.which", lambda name, *a, **k: f"/usr/bin/{name}")
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
     monkeypatch.setenv("GITLAB_PAT", "the-supervisors-secret")
@@ -97,7 +98,7 @@ class TestTheCommand:
     def test_git_runs_as_the_user_with_home_only_from_the_root_directory(self) -> None:
         fake = FakeRun((0, "abc123\n", ""))
         with _run(fake):
-            done = _git(WORKSPACE, ["rev-parse", "HEAD"], timeout=5, git_user=USER)
+            done = run_git(WORKSPACE, ["rev-parse", "HEAD"], timeout=5, git_user=USER)
         assert done.stdout == "abc123\n"
         [(argv, kwargs)] = fake.calls
         assert argv == [
@@ -122,7 +123,7 @@ class TestTheCommand:
     def test_without_a_user_git_runs_in_the_directory_as_the_supervisor(self) -> None:
         fake = FakeRun((0, "", ""))
         with _run(fake):
-            _git(WORKSPACE, ["status"], timeout=5, git_user=None)
+            run_git(WORKSPACE, ["status"], timeout=5, git_user=None)
         [(argv, kwargs)] = fake.calls
         assert argv == ["git", "status"]
         assert kwargs["cwd"] == str(WORKSPACE)
@@ -194,7 +195,7 @@ class TestEveryCallRunsAsTheUser:
         def gone(user: str) -> Path:
             raise ConfigDirError(f"no such user {user}")
 
-        monkeypatch.setattr(dispatcher_mod, "user_home", gone)
+        monkeypatch.setattr(as_user_mod, "user_home", gone)
         with _run(FakeRun((0, "", ""))), pytest.raises(WorkspaceGitError, match="no such user"):
             _uncommitted_paths(WORKSPACE, git_user=USER)
 
@@ -377,3 +378,14 @@ class TestADispatchWhoseWorkspaceCannotBeRead:
         assert "a password is required" in outcome.new_state.deferred_reason
         assert _FakePopen.started == []
         assert outcome.new_state.attempts == 2  # not counted: the prior state's two
+
+
+class TestTheHelperIsOneOthersCanImport:
+    def test_it_lives_in_its_own_module_and_the_dispatcher_keeps_no_copy(self) -> None:
+        """``worktree/reclaim.py`` runs git on a worker-owned workspace as well, and reuses
+        this rather than grow a second."""
+        from claude_task_runner.runner import git_as
+
+        assert dispatcher_mod.WorkspaceGitError is git_as.WorkspaceGitError
+        assert dispatcher_mod.run_git is git_as.run_git
+        assert not hasattr(dispatcher_mod, "_git")
