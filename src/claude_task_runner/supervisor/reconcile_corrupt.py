@@ -40,10 +40,15 @@ are read from the head too, and when they name a running worker
 writing the task's stream log), a state parked ``possibly_hung`` with
 that worker on record is written instead
 (:func:`runner.dispatcher.park_live_worker`).
+
+A file whose worker could not be looked for, or whose live worker's state could not be
+written, is **not** retired: it is kept, uncopied, logged at ERROR and dealt with on the
+next scan, since removing it would read as pending with that worker running.
 """
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import re
 import shutil
@@ -176,9 +181,15 @@ def quarantine_corrupt_state_files(
     Returns one :class:`CorruptQuarantineResult` per quarantined file
     (empty when the state dir is clean). Safe to call repeatedly: a
     parseable file is left untouched, and a quarantined file is gone from
-    the next scan. Never raises on a single bad file — a quarantine that
-    itself fails (e.g. a transient ``OSError``) is logged and skipped so
-    one stuck file can't wedge the whole sweep.
+    the next scan. Never raises on a single bad file.
+
+    A copy of the corrupt file is kept in the quarantine dir, and the file is replaced by
+    a rebuilt state (a live worker's, or a finished task's) or removed, so the task reads as
+    pending. **A file is left where it is, uncopied and looked at again on the next scan,
+    when what it holds cannot be dealt with:** the look for its worker failed (it may be
+    running), a worker was found and its state could not be written (the task would read
+    as pending with that worker running), the copy failed, or the file could not be removed.
+    Each is logged at ERROR, and one stuck file does not stop the sweep.
     """
     stamp = (now or datetime.now(UTC)).strftime("%Y%m%dT%H%M%SZ")
     sdir = state_dir(queue_dir)
@@ -204,10 +215,34 @@ def quarantine_corrupt_state_files(
             raw = ""
         salvaged = _salvage_status(raw)
 
-        # What the task is left with is worked out and written before the corrupt file is
-        # retired: a failure on the way leaves the file for the next scan instead of a task
-        # that reads as pending with a worker still running. The corrupt copy is kept in the
-        # quarantine dir first (a unique suffix avoids clobbering an earlier one).
+        # What the task is left with is worked out before the corrupt file is touched, and
+        # written before it is retired: a failure on the way leaves the file for the next scan
+        # instead of a task that reads as pending with a worker still running.
+        parked: TaskState | None = None
+        try:
+            parked = _live_worker_state(queue_dir, task_id, raw)
+        except Exception as exc:
+            logger.error(
+                "corrupt-state quarantine: could not look for %s's worker (%s); the file is "
+                "kept and looked at again on the next scan",
+                task_id,
+                exc,
+            )
+            continue
+        rebuilt: TaskState | None = None
+        if parked is not None:
+            rebuilt = parked
+        elif salvaged in _SALVAGE_STATUSES:
+            # A minimal valid state so a finished task is not redone. Run history /
+            # session_id can't be trusted from a corrupt file, so they are dropped.
+            rebuilt = TaskState(
+                task_id=task_id,
+                status="completed",
+                stop_reason=CORRUPT_STOP_REASON,
+            )
+
+        # The corrupt copy is kept in the quarantine dir first (a unique suffix avoids
+        # clobbering an earlier one).
         try:
             corrupt_dir.mkdir(parents=True, exist_ok=True)
             dest = corrupt_dir / f"{task_id}.{stamp}.yaml"
@@ -224,39 +259,31 @@ def quarantine_corrupt_state_files(
             )
             continue
 
-        parked: TaskState | None = None
-        try:
-            parked = _live_worker_state(queue_dir, task_id, raw)
-        except Exception as exc:  # a failed look is not a reason to leave the file wedged
-            logger.error(
-                "corrupt-state quarantine: could not look for %s's worker (%s); "
-                "task reverts to pending",
-                task_id,
-                exc,
-            )
-        rebuilt: TaskState | None = None
-        if parked is not None:
-            rebuilt = parked
-        elif salvaged in _SALVAGE_STATUSES:
-            # A minimal valid state so a finished task is not redone. Run history /
-            # session_id can't be trusted from a corrupt file, so they are dropped.
-            rebuilt = TaskState(
-                task_id=task_id,
-                status="completed",
-                stop_reason=CORRUPT_STOP_REASON,
-            )
         preserved: str | None = None
         if rebuilt is not None:
             try:
                 write_state_atomic(rebuilt, sp)  # replaces the corrupt file in one step
                 preserved = rebuilt.status
             except Exception as exc:
+                if parked is not None:
+                    # A worker is running and its state cannot be recorded: removing the file
+                    # would put the task back to pending with the worker still running.
+                    logger.error(
+                        "corrupt-state quarantine: could not write %s's rebuilt state (%s) "
+                        "although its worker pid=%s runs; the file is kept and looked at "
+                        "again on the next scan",
+                        task_id,
+                        exc,
+                        parked.pid,
+                    )
+                    with contextlib.suppress(OSError):
+                        dest.unlink()  # a copy per scan would pile up
+                    continue
                 logger.error(
                     "corrupt-state quarantine: could not write %s's rebuilt state (%s); "
-                    "task reverts to pending%s",
+                    "task reverts to pending",
                     task_id,
                     exc,
-                    f" although its worker pid={parked.pid} still runs" if parked else "",
                 )
         if preserved is None:
             try:
