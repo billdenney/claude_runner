@@ -255,11 +255,11 @@ def test_a_dispatch_thread_that_reaches_the_gate_after_the_stop_starts_no_worker
     let_go = threading.Event()
     real_pre_sha = dispatcher_mod._snapshot_pre_dispatch_sha
 
-    def held_pre_sha(working_dir: Path | None) -> str | None:
+    def held_pre_sha(working_dir: Path | None, *, git_user: str | None = None) -> str | None:
         # dispatch() takes this snapshot just before it enters the gate.
         before_gate.set()
         let_go.wait(timeout=60)
-        return real_pre_sha(working_dir)
+        return real_pre_sha(working_dir, git_user=git_user)
 
     monkeypatch.setattr(dispatcher_mod, "_snapshot_pre_dispatch_sha", held_pre_sha)
     sent: dict[str, float] = {}
