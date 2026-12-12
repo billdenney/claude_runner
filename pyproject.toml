@@ -118,7 +118,7 @@ ignore_missing_imports = true
 addopts = "-ra --strict-markers --strict-config"
 testpaths = ["tests"]
 markers = [
-    "live: tests that spawn the real `claude` binary (require CTR_RUN_LIVE_TESTS=1)",
+    "live: tests that spawn the real `claude` or `agy` binary (require CTR_RUN_LIVE_TESTS=1)",
     "slow: tests that take >1s",
     "allow_self_signal: the test signals its own process on purpose (see tests/signal_gate.py)",
 ]

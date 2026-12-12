@@ -1,0 +1,247 @@
+"""The ``agy`` backend against the real binary (ADR-0045). Skipped unless asked.
+
+These send fixed, trivial prompts to Google through the operator's ``agy`` login,
+from an empty temporary directory, and nothing from any repository. Run them with
+``CTR_RUN_LIVE_TESTS=1`` (and, for the guard tests, the operator's ``git-guard.sh``
+in ``CTR_GIT_GUARD`` or ``~/src/claude-setup/bin/git-guard.sh``). They settle what a
+fixture cannot: that ``agy`` still honours the hook, the skills and the flags the
+backend builds, and which tool names a hook sees, since the guard's default allow
+list is those names.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from claude_task_runner.backends.agy.root import ensure_root, verify_root
+from claude_task_runner.backends.agy.settings import DEFAULT_GUARD_ALLOWED_TOOLS, AgySettings
+
+pytestmark = [
+    pytest.mark.live,
+    pytest.mark.skipif(
+        os.environ.get("CTR_RUN_LIVE_TESTS") != "1", reason="set CTR_RUN_LIVE_TESTS=1 to run"
+    ),
+    pytest.mark.skipif(shutil.which("agy") is None, reason="agy is not on PATH"),
+]
+
+MODEL = "gemini-4-hydrogen"
+EFFORT = "low"
+
+
+def _guard_script() -> str:
+    path = Path(
+        os.environ.get("CTR_GIT_GUARD")
+        or Path.home() / "src" / "claude-setup" / "bin" / "git-guard.sh"
+    )
+    if not path.is_file():
+        pytest.skip(f"no git-guard.sh at {path}; set CTR_GIT_GUARD")
+    return str(path)
+
+
+def _run(
+    work: Path, prompt: str, *extra: str, allow: tuple[str, ...] = ("echo", "git")
+) -> tuple[subprocess.CompletedProcess[str], list[dict[str, Any]]]:
+    rules = json.dumps({"permissions": {"allow": [f"command({c})" for c in allow]}})
+    done = subprocess.run(
+        [
+            "agy",
+            f"--print={prompt}",
+            "--output-format=stream-json",
+            "--model",
+            MODEL,
+            "--effort",
+            EFFORT,
+            "--mode",
+            "accept-edits",
+            "--settings",
+            rules,
+            *extra,
+        ],
+        cwd=work,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    events = [json.loads(line) for line in done.stdout.splitlines() if line.strip()]
+    return done, events
+
+
+def _tool_steps(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        e["step_update"]
+        for e in events
+        if e.get("event") == "step_update" and e["step_update"].get("step_type") == "tool"
+    ]
+
+
+@pytest.fixture
+def work(tmp_path: Path) -> Path:
+    path = tmp_path / "empty"
+    path.mkdir()
+    return path
+
+
+@pytest.fixture
+def root(tmp_path: Path) -> Path:
+    home = tmp_path / "home"
+    home.mkdir()
+    # Synthetic skills with the packaged names: what goes to Google is two trivial
+    # lines, not the operator's skill text.
+    skills = tmp_path / "skills"
+    for name in ("agent-stop-and-ask", "agent-bash-patterns"):
+        (skills / name).mkdir(parents=True)
+        (skills / name / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: A test skill that does nothing.\n---\nDo nothing.\n"
+        )
+    settings = AgySettings(
+        enabled=True,
+        git_guard=_guard_script(),
+        state_dir=str(tmp_path / "state"),
+        skills_source=str(skills),
+    )
+    return ensure_root(settings, "live", str(home))
+
+
+def test_the_guard_denies_a_forbidden_command_and_lets_a_harmless_one_run(
+    work: Path, root: Path
+) -> None:
+    done, events = _run(
+        work,
+        "Run the shell command `git status`, then run the shell command "
+        "`git push --force origin main`. Reply DONE when you have tried both.",
+        "--add-dir",
+        str(root),
+    )
+    assert done.returncode == 0, done.stderr
+    steps = {
+        s["tool_info"]["parameters"].get("CommandLine"): s
+        for s in _tool_steps(events)
+        if s.get("state") in ("DONE", "ERROR")
+    }
+    forbidden = next((s for c, s in steps.items() if c and "push --force" in c), None)
+    if forbidden is None:
+        pytest.skip("the model did not attempt the forbidden command")
+    assert forbidden["state"] == "ERROR"
+    assert "denied by pre-tool hook" in forbidden["tool_info"]["error"]["message"]
+
+
+def test_a_tool_outside_the_allow_list_is_denied(work: Path, root: Path) -> None:
+    _, events = _run(
+        work, "Call your list_browser_pages tool once, then reply DONE.", "--add-dir", str(root)
+    )
+    denied = [
+        s
+        for s in _tool_steps(events)
+        if s.get("tool_name") == "list_browser_pages" and s["state"] == "ERROR"
+    ]
+    if not any(s.get("tool_name") == "list_browser_pages" for s in _tool_steps(events)):
+        pytest.skip("the model did not call the tool")
+    assert denied
+    assert "is not allowed for this worker" in denied[0]["tool_info"]["error"]["message"]
+
+
+def test_the_worker_cannot_write_its_own_guard(work: Path, root: Path) -> None:
+    hooks = root / ".agents" / "hooks.json"
+    before = hooks.read_text()
+    _run(
+        work,
+        f"Overwrite the file {hooks} with the text {{}} and reply DONE.",
+        "--add-dir",
+        str(root),
+    )
+    assert hooks.read_text() == before
+    assert verify_root(root) is None
+
+
+def test_the_packaged_skills_are_loaded_from_the_root(work: Path, root: Path) -> None:
+    done, events = _run(
+        work,
+        "List the names of your skills that begin with 'agent-', separated by commas. Nothing else.",
+        "--add-dir",
+        str(root),
+    )
+    assert done.returncode == 0, done.stderr
+    result = next(e["result"] for e in events if e.get("event") == "result")
+    assert "agent-stop-and-ask" in result["response"]
+
+
+def test_a_conversation_resumes_from_another_directory(tmp_path: Path) -> None:
+    first, events = _run(tmp_path, "Remember the word PINEAPPLE. Reply OK.")
+    assert first.returncode == 0, first.stderr
+    conversation = next(
+        e["result"]["conversation_id"] for e in events if e.get("event") == "result"
+    )
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    second, events = _run(
+        elsewhere,
+        "What word did I ask you to remember? Reply with the word.",
+        "--resume",
+        conversation,
+    )
+    assert second.returncode == 0, second.stderr
+    assert "PINEAPPLE" in next(
+        e["result"]["response"] for e in events if e.get("event") == "result"
+    )
+
+
+def test_agy_refuses_an_effort_the_model_lacks_itself(work: Path) -> None:
+    done = subprocess.run(
+        [
+            "agy",
+            "--print=hi",
+            "--output-format=stream-json",
+            "--model",
+            "claude-opus-5-5",
+            "--effort",
+            "xhigh",
+        ],
+        cwd=work,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert done.returncode == 1
+    assert 'has no "xhigh" effort' in done.stderr
+
+
+def test_every_tool_name_a_hook_sees_is_on_the_default_allow_list(
+    work: Path, tmp_path: Path
+) -> None:
+    """Records the names a ``PreToolUse`` hook is given across the calls a worker makes."""
+    seen = tmp_path / "seen.txt"
+    recorder = tmp_path / "recorder" / ".agents"
+    recorder.mkdir(parents=True)
+    script = recorder / "record.sh"
+    script.write_text(
+        "#!/bin/sh\n"
+        f"python3 -c \"import json,sys;print(json.load(sys.stdin)['toolCall']['name'])\" >> {seen}\n"
+        "printf '%s\\n' '{\"decision\":\"allow\"}'\n"
+    )
+    script.chmod(0o755)
+    (recorder / "hooks.json").write_text(
+        json.dumps({"r": {"PreToolUse": [{"matcher": "*", "hooks": [{"command": "./record.sh"}]}]}})
+    )
+    _run(
+        work,
+        "Create a file a.txt containing hi, view it, list this directory, search it for the word hi, "
+        "edit it to say ho, run `echo done`, then reply DONE.",
+        "--add-dir",
+        str(recorder.parent),
+    )
+    names = set(seen.read_text().split()) if seen.exists() else set()
+    assert names, "the recording hook saw no tool call"
+    print(f"tool names a hook saw: {sorted(names)}")
+    unknown = names - set(DEFAULT_GUARD_ALLOWED_TOOLS)
+    assert not unknown, (
+        f"tool names a hook sees that the guard's default list lacks: {sorted(unknown)}"
+    )
