@@ -20,8 +20,10 @@
 #     --rx-threads <int>                    # rxode2 and data.table threads in each worker;
 #                                           # default 2, what both give on a 4-vCPU CI
 #                                           # runner; 0 leaves each package's own default
-#     --results <path>                      # JSONL output; default: /tmp/vignette_results.jsonl
-#     --log <path>                          # human-readable log; default: stdout (no -- arg)
+#     --results <path>                      # JSONL output, one record per vignette; default:
+#                                           # vignette_results-<pid>.jsonl in $TMPDIR (or /tmp).
+#                                           # Made absolute before the gate changes directory,
+#                                           # and emptied first, so no earlier run's records count.
 #     --full-lib                            # opt OUT of the DESCRIPTION-only library path
 #                                           # (see build_description_libpath below); the gate
 #                                           # then sees every package installed on the machine,
@@ -64,34 +66,84 @@
 #
 # Exit codes:
 #   0  all vignettes rendered successfully
-#   1  at least one vignette failed (details in --results and --log)
-#   2  bad args / setup failure
+#   1  at least one vignette failed, or left no record (its worker died): details on stdout
+#      and in --results
+#   2  bad args (an unknown flag, a missing, repeated or malformed value) / setup failure
+#      (a results file that cannot be written, the install, an unknown --only name)
 suppressPackageStartupMessages({
   library(parallel)
   library(callr)
 })
 
 args <- commandArgs(trailingOnly = TRUE)
-get_arg <- function(name, default = NULL) {
-  i <- which(args == name)
-  if (!length(i)) return(default)
-  if (length(args) < i + 1L) stop(sprintf("missing value for %s", name))
-  args[[i + 1L]]
+# <gate-args
+bad_usage <- function(...) {
+  cat(sprintf(...), "\n", sep = "")
+  quit(status = 2L, save = "no")
 }
-has_flag <- function(name) name %in% args
+VALUE_FLAGS <- c("--worktree", "--jobs", "--timeout", "--rx-threads", "--results", "--only",
+                 "--libs", "--rxode2-api")
+SWITCH_FLAGS <- c("--full-lib", "--skip-install", "--offline")
+# Every argument is a flag of the gate; a value flag takes exactly one value, once. A misspelt
+# flag or a missing value is a usage error (exit 2), not something R's own error exit (1)
+# would report as a vignette that failed.
+parse_args <- function(args) {
+  values <- list()
+  switches <- character()
+  i <- 1L
+  while (i <= length(args)) {
+    flag <- args[[i]]
+    if (flag %in% SWITCH_FLAGS) {
+      if (flag %in% switches) bad_usage("%s is given more than once", flag)
+      switches <- c(switches, flag)
+      i <- i + 1L
+    } else if (flag %in% VALUE_FLAGS) {
+      if (!is.null(values[[flag]])) bad_usage("%s is given more than once", flag)
+      if (i == length(args) || args[[i + 1L]] %in% c(VALUE_FLAGS, SWITCH_FLAGS)) {
+        bad_usage("missing value for %s", flag)
+      }
+      values[[flag]] <- args[[i + 1L]]
+      i <- i + 2L
+    } else {
+      bad_usage("unknown argument %s", flag)
+    }
+  }
+  list(values = values, switches = switches)
+}
+# gate-args>
+parsed <- parse_args(args)
+get_arg <- function(name, default = NULL) {
+  value <- parsed$values[[name]]
+  if (is.null(value)) default else value
+}
+has_flag <- function(name) name %in% parsed$switches
+int_arg <- function(name, default, least) {
+  raw <- as.character(get_arg(name, default))
+  if (!grepl("^[0-9]+$", raw) || as.numeric(raw) < least || as.numeric(raw) > .Machine$integer.max) {
+    bad_usage("%s needs a whole number of at least %d, not '%s'", name, least, raw)
+  }
+  as.integer(raw)
+}
 
-WORKTREE <- normalizePath(get_arg("--worktree", getwd()), mustWork = TRUE)
-JOBS     <- as.integer(get_arg("--jobs", max(1L, parallel::detectCores() - 2L)))
+WORKTREE <- normalizePath(get_arg("--worktree", getwd()), mustWork = FALSE)
+if (!dir.exists(WORKTREE)) bad_usage("--worktree %s is not a directory", WORKTREE)
+JOBS     <- int_arg("--jobs", max(1L, parallel::detectCores() - 2L), 1L)
 # rxode2 solver threads and data.table threads INSIDE each worker (not the
 # number of workers). Both packages default to half the machine's cores, which
 # is 2 on the 4-vCPU ubuntu-latest runners CI renders on, and 16 here on 32
 # cores: the default of 2 renders as CI does, and keeps --jobs workers at 2
 # threads each instead of 16. See the long note in the worker. Pass
 # --rx-threads 0 to leave both at their own defaults.
-RXTHREADS <- as.integer(get_arg("--rx-threads", "2"))
-if (is.na(RXTHREADS) || RXTHREADS < 1L) RXTHREADS <- NULL
-TIMEOUT  <- as.integer(get_arg("--timeout", 900L))
-RESULTS  <- get_arg("--results", "/tmp/vignette_results.jsonl")
+RXTHREADS <- int_arg("--rx-threads", "2", 0L)
+if (RXTHREADS < 1L) RXTHREADS <- NULL
+TIMEOUT  <- int_arg("--timeout", 900L, 1L)
+# One file per run: a fixed path in /tmp would be another user's, or an earlier run's. Absolute
+# now, since the setwd() below would make a relative path mean the worktree; emptied now, so a
+# file that cannot be written stops the gate before anything is rendered.
+RESULTS  <- get_arg("--results", file.path(Sys.getenv("TMPDIR", "/tmp"),
+                                           sprintf("vignette_results-%d.jsonl", Sys.getpid())))
+if (!suppressWarnings(file.create(RESULTS))) bad_usage("--results %s cannot be written", RESULTS)
+RESULTS  <- normalizePath(RESULTS, mustWork = TRUE)  # only an existing file is made absolute
 SKIP_INSTALL <- has_flag("--skip-install")
 # DESCRIPTION-only library path: ON by default. --full-lib opts out.
 DESC_LIB <- !has_flag("--full-lib")
@@ -353,7 +405,6 @@ report_rxode2_build(LIBPATH, OFFLINE, RXODE2_API)
 
 cat(sprintf("--- rendering %d vignettes on %d cores (timeout %ds per vignette) ---\n",
             length(rmds), JOBS, TIMEOUT))
-invisible(file.create(RESULTS))
 
 render_one <- function(rmd) {
   t0 <- Sys.time()
@@ -473,22 +524,57 @@ render_one <- function(rmd) {
 
 invisible(mclapply(rmds, render_one, mc.cores = JOBS, mc.preschedule = FALSE))
 
-# Belt-and-braces against a torn append: split any line carrying more than one
-# record before parsing, so an interleaved write degrades to a cosmetic blip
-# rather than failing the gate.
-.split_records <- function(line) {
-  parts <- strsplit(gsub("\\}\\{", "}\n{", line), "\n", fixed = TRUE)[[1]]
-  parts[nzchar(parts)]
+# <gate-results
+# A record is one JSON object on one line. A line that does not parse as one is split where
+# two records ran together (a torn append), and a piece that still does not parse is a failed
+# record, never a crash: the line is tried whole first, since "}{" can also be inside a
+# message (LaTeX, a glue template).
+parse_record <- function(text) {
+  tryCatch(
+    jsonlite::fromJSON(text),
+    error = function(e) {
+      list(ok = FALSE, file = NA_character_,
+           msg = sprintf("unreadable record: %s", substr(text, 1, 200)))
+    }
+  )
 }
-res <- lapply(unlist(lapply(readLines(RESULTS), .split_records)), jsonlite::fromJSON)
+parse_line <- function(line) {
+  whole <- tryCatch(list(jsonlite::fromJSON(line)), error = function(e) NULL)
+  if (!is.null(whole)) return(whole)
+  parts <- strsplit(gsub("\\}\\{", "}\n{", line), "\n", fixed = TRUE)[[1]]
+  lapply(parts[nzchar(parts)], parse_record)
+}
+read_results <- function(path) {
+  lines <- readLines(path, warn = FALSE)
+  lines <- lines[nzchar(trimws(lines))]
+  do.call(c, c(list(list()), lapply(lines, parse_line)))
+}
+# The vignettes that left no record: a worker killed before it wrote one (an out-of-memory
+# kill, an error outside the render's own handler) has nothing to report, and counting only
+# the records there are would pass it.
+unrecorded <- function(res, expected) {
+  recorded <- vapply(res, function(x) {
+    if (is.null(x$file) || is.na(x$file)) NA_character_ else as.character(x$file)
+  }, character(1L))
+  setdiff(expected, recorded)
+}
+# gate-results>
+res <- read_results(RESULTS)
+missing_records <- unrecorded(res, basename(rmds))
 ok_n   <- sum(vapply(res, function(x) isTRUE(x$ok), logical(1L)))
 fail_n <- length(res) - ok_n
 cat(sprintf("\nSUMMARY: %d ok / %d failed / %d total\n", ok_n, fail_n, length(res)))
-if (fail_n > 0L) {
+if (length(missing_records)) {
+  cat(sprintf("%d of %d vignettes left no result\n", length(missing_records), length(rmds)))
+}
+if (fail_n > 0L || length(missing_records)) {
   cat("\nFAILURES:\n")
   for (r in res) if (!isTRUE(r$ok)) {
     cat(sprintf("  - %s\n      %s\n",
                 r$file, substr(r$msg, 1, 400)))
+  }
+  for (f in missing_records) {
+    cat(sprintf("  - %s\n      no result: its worker ended without writing one\n", f))
   }
   quit(status = 1L, save = "no")
 }
