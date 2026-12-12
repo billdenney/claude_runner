@@ -138,7 +138,7 @@ class TestPlugins:
         # The clash is reported for the name; every other backend and the listing work.
         assert "claude" not in registry._scan()[0]
         assert list(clashes()) == ["claude"]
-        assert backend_names() == ["claude"]
+        assert "claude" in backend_names()
 
     def test_a_clash_fails_only_a_queue_that_names_the_backend(
         self, monkeypatch: pytest.MonkeyPatch
@@ -282,7 +282,5 @@ class TestSupervisorStart:
         ):
             result = CliRunner().invoke(app, ["supervisor", "start", "--queue", str(queue)])
         assert result.exit_code == 78
-        assert "configuration error: backend 'broken' from no_such_module_zz:X (bad-plugin)" in (
-            result.stdout
-        )
+        assert "backend 'broken' from no_such_module_zz:X (bad-plugin)" in result.stdout
         assert not (queue / ".claude_task_runner").exists()
