@@ -258,10 +258,10 @@ def _model_in(annotation: Any) -> type[BaseModel] | None:
     return None
 
 
-def _owner_of(model: type[BaseModel], loc: tuple[int | str, ...]) -> type[BaseModel]:
+def _owner_of(model: type[BaseModel], loc: tuple[int | str, ...]) -> type[BaseModel] | None:
     """The model whose field ``loc[-1]`` is: ``model`` itself for a top-level key, the nested
-    model (``ReadinessRequirement`` for ``requires.0.paht``) otherwise; ``model`` when the
-    path cannot be followed."""
+    model (``ReadinessRequirement`` for ``requires.0.paht``) otherwise; ``None`` when a part of
+    the path names no field that holds a model."""
     current = model
     for part in loc[:-1]:
         if isinstance(part, int):
@@ -269,7 +269,7 @@ def _owner_of(model: type[BaseModel], loc: tuple[int | str, ...]) -> type[BaseMo
         field = current.model_fields.get(part)
         nested = _model_in(field.annotation) if field is not None else None
         if nested is None:
-            return model
+            return None
         current = nested
     return current
 
@@ -293,6 +293,12 @@ def explain_validation_error(
             # A misspelt key is matched against the keys of the model it was written in, not
             # against the top-level ones: `requires.0.paht` is `path` of a requirement.
             owner = _owner_of(model, tuple(err["loc"]))
+            if owner is None:
+                lines.append(
+                    f"  unknown field '{loc}' -- not a valid key; the model that holds it could "
+                    "not be located, so no key is suggested"
+                )
+                continue
             near = difflib.get_close_matches(str(err["loc"][-1]), list(owner.model_fields), n=1)
             hint = f" (did you mean '{near[0]}'?)" if near else ""
             lines.append(f"  unknown field '{loc}'{hint} -- not a valid {_model_label(owner)} key")
