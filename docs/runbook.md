@@ -576,6 +576,86 @@ that status after its questions are answered, until it runs again.
 2. Walk through them; each click resolves one (no typing needed for the
    common case).
 
+## Adding an `agy` account (Google Antigravity CLI)
+
+`agy` serves Gemini models and Claude models through one login, and its prompts and
+the files its tools read **go to Google**. It is off until you switch it on, and a
+task needs the operator's git guard before it will run there (ADR-0045).
+
+**Steps:**
+1. Give the account its own `HOME`, which is its login (`agy` keeps its sign-in and
+   its conversations in `$HOME/.gemini`), and sign in with it:
+   `mkdir ~/agy-work && HOME=~/agy-work agy login`. A worker runs with that `HOME`,
+   so link what it needs from the real one: `.gitconfig` (the commit identity),
+   `.ssh` or an agent socket for pushes, and any R or tool settings.
+2. Switch the backend on and declare the account in the queue's `claude_runner.toml`.
+   The block stands for **two accounts**, `work-agy.3p` (the Claude and GPT models'
+   quota pool) and `work-agy.gemini` (the Gemini pool), each with its own throttle,
+   caps, pause and affinity, since the two pools have separate weekly and five-hour
+   limits:
+
+   ```toml
+   [backends.agy]
+   enabled = true
+   git_guard = "~/src/claude-setup/bin/git-guard.sh"
+
+   [[accounts]]
+   name = "work-agy"
+   backend = "agy"
+   config_dir = "/home/me/agy-work"   # the account's HOME
+   ```
+
+3. Choose the order the backends are tried in, if you want one. With no
+   `backend_order`, the least-utilised account that may take a task wins:
+
+   ```toml
+   [dispatch]
+   backend_order = ["claude", "agy"]
+   ```
+
+   means a native `claude` account takes a task while one can, and an `agy` account
+   when they are throttled, paused, at capacity or unread.
+4. Run `claude-task-runner doctor`: it checks the binary, that every model row is
+   one `agy models` lists, and that the guard passes its self-test (one harmless
+   command allowed, one forbidden command denied). Then `account list` shows both pool
+   accounts and their backend.
+
+**What a task needs, and why one is refused.** `account list` and the dispatch log say
+why an account was not used for a task:
+
+| Reason | Meaning | What to do |
+|---|---|---|
+| `effort_unsupported` | `agy` serves the model at `low`, `medium` and `high` only (`claude-opus-5-5`, `claude-sonnet-5-5`), and `xhigh`/`max` is never replaced by another effort. | Give the task a served effort, or choose to map it: `[backends.agy.models.claude-opus-5-5.effort_map]` with `xhigh = "high"`. |
+| `model_unsupported` | No row names the model, or the model draws on the other quota pool. | Add a `[backends.agy.models.<name>]` row. |
+| `capability_missing` | The task needs `git_guard` or `skills` (the default is both) and the account cannot give it: no `git_guard` set, a guard that fails its self-test, or a skill missing from `skills_source`. | Fix what the reason names, or set `needs_capabilities: []` in a task that needs neither. |
+| `unsupported_task_field` | The task sets `allowed_tools`, which names Claude Code tools. | Remove it for `agy`; the task still runs on `claude`. |
+
+**Pinning.** `account: work-agy.3p` in a task pins it to that pool's account.
+
+**Limits.** A skill written for Claude Code may name Claude's tools. The backend
+delivers the skills and the hook; whether a skill behaves the same in another
+harness is for the skill's author. A script file a worker writes and runs is judged by
+its command line, not its contents (the same as under Claude Code).
+
+## A run failed with `guard_tampered`
+
+**Symptom:** a task's last run has `stop_reason: guard_tampered`, and `account list`
+shows its `agy` account paused.
+
+**Cause:** the hook root the worker ran under (`<state_dir>/<account>/root-<digest>`,
+by default under `~/.claude_task_runner/agy`) is read-only and named by a digest of
+its content. After the run it was not as built: a file was changed, added or
+removed. The worker ran its later tool calls under another guard, so the run is
+failed and the account is paused.
+
+**Steps:**
+1. Read the run's `error`: it says what differs.
+2. Find what the worker did (`logs/<task_id>/`), and decide whether the guard held
+   (the guard denies a write to its own root, so a change means something got
+   past it, which is a finding to report).
+3. Remove the changed root (`chmod -R u+w`, then delete it) and
+   `claude-task-runner account resume <account>`. The next dispatch builds a fresh one.
+
 ## The doctor says `backends` is out of date
 
 **Symptom:** `claude-task-runner doctor` warns that the installed entry-point

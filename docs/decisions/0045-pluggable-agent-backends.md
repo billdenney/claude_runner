@@ -1,7 +1,7 @@
 # ADR-0045: The worker is a pluggable backend; `claude` and `agy` are its first two
 
 - **Date:** 2026-12-12
-- **Status:** accepted; not yet implemented (revisit by 2027-02-28)
+- **Status:** accepted
 - **Related:** ADR-0005 (resume), ADR-0010 (effort levels are TOML-driven),
   ADR-0022 (the throttle), ADR-0024 (session affinity), ADR-0035 (per-account
   caps), ADR-0038 (a reading may have no five-hour window), ADR-0044 (the triage
@@ -101,9 +101,11 @@ temporary directories. Fixtures are in `tests/fixtures/agy/`.
 - **Not verified.** The `result` or stderr shape on quota exhaustion, on
   authentication expiry mid-run and on a rate-limited turn; whether a hook fires
   inside a subagent (the changelog says its input carries `rootConversationId`
-  there); the tool names a hook sees for every file and search tool (only
-  `run_command` and `write_file` are confirmed). A live test (§8) settles the
-  last; the other two are recorded as open.
+  there); the tool names a hook sees for every file and search tool. A live run
+  on 2026-12-12 saw `read_file`, `run_command` and `write_file` across a prompt that
+  created, viewed, listed, searched and edited a file and ran a command; the
+  guard's other default names are the likely ones and the live test (§8) reports
+  any a hook sees that the list lacks. The first two are recorded as open.
 
 ## Decision
 
@@ -127,23 +129,22 @@ table above that is `claude`-shaped goes behind one of them.
 | `prepare(config_dir, working_dir)` | `claude_init.ensure_initialized` | per-run setup, idempotent (the trust and onboarding keys for `claude`; the guard and skills root for `agy`) |
 | `doctor_checks(settings) -> list[callable]` | `claude_binary`, `effort_levels_cli` | the backend's own checks, run for each backend an account uses |
 
-The first pull request implements every member above except `settings_model`
-and `ModelResolution.pool` (and the refusal codes `unsupported_task_field`,
-`backend_disabled`, `backend_unavailable`), which arrive with the first backend
-that has a `[backends.<name>]` table of its own and a pooled quota: nothing in
-the runner would read them before then. `plan_next_spawn` takes the backend's
-`session_exists` for the account it dispatches through, and the dispatch backstop,
-`queue add`, `queue list`, force dispatch and the doctor ask `resolve_model`; the
-selector's per-tick check still reads `[effort_levels]`, which is the whole check
-while `claude` is the only backend, and gains the cross-backend eligibility of §7
-with the second backend.
+Three members came with the second backend: `pools(table)` (the quota pools a
+backend's table names; empty for one quota), `check_task(task)` (a task field the
+backend has no meaning for, refused, never ignored) and `after_run(config_dir,
+account, settings)` (whether the guard the worker ran under is as built; §8).
+`usage_source` takes the account, so a pooled backend's source reads its pool, and
+`prepare` takes the request (the task, the account, the settings).
+`plan_next_spawn` takes the backend's `session_exists` for the account it dispatches
+through; the dispatch backstop, `queue add`, `queue list`, force dispatch, the doctor
+and the selector (for a queue with a backend other than `claude`) ask `resolve_model`.
 
 The dispatcher, the supervisor and the selector call these; no module outside
 `backends/` names a flag, an environment variable or a stream shape of one
 backend. The normalised stream types (`StreamSummary` and its events) stay in
 `runner/stream.py`, where the dispatcher already reads them, and the interface
 types (`Refusal`, `ModelResolution`, `Capabilities`, `SpawnRequest`) live in
-`backends/base.py`; `UsageReading` gains its `pool` with the second backend.
+`backends/base.py`.
 
 ### 2. Discovery
 
@@ -245,35 +246,44 @@ efforts = ["low", "medium", "high"]
 `Task.model` keeps its default (`claude-opus-5-5`); a task naming
 `gemini-4-hydrogen` can be served only by an `agy` account.
 
-### 6. Quota pools: the throttle keys on (account, pool)
+### 6. Quota pools: one account per pool
 
-A **lane** is an `(account, pool)` pair. A backend with one quota (`claude`)
-has one lane per account, whose id is the account name. A pooled backend has
-one lane per pool, with id `<account>@<pool>` (`work-agy@3p`, `work-agy@gemini`).
+The throttle, the caps, the pause markers and session affinity are all per account
+already, and `agy` has two pools per login with separate weekly and five-hour limits
+(`gemini` and `3p`, the Claude and GPT models). So the throttle keys on
+(account, pool) by making each pool **an account**: an `[[accounts]]` block for a
+backend with pools that names no `pool` stands for one account per pool, named
+`<name>.<pool>` (`work-agy.3p`, `work-agy.gemini`) and sharing the block's
+`config_dir` (the `HOME`) and `linux_user`. The expansion happens when the settings
+load (`Backend.pools`), so everything downstream sees ordinary accounts; a block that
+names its `pool` is kept as written, and a backend with one quota is never expanded.
+This replaces an earlier sketch of "lanes" keyed inside the snapshot: it needs no new
+key in the supervisor's state, no schema bump and no change to the state machine,
+and it costs the operator nothing, since the block is still one block.
 
-- `SupervisorSnapshot.accounts` stays a `dict[str, AccountState]`, now keyed by
-  lane id. `AccountState` gains `account` and `pool` (the key for an unpooled
-  account is unchanged, and a snapshot written before this change reads back with
-  `account` taken from the key), and `InFlightRecord` gains `lane`. The
-  snapshot schema version is bumped; ADR-0007's fresh-schema rule applies.
-- `UsageReading` gains `pool: str | None` (default `None`). The `agy` source runs
-  `agy usage --json` once per poll of the account and returns one reading per
-  group: the `weekly` bucket is `seven_day`, the `5h` bucket is `five_hour`,
+- `AccountSettings.pool` and `ResolvedAccount.pool` carry the pool. A task's model
+  decides which pool it draws on (`ModelResolution.pool`), and `choose_account` skips
+  an account whose pool is another (§7).
+- **The usage source** reads the pool its account names. `agy usage --json` makes no
+  model call; a poll runs it once per pool account. The pool is the common prefix of a
+  group's bucket ids; a group whose buckets disagree, or an answer of another shape,
+  is format drift. The `weekly` bucket is `seven_day`, the `5h` bucket is `five_hour`,
   `utilization_pct = round((1 - remaining_fraction) * 100)`, and a missing
-  `reset_time` gives `resets_at = None` (the degrade the model already allows).
-  A pool with no five-hour bucket reports `five_hour = None` (ADR-0038).
-  The supervisor applies each reading to its lane through the code that applies
-  one reading to one account today; `throttle.decision.decide` is unchanged.
-- The pool id is the common prefix of a group's bucket ids; a group whose buckets
-  disagree is a drift error naming the group.
-- **Concurrency.** `max_concurrency` in `runner-account.toml` is the account's
-  cap over all its lanes. A lane's own `target_concurrency` from the throttle
-  lowers what its pool may use. A dispatch needs room on both.
-- **Pause, affinity, reading age.** Pausing an account pauses every lane. A
-  session belongs to the account (the `HOME`), not the pool, so ADR-0024's
-  affinity is unchanged and a resumed conversation may change model and so pool
-  (verified). `[usage].max_reading_age_s` counts accounts, not lanes: one poll
-  reads all of an account's pools.
+  `reset_time` gives `resets_at = None` (the degrade the model already allows). A
+  pool with no five-hour bucket reports `five_hour = None` (ADR-0038). Not being
+  signed in is a login failure (`UsageApiAuthExpired`, the account goes to
+  `ERROR_DRIFT`); a binary that will not start or a slow run are the existing
+  spawn and timeout errors.
+- **Concurrency, pause, affinity.** Each pool account has its own `max_concurrency`
+  (both share the file `<home>/.gemini/runner-account.toml`) and its own pause marker;
+  `account pause` names a pool account. A session is affined to the pool account that
+  made it. Resuming on the other pool of the same login would work (verified: a
+  conversation resumes with another model), but the affinity gate does not know that, so
+  a task whose session was made on one pool waits for that pool or is released by the
+  affinity TTL. A pin names a pool account: `account: work-agy.3p`.
+- **Cost.** A pool that is throttled because of other users' demand (the five-hour limit
+  "depends on global demand") is throttled with no work of ours behind it; that is the
+  existing throttle behaviour.
 
 ### 7. Routing, preference and typed refusals
 
@@ -380,14 +390,16 @@ claude-setup, which the operator controls, so it is fixed there (branch
 adapter, which turns an ask into a deny, carries no pre-check of its own. The
 `agy` pull request is gated on that change landing.
 
-**Live test.** `tests/live/` holds the first live test of `agy` (the `live`
-marker, `CTR_RUN_LIVE_TESTS=1`, skipped in CI). It sends only fixed trivial
-prompts from an empty temporary directory and asserts: a `git push --force` is
-denied by the hook, a tool outside the allow list is denied, the guard root
-cannot be written, the skill loads, a resume works, a bad model exits non-zero.
-It also records which tool names hooks see. Until it has passed on the operator's
-machine, the doctor reports the `agy` guard as "unverified" and a deploy checklist
-item says to run it.
+**Live test.** `tests/unit/test_agy_live.py` is the first live test of `agy` (the
+`live` marker, `CTR_RUN_LIVE_TESTS=1`, skipped in CI). It sends only fixed trivial
+prompts from an empty temporary directory, with synthetic skills, and asserts: a
+force-push is denied by the hook through the adapter and the operator's real guard
+while a harmless command runs, a tool outside the allow list is denied, the guard
+root cannot be written, the packaged skills load, a conversation resumes from another
+directory, and `agy` refuses an effort a model lacks. It also records the tool names a
+hook sees and fails if one is not on the guard's default list. It passed on
+2026-12-12 against `agy` 1.5.29 (one test is skipped when the model does not call the
+tool it asks about). The operator runs it again after an `agy` update.
 
 ### 9. Data leaving the machine
 
@@ -422,19 +434,20 @@ the operator's, and this ADR deploys nothing.
 
 ### 11. Order of work
 
-Two pull requests, the second stacked on the first, after two changes that land
+Two pull requests, the second stacked on the first, after two changes that landed
 in their own pull requests first: the resume lookup above, and claude-setup's
-fail-closed `git-guard.sh`. This is ordering, not a cut.
+fail-closed `git-guard.sh`. This was ordering, not a cut.
 
-1. **The interface and the `claude` backend.** The ADR; `backends/` with the
-   interface, the registry and the entry points; `ClaudeBackend` over the
-   existing code; `[[accounts]].backend`; the dispatcher, the selector and the
-   doctor calling the interface; `Task.needs_capabilities`; the argv pin; no
-   change in behaviour for any `claude`-only configuration.
-2. **`agy` and the routing.** `AgyBackend` with its stream parser, usage source,
-   model table and guard; lanes and per-lane throttle state; `backend_order`;
-   the `agy` side of the capability checks; the live test; the runbook. This pull request sets the ADR's
-   Status to `accepted`.
+1. **The interface and the `claude` backend:** the ADR; `backends/` with the
+   interface, the registry and the entry points; `ClaudeBackend` over the existing
+   code; `[[accounts]].backend`; the dispatcher, the resume planner, the doctor and
+   the usage-source builders calling the interface; `Task.needs_capabilities`; the argv
+   pin; no change in behaviour for a `claude`-only configuration.
+2. **`agy` and the routing:** `AgyBackend` with its stream parser, usage source, model
+   table and guard; one account per pool; `backend_order` and the account-level
+   eligibility in `choose_account`, the force path and the selector; the `agy` side of
+   the capability checks; the after-run guard check; the live test; the runbook. This
+   pull request sets the Status to `accepted`.
 
 ## Alternatives considered
 

@@ -20,20 +20,26 @@ class Clock(Protocol):
     def now(self) -> datetime: ...
     def monotonic(self) -> float: ...
 
+
 class RealClock:
     def now(self) -> datetime:
         return datetime.now(timezone.utc)
+
     def monotonic(self) -> float:
         return time.monotonic()
+
 
 class FakeClock:
     def __init__(self, start: datetime) -> None:
         self._now = start
         self._mono = 0.0
+
     def now(self) -> datetime:
         return self._now
+
     def monotonic(self) -> float:
         return self._mono
+
     def advance(self, seconds: float) -> None:
         self._now += timedelta(seconds=seconds)
         self._mono += seconds
