@@ -727,3 +727,44 @@ class TestASameUserAccountIsBroken:
             result = CliRunner().invoke(app, ["supervisor", "start", "--queue", str(queue)])
         assert result.exit_code == 78, result.output
         assert "ag.3p: the agy backend runs its workers as their own Linux user" in result.stdout
+
+
+class TestTheQueuePermissionCheckLeavesAgyOut:
+    """It tells an operator to put each linux_user in the queue's group and to chmod -R g+rwX
+    the queue directory. For an agy user that would hand the worker the queue's files, the
+    queue's claude_runner.toml among them, which is the opposite of what keeps the guard
+    out of its reach."""
+
+    def test_an_agy_only_queue_is_skipped_not_told_to_open_the_queue(self, tmp_path: Path) -> None:
+        from claude_task_runner.doctor.checks import check_queue_perms_for_linux_users
+
+        queue = tmp_path / "q"
+        queue.mkdir(mode=0o755)
+        got = check_queue_perms_for_linux_users(_settings(tmp_path), queue)
+        assert got.status is CheckStatus.PASS
+        assert "no account shares the queue directory" in got.detail
+        assert got.remediation == ""
+
+    def test_a_claude_user_beside_it_is_still_checked_and_only_it_is_named(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from claude_task_runner.doctor.checks import check_queue_perms_for_linux_users
+
+        data = load_defaults()
+        data["usage"] = {**data["usage"], "source": "api"}
+        data["backends"] = _settings(tmp_path).backends
+        data["accounts"] = [
+            {"name": "c", "config_dir": "", "linux_user": "claudeworker"},
+            {
+                "name": "ag",
+                "backend": "agy",
+                "config_dir": str(tmp_path / "agyhome"),
+                "linux_user": "agyuser",
+            },
+        ]
+        queue = tmp_path / "q"
+        queue.mkdir(mode=0o755)
+        got = check_queue_perms_for_linux_users(Settings.model_validate(data), queue)
+        text = got.detail + got.remediation
+        assert "claudeworker" in text
+        assert "agyuser" not in text
