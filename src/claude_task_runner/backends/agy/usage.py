@@ -13,10 +13,11 @@ source reads the one pool its account names.
 pool does not report is ``None`` for the 5-hour window (ADR-0038) and an error for
 the weekly one, which every pool has.
 
-A window that has been used says when it resets. One that has not (``reset_time``
-absent with ``remaining_fraction`` under 1) is an error: the throttle skips the
-weekly check of a reading with no reset time, so an exhausted pool would read as
-available. A drift stops dispatch through the account until a poll is clean.
+A window with no ``reset_time`` is read as it is, with no reset time: a full one has none
+to report, and the throttle holds a used weekly window with none to the hard weekly cap
+(:func:`claude_task_runner.throttle.decision.decide`). A bucket or pool reported twice,
+or a document of another shape, is :class:`UsageFormatDrift`, which stops dispatch
+through the account until a poll is clean.
 """
 
 from __future__ import annotations
@@ -73,12 +74,6 @@ def _window(bucket: dict[str, Any], group: str) -> WindowReading:
             raise UsageFormatDrift(
                 f"agy usage: bucket {bucket.get('id')!r} has reset_time {raw!r}, not an ISO time"
             ) from None
-    if resets_at is None and fraction < 1:
-        raise UsageFormatDrift(
-            f"agy usage: bucket {bucket.get('id')!r} of {group!r} is used "
-            f"(remaining_fraction {fraction}) but reports no reset_time, so when it frees "
-            "up is not known; it is not read as available"
-        )
     return WindowReading(
         utilization_pct=min(100, max(0, round((1 - fraction) * 100))),
         resets_at_raw=raw if isinstance(raw, str) else NOT_REPORTED,

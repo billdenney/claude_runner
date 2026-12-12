@@ -228,9 +228,9 @@ class TestDuplicatesAreDrift:
             pools_in(payload)
 
 
-class TestAnExhaustedPoolIsNeverAvailable:
-    """A used window must say when it frees up. The throttle skips the weekly check of a
-    reading with no reset time, so an exhausted pool without one would read as available."""
+class TestAUsedWindowWithNoResetTime:
+    """The reader reports what ``agy`` says, and the throttle holds a used weekly window with
+    no reset time to the hard weekly cap, so an exhausted pool is not read as available."""
 
     def _exhausted(self, payload: dict[str, Any], window: str) -> dict[str, Any]:
         for group in payload["command"]["data"]["groups"]:
@@ -241,11 +241,17 @@ class TestAnExhaustedPoolIsNeverAvailable:
         return payload
 
     @pytest.mark.parametrize("window", ["weekly", "5h"])
-    def test_a_used_bucket_with_no_reset_time_is_drift(
+    def test_it_is_read_as_used_with_no_reset_time(
         self, payload: dict[str, Any], window: str
     ) -> None:
-        with pytest.raises(UsageFormatDrift, match=r"is used .* but reports no reset_time"):
-            reading_for_pool(self._exhausted(payload, window), "gemini", NOW)
+        got = reading_for_pool(self._exhausted(payload, window), "gemini", NOW)
+        used = got.seven_day if window == "weekly" else got.five_hour
+        assert used is not None
+        assert (used.utilization_pct, used.resets_at, used.resets_at_raw) == (
+            100,
+            None,
+            NOT_REPORTED,
+        )
 
     def test_an_exhausted_bucket_that_says_when_it_frees_up_is_a_full_window(
         self, payload: dict[str, Any]
@@ -258,38 +264,31 @@ class TestAnExhaustedPoolIsNeverAvailable:
         assert got.seven_day.utilization_pct == 100
         assert got.seven_day.resets_at is not None
 
-    def test_the_supervisor_stops_dispatching_through_the_account(
-        self, payload: dict[str, Any]
+    @pytest.mark.parametrize("window", ["weekly", "5h"])
+    def test_the_throttle_stops_dispatch_through_the_account(
+        self, payload: dict[str, Any], window: str
     ) -> None:
-        """Through the real source and the real state machine: the account goes to
-        ERROR_DRIFT and dispatch stops, rather than the pool reading as available."""
-        from claude_task_runner.config.loader import load_settings
-        from claude_task_runner.supervisor.actions import StopDispatch
-        from claude_task_runner.supervisor.state_machine import StepInput, step
-        from claude_task_runner.supervisor.states import SupervisorSnapshot, SupervisorState
+        """Through the real source and the real decision: the pool does not read as
+        available."""
+        from claude_task_runner.supervisor.states import SupervisorState
+        from claude_task_runner.throttle.decision import decide
 
         from .test_state_machine import _policy
 
-        run = _fake_run(stdout=json.dumps(self._exhausted(payload, "weekly")))
+        document = self._exhausted(payload, window)
+        if window == "5h":  # nothing used this week, so only the 5-hour window can stop it
+            for group in document["command"]["data"]["groups"]:
+                for bucket in group["buckets"]:
+                    if bucket["id"] == "gemini-weekly":
+                        bucket["remaining_fraction"] = 1.0
+                        bucket.pop("reset_time", None)
+        run = _fake_run(stdout=json.dumps(document))
         source = AgyUsageSource(FakeClock(NOW), executable="agy", pool="gemini", run=run)
-        with pytest.raises(UsageFormatDrift) as raised:
-            source.read()
-        settings = load_settings(None)
-        snapshot = SupervisorSnapshot(state=SupervisorState.DISPATCHING, since=NOW)
-        new, actions = step(
-            StepInput(
-                snapshot=snapshot,
-                reading=raised.value,
-                policy=_policy(),
-                settings_supervisor=settings.supervisor,
-                settings_usage=settings.usage,
-                pending_count=3,
-                in_flight_count=0,
-            ),
-            FakeClock(NOW),
+        decision = decide(_policy(), source.read(), FakeClock(NOW), poll_interval_s=60.0)
+        assert decision.target_concurrency == 0
+        assert decision.state is (
+            SupervisorState.THROTTLED_WEEKLY if window == "weekly" else SupervisorState.THROTTLED_5H
         )
-        assert new.state is SupervisorState.ERROR_DRIFT
-        assert any(isinstance(a, StopDispatch) for a in actions)
 
 
 class TestRunningAsTheAccountsUser:
