@@ -257,22 +257,24 @@ def _canary(user: str | None, run: Runner) -> str | None:
     return None
 
 
-def _expand_all(patterns: list[str]) -> tuple[list[str], list[str]]:
-    """The paths the glob ``patterns`` match, and the patterns that match nothing."""
+def _expand_all(patterns: list[str]) -> tuple[list[str], list[str], list[str]]:
+    """The paths the glob ``patterns`` match, the patterns that match nothing, and the
+    entries that cannot be expanded at all (each with its reason)."""
     found: list[str] = []
     empty: list[str] = []
+    unresolvable: list[str] = []
     for pattern in patterns:
         try:
             expanded = str(expand_task_path(pattern, "[backends.agy].unreadable_paths"))
-        except ValueError:
-            empty.append(pattern)
+        except ValueError as exc:
+            unresolvable.append(str(exc))
             continue
         matches = sorted(glob.glob(expanded))
         if matches:
             found.extend(matches)
         else:
             empty.append(pattern)
-    return found, empty
+    return found, empty, unresolvable
 
 
 def _ancestors(path: Path) -> list[str]:
@@ -349,9 +351,16 @@ def check_agy_isolation(settings: Settings, *, run: Runner = subprocess.run) -> 
             detail=str(exc),
             remediation="Set [backends.agy].state_dir to a directory the operator owns.",
         )
-    secrets, unmatched = _expand_all(cfg.unreadable_paths)
-    repos = [str(expand_task_path(r, "[backends.agy].operator_repos")) for r in cfg.operator_repos]
-    if not repos:
+    secrets, unmatched, unresolvable = _expand_all(cfg.unreadable_paths)
+    for reason in unresolvable:
+        problems.append(f"an [backends.agy].unreadable_paths entry cannot be resolved: {reason}")
+    repos: list[str] = []
+    for entry in cfg.operator_repos:
+        try:
+            repos.append(str(expand_task_path(entry, "[backends.agy].operator_repos")))
+        except ValueError as exc:
+            problems.append(f"an [backends.agy].operator_repos entry cannot be resolved: {exc}")
+    if not repos and not cfg.operator_repos:
         problems.append(
             "[backends.agy].operator_repos is empty: no repository was checked, so nothing "
             "shows the agy user cannot write where a hook would run as the operator"

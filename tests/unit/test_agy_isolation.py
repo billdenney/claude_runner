@@ -5,11 +5,13 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
 from claude_task_runner.backends.agy import AgyBackend
 from claude_task_runner.backends.agy.doctor import check_agy_isolation
+from claude_task_runner.backends.agy.settings import AgySettings
 from claude_task_runner.backends.base import BackendUnavailable
 from claude_task_runner.backends.claude import ClaudeBackend
 from claude_task_runner.config import linux_user as linux_user_mod
@@ -613,3 +615,46 @@ class TestThePolicyFileIsTheOperators:
         finally:
             home.chmod(0o755)
         assert got.broken == ()
+
+
+class TestAnEntryThatNamesNoPath:
+    """``~nouser`` and the like name no path. Settings refuse them at load, and the doctor
+    reports one that got through, instead of skipping it and passing having looked at nothing."""
+
+    BAD = "~no-such-user-zz9/id_rsa"
+
+    @pytest.mark.parametrize("field", ["unreadable_paths", "operator_repos", "read_roots"])
+    def test_the_settings_refuse_it(self, tmp_path: Path, field: str) -> None:
+        from claude_task_runner.backends.agy.settings import AgySettings
+
+        with pytest.raises(ValueError, match=rf"{field}: .*no-such-user-zz9"):
+            AgySettings.model_validate({field: [self.BAD]})
+
+    def test_the_doctor_fails_on_an_unreadable_path_entry_it_was_given(
+        self, tmp_path: Path
+    ) -> None:
+        settings = _settings(tmp_path)
+        table = dict(settings.backends["agy"])
+        (tmp_path / "repo").mkdir()
+        table["operator_repos"] = [str(tmp_path / "repo")]
+        # Built without validation, as a test or a bug could.
+        agy = AgySettings.model_construct(**{**table, "unreadable_paths": [self.BAD]})
+        patched = settings.model_copy(update={"backends": {"agy": agy.model_dump()}})
+        with patch("claude_task_runner.backends.agy.doctor.agy_settings", lambda _t: agy):
+            got = check_agy_isolation(patched, run=_Asked({}))
+        assert got.status is CheckStatus.FAIL
+        assert "unreadable_paths entry cannot be resolved" in got.remediation
+        assert "no-such-user-zz9" in got.remediation
+
+    def test_the_doctor_fails_on_an_operator_repos_entry_it_was_given_instead_of_crashing(
+        self, tmp_path: Path
+    ) -> None:
+        settings = _settings(tmp_path)
+        agy = AgySettings.model_construct(
+            **{**dict(settings.backends["agy"]), "operator_repos": [self.BAD]}
+        )
+        with patch("claude_task_runner.backends.agy.doctor.agy_settings", lambda _t: agy):
+            got = check_agy_isolation(settings, run=_Asked({}))
+        assert got.status is CheckStatus.FAIL
+        assert "operator_repos entry cannot be resolved" in got.remediation
+        assert "operator_repos is empty" not in got.remediation  # one was given

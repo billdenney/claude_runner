@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from claude_task_runner.config.paths import expand_task_path
 
 AGY_EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
 """The names ``agy --effort`` accepts. Which of them a model has is the model's."""
@@ -143,6 +145,20 @@ class AgySettings(_Strict):
     anything that user can write: the ``.git``, its ``hooks`` and ``config`` are how a
     worker could run code as the operator. Name every repository the operator works in;
     empty is a FAIL of the doctor's ``agy_isolation`` check, since it would check none."""
+
+    @field_validator("unreadable_paths", "operator_repos", "read_roots")
+    @classmethod
+    def _entries_can_be_expanded(cls, value: list[str], info: Any) -> list[str]:
+        """An entry whose ``~user`` names no user, or that holds a NUL, names no path: it is
+        refused when the settings load, since a check that skipped it would pass having
+        looked at nothing."""
+        for entry in value:
+            try:
+                expand_task_path(entry, f"[backends.agy].{info.field_name}")
+            except ValueError as exc:
+                raise ValueError(f"{info.field_name}: {exc}") from exc
+        return value
+
     skills: list[str] = Field(default_factory=lambda: list(DEFAULT_SKILLS))
     """The skills copied, read-only, into the per-account root ``agy`` loads."""
     skills_source: str = "~/.claude/skills"
