@@ -42,11 +42,11 @@ close with a deliverable on disk. It is deliberately conservative —
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
 from pathlib import Path
 
 import structlog
 
+from claude_task_runner.clock import Clock, RealClock
 from claude_task_runner.queue.sidecar import OpenSidecar, open_sidecars
 from claude_task_runner.runner.block_list import append_block_row, blocked_task_ids
 
@@ -103,8 +103,12 @@ def ensure_terminal_gate(
     task_id: str,
     stop_reason: str | None,
     deliverable: str | None,
+    clock: Clock | None = None,
 ) -> bool:
     """Append a ``block_dispatch`` row for a terminal close. Returns True if written.
+
+    The row is stamped with one reading of ``clock`` (the real clock when none is given), so
+    its ``added`` date and ``detected_at`` time cannot fall either side of midnight.
 
     No-ops when the feature is off (``block_file`` unset), when the run left
     questions for the operator (:func:`unanswered_asks`), or when a row
@@ -128,6 +132,7 @@ def ensure_terminal_gate(
     if already_gated(queue_dir, block_file, task_id):
         return False
 
+    now = (clock or RealClock()).now()
     row = {
         "task": task_id,
         "block_dispatch": True,
@@ -154,8 +159,8 @@ def ensure_terminal_gate(
         },
         "status": AUTO_GATE_STATUS,
         "file_kind": "dispatch_blocker",
-        "added": datetime.now(UTC).date().isoformat(),
-        "detected_at": datetime.now(UTC).isoformat(),
+        "added": now.date().isoformat(),
+        "detected_at": now.isoformat(),
     }
     try:
         append_block_row(queue_dir, block_file, row)
