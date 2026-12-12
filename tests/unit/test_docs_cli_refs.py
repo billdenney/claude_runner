@@ -1084,14 +1084,14 @@ class TestSourcesMatchCli:
             Mention(29, ("sidecar", "answer")),
             Mention(36, ("sidecar", "list")),
             Mention(39, ("sidecar", "show")),
-            Mention(59, ("worktree", "reclaim")),
-            Mention(68, ()),
-            Mention(77, ("sidecar", "list", "--json")),
-            Mention(80, ("sidecar", "list", "--queue", "$QUEUE", "--json")),
-            Mention(103, ("sidecar", "list", "--json")),
-            Mention(108, ("sidecar", "list", "--json")),
-            Mention(119, ("sidecar", "list")),
-            Mention(143, ("sidecar", "show", _EXPR, _EXPR, "--queue", _EXPR, "--json")),
+            Mention(61, ("worktree", "reclaim")),
+            Mention(70, ()),
+            Mention(79, ("sidecar", "list", "--json")),
+            Mention(82, ("sidecar", "list", "--queue", "$QUEUE", "--json")),
+            Mention(105, ("sidecar", "list", "--json")),
+            Mention(110, ("sidecar", "list", "--json")),
+            Mention(121, ("sidecar", "list")),
+            Mention(145, ("sidecar", "show", _EXPR, _EXPR, "--queue", _EXPR, "--json")),
         ]
 
     def test_scan_finds_the_fixed_oauth_refresh_docstring(self) -> None:
