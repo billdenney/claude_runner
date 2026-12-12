@@ -399,7 +399,14 @@ def uninstall(
         if not yes and not Confirm.ask("Remove systemd unit?", default=False):
             console.print("[yellow]systemd uninstall skipped.[/]")
         else:
-            removed = systemd_mod.uninstall()
+            try:
+                removed = systemd_mod.uninstall()
+            except systemd_mod.SystemdError as exc:
+                console.print(
+                    literal(styled("systemd uninstall failed:", "bold red"), " ", exc),
+                    literal("Nothing was removed; fix that and run the uninstall again."),
+                )
+                raise typer.Exit(code=2) from exc
             if removed:
                 console.print("[green]systemd unit removed.[/]")
     else:
