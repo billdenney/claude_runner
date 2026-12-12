@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Collection
 from typing import TYPE_CHECKING
 
-from claude_task_runner.backends.base import Backend, ModelResolution, Refusal, RefusalCode
+from claude_task_runner.backends.base import Backend, Refusal, RefusalCode
 from claude_task_runner.backends.registry import BackendLoadError, backend_enabled, load_backend
 
 if TYPE_CHECKING:
@@ -89,6 +89,8 @@ def combine(refusals: list[tuple[str, Refusal]]) -> Refusal:
     details joined; several that differ get :attr:`RefusalCode.NO_ACCOUNT_SERVES`,
     so the code never claims more than the first of them said.
     """
+    if not refusals:
+        raise ValueError("combine() needs at least one refusal to combine")
     if len(refusals) == 1:
         return refusals[0][1]
     codes = {r.code for _, r in refusals}
@@ -102,6 +104,8 @@ def _pair_refusals(model: str, effort: str, settings: Settings) -> list[tuple[st
     A backend that cannot be used refuses with :attr:`RefusalCode.BACKEND_UNAVAILABLE`
     instead of raising.
     """
+    if not settings.accounts:
+        return [("", Refusal(RefusalCode.NO_ACCOUNT_SERVES, "no account is configured"))]
     refusals: list[tuple[str, Refusal]] = []
     for name in sorted({a.backend for a in settings.accounts}):
         try:
@@ -110,9 +114,24 @@ def _pair_refusals(model: str, effort: str, settings: Settings) -> list[tuple[st
             refusals.append((name, Refusal(RefusalCode.BACKEND_UNAVAILABLE, str(exc))))
             continue
         got = backend.resolve_model(model, effort, settings)
-        if isinstance(got, ModelResolution):
+        if isinstance(got, Refusal):
+            refusals.append((name, got))
+            continue
+        pools = sorted({a.pool or "" for a in settings.accounts if a.backend == name})
+        if (got.pool or "") in pools:
             return None
-        refusals.append((name, got))
+        # The backend serves the pair, but no account of it draws on the pool the model does:
+        # the selector would hold the task for that, so it is refused here, early, as well.
+        refusals.append(
+            (
+                name,
+                Refusal(
+                    RefusalCode.NO_ACCOUNT_SERVES,
+                    f"model {model!r} draws on quota pool {got.pool!r}, which no {name} account "
+                    f"draws on (its accounts' pools: {', '.join(repr(p) for p in pools)})",
+                ),
+            )
+        )
     return refusals
 
 

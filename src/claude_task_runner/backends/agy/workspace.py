@@ -22,10 +22,12 @@ from pathlib import Path
 def workspace_problem(workspace: Path, linux_user: str | None) -> str | None:
     """Why ``workspace`` is not a place ``linux_user``'s worker may be started in, or ``None``.
 
-    It must exist, be a real directory owned by that user, and, when it is a git
-    working tree, have a ``.git`` that is a directory owned by that user: a ``.git``
+    It must exist, be a real directory owned by that user, and, when it is in a git
+    working tree, that tree's ``.git`` must be a directory owned by that user: a ``.git``
     that is a file (a linked worktree, pointing into another repository) or a symlink
-    is refused.
+    is refused. The tree is the nearest directory at or above the workspace (by its real
+    path, so a symlinked parent does not hide one) that holds a ``.git``: a subdirectory of a
+    linked worktree is as much a way into the operator's repository as its root.
     """
     if not linux_user:
         return "an agy task runs as its own Linux user, and its account has no linux_user"
@@ -49,13 +51,23 @@ def workspace_problem(workspace: Path, linux_user: str | None) -> str | None:
             f"the workspace {workspace} is owned by uid {info.st_uid}, not by {linux_user} "
             f"(uid {uid}): an agy worker works in a clone its own user owns"
         )
-    git = workspace / ".git"
-    try:
-        git_info = os.lstat(git)
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        return f"{git} cannot be checked: {exc}"
+    real = Path(os.path.realpath(workspace))
+    for directory in (real, *real.parents):
+        git = directory / ".git"
+        try:
+            git_info = os.lstat(git)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            return f"{git} cannot be checked: {exc}"
+        return _git_problem(workspace, git, git_info, linux_user, uid)
+    return None
+
+
+def _git_problem(
+    workspace: Path, git: Path, git_info: os.stat_result, linux_user: str, uid: int
+) -> str | None:
+    """Why the ``.git`` of the tree holding ``workspace`` is not one ``linux_user`` owns."""
     if stat.S_ISLNK(git_info.st_mode):
         return f"{git} is a symlink: an agy workspace is a clone with a repository of its own"
     if not stat.S_ISDIR(git_info.st_mode):

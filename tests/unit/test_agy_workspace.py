@@ -121,3 +121,80 @@ class TestRefusals:
         assert ".git is owned by uid" in (workspace_problem(work, ME) or "").replace(
             str(work) + "/", ""
         )
+
+
+def _linked_worktree(tmp_path: Path) -> Path:
+    main = tmp_path / "main"
+    main.mkdir()
+    _git(main, "init", "-q", "-b", "main")
+    _git(
+        main,
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@e",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "x",
+    )
+    linked = tmp_path / "linked"
+    _git(main, "worktree", "add", "-q", str(linked), "-b", "side")
+    return linked
+
+
+class TestTheRepositoryAWorkspaceIsInIsTheOneChecked:
+    """A subdirectory of a working tree is as much a way into its repository as its root."""
+
+    def test_a_subdirectory_of_a_linked_worktree_is_refused(self, tmp_path: Path) -> None:
+        linked = _linked_worktree(tmp_path)
+        sub = linked / "packages" / "app"
+        sub.mkdir(parents=True)
+        got = workspace_problem(sub, ME) or ""
+        assert "is a file" in got and str(linked / ".git") in got
+
+    def test_a_subdirectory_of_a_clone_the_user_owns_is_fine(self, work: Path) -> None:
+        _git(work, "init", "-q")
+        sub = work / "packages" / "app"
+        sub.mkdir(parents=True)
+        assert workspace_problem(sub, ME) is None
+
+    def test_a_symlinked_parent_does_not_hide_the_repository(self, tmp_path: Path) -> None:
+        linked = _linked_worktree(tmp_path)
+        (linked / "packages").mkdir()
+        shortcut = tmp_path / "shortcut"
+        shortcut.symlink_to(linked)
+        got = workspace_problem(shortcut / "packages", ME) or ""
+        assert "is a file" in got
+
+    def test_an_enclosing_git_directory_another_user_owns_is_refused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        outer = tmp_path / "outer"
+        (outer / ".git").mkdir(parents=True)
+        inner = outer / "clone"
+        inner.mkdir()
+        real = os.lstat
+
+        def lstat(path: object, *a: object, **k: object) -> os.stat_result:
+            info = real(path, *a, **k)  # type: ignore[arg-type]
+            if str(path) == str(outer / ".git"):
+                fields = list(info)
+                fields[4] = os.getuid() + 1
+                return os.stat_result(fields)
+            return info
+
+        monkeypatch.setattr(os, "lstat", lstat)
+        assert "is owned by uid" in (workspace_problem(inner, ME) or "")
+
+    def test_the_nearest_repository_decides(self, tmp_path: Path) -> None:
+        """A clone of its own inside a directory that is a linked worktree is its own repository."""
+        linked = _linked_worktree(tmp_path)
+        clone = linked / "vendor" / "clone"
+        clone.mkdir(parents=True)
+        _git(clone, "init", "-q")
+        assert workspace_problem(clone, ME) is None
+
+    def test_no_repository_anywhere_above_is_fine(self, work: Path) -> None:
+        assert workspace_problem(work, ME) is None

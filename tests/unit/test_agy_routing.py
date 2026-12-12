@@ -288,3 +288,51 @@ def test_the_resolved_pool_accounts_carry_their_backend_and_pool(tmp_path: Path,
         a.name: a for a in resolve_accounts(_settings(tmp_path)).accounts
     }
     assert (by_name[name].backend, by_name[name].pool) == ("agy", name.split(".")[1])
+
+
+class TestTheEarlyQuestionAsksThePoolToo:
+    """``model_refusal`` (``queue add``, force dispatch, the doctor) and the selector agree."""
+
+    @staticmethod
+    def _only_gemini(tmp_path: Path) -> Settings:
+        settings = _settings(tmp_path)
+        gemini = next(a for a in settings.accounts if a.name == "ag.gemini")
+        return settings.model_copy(update={"accounts": [gemini]})
+
+    def test_a_pair_the_backend_serves_on_a_pool_no_account_draws_on_is_refused_early(
+        self, tmp_path: Path
+    ) -> None:
+        from claude_task_runner.backends.base import RefusalCode
+        from claude_task_runner.backends.routing import hold_reason, model_refusal
+
+        settings = self._only_gemini(tmp_path)
+        got = model_refusal("claude-opus-5-5", "high", settings)
+        assert got is not None
+        assert got.code is RefusalCode.NO_ACCOUNT_SERVES
+        assert "draws on quota pool '3p', which no agy account draws on" in got.detail
+        assert "'gemini'" in got.detail
+        # The selector parks it for the same reason, with the hold it always used.
+        held = hold_reason(_task(model="claude-opus-5-5"), settings)
+        assert held is not None and "no backend can serve this task" in held
+
+    def test_a_pair_on_a_pool_an_account_draws_on_is_served(self, tmp_path: Path) -> None:
+        from claude_task_runner.backends.routing import model_refusal
+
+        assert model_refusal("gemini-4-neon", "high", self._only_gemini(tmp_path)) is None
+        assert model_refusal("claude-opus-5-5", "high", _settings(tmp_path)) is None
+
+    def test_no_account_at_all_says_so_instead_of_an_empty_reason(self, tmp_path: Path) -> None:
+        from claude_task_runner.backends.base import RefusalCode
+        from claude_task_runner.backends.routing import hold_reason, model_refusal
+
+        settings = _settings(tmp_path).model_copy(update={"accounts": []})
+        got = model_refusal("claude-opus-5-5", "high", settings)
+        assert got is not None
+        assert (got.code, got.detail) == (RefusalCode.NO_ACCOUNT_SERVES, "no account is configured")
+        assert hold_reason(_task(model="claude-opus-5-5"), settings) is None
+
+    def test_combining_nothing_is_an_error(self) -> None:
+        from claude_task_runner.backends.routing import combine
+
+        with pytest.raises(ValueError, match=r"at least one refusal"):
+            combine([])
