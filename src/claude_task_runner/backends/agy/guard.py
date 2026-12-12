@@ -78,9 +78,16 @@ READ_TOOLS = frozenset({"read_file", "view_file", "list_dir", "find_by_name", "g
 SHELL_TOOL = "run_command"
 """The tool whose command line the operator's guard judges."""
 
-SELF_PROTECTION_MARKERS = ("hooks.json", ".gemini/config", "guard.json", "guard.py")
+SELF_PROTECTION_MARKERS = (
+    "hooks.json",
+    ".gemini/config",
+    ".agents/guard.json",
+    ".agents/guard.py",
+    ".agents/git-guard.sh",
+)
 """A shell command naming one of these is refused: they are where ``agy`` keeps the hooks
-it runs and where this guard keeps what it is."""
+it runs and where this guard keeps what it is. The guard's own files are named with their
+directory, so a project of the worker's that has a ``guard.py`` of its own is not caught."""
 
 PATH_KEY = re.compile(r"path|file|dir|cwd|folder|root|target", re.IGNORECASE)
 """Argument names that hold a path (``Path``, ``TargetFile``, ``SearchDirectory``, ``Cwd``)."""

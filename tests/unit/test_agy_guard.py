@@ -236,7 +236,14 @@ class TestProtectingItself:
         assert not names_protected("ls no-such*", str(tmp_path), config)
 
     def test_an_ordinary_command_is_not_mistaken_for_one(self, config: GuardConfig) -> None:
-        for command in ("git status", "ls -la src/", "Rscript -e 'print(1)'", "echo hello"):
+        for command in (
+            "git status",
+            "ls -la src/",
+            "Rscript -e 'print(1)'",
+            "echo hello",
+            "git add guard.py guard.json",
+            "python3 src/pkg/guard.py",
+        ):
             assert not names_protected(command, "/work", config), command
 
     def test_the_shell_cwd_may_not_be_protected(self, config: GuardConfig, tmp_path: Path) -> None:
