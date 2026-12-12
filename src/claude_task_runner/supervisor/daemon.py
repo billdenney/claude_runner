@@ -1300,9 +1300,7 @@ def start_daemon(
             snapshot = (
                 persist_mod.initial_snapshot(since=clk.now(), account_names=account_names)
                 if loaded is None
-                else persist_mod.seed_missing_accounts(
-                    loaded, since=clk.now(), account_names=account_names
-                )
+                else persist_mod.sync_accounts(loaded, since=clk.now(), account_names=account_names)
             )
             # Dispatches the pre-dispatch hook turns back ask for refill
             # passes through this; the recent ones carry over a restart.
