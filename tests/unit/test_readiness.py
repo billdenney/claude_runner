@@ -10,6 +10,7 @@ selector-gating tests.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import pytest
@@ -99,7 +100,7 @@ def test_file_missing_is_unmet(queue_dir: Path) -> None:
 
 
 def test_file_that_cannot_be_checked_is_unmet_not_an_error(
-    queue_dir: Path, monkeypatch: pytest.MonkeyPatch
+    queue_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A path under a directory without search permission raises PermissionError from
     ``Path.exists()`` on Python 3.11 to 3.13; one task's path must not abort the pass."""
@@ -115,16 +116,44 @@ def test_file_that_cannot_be_checked_is_unmet_not_an_error(
         requires=[ReadinessRequirement(kind="file", path="locked.md", note="needs the paper")]
     )
 
-    details = unmet_details(task, queue_dir)
+    with caplog.at_level(logging.WARNING, logger="claude_task_runner.runner.readiness"):
+        details = unmet_details(task, queue_dir)
 
+    locked = queue_dir / "locked.md"
+    reason = f"[Errno 13] Permission denied: {str(locked)!r}"
     assert details == [
         UnmetRequirement(
-            "missing_file",
-            f"missing file: {queue_dir / 'locked.md'} "
-            "(cannot check: [Errno 13] Permission denied: "
-            f"{str(queue_dir / 'locked.md')!r}) (needs the paper)",
+            "unreadable_file", f"cannot check file: {locked} ({reason}) (needs the paper)"
         )
     ]
+    assert [(r.name, r.levelname, r.getMessage()) for r in caplog.records] == [
+        (
+            "claude_task_runner.runner.readiness",
+            "WARNING",
+            f"task t1: cannot check whether required file {locked} exists: {reason}",
+        )
+    ]
+
+
+def test_an_unreadable_file_is_not_grouped_with_a_missing_one(queue_dir: Path) -> None:
+    """The file may exist, so the selector's summary must not say it is missing."""
+    task = _task(
+        requires=[
+            ReadinessRequirement(kind="file", path="gone.md"),
+            ReadinessRequirement(kind="file", path="locked.md"),
+        ]
+    )
+    real_exists = Path.exists
+
+    def refuse(self: Path, **kwargs: object) -> bool:
+        if self.name == "locked.md":
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_exists(self, **kwargs)  # type: ignore[arg-type]
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Path, "exists", refuse)
+        categories = [u.category for u in unmet_details(task, queue_dir)]
+    assert categories == ["missing_file", "unreadable_file"]
 
 
 def test_file_absolute_path_used_as_is(tmp_path: Path, queue_dir: Path) -> None:

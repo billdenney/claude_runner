@@ -156,6 +156,7 @@ _HELD_WORDS: dict[str, tuple[str, str]] = {
 }
 _READINESS_WORDS = {
     "missing_file": "a file",
+    "unreadable_file": "a file that cannot be checked",
     "awaiting_sidecar_response": "your answer",
 }
 # The order held categories are listed in.
@@ -164,6 +165,7 @@ _HELD_ORDER = (
     "readiness_awaiting_sidecar_response",
     "readiness_awaiting_sidecar_response+missing_file",
     "readiness_missing_file",
+    "readiness_unreadable_file",
     "depends_on",
     "depends_on_missing",
     "depends_on_unmeetable",

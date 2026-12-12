@@ -2299,6 +2299,18 @@ def test_every_held_category_has_plain_words() -> None:
     assert sorted({u.category for u in unmet} - set(report._READINESS_WORDS)) == []
 
 
+def test_an_unreadable_required_file_is_worded_apart_from_a_missing_one() -> None:
+    report = _report_module()
+    assert (
+        report.held_words("readiness_unreadable_file", 1)
+        == "1 waits for a file that cannot be checked"
+    )
+    assert report.held_words("readiness_missing_file", 2) == "2 wait for a file"
+    assert report.held_words("readiness_awaiting_sidecar_response+unreadable_file", 3) == (
+        "3 wait for your answer and a file that cannot be checked"
+    )
+
+
 def test_every_account_state_has_its_own_words() -> None:
     report = _report_module()
     for state in SupervisorState:

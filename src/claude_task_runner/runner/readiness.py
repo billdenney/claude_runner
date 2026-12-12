@@ -106,13 +106,20 @@ def unmet_details(
                 present = target.exists()
             except OSError as exc:
                 # Path.exists() re-raises every OSError but "no such file" on Python 3.11 to 3.13
-                # (a directory without search permission, a path too long, a stale handle). The
-                # requirement is unmet, and the reason says why; it must not abort the pass over
-                # every other task.
+                # (a directory without search permission, a path too long, a stale handle).
+                # The requirement is unmet, in a category of its own, since the file may well
+                # exist; it is logged with the reason, and it must not abort the pass over every
+                # other task.
+                logger.warning(
+                    "task %s: cannot check whether required file %s exists: %s",
+                    task.id,
+                    target,
+                    exc,
+                )
                 unmet.append(
                     UnmetRequirement(
-                        "missing_file",
-                        _describe(req, f"missing file: {target} (cannot check: {exc})"),
+                        "unreadable_file",
+                        _describe(req, f"cannot check file: {target} ({exc})"),
                     )
                 )
                 continue
