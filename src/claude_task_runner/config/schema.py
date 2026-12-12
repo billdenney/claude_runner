@@ -1115,6 +1115,14 @@ class DispatchSettings(_StrictModel):
     wrongly resumes a session on the wrong account (it clears first,
     then dispatches fresh)."""
 
+    backend_order: list[str] = Field(default_factory=list)
+    """The order in which backends are tried for a task that more than one can serve
+    (ADR-0045): ``["claude", "agy"]`` dispatches to a native claude account while one
+    can take the task and to an ``agy`` account when they are throttled, paused, at
+    capacity or have no reading. A backend not listed ranks after those listed. Empty
+    (the default) ranks every account alike, so the least-utilised one wins, as before.
+    Within a backend the usual order applies."""
+
     refill_passes_per_tick: int = Field(default=5, ge=0)
     """How many extra dispatch passes the supervisor may run between two
     ticks to reuse the slots of dispatches the pre-dispatch hook turned

@@ -56,7 +56,7 @@ Without one, no account is ever held below its own cap.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 from claude_task_runner.config.schema import AccountPolicy, ResolvedAccount
@@ -118,8 +118,17 @@ def choose_account(
     in_flight: list[InFlightRecord],
     affined_account: str | None = None,
     broken: Mapping[str, str] | None = None,
+    serves: Callable[[ResolvedAccount], object | None] | None = None,
+    rank: Callable[[ResolvedAccount], int] | None = None,
 ) -> DispatchChoice:
     """Pick the account ``task`` should be dispatched through.
+
+    ``serves`` (ADR-0045) says whether an account *may* take the task at all: it
+    returns why not (a refusal, shown in the decline reason), or ``None``. An
+    account that may not is never picked, whatever its state, and a pin or an
+    affinity that names one is declined with the reason. ``rank`` orders the
+    accounts that may: a lower rank is tried first, and the usual order (lowest
+    five-hour utilisation, then weekly, then name) applies within a rank.
 
     Pure function: no I/O, no clock, deterministic per inputs.
 
@@ -189,6 +198,14 @@ def choose_account(
             )
         state = account_states[affined_account]
         acct = accounts[affined_account]
+        if serves is not None and (why := serves(acct)) is not None:
+            return DispatchChoice(
+                account=None,
+                reason=(
+                    f"session affinity blocks dispatch: host account {affined_account!r} "
+                    f"cannot take this task: {why}"
+                ),
+            )
         if state.paused:
             return DispatchChoice(
                 account=None,
@@ -240,6 +257,11 @@ def choose_account(
             )
         state = account_states[pinned]
         acct = accounts[pinned]
+        if serves is not None and (why := serves(acct)) is not None:
+            return DispatchChoice(
+                account=None,
+                reason=f"pinned account {pinned!r} cannot take this task: {why}",
+            )
         if state.paused:
             return DispatchChoice(
                 account=None,
@@ -260,9 +282,12 @@ def choose_account(
             )
         return DispatchChoice(account=pinned, reason=f"pinned to {pinned!r}")
 
-    candidates: list[tuple[tuple[tuple[int, int], int, str], str]] = []
+    candidates: list[tuple[tuple[int, tuple[int, int], int, str], str]] = []
     blocked_reasons = [f"{name}: takes no tasks until its error is fixed" for name in broken]
     for name, acct in accounts.items():
+        if serves is not None and (why := serves(acct)) is not None:
+            blocked_reasons.append(f"{name}: cannot take this task: {why}")
+            continue
         maybe_state = account_states.get(name)
         if maybe_state is None:
             blocked_reasons.append(f"{name}: no state (cold start)")
@@ -279,6 +304,7 @@ def choose_account(
             )
             continue
         sort_key = (
+            rank(acct) if rank is not None else 0,
             _five_hour_rank(maybe_state.last_5h_util_pct),
             maybe_state.last_weekly_util_pct,
             name,
