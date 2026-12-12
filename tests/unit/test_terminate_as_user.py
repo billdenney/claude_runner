@@ -291,3 +291,86 @@ def test_a_real_sudo_worker_is_stopped_as_its_user() -> None:
             signal_group_as_user(user, worker.pid, signal.SIGKILL)
         worker.kill()
         worker.wait(timeout=5)
+
+
+def _sudo_to_self_works() -> bool:
+    import getpass
+    import shutil
+
+    sudo = shutil.which("sudo")
+    if sudo is None:
+        return False
+    try:
+        done = subprocess.run(
+            [sudo, "-n", "-u", getpass.getuser(), "true"],
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
+
+
+@pytest.mark.skipif(not _sudo_to_self_works(), reason="sudo -n -u <the supervisor> must work here")
+def test_the_command_stays_in_the_sudo_wrappers_group_so_a_kill_of_the_wrapper_leaves_it_to_the_user() -> (
+    None
+):
+    """The assumption the as-user stop rests on, checked against the ``sudo`` installed here
+    (``sudo`` or ``sudo-rs``): the command runs in the process group of the wrapper, which is
+    the pid dispatch records. So a SIGKILL of the wrapper alone leaves the command running, the
+    group is asked about as the user, and a kill as the user ends it, confirmed by asking
+    again. (With another user the supervisor's own signal reaches the wrapper and not the
+    command; a second user is not needed to see the group.)"""
+    import getpass
+
+    me = getpass.getuser()
+    worker = subprocess.Popen(
+        ["sudo", "-n", "-u", me, "sleep", "300"],
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 10
+        members: list[int] = []
+        while time.monotonic() < deadline and not members:
+            time.sleep(0.2)
+            members = [
+                pid
+                for pid in _pids_in_group(worker.pid)
+                if pid != worker.pid and _comm(pid) == "sleep"
+            ]
+        assert members, "the command is not in the wrapper's process group"
+        os.kill(worker.pid, signal.SIGKILL)  # the wrapper only: the command is the user's
+        worker.wait(timeout=5)
+        assert group_alive_as_user(me, worker.pid) is True
+        signal_group_as_user(me, worker.pid, signal.SIGKILL)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and group_alive_as_user(me, worker.pid):
+            time.sleep(0.1)
+        assert group_alive_as_user(me, worker.pid) is False
+    finally:
+        with contextlib.suppress(Exception):
+            os.killpg(worker.pid, signal.SIGKILL)
+        with contextlib.suppress(Exception):
+            worker.wait(timeout=5)
+
+
+def _pids_in_group(pgid: int) -> list[int]:
+    out = subprocess.run(
+        ["ps", "-eo", "pid=,pgid="], capture_output=True, text=True, check=False
+    ).stdout
+    return [
+        int(a)
+        for a, b in (line.split() for line in out.splitlines() if line.strip())
+        if int(b) == pgid
+    ]
+
+
+def _comm(pid: int) -> str:
+    try:
+        return Path(f"/proc/{pid}/comm").read_text().strip()
+    except OSError:
+        return ""

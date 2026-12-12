@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import pwd
 import shutil
+import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -51,6 +52,20 @@ class _FrozenClock:
         return self._n
 
 
+class _FakeStdin:
+    """The write end of the pipe the worker's secrets go through."""
+
+    def __init__(self, owner: type[_FakePopen]) -> None:
+        self._owner = owner
+
+    def write(self, text: str) -> int:
+        self._owner.stdin_writes.append(text)
+        return len(text)
+
+    def close(self) -> None:
+        self._owner.stdin_closed.append(True)
+
+
 class _FakePopen:
     """subprocess.Popen drop-in that captures argv and immediately exits 0.
 
@@ -62,10 +77,15 @@ class _FakePopen:
 
     captured_argv: ClassVar[list[list[str]]] = []
     captured_env: ClassVar[list[dict[str, str] | None]] = []
+    captured_stdin: ClassVar[list[object]] = []
+    stdin_writes: ClassVar[list[str]] = []
+    stdin_closed: ClassVar[list[bool]] = []
 
     def __init__(self, argv: list[str], *args: object, **kwargs: object) -> None:
         type(self).captured_argv.append(list(argv))
         type(self).captured_env.append(kwargs.get("env"))
+        type(self).captured_stdin.append(kwargs.get("stdin"))
+        self.stdin = _FakeStdin(type(self)) if kwargs.get("stdin") == subprocess.PIPE else None
         # None until reaped, as on Popen: the dispatcher reads it to tell a
         # worker it has already reaped.
         self.returncode: int | None = None
@@ -226,6 +246,10 @@ def _dispatch_as_bill_work(
     config_dir: str,
 ) -> list[str]:
     _FakePopen.captured_argv.clear()
+    _FakePopen.captured_stdin.clear()
+    _FakePopen.captured_env.clear()
+    _FakePopen.stdin_writes.clear()
+    _FakePopen.stdin_closed.clear()
     real_which = shutil.which
 
     def _which(name: str) -> str | None:
@@ -283,6 +307,52 @@ def test_linux_user_different_wraps_with_sudo(
         f"CLAUDE_CONFIG_DIR={cfg_dir}",
     ]
     assert "claude" in argv[7]
+
+
+def test_the_oauth_token_of_an_account_run_as_another_user_is_not_in_any_command_line(
+    queue_dir: Path,
+    task: Task,
+    task_state: TaskState,
+    settings_kwargs: dict[str, object],
+    tmp_path: Path,
+    worker_home: Path,
+) -> None:
+    """``/proc/<pid>/cmdline`` of the ``sudo`` wrapper is readable by every local user for the
+    whole run, so the long-lived token is handed over on the worker's standard input, which the
+    user's own ``sh`` reads before it runs ``claude``."""
+    cfg_dir = tmp_path / "claude_other"
+    cfg_dir.mkdir()
+    (cfg_dir / "oauth-token").write_text("sk-ant-oat01-SECRET-VALUE\n")
+    argv = _dispatch_as_bill_work(queue_dir, task, task_state, settings_kwargs, str(cfg_dir))
+    assert not any("SECRET-VALUE" in element for element in argv)
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in " ".join(argv).replace(
+        "IFS= read -r CLAUDE_CODE_OAUTH_TOKEN && export CLAUDE_CODE_OAUTH_TOKEN", ""
+    )
+    assert argv[:8] == [
+        "/usr/bin/sudo", "-n", "-u", "bill-work", "env", f"HOME={worker_home}",
+        f"CLAUDE_CONFIG_DIR={cfg_dir}", "sh",
+    ]  # fmt: skip
+    assert argv[8] == "-c" and argv[10] == "sh" and "claude" in argv[11]
+    # The supervisor's environment is not given to the wrapper, and the pipe carries the token.
+    assert _FakePopen.captured_env == [None]
+    assert _FakePopen.captured_stdin == [subprocess.PIPE]
+    assert _FakePopen.stdin_writes == ["sk-ant-oat01-SECRET-VALUE\n"]
+    assert _FakePopen.stdin_closed == [True]
+
+
+def test_an_account_with_no_token_has_no_pipe(
+    queue_dir: Path,
+    task: Task,
+    task_state: TaskState,
+    settings_kwargs: dict[str, object],
+    tmp_path: Path,
+    worker_home: Path,
+) -> None:
+    cfg_dir = tmp_path / "claude_other"
+    cfg_dir.mkdir()
+    _dispatch_as_bill_work(queue_dir, task, task_state, settings_kwargs, str(cfg_dir))
+    assert _FakePopen.captured_stdin == [None]
+    assert _FakePopen.stdin_writes == []
 
 
 def test_linux_user_with_the_default_config_dir_pins_home_and_nothing_else(

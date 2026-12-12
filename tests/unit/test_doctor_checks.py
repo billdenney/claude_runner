@@ -14,6 +14,7 @@ import fcntl
 import json
 import os
 import shutil
+import subprocess
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -2185,6 +2186,57 @@ def test_check_account_sudo_asks_for_every_command_the_supervisor_runs_as_the_us
     assert "sudo -n -u bill-work sh failed (rc=1): sudo: command not allowed" in result.remediation
 
 
+_REAL_RUN = subprocess.run  # kept before a test patches ``subprocess.run`` with a stand-in
+
+
+def _sudo_run_in_place(cmd: list[str], **kw: object) -> object:
+    """``sudo -n -u <user>`` replaced by running the rest here: the wrapper's own script runs."""
+    return _REAL_RUN(
+        cmd[4:], input=kw.get("input"), capture_output=True, text=True, check=False, cwd="/"
+    )
+
+
+def test_check_account_sudo_runs_the_secret_hand_off_and_passes_when_it_works(
+    settings: Settings,
+) -> None:
+    """The account's token reaches the worker on its standard input, through the user's ``sh``:
+    the probe sends a value that way and asks for it back."""
+    s = _set_accounts(
+        settings, [AccountSettings(name="work", config_dir="", linux_user="bill-work")]
+    )
+    with (
+        patch("claude_task_runner.doctor.checks._current_username", return_value="me"),
+        patch("claude_task_runner.doctor.checks.shutil.which", return_value="/usr/bin/sudo"),
+        patch("claude_task_runner.as_user.subprocess.run", _sudo_run_in_place),
+    ):
+        result = check_account_sudo(s)
+    assert result.status == CheckStatus.PASS, result.remediation
+
+
+def test_check_account_sudo_names_the_secret_hand_off_when_it_does_not_arrive(
+    settings: Settings,
+) -> None:
+    from types import SimpleNamespace
+
+    s = _set_accounts(
+        settings, [AccountSettings(name="work", config_dir="", linux_user="bill-work")]
+    )
+
+    def run(cmd: list[str], **kw: object) -> object:
+        if kw.get("input") is not None:  # the hand-off: the value never arrives
+            return SimpleNamespace(returncode=1, stderr="")
+        return _sudo_run_in_place(cmd, **kw)
+
+    with (
+        patch("claude_task_runner.doctor.checks._current_username", return_value="me"),
+        patch("claude_task_runner.doctor.checks.shutil.which", return_value="/usr/bin/sudo"),
+        patch("claude_task_runner.as_user.subprocess.run", run),
+    ):
+        result = check_account_sudo(s)
+    assert result.status == CheckStatus.FAIL
+    assert "sudo -n -u bill-work the secret hand-off failed (rc=1)" in result.remediation
+
+
 def test_check_account_sudo_asks_for_kill_too_and_names_it_when_refused(
     settings: Settings,
 ) -> None:
@@ -2197,12 +2249,11 @@ def test_check_account_sudo_asks_for_kill_too_and_names_it_when_refused(
     )
     asked: list[list[str]] = []
 
-    def run(cmd: list[str], **kw: object) -> SimpleNamespace:
+    def run(cmd: list[str], **kw: object) -> object:
         asked.append(cmd[4:])
-        refuse = cmd[4] == "kill"
-        return SimpleNamespace(
-            returncode=1 if refuse else 0, stderr="sudo: a terminal is required\n" if refuse else ""
-        )
+        if cmd[4] == "kill":
+            return SimpleNamespace(returncode=1, stderr="sudo: a terminal is required\n")
+        return _sudo_run_in_place(cmd, **kw)
 
     with (
         patch("claude_task_runner.doctor.checks._current_username", return_value="me"),
@@ -2210,7 +2261,7 @@ def test_check_account_sudo_asks_for_kill_too_and_names_it_when_refused(
         patch("claude_task_runner.as_user.subprocess.run", run),
     ):
         result = check_account_sudo(s)
-    assert [argv[0] for argv in asked] == ["/bin/true", "sh", "kill"]
+    assert [argv[0] for argv in asked] == ["/bin/true", "sh", "sh", "kill"]
     assert asked[-1] == ["kill", "-l"]
     assert result.status == CheckStatus.FAIL
     assert "sudo -n -u bill-work kill failed (rc=1): sudo: a terminal is required" in (

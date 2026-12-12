@@ -408,8 +408,9 @@ def check_dispatch_pct_legacy(settings: Settings, queue_dir: Path) -> CheckResul
     file with it as broken (``config.loader.BrokenAccount``); this check
     points to the exact files that need editing.
 
-    Scans the queue's ``claude_runner.toml`` and every resolved
-    account's ``<config_dir>/runner-account.toml`` for a top-level
+    Scans the queue's ``claude_runner.toml`` and every account's
+    ``runner-account.toml``, from the directory its backend names
+    (:func:`config.loader.account_policy_dir`), for a top-level
     ``[throttle]`` table.
     """
     import tomllib
@@ -467,25 +468,32 @@ def check_dispatch_pct_legacy(settings: Settings, queue_dir: Path) -> CheckResul
     )
 
 
-SUDO_PROBES: list[tuple[str, list[str]]] = [
-    ("true", ["/bin/true"]),
-    ("sh", ["sh", "-c", "exit 0"]),
-    ("kill", ["kill", "-l"]),
+SUDO_PROBES: list[tuple[str, list[str], dict[str, str]]] = [
+    ("true", ["/bin/true"], {}),
+    ("sh", ["sh", "-c", "exit 0"], {}),
+    (
+        "the secret hand-off",
+        ["sh", "-c", 'test "$CTR_PROBE_TOKEN" = handed-over'],
+        {"CTR_PROBE_TOKEN": "handed-over"},
+    ),
+    ("kill", ["kill", "-l"], {}),
 ]
-"""What the supervisor runs as an account's user, each ``(name, argv)``: the worker itself
-(``true`` stands for it, since a probe must not start a worker), and ``sh``, through which it
-reads and replaces the user's ``.claude.json`` and asks yes/no questions of its files. A
-``sudoers`` rule that lists commands has to list each. ``kill`` is how a worker is stopped as
-its user: the runner's own ``killpg`` reaches the ``sudo`` wrapper and not the command, so
-without it every cap kill ends as a task that could not be stopped. ``kill -l`` lists the
-signals and so asks for the command without signalling anything."""
+"""What the supervisor runs as an account's user, each ``(name, argv, secrets)``: the worker
+itself (``true`` stands for it, since a probe must not start a worker), and ``sh``, through which
+it reads and replaces the user's ``.claude.json`` and asks yes/no questions of its files, and
+which is also how an account's secrets (its long-lived OAuth token) reach the worker, on its
+standard input and never on a command line (the third probe runs that hand-off and asks
+for the secret back). ``kill`` is how a worker is stopped as its user: the runner's own
+``killpg`` reaches the ``sudo`` wrapper and not the command, so without it every cap kill ends
+as a task that could not be stopped. ``kill -l`` lists the signals and so asks for the command
+without signalling anything. A ``sudoers`` rule that lists commands has to list each."""
 
 
 def _refused_sudo_probe(target: str) -> str | None:
     """Why ``sudo -n -u <target>`` does not run one of :data:`SUDO_PROBES`, or ``None``."""
-    for name, argv in SUDO_PROBES:
+    for name, argv, secrets in SUDO_PROBES:
         try:
-            completed = run_as_user(target, argv, timeout=5)
+            completed = run_as_user(target, argv, secrets=secrets or None, timeout=5)
         except AsUserError as exc:
             return f"sudo invocation could not run {name!r}: {exc}"
         if completed.returncode != 0:
