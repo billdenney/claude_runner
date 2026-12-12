@@ -128,7 +128,7 @@ class TestBackendOf:
         assert backend_of(self._settings(), "a").name == "claude"
 
     def test_no_account_is_claude(self) -> None:
-        # An attempt that predates accounts, from before the runner had another backend.
+        # An attempt that records no account is a claude attempt.
         assert backend_of(self._settings(), None).name == "claude"
 
     def test_an_account_that_is_not_configured_is_an_error_naming_the_accounts(self) -> None:

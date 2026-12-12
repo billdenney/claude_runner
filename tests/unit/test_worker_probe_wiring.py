@@ -25,6 +25,7 @@ from pathlib import Path
 
 import pytest
 
+from claude_task_runner.backends.claude import ClaudeBackend
 from claude_task_runner.clock import FakeClock, RealClock
 from claude_task_runner.config.loader import load_settings
 from claude_task_runner.config.schema import Settings, TaskCapsSettings
@@ -246,6 +247,7 @@ def test_adoption_monitor_stops_at_another_process(
 
     settings = _settings()
     outcome = dispatcher_mod.adopt_worker(
+        backend=ClaudeBackend(),
         task=Task(id="t-tail", title="t", prompt="p", working_dir=None),
         state=state,
         queue_dir=queue_dir,
@@ -284,6 +286,7 @@ def test_adoption_monitor_does_not_signal_a_pid_that_changed_hands(
     settings = _settings()
 
     outcome = dispatcher_mod.adopt_worker(
+        backend=ClaudeBackend(),
         task=Task(id="t-cap", title="t", prompt="p", working_dir=None),
         state=state,
         queue_dir=queue_dir,

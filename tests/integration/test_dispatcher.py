@@ -16,6 +16,8 @@ from unittest import mock
 
 import pytest
 
+from claude_task_runner.backends.base import SpawnRequest
+from claude_task_runner.backends.claude import ClaudeBackend
 from claude_task_runner.clock import RealClock
 from claude_task_runner.config.schema import (
     DispatchSettings,
@@ -31,7 +33,6 @@ from claude_task_runner.queue.store import (
 from claude_task_runner.runner import dispatcher as dispatcher_mod
 from claude_task_runner.runner.dispatcher import (
     DispatchOutcome,
-    build_argv,
     dispatch,
 )
 from claude_task_runner.runner.session import (
@@ -97,6 +98,26 @@ def reset_shim_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for key in list(os.environ):
         if key.startswith("SHIM_"):
             monkeypatch.delenv(key)
+
+
+def build_argv(
+    task: Task,
+    plan: SpawnPlan,
+    *,
+    claude_executable: str = "claude",
+    add_dirs: list[Path] | None = None,
+) -> list[str]:
+    """The argv the ``claude`` backend builds for one attempt of ``task``."""
+    return ClaudeBackend().build_argv(
+        SpawnRequest(
+            task=task,
+            plan=plan,
+            executable=claude_executable,
+            add_dirs=list(add_dirs or []),
+            model=task.model,
+            effort=task.effort,
+        )
+    )
 
 
 class TestBuildArgv:
@@ -249,6 +270,7 @@ class TestDispatchSuccess:
         monkeypatch.setenv("SHIM_COST_USD", "0.42")
 
         outcome = dispatch(
+            backend=ClaudeBackend(),
             task=task,
             state=TaskState(task_id=task.id),
             plan=fresh_plan,
@@ -299,6 +321,7 @@ class TestDispatchSuccess:
 
         with caplog.at_level(_logging.INFO, logger="claude_task_runner.runner.dispatcher"):
             dispatch(
+                backend=ClaudeBackend(),
                 task=task_with_extra,
                 state=TaskState(task_id=task_with_extra.id),
                 plan=fresh_plan,
@@ -330,6 +353,7 @@ class TestDispatchSuccess:
     ) -> None:
         monkeypatch.setenv("SHIM_SESSION_ID", "sess-1")
         outcome = dispatch(
+            backend=ClaudeBackend(),
             task=task,
             state=TaskState(task_id=task.id),
             plan=fresh_plan,
@@ -359,6 +383,7 @@ class TestDispatchSuccess:
         classifier for every healthy task."""
         monkeypatch.setenv("SHIM_SESSION_ID", "sess-alive-it")
         outcome = dispatch(
+            backend=ClaudeBackend(),
             task=task,
             state=TaskState(task_id=task.id),
             plan=fresh_plan,
@@ -389,6 +414,7 @@ class TestResumeAttemptCounting:
         task: Task, queue_dir: Path, state: TaskState, plan: SpawnPlan
     ) -> DispatchOutcome:
         return dispatch(
+            backend=ClaudeBackend(),
             task=task,
             state=state,
             plan=plan,
@@ -462,6 +488,7 @@ class TestDispatchError:
     ) -> None:
         """Parked, not raised: see ``tests/unit/test_dispatch_unstartable.py``."""
         outcome = dispatch(
+            backend=ClaudeBackend(),
             task=task,
             state=TaskState(task_id=task.id),
             plan=fresh_plan,
@@ -488,6 +515,7 @@ class TestDispatchError:
         monkeypatch.setenv("SHIM_IS_ERROR", "true")
         monkeypatch.setenv("SHIM_STOP_REASON", "rate_limit")
         outcome = dispatch(
+            backend=ClaudeBackend(),
             task=task,
             state=TaskState(task_id=task.id),
             plan=fresh_plan,
@@ -515,6 +543,7 @@ class TestPreDispatchHook:
         # (parked in `deferred`, see TestPreDispatchHookExitCodeRouting).
         # Use exit 2 to exercise the genuine hard-failure path.
         outcome = dispatch(
+            backend=ClaudeBackend(),
             task=task,
             state=TaskState(task_id=task.id),
             plan=fresh_plan,
@@ -536,6 +565,7 @@ class TestPreDispatchHook:
         reset_shim_env: None,
     ) -> None:
         outcome = dispatch(
+            backend=ClaudeBackend(),
             task=task,
             state=TaskState(task_id=task.id),
             plan=fresh_plan,
@@ -557,6 +587,7 @@ class TestPostDispatchHook:
         reset_shim_env: None,
     ) -> None:
         outcome = dispatch(
+            backend=ClaudeBackend(),
             task=task,
             state=TaskState(task_id=task.id),
             plan=fresh_plan,
@@ -614,6 +645,7 @@ class TestOutputEvidenceGate:
         monkeypatch.setattr(dispatcher_mod, "write_state_atomic", _spy)
 
         outcome = dispatch(
+            backend=ClaudeBackend(),
             task=worktree_task,
             state=TaskState(task_id=worktree_task.id),
             plan=SpawnPlan(
@@ -653,6 +685,7 @@ class TestOutputEvidenceGate:
             extra_args=[],
         )
         outcome = dispatch(
+            backend=ClaudeBackend(),
             task=worktree_task,
             state=TaskState(task_id=worktree_task.id),
             plan=plan,
@@ -692,6 +725,7 @@ class TestOutputEvidenceGate:
             extra_args=[],
         )
         outcome = dispatch(
+            backend=ClaudeBackend(),
             task=worktree_task,
             state=TaskState(task_id=worktree_task.id),
             plan=plan,
@@ -741,6 +775,7 @@ class TestOutputGateSkippedWithoutWorkingDir:
             side_effect=AssertionError("gate must not fire for working_dir=None"),
         ) as gate:
             outcome = dispatch(
+                backend=ClaudeBackend(),
                 task=research_task,
                 state=TaskState(task_id=research_task.id),
                 plan=plan,
@@ -784,6 +819,7 @@ class TestSpawnUsesNewSession:
 
         with mock.patch.object(dispatcher_mod.subprocess, "Popen", side_effect=_spy_popen):
             outcome = dispatch(
+                backend=ClaudeBackend(),
                 task=task,
                 state=TaskState(task_id=task.id),
                 plan=fresh_plan,
@@ -817,6 +853,7 @@ class TestSpawnUsesNewSession:
 
         with mock.patch.object(dispatcher_mod.subprocess, "Popen", side_effect=_spy_popen):
             dispatch(
+                backend=ClaudeBackend(),
                 task=task,
                 state=TaskState(task_id=task.id),
                 plan=fresh_plan,
@@ -868,6 +905,7 @@ class TestPidPersistFailureSurfaces:
             caplog.at_level(logging.ERROR, logger="claude_task_runner.runner.dispatcher"),
         ):
             outcome = dispatch(
+                backend=ClaudeBackend(),
                 task=task,
                 state=TaskState(task_id=task.id),
                 plan=fresh_plan,
@@ -925,6 +963,7 @@ class TestCapKillSigtermIgnoringSubprocess:
         monkeypatch.setenv("SHIM_SESSION_ID", "sess-cap-sigign")
 
         outcome = dispatch(
+            backend=ClaudeBackend(),
             task=task,
             state=TaskState(task_id=task.id),
             plan=fresh_plan,
@@ -969,6 +1008,7 @@ class TestPreDispatchHookExitCodeRouting:
         fresh_plan: SpawnPlan,
     ) -> None:
         outcome = dispatch(
+            backend=ClaudeBackend(),
             task=task,
             state=TaskState(task_id=task.id),
             plan=fresh_plan,
@@ -994,6 +1034,7 @@ class TestPreDispatchHookExitCodeRouting:
         fresh_plan: SpawnPlan,
     ) -> None:
         outcome = dispatch(
+            backend=ClaudeBackend(),
             task=task,
             state=TaskState(task_id=task.id),
             plan=fresh_plan,

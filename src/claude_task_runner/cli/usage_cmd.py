@@ -360,12 +360,14 @@ def whoami(
     confirms which account is being read.
     """
     settings = ctx.obj["settings"]
-    config_dir = _account(ctx).config_dir
+    account = _account(ctx)
+    config_dir = account.config_dir
+    linux_user = account.linux_user
     captures_dir: Path = ctx.obj["captures_dir"]
     console = Console()
 
     if quick:
-        snap = whoami_mod.from_credentials_only(config_dir)
+        snap = whoami_mod.from_credentials_only(config_dir, linux_user)
     else:
         clock = RealClock()
         try:
@@ -386,9 +388,9 @@ def whoami(
                     f" {exc}\nFalling back to credentials-only identity.",
                 )
             )
-            snap = whoami_mod.from_credentials_only(config_dir)
+            snap = whoami_mod.from_credentials_only(config_dir, linux_user)
         else:
-            snap = whoami_mod.from_capture(raw, config_dir)
+            snap = whoami_mod.from_capture(raw, config_dir, linux_user)
 
     config_label = snap.config_dir or "<default ~/.claude>"
     console.print(literal(styled("Config dir:", "bold"), "      ", config_label))

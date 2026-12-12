@@ -270,7 +270,9 @@ class TestSessionsAndStreams:
         task = Task(id="t", title="t", prompt="p", working_dir=tmp_path)
         plan = SpawnPlan(ResumeStrategy.FRESH, None, "p", [])
 
-        def request(config_dir: str, task: Task = task) -> SpawnRequest:
+        def request(
+            config_dir: str, task: Task = task, linux_user: str | None = None
+        ) -> SpawnRequest:
             return SpawnRequest(
                 task=task,
                 plan=plan,
@@ -279,17 +281,20 @@ class TestSessionsAndStreams:
                 model=task.model,
                 effort=task.effort,
                 config_dir=config_dir,
+                linux_user=linux_user,
             )
 
         with patch("claude_task_runner.claude_init.ensure_initialized") as ensure:
             ClaudeBackend().prepare(request(""))
             ClaudeBackend().prepare(request("/some/dir"))
+            ClaudeBackend().prepare(request("", linux_user="bob"))
             # A task with no working dir is trusted where the supervisor runs.
             ClaudeBackend().prepare(request("", Task(id="u", title="u", prompt="p")))
         assert [c.args for c in ensure.call_args_list] == [
-            (None, tmp_path),
-            ("/some/dir", tmp_path),
-            (None, Path.cwd()),
+            (None, tmp_path, None),
+            ("/some/dir", tmp_path, None),
+            (None, tmp_path, "bob"),
+            (None, Path.cwd(), None),
         ]
 
 

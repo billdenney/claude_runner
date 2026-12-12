@@ -5,9 +5,9 @@ prompt and prints a stream of events ending in a result. Everything that
 depends on which CLI it is lives behind :class:`Backend`: its argv, its
 environment, its stream format, where it keeps a session, how its quota is
 read, which models and efforts it serves, and what it can promise a task.
-``claude`` is the first backend and ``agy`` the second; a third is a separate
-package that registers itself in the ``claude_task_runner.backends`` entry-point
-group (see :mod:`claude_task_runner.backends.registry`).
+A backend registers itself in the ``claude_task_runner.backends`` entry-point
+group (see :mod:`claude_task_runner.backends.registry`), as a separate package
+does; ``claude`` is the one built in.
 
 The modules that exchange these types import this module only. The normalised
 stream events and :class:`~claude_task_runner.runner.stream.StreamSummary`

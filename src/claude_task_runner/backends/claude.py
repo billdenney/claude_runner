@@ -1,11 +1,10 @@
 """The ``claude`` backend: Anthropic's Claude Code CLI (ADR-0045).
 
-Its argv is what the runner has always passed to ``claude --print``, an
-account's environment is ``CLAUDE_CONFIG_DIR`` and its long-lived OAuth token,
-and a session is a JSONL under the account's own config directory.
-``tests/unit/test_backend_claude.py`` and ``tests/unit/test_claude_spawn_oracle.py``
-pin all three against literal copies of the code that built them before the
-interface.
+Its argv is ``claude --print`` with the task's flags, an account's environment is
+``CLAUDE_CONFIG_DIR`` and its long-lived OAuth token, and a session is a JSONL under
+the account's own config directory. ``tests/unit/test_backend_claude.py`` and
+``tests/unit/test_claude_spawn_oracle.py`` pin all three against literal copies of
+the inline code of ``runner/dispatcher.py`` at the last commit before ADR-0045.
 """
 
 from __future__ import annotations
@@ -120,7 +119,7 @@ def session_jsonl_exists(session_id: str, *, claude_projects_dir: Path) -> bool:
 
 
 class ClaudeBackend:
-    """Claude Code (``claude``), the runner's original and default backend."""
+    """Claude Code (``claude``), the default backend."""
 
     api_version: ClassVar[int] = API_VERSION
     name: ClassVar[str] = "claude"
@@ -270,9 +269,10 @@ class ClaudeBackend:
         from claude_task_runner.usage.source import ApiThenTtyUsageSource
 
         config_dir = account.config_dir
+        linux_user = account.linux_user
         mode = settings.usage.source
         try:
-            long_lived = oauth_token_path(config_dir).exists()
+            long_lived = oauth_token_path(config_dir, linux_user).exists()
         except (ConfigDirError, OSError) as exc:
             # The user behind a ~user config_dir was removed after the settings
             # loaded, or the file cannot be checked: build the composite source,
@@ -286,12 +286,12 @@ class ClaudeBackend:
             # UsageCaptureLoginRequired (ADR-0039). No composite to undo.
             return self._tty_source(settings, queue_path, config_dir)
         if mode == "api":
-            return self._api_source(settings, config_dir)
+            return self._api_source(settings, config_dir, linux_user)
         if mode == "api_then_tty":
             if long_lived:
-                return self._api_source(settings, config_dir)
+                return self._api_source(settings, config_dir, linux_user)
             return ApiThenTtyUsageSource(
-                api=self._api_source(settings, config_dir),
+                api=self._api_source(settings, config_dir, linux_user),
                 tty=self._tty_source(settings, queue_path, config_dir),
             )
         raise ValueError(f"unknown [usage].source: {mode!r}")
@@ -307,10 +307,11 @@ class ClaudeBackend:
         )
 
     @staticmethod
-    def _api_source(settings: Settings, config_dir: str) -> ApiUsageSource:
+    def _api_source(settings: Settings, config_dir: str, linux_user: str | None) -> ApiUsageSource:
         return ApiUsageSource(
             RealClock(),
             config_dir=config_dir,
+            linux_user=linux_user,
             probe_model=settings.usage.api_probe_model,
             timeout_s=settings.usage.api_timeout_s,
         )
@@ -344,7 +345,7 @@ class ClaudeBackend:
 
         task = request.task
         trust_dir = task.working_dir if task.working_dir else Path.cwd()
-        ensure_initialized(request.config_dir or None, trust_dir)
+        ensure_initialized(request.config_dir or None, trust_dir, request.linux_user)
 
     def resolve_model(
         self, model: str, effort: str, settings: Settings

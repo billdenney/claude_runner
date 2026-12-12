@@ -352,7 +352,9 @@ def _pick_account(
     not serve the model or effort, the model draws on another pool, a capability the
     task needs is missing) is never picked, and an affinity or a pin that names one
     is declined with the reason; the unbound choice takes the first account that may,
-    in ``[dispatch].backend_order``. Force bypasses throttling, not eligibility.
+    in ``[dispatch].backend_order``. Force bypasses throttling and pauses, not
+    eligibility: a request for a task that the first free account's backend would
+    refuse goes to one that serves it.
     """
     by_name = {acct.name: acct for acct in resolution.accounts}
     broken = {b.name: b for b in resolution.broken}

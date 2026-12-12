@@ -514,9 +514,10 @@ workspace that is a clone it owns.
   the previous `build_argv` kept in the test as a literal oracle, and asserts the
   new `ClaudeBackend` produces the identical list, and the same environment and
   sudo prefix.
-- `runner.dispatcher.build_argv` stays as a wrapper over the `claude` backend, so
-  the existing `TestBuildArgv` cases run unchanged. The `claude_shim` test
-  executable and every `claude_executable=` keyword keep working.
+- The dispatcher builds the argv through the account's backend; there is no
+  `claude`-only builder beside it. The `TestBuildArgv` cases build it through
+  `ClaudeBackend`. The `claude_shim` test executable and every `claude_executable=`
+  keyword keep working.
 - The `usage` command group, `install-skills`, and `[usage].source` remain
   `claude`-specific and are documented as such; an `agy` account is read by its
   backend's source.
@@ -576,6 +577,11 @@ fail-closed `git-guard.sh`. This was ordering, not a cut.
   pull request is large and mechanical, and the argv pin is its safety net.
 - The snapshot schema version changes, so a supervisor restart discards the old
   snapshot's throttle state as ADR-0007 allows.
+- A state written for a worker of another backend carries `backend:`, which a
+  runner from before this change refuses (its schema is strict). **Rolling back
+  below this version needs every non-`claude` state cleared first**: remove the
+  `backend:` line of each state file, or the file itself for a task not worth
+  keeping. A `claude`-only queue never writes the key and rolls back unchanged.
 - An `agy` account is a Linux user of its own, with its own `HOME`, login, git
   identity and push credentials, which the operator creates (the runner creates no
   user). Its tasks work in a clone that user owns, which means the queue's pre-dispatch

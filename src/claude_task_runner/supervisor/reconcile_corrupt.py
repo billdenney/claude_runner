@@ -105,9 +105,10 @@ def _salvage_status(raw: str) -> str | None:
     return None
 
 
-_WORKER_FIELDS = frozenset({"pid", "log_path", "last_started_at", "attempts"})
+_WORKER_FIELDS = frozenset({"pid", "log_path", "last_started_at", "attempts", "backend"})
 """Top-level fields read from a corrupt file's head to find a worker that
-may still run."""
+may still run, and to read its stream: ``backend`` names the backend whose
+parser reads the worker's log (ADR-0045), which a parked state must keep."""
 
 
 def _salvage_worker(raw: str) -> dict[str, object]:
@@ -132,6 +133,22 @@ def _salvage_worker(raw: str) -> dict[str, object]:
             continue
         found[name] = parsed[name]
     return found
+
+
+def salvage_backend(state_path: Path) -> str | None:
+    """The ``backend:`` readable from the head of the unparseable state file at
+    ``state_path``, or ``None`` (none recorded, an unreadable line, no file).
+
+    A state rebuilt for a task whose own file does not parse starts from this, so a
+    worker of a backend other than ``claude`` that is still running is parked with
+    its backend and read with that backend's parser, not ``claude``'s.
+    """
+    try:
+        raw = state_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    found = _salvage_worker(raw).get("backend")
+    return found if isinstance(found, str) else None
 
 
 def _live_worker_state(queue_dir: Path, task_id: str, raw: str) -> TaskState | None:

@@ -79,6 +79,18 @@ def existing_config_dir(config_dir: str) -> Path:
     return path
 
 
+def user_home(linux_user: str) -> Path:
+    """The home directory of the Linux user ``linux_user``.
+
+    Raises :class:`ConfigDirError` when ``linux_user`` is not a plain user name or the
+    host has no such user. This is the home dispatch gives a worker that runs as that
+    user (it pins ``HOME`` to it), and where that user's ``claude`` keeps its state.
+    """
+    if not linux_user or "/" in linux_user:
+        raise ConfigDirError(f"linux_user {linux_user!r} is not a user name")
+    return expand_config_dir(f"~{linux_user}")
+
+
 def effective_config_dir(config_dir: str | Path | None, linux_user: str | None = None) -> Path:
     """The directory a worker of an account keeps its state in.
 
@@ -88,8 +100,11 @@ def effective_config_dir(config_dir: str | Path | None, linux_user: str | None =
     as given. An empty one is ``claude``'s default, ``~/.claude`` of the user
     the worker runs as. That is the supervisor's, unless ``linux_user`` is
     another user: dispatch then runs the worker through ``sudo -n -u
-    <linux_user>`` and exports nothing, and sudo's ``env_reset`` gives that
-    user their own ``HOME``, so it is ``~<linux_user>/.claude``.
+    <linux_user> env HOME=<that user's home>`` and exports no
+    ``CLAUDE_CONFIG_DIR``, so it is ``~<linux_user>/.claude``. Every reader of an
+    account's state asks this function with the account's ``linux_user``. The
+    usage capture is the exception: it runs ``claude`` as the supervisor, so it
+    asks without one and reads the supervisor's own.
 
     Raises :class:`ConfigDirError` when it cannot be expanded, or when
     ``linux_user`` names no user. The directory is not checked to exist: an
@@ -99,9 +114,7 @@ def effective_config_dir(config_dir: str | Path | None, linux_user: str | None =
     if text:
         return expand_config_dir(text)
     if linux_user and needs_sudo(linux_user):
-        if "/" in linux_user:
-            raise ConfigDirError(f"linux_user {linux_user!r} is not a user name")
-        return expand_config_dir(f"~{linux_user}/.claude")
+        return user_home(linux_user) / ".claude"
     return expand_config_dir(DEFAULT_CONFIG_DIR)
 
 

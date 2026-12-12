@@ -83,6 +83,7 @@ from claude_task_runner.runner.spawn_gate import SpawnGate
 from claude_task_runner.runner.turn_backs import TurnBackLog
 from claude_task_runner.supervisor import adoption as adoption_mod
 from claude_task_runner.supervisor import reconcile as reconcile_mod
+from claude_task_runner.supervisor.reconcile_corrupt import salvage_backend
 from claude_task_runner.supervisor.states import InFlightRecord, SupervisorState
 
 if TYPE_CHECKING:
@@ -492,7 +493,7 @@ def tick_dispatch(
         now=clock.now(),
         block_file=block_file,
         effort_levels=settings.effort_levels,
-        servable=_servable_by(settings),
+        servable=_servable_by(settings, queue_dir=queue_dir, now=clock.now(), broken=broken),
         skips=skips,
         on_park=tracker.note_park,
         may_complete_ids=state_ids.may_complete,
@@ -1201,13 +1202,33 @@ def _unpark(
     return new_state
 
 
-def _servable_by(settings: Settings) -> Callable[[Task], str | None] | None:
+def _servable_by(
+    settings: Settings,
+    *,
+    queue_dir: Path,
+    now: datetime,
+    broken: Collection[str] = (),
+) -> Callable[[Task], str | None] | None:
     """The selector's check that some account may take a task, as the ``deferred_reason``
     to park it with (:func:`backends.routing.hold_reason`), or ``None`` for a queue whose
-    accounts all use ``claude``: its ``[effort_levels]`` check is then the whole check."""
+    accounts all use ``claude``: its ``[effort_levels]`` check is then the whole check.
+
+    A session's host account counts while its affinity has not expired, as in routing
+    (:func:`_route`); ``broken`` are the accounts that take no tasks.
+    """
     if all(a.backend == "claude" for a in settings.accounts):
         return None
-    return lambda task: hold_reason(task, settings)
+    ttl = _affinity_ttl_s(settings)
+
+    def reason(task: Task) -> str | None:
+        affined = _affined_account_for_task(queue_dir, task.id)
+        if affined is not None and _session_affinity_expired(
+            queue_dir, task.id, now=now, ttl_seconds=ttl
+        ):
+            affined = None
+        return hold_reason(task, settings, broken=broken, affined=affined)
+
+    return reason
 
 
 def _effort_hold_reason(task: Task, effort_levels: dict[str, list[str]]) -> str | None:
@@ -2036,6 +2057,11 @@ def preview_selection(
     missing: dict[str, list[str]] = {}
     unmeetable: dict[str, list[UnmeetableDependency]] = {}
     admitted: dict[str, TaskState | None] = {}
+    from claude_task_runner.config.loader import resolve_accounts
+
+    resolution = resolve_accounts(settings)
+    accounts_by_name = {a.name: a for a in resolution.accounts}
+    broken = {b.name: b.error for b in resolution.broken}
     state_ids = _state_task_ids(queue_dir)
     eligible = _eligible_candidates(
         queue_dir,
@@ -2044,7 +2070,7 @@ def preview_selection(
         now=now,
         block_file=getattr(getattr(settings, "dispatch", None), "dispatch_block_file", None),
         effort_levels=settings.effort_levels,
-        servable=_servable_by(settings),
+        servable=_servable_by(settings, queue_dir=queue_dir, now=now, broken=broken),
         skips=skips,
         held=held,
         read_only=True,
@@ -2056,11 +2082,6 @@ def preview_selection(
     )
     _in_dispatch_order(eligible, admitted)
 
-    from claude_task_runner.config.loader import resolve_accounts
-
-    resolution = resolve_accounts(settings)
-    accounts_by_name = {a.name: a for a in resolution.accounts}
-    broken = {b.name: b.error for b in resolution.broken}
     statuses: dict[str, str] = {}
     unread: dict[str, str] = {}
     routes: dict[str, str | None] = {}
@@ -2191,7 +2212,9 @@ def _dispatch_one_safely(
         try:
             state = load_state(sp)
         except Exception:
-            state = TaskState(task_id=task.id)
+            # An unreadable file still says which backend started the worker that
+            # may be running; the state built here keeps it.
+            state = TaskState(task_id=task.id, backend=salvage_backend(sp))
     else:
         state = TaskState(task_id=task.id)
 

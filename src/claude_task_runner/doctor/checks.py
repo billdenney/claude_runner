@@ -1253,6 +1253,7 @@ def check_api_usage_source(settings: Settings) -> CheckResult:
         src = ApiUsageSource(
             RealClock(),
             config_dir=acct.config_dir,
+            linux_user=acct.linux_user,
             probe_model=settings.usage.api_probe_model,
             timeout_s=settings.usage.api_timeout_s,
         )

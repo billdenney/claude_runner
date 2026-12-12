@@ -58,7 +58,10 @@ from claude_task_runner.runner.dispatcher import (
 )
 from claude_task_runner.runner.in_flight import DispatchSlot
 from claude_task_runner.supervisor.reconcile import ParkedWorker, reconcile_orphans
-from claude_task_runner.supervisor.reconcile_corrupt import quarantine_corrupt_state_files
+from claude_task_runner.supervisor.reconcile_corrupt import (
+    quarantine_corrupt_state_files,
+    salvage_backend,
+)
 from claude_task_runner.supervisor.states import (
     AccountState,
     SupervisorSnapshot,
@@ -447,6 +450,103 @@ def test_quarantine_parks_a_task_whose_worker_still_runs(
         f"worker pid={_PID} is still running and its state file was unreadable; "
         "parked so the task is not dispatched again while it runs"
     )
+
+
+def test_quarantine_parks_the_worker_with_the_backend_that_started_it(
+    queue_dir: Path, live_worker: Path
+) -> None:
+    """A worker of another backend writes another stream format: the parked state
+    keeps the backend read from the corrupt file's head, so adoption reads the log
+    with its parser."""
+    _corrupt(
+        queue_dir,
+        f"schema_version: 2\ntask_id: {_TASK}\nstatus: running\nbackend: recording\n"
+        f"attempts: 1\npid: {_PID}\nlog_path: {live_worker}\n",
+    )
+
+    quarantine_corrupt_state_files(queue_dir, now=_NOW)
+
+    parked = _assert_parked(queue_dir, live_worker)
+    assert parked.backend == "recording"
+
+
+def test_quarantine_parks_a_claude_worker_without_a_backend_key(
+    queue_dir: Path, live_worker: Path
+) -> None:
+    _corrupt(
+        queue_dir,
+        f"schema_version: 2\ntask_id: {_TASK}\nstatus: running\nattempts: 1\n"
+        f"pid: {_PID}\nlog_path: {live_worker}\n",
+    )
+    quarantine_corrupt_state_files(queue_dir, now=_NOW)
+    assert _assert_parked(queue_dir, live_worker).backend is None
+
+
+def test_a_written_state_has_its_backend_in_the_head_the_salvage_reads(queue_dir: Path) -> None:
+    """The salvage reads the first lines of the file; what the runner writes puts the
+    backend there, whatever the state holds below it."""
+    write_state_atomic(
+        TaskState(
+            task_id=_TASK,
+            status="running",
+            backend="recording",
+            pid=_PID,
+            error="x" * 50,
+            deferred_reason="y\n" * 40,
+        ),
+        state_path_for(queue_dir, _TASK),
+    )
+    path = state_path_for(queue_dir, _TASK)
+    path.write_text(path.read_text() + "runs:\n- [unterminated\n  ]: {\n")
+    assert salvage_backend(path) == "recording"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("task_id: t\nstatus: running\n", None),
+        ("task_id: t\nbackend: agy\n", "agy"),
+        ("task_id: t\nbackend: [unterminated\n", None),
+        ("task_id: t\nbackend: 3\n", None),
+    ],
+    ids=["none-recorded", "agy", "unreadable-line", "not-a-name"],
+)
+def test_salvage_backend_reads_a_name_or_nothing(
+    queue_dir: Path, text: str, expected: str | None
+) -> None:
+    path = state_path_for(queue_dir, _TASK)
+    path.write_text(text)
+    assert salvage_backend(path) == expected
+
+
+def test_salvage_backend_of_a_missing_file_is_none(queue_dir: Path) -> None:
+    assert salvage_backend(state_path_for(queue_dir, "ghost")) is None
+
+
+def test_backstop_parks_a_live_worker_of_an_unreadable_state_with_its_backend(
+    queue_dir: Path, live_worker: Path
+) -> None:
+    """The pre-spawn backstop builds a fresh state when the file does not parse; the
+    worker it finds by its log is parked with the backend the file's head names."""
+    _corrupt(
+        queue_dir,
+        f"schema_version: 2\ntask_id: {_TASK}\nstatus: running\nbackend: recording\nattempts: 1\n",
+    )
+    with patch(
+        "claude_task_runner.runner.orchestrator.dispatcher_mod.dispatch", return_value=None
+    ) as dispatch:
+        orch_mod._dispatch_one_safely(
+            Task(id=_TASK, title="t", prompt="p"),
+            queue_dir,
+            _settings(),
+            FakeClock(_NOW),
+            "claude",
+            "",
+            None,
+            "default",
+        )
+    dispatch.assert_not_called()
+    assert _assert_parked(queue_dir, live_worker).backend == "recording"
 
 
 def test_quarantine_still_reverts_a_task_whose_worker_is_gone(

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any, ClassVar
 
@@ -25,13 +24,6 @@ class BrokenNamed(RecordingBackend):
     """A sound backend that calls itself ``broken``, to be registered under that name."""
 
     name: ClassVar[str] = "broken"
-
-
-@pytest.fixture(autouse=True)
-def fresh_registry() -> Iterator[None]:
-    registry.reset()
-    yield
-    registry.reset()
 
 
 def _install(monkeypatch: pytest.MonkeyPatch, *entries: Any) -> None:

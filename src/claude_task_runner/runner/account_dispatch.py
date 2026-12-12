@@ -59,6 +59,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
+from claude_task_runner.backends.base import Refusal
 from claude_task_runner.config.schema import AccountPolicy, ResolvedAccount
 from claude_task_runner.queue.schema import Task
 from claude_task_runner.supervisor.states import (
@@ -118,7 +119,7 @@ def choose_account(
     in_flight: list[InFlightRecord],
     affined_account: str | None = None,
     broken: Mapping[str, str] | None = None,
-    serves: Callable[[ResolvedAccount], object | None] | None = None,
+    serves: Callable[[ResolvedAccount], Refusal | None] | None = None,
     rank: Callable[[ResolvedAccount], int] | None = None,
 ) -> DispatchChoice:
     """Pick the account ``task`` should be dispatched through.

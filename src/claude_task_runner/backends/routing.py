@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from typing import TYPE_CHECKING
 
 from claude_task_runner.backends.base import Backend, ModelResolution, Refusal, RefusalCode
@@ -32,8 +32,8 @@ def usable_backend(settings: Settings, name: str) -> Backend:
 def backend_of(settings: Settings, account: str | None) -> Backend:
     """The backend of the account named ``account``.
 
-    ``None`` is ``claude``: an attempt that predates accounts, written when the
-    runner had no other backend. An account that is not configured is an error,
+    ``None`` is ``claude``: an attempt that records no account. An account that is
+    not configured is an error,
     since the account's own backend decides how its worker is started and read.
     Raises :class:`BackendLoadError` for that, for a backend that is off and for
     one that does not load.
@@ -52,8 +52,8 @@ def backend_of(settings: Settings, account: str | None) -> Backend:
 def backend_of_state(state: TaskState) -> Backend:
     """The backend that started the worker ``state`` records.
 
-    ``claude`` when none is recorded: every state written before ADR-0045 belongs
-    to it. It is loaded whether or not the queue still switches the backend on,
+    ``claude`` when none is recorded: a state of a ``claude`` worker carries no
+    ``backend`` key. It is loaded whether or not the queue still switches the backend on,
     and whether or not its account is still configured: the worker is already
     running and its stream has to be read by the backend that wrote it. Raises
     :class:`BackendLoadError` when that backend no longer loads.
@@ -159,27 +159,52 @@ def account_refusal(task: Task, account: str, settings: Settings) -> Refusal | N
     return capability_refusal(backend, task, declared.config_dir, settings)
 
 
-def hold_reason(task: Task, settings: Settings) -> str | None:
+def hold_reason(
+    task: Task,
+    settings: Settings,
+    *,
+    broken: Collection[str] = (),
+    affined: str | None = None,
+) -> str | None:
     """The ``deferred_reason`` to park ``task`` with when no account may take it, or ``None``.
 
-    The selector's gate. It asks what dispatch asks, of every account, so a task is
-    admitted exactly when some account may run it, and a task it parked is released
-    once one can. A pair no backend serves is the ``invalid effort:`` hold of
-    ADR-0010, with the backends' own text; any other refusal (a capability, an
-    unusable backend) is :data:`runner.effort_levels.NO_BACKEND_HOLD_PREFIX` and
-    names each account's reason.
+    The selector's gate. It asks what dispatch asks, of the accounts the task can
+    reach, so a task is admitted exactly when some account may run it, and a task it
+    parked is released once one can. A pair no backend serves is the ``invalid
+    effort:`` hold of ADR-0010, with the backends' own text; any other refusal (a
+    capability, an unusable backend) is :data:`runner.effort_levels.NO_BACKEND_HOLD_PREFIX`
+    and names each account's reason.
+
+    The accounts the task can reach are the ones routing may pick: ``broken``
+    accounts take no tasks (they are named by every decline), a task's session
+    ``affined`` account takes it whatever the rest could, and then its own pin
+    (``task.account``) does. An account that must take the task and may not is a
+    hold that names it and why, instead of a decline repeated every tick. With no
+    account left the task is not held: routing says why nothing takes it.
     """
     from claude_task_runner.runner import effort_levels as effort_levels_mod
 
     pair = _pair_refusals(task.model, task.effort, settings)
     if pair is not None and all(r.code in _PAIR_REFUSALS for _, r in pair):
         return effort_levels_mod.HOLD_REASON_PREFIX + combine(pair).detail
+    reachable = [a.name for a in settings.accounts if a.name not in broken]
+    for kind, name in (("session host", affined), ("pinned", task.account)):
+        if name is not None and name in reachable:
+            why = account_refusal(task, name, settings)
+            if why is None:
+                return None
+            return (
+                effort_levels_mod.NO_BACKEND_HOLD_PREFIX
+                + f"{kind} account {name!r} cannot take this task: {why.detail}"
+            )
+    if not reachable:
+        return None
     refusals: list[tuple[str, Refusal]] = []
-    for acct in settings.accounts:
-        why = account_refusal(task, acct.name, settings)
+    for name in reachable:
+        why = account_refusal(task, name, settings)
         if why is None:
             return None
-        refusals.append((acct.name, why))
+        refusals.append((name, why))
     return effort_levels_mod.NO_BACKEND_HOLD_PREFIX + combine(refusals).detail
 
 
@@ -200,8 +225,8 @@ def account_filters(
     """The ``serves`` and ``rank`` arguments of ``choose_account`` for ``task``.
 
     A queue whose accounts all use ``claude`` gets neither: ``claude`` gives every
-    capability and the selector has already checked the pair, so its routing is
-    exactly what it was before backends existed.
+    capability and the selector has already checked the pair, so its routing needs no
+    filter.
     """
     if all(a.backend == "claude" for a in settings.accounts):
         return None, None

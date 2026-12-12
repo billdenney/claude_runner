@@ -30,6 +30,7 @@ from typing import Any
 
 import pytest
 
+from claude_task_runner.backends.claude import ClaudeBackend
 from claude_task_runner.clock import RealClock
 from claude_task_runner.config.loader import load_settings
 from claude_task_runner.config.schema import (
@@ -115,6 +116,7 @@ def _dispatch(
     on_park: Callable[[TaskState, str], None] | None = None,
 ) -> object:
     return dispatch(
+        backend=ClaudeBackend(),
         task=task,
         state=TaskState(task_id=task.id),
         plan=plan,
@@ -297,6 +299,7 @@ def test_exited_worker_finalize_matches_owned_finalize(
     write_state_atomic(running, state_path_for(queue_dir, task.id))
 
     exited = finalize_exited_worker(
+        backend=ClaudeBackend(),
         task=task,
         state=running,
         queue_dir=queue_dir,
@@ -350,6 +353,7 @@ def test_running_state_never_carries_an_earlier_attempts_worker(
     monkeypatch.setattr(dmod, "write_state_atomic", _spy)
 
     outcome = dispatch(
+        backend=ClaudeBackend(),
         task=task,
         state=stale,
         plan=fresh_plan,
@@ -571,6 +575,7 @@ def test_the_running_state_names_the_session_before_the_run_ends(
     monkeypatch.setattr(dispatcher_mod, "write_state_atomic", _spy)
 
     outcome = dispatch(
+        backend=ClaudeBackend(),
         task=task,
         state=TaskState(task_id=task.id),
         plan=fresh_plan,
@@ -618,6 +623,7 @@ def test_a_park_made_while_the_worker_runs_is_not_written_back(
     monkeypatch.setattr(dispatcher_mod, "write_state_atomic", _spy)
 
     outcome = dispatch(
+        backend=ClaudeBackend(),
         task=task,
         state=TaskState(task_id=task.id),
         plan=fresh_plan,
@@ -682,6 +688,7 @@ def test_a_record_a_reaper_made_while_the_worker_ran_stands(
     )
 
     outcome = dispatch(
+        backend=ClaudeBackend(),
         task=task,
         state=TaskState(task_id=task.id),
         plan=fresh_plan,
@@ -1025,6 +1032,7 @@ def _dispatch_in_memory(
 ) -> object:
     """``dispatch`` with ``persist_state=False``, which also means the pipe path."""
     return dispatch(
+        backend=ClaudeBackend(),
         task=task,
         state=TaskState(task_id=task.id),
         plan=plan,
@@ -1221,6 +1229,7 @@ fires there, while the worker sleeps before its result."""
 
 def _dispatch_capped(queue_dir: Path, task: Task, plan: SpawnPlan, *, adopt: bool) -> object:
     return dispatch(
+        backend=ClaudeBackend(),
         task=task,
         state=TaskState(task_id=task.id),
         plan=plan,
@@ -1322,6 +1331,7 @@ def _dispatch_with_caps(
     queue_dir: Path, task: Task, plan: SpawnPlan, caps: TaskCapsSettings, *, adopt: bool
 ) -> object:
     return dispatch(
+        backend=ClaudeBackend(),
         task=task,
         state=TaskState(task_id=task.id),
         plan=plan,

@@ -81,7 +81,7 @@ class IdentitySnapshot:
         return self.subscription_type.lower() in {"team", "enterprise"}
 
 
-def credentials_path(claude_config_dir: str = "") -> Path:
+def credentials_path(claude_config_dir: str = "", linux_user: str | None = None) -> Path:
     """Resolve the active ``credentials.json`` path.
 
     Empty ``claude_config_dir`` means use the default ``~/.claude``.
@@ -89,10 +89,12 @@ def credentials_path(claude_config_dir: str = "") -> Path:
     which ``usage whoami`` cannot reach: it passes an account's
     ``config_dir`` from settings ``load_settings`` validated.
     """
-    return effective_config_dir(claude_config_dir) / CREDENTIALS_FILENAME
+    return effective_config_dir(claude_config_dir, linux_user) / CREDENTIALS_FILENAME
 
 
-def read_credentials(claude_config_dir: str = "") -> dict[str, str | tuple[str, ...]]:
+def read_credentials(
+    claude_config_dir: str = "", linux_user: str | None = None
+) -> dict[str, str | tuple[str, ...]]:
     """Read identity-relevant fields from ``credentials.json``.
 
     Returns a dict with at most ``subscription_type``, ``rate_limit_tier``,
@@ -101,7 +103,7 @@ def read_credentials(claude_config_dir: str = "") -> dict[str, str | tuple[str, 
     cannot be read (a parent that denies access), or is not a JSON object,
     reads as missing too, with a WARNING.
     """
-    path = credentials_path(claude_config_dir)
+    path = credentials_path(claude_config_dir, linux_user)
     try:
         with path.open("rb") as fh:
             payload = json.load(fh)
@@ -187,6 +189,7 @@ def extract_welcome_label(rendered_text: str) -> str:
 def from_capture(
     raw_capture: bytes,
     claude_config_dir: str = "",
+    linux_user: str | None = None,
 ) -> IdentitySnapshot:
     """Build an :class:`IdentitySnapshot` from a captured ``/usage``
     invocation's raw bytes.
@@ -194,7 +197,7 @@ def from_capture(
     The same ``.cap`` we already collect for usage parsing carries the
     welcome panel — no extra subprocess needed.
     """
-    creds = read_credentials(claude_config_dir)
+    creds = read_credentials(claude_config_dir, linux_user)
     rendered = render_mod.render(raw_capture) if raw_capture else ""
     welcome = extract_welcome_label(rendered)
     return IdentitySnapshot(
@@ -206,13 +209,15 @@ def from_capture(
     )
 
 
-def from_credentials_only(claude_config_dir: str = "") -> IdentitySnapshot:
+def from_credentials_only(
+    claude_config_dir: str = "", linux_user: str | None = None
+) -> IdentitySnapshot:
     """Build a snapshot from credentials.json alone — no TUI capture.
 
     Useful for fast `whoami` invocations that don't need to spawn
     ``claude``. The welcome label is left empty.
     """
-    creds = read_credentials(claude_config_dir)
+    creds = read_credentials(claude_config_dir, linux_user)
     return IdentitySnapshot(
         config_dir=claude_config_dir,
         subscription_type=str(creds.get("subscription_type", "")),

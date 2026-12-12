@@ -44,6 +44,7 @@ only while the count is below it and counts each showing."""
 def ensure_initialized(
     config_dir: str | Path | None,
     trust_dir: str | Path,
+    linux_user: str | None = None,
 ) -> bool:
     """Ensure ``config_dir/.claude.json`` is past onboarding and trusts ``trust_dir``.
 
@@ -78,7 +79,7 @@ def ensure_initialized(
     """
     # Both callers, the dispatcher and the usage capture, have expanded
     # config_dir already and turned a failure into their own error.
-    cfg_path = effective_config_dir(config_dir)
+    cfg_path = effective_config_dir(config_dir, linux_user)
     config_file = cfg_path / ".claude.json"
     try:
         if not config_file.is_file():

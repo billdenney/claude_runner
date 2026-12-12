@@ -53,7 +53,6 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 @pytest.fixture
 def recording_registered(monkeypatch: pytest.MonkeyPatch) -> Any:
-    registry.reset()
     entries = [
         fake_entry_point("claude", ClaudeBackend, dist="claude-task-runner"),
         fake_entry_point("recording", RecordingBackend, dist="rec-dist"),
@@ -64,7 +63,6 @@ def recording_registered(monkeypatch: pytest.MonkeyPatch) -> Any:
         SimpleNamespace(entry_points=lambda *, group: list(entries) if group == GROUP else []),
     )
     yield
-    registry.reset()
 
 
 class TestWhatIsWritten:
