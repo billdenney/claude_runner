@@ -493,7 +493,13 @@ fail-closed `git-guard.sh`. This is ordering, not a cut.
   asked, as that user, whether a member is left (`sudo -n -u <user> kill -0 -- -<pgid>`),
   killed as that user if so (`kill -s KILL`), and asked again. Nothing else is signalled,
   and a `sudo` that refuses, a timeout, or a group that survives is a `TerminateFailed`
-  (the task stays held), never a quiet fall back. The silent-orphan reaper does not know
+  (the task stays held), never a quiet fall back. This rests on the command staying in the
+  process group of the `sudo` wrapper, whose pid is the one recorded: with `sudo-rs` 0.2.13 the
+  wrapper and the command share group and session, and the supervisor's SIGKILL of the group
+  reaches the wrapper and, for another user, not the command (which is why the kill as that
+  user follows). A test starts `sudo -n -u <the supervisor> sleep`, kills the wrapper alone
+  and checks, as the user, that the group still has a member and that a kill as the user
+  ends it, so a `sudo` that moved the command to a group of its own fails it. The silent-orphan reaper does not know
   a worker's user and still stops only the `sudo` wrapper of such a worker; it reports the
   kill unconfirmed while the worker lives. An adopted worker that survives its SIGKILL is
   likewise a `TerminateFailed` (parked `possibly_hung`), not a logged line followed by a

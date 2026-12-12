@@ -234,3 +234,45 @@ class TestThePolicyFileIsWhereTheBackendSays:
         got = resolve_accounts(_settings(tmp_path))
         assert got.broken == ()
         assert {a.name for a in got.accounts} == {"mine", "theirs"}
+
+
+class TestTheDoctorReadsThePolicyWhereTheBackendKeepsIt:
+    """``check_account_policies`` and ``check_dispatch_pct_legacy`` look at the file the loader
+    reads: the directory the account's backend names, not its ``config_dir``."""
+
+    @staticmethod
+    def _keep(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str) -> Path:
+        elsewhere = tmp_path / "operator-owned"
+        elsewhere.mkdir()
+        (elsewhere / "runner-account.toml").write_text(text, encoding="utf-8")
+        # The worker's home holds a file of its own, which is not the one read.
+        (tmp_path / "worker-home").mkdir()
+        (tmp_path / "worker-home" / "runner-account.toml").write_text(
+            "[concurrency]\nmax_concurrency = 2\n[throttle]\nold = 1\n", encoding="utf-8"
+        )
+        monkeypatch.setattr(
+            RecordingBackend, "policy_dir", lambda self, account, settings: str(elsewhere)
+        )
+        return elsewhere / "runner-account.toml"
+
+    def test_the_policies_check_shows_the_file_it_read(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from claude_task_runner.doctor.checks import check_account_policies
+
+        self._keep(tmp_path, monkeypatch, "[concurrency]\nmax_concurrency = 7\n")
+        got = check_account_policies(_settings(tmp_path))
+        assert got.status.value == "pass", got
+        assert "theirs: max_concurrency=7" in got.detail
+        assert "max_concurrency=2" not in got.detail
+
+    def test_the_legacy_throttle_check_scans_the_same_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from claude_task_runner.doctor.checks import check_dispatch_pct_legacy
+
+        path = self._keep(tmp_path, monkeypatch, "[throttle]\nold = 1\n")
+        got = check_dispatch_pct_legacy(_settings(tmp_path), tmp_path / "q")
+        assert got.status.value in {"warn", "fail"}, got
+        assert str(path) in got.detail + got.remediation
+        assert str(tmp_path / "worker-home") not in got.detail + got.remediation

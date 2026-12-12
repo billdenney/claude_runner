@@ -408,8 +408,9 @@ def check_dispatch_pct_legacy(settings: Settings, queue_dir: Path) -> CheckResul
     file with it as broken (``config.loader.BrokenAccount``); this check
     points to the exact files that need editing.
 
-    Scans the queue's ``claude_runner.toml`` and every resolved
-    account's ``<config_dir>/runner-account.toml`` for a top-level
+    Scans the queue's ``claude_runner.toml`` and every account's
+    ``runner-account.toml``, from the directory its backend names
+    (:func:`config.loader.account_policy_dir`), for a top-level
     ``[throttle]`` table.
     """
     import tomllib
