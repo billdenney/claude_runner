@@ -196,6 +196,44 @@ class TestResolveAddDirs:
         assert queue.resolve() in result
         assert existing.resolve() in result
 
+    def test_auto_detect_does_not_climb_past_a_missing_directory(self, tmp_path: Path) -> None:
+        """A path under a directory that does not exist yet names nothing: it must not widen
+        ``--add-dir`` to whichever ancestor does exist (the home directory, say)."""
+        queue = tmp_path / "queue"
+        queue.mkdir()
+        home = tmp_path / "home" / "user"
+        home.mkdir(parents=True)
+
+        prompt = f"Write {home}/new_output/report.md and {home}/a/b/c/d.txt."
+        result = resolve_add_dirs(_task(prompt=prompt), queue, auto_detect=True)
+
+        assert result == [queue.resolve()]
+
+    def test_auto_detect_adds_the_directory_holding_a_file_that_is_not_there_yet(
+        self, tmp_path: Path
+    ) -> None:
+        """One level is still fine: a new file in an existing directory."""
+        queue = tmp_path / "queue"
+        queue.mkdir()
+        reports = tmp_path / "work" / "reports"
+        reports.mkdir(parents=True)
+
+        result = resolve_add_dirs(
+            _task(prompt=f"Write {reports}/summary.md"), queue, auto_detect=True
+        )
+
+        assert result == [queue.resolve(), reports.resolve()]
+
+    def test_auto_detect_adds_a_named_directory_itself(self, tmp_path: Path) -> None:
+        queue = tmp_path / "queue"
+        queue.mkdir()
+        papers = tmp_path / "work" / "papers"
+        papers.mkdir(parents=True)
+
+        result = resolve_add_dirs(_task(prompt=f"See {papers}"), queue, auto_detect=True)
+
+        assert result == [queue.resolve(), papers.resolve()]
+
     def test_auto_detect_walks_to_containing_dir(self, tmp_path: Path) -> None:
         """A prompt that names a file should add the containing
         directory, not the file itself (which isn't a valid --add-dir).

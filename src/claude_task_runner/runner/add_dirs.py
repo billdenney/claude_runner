@@ -147,38 +147,37 @@ def resolve_add_dirs(
         for candidate in _detect_paths_in_prompt(task.prompt):
             # Prompts typically reference *files* by absolute path
             # (e.g. ``/queue/papers/X/X.pdf``); the agent needs read
-            # access to the *containing directory*. Walk up until we
-            # hit an existing directory, then dedup.
+            # access to the *containing directory*. Then dedup.
             normalized = _normalize(task.id, candidate, "path in the prompt")
-            walked = None if normalized is None else _walk_to_existing_dir(normalized)
-            if walked is None:
+            named = None if normalized is None else _directory_named_by(normalized)
+            if named is None:
                 continue
-            if walked in seen_norm:
+            if named in seen_norm:
                 continue
-            out.append(walked)
-            seen_norm.add(walked)
+            out.append(named)
+            seen_norm.add(named)
 
     return out
 
 
-def _walk_to_existing_dir(start: Path) -> Path | None:
-    """Climb ``start``'s parent chain until we find an existing directory.
+def _directory_named_by(path: Path) -> Path | None:
+    """The existing directory a prompt path names, or the one that holds the file it names.
 
-    Returns ``None`` if no ancestor exists or if the ancestors we'd
-    discover are too coarse (``/`` and the cwd's first level are
-    skipped to avoid the auto-detect path widening scope to the
-    entire filesystem on a stray prompt token).
+    The only climb is from a file to its directory. A path whose directory
+    does not exist (a path under a directory the task will create, or a
+    stray token in prose) names nothing yet, so it is skipped: climbing past
+    the missing part would hand the agent whichever ancestor exists, up to
+    the user's home directory.
+
+    Returns ``None`` too when the directory found is too coarse (``/`` and
+    the top-level directories such as ``/home``), which is almost certainly
+    a regex false positive.
     """
-    candidate: Path | None = start
-    while candidate is not None:
+    for candidate in (path, path.parent):
         if _existing_dir(candidate):
-            # Block the bare root and the immediate top-level dir
-            # (``/home``, ``/var``, etc.) — too coarse to be a useful
-            # widening, almost certainly a regex false positive.
             if candidate == candidate.parent:
                 return None
             if candidate.parent == Path(candidate.parent.anchor):
                 return None
             return candidate
-        candidate = candidate.parent if candidate.parent != candidate else None
     return None
