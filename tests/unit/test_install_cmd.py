@@ -105,20 +105,32 @@ def test_supervisor_command_raises_when_not_on_path(capsys: pytest.CaptureFixtur
     assert captured.err == "claude-task-runner not found on PATH; is the package installed?\n"
 
 
-@pytest.mark.parametrize("bad", ["My Queue", "q%h", "q$HOME", 'q"x', "q'x", "q\\x", "q;x", "q\tx"])
+@pytest.mark.parametrize("bad", ["My Queue", "q%h", "q$HOME", 'q"x', "q'x", "q\\x", "q\tx"])
 def test_supervisor_command_refuses_a_path_the_unit_cannot_carry(bad: str) -> None:
-    """The unit does not quote or escape: whitespace and ``% $ " ' \\ ;`` change what systemd reads."""
+    """Each path becomes a word of ExecStart=, which systemd splits on whitespace and reads for
+    quotes, backslash, ``$`` and ``%``."""
     exe = "/usr/local/bin/claude-task-runner"
     with patch("claude_task_runner.cli.install_cmd.shutil.which", return_value=exe):
-        with pytest.raises(UnitSettingError, match="--queue"):
+        with pytest.raises(UnitSettingError, match="--queue") as queue_error:
             _supervisor_command(Path("/home/u") / bad)
         with pytest.raises(UnitSettingError, match="--config"):
             _supervisor_command(Path("/q"), Path("/home/u") / bad / "c.toml")
+    assert repr(next(c for c in bad if c in " %$\"'\\\t")) in str(queue_error.value)
     with (
         patch("claude_task_runner.cli.install_cmd.shutil.which", return_value=f"/opt/{bad}/ctr"),
         pytest.raises(UnitSettingError, match="the claude-task-runner executable"),
     ):
         _supervisor_command(Path("/q"))
+
+
+def test_supervisor_command_takes_a_semicolon_in_a_path() -> None:
+    """``;`` separates commands only as a word of its own; inside a path it is literal."""
+    with patch(
+        "claude_task_runner.cli.install_cmd.shutil.which",
+        return_value="/usr/local/bin/claude-task-runner",
+    ):
+        command = _supervisor_command(Path("/home/u/q;x"))
+    assert command == "/usr/local/bin/claude-task-runner supervisor start --queue /home/u/q;x"
 
 
 def test_install_refuses_a_queue_path_the_unit_cannot_carry(

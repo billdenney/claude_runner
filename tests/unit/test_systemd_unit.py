@@ -295,43 +295,62 @@ def _unit(watchdog: WatchdogSettings) -> str:
     )
 
 
+_ARGUMENT_CHARS = [" ", "\t", "%", "$", '"', "'", "\\"]
+
+
 class TestPlainUnitPaths:
-    """The unit writes paths without quoting or escaping them."""
+    """The unit writes paths without quoting or escaping them; what is refused depends on the line."""
 
+    @pytest.mark.parametrize("argument", [True, False])
     @pytest.mark.parametrize(
-        "path", ["/q", "/home/u/queues/a-b_c.d", "/home/u/@x/+y/~z", "/q/\u00e9"]
+        "path", ["/q", "/home/u/queues/a-b_c.d", "/home/u/@x/+y/~z", "/q/\u00e9", "/q;x", "/q&x|y"]
     )
-    def test_a_plain_path_is_returned_unchanged(self, path: str) -> None:
-        assert require_plain_unit_path(Path(path), "the queue directory") == path
+    def test_a_plain_path_is_returned_unchanged(self, path: str, argument: bool) -> None:
+        """``;`` is a separator only as a word of its own, so inside a path it is literal."""
+        assert require_plain_unit_path(Path(path), "the queue directory", argument=argument) == path
 
-    @pytest.mark.parametrize(
-        ("path", "char"),
-        [
-            ("/q /x", "' '"),
-            ("/q\tx", "'\\t'"),
-            ("/q/x\ny", "'\\n'"),
-            ("/q%h", "'%'"),
-            ("/q$x", "'$'"),
-            ('/q"x', "'\"'"),
-            ("/q'x", '"\'"'),
-            ("/q\\x", "'\\\\'"),
-            ("/q;x", "';'"),
-        ],
-    )
-    def test_a_path_systemd_would_split_or_expand_is_refused(self, path: str, char: str) -> None:
-        with pytest.raises(
-            UnitSettingError, match=r"the queue directory .* holds .*cannot carry unquoted"
-        ):
-            require_plain_unit_path(path, "the queue directory")
+    @pytest.mark.parametrize("char", _ARGUMENT_CHARS)
+    def test_an_argument_with_a_character_systemd_reads_is_refused_naming_it(
+        self, char: str
+    ) -> None:
+        with pytest.raises(UnitSettingError) as excinfo:
+            require_plain_unit_path(f"/q{char}x", "--queue", argument=True)
+        message = str(excinfo.value)
+        assert f"holds {char!r}, " in message
+        assert "in an ExecStart= argument" in message
 
-    def test_the_unit_text_refuses_such_a_queue_directory(self) -> None:
-        with pytest.raises(UnitSettingError, match="the queue directory"):
+    @pytest.mark.parametrize("char", [" ", "\t", "$", '"', "'", "\\"])
+    def test_a_value_is_refused_only_for_the_specifier_character(self, char: str) -> None:
+        """WorkingDirectory= takes the rest of the line: whitespace and quotes are literal there."""
+        assert (
+            require_plain_unit_path(f"/q{char}x", "the queue directory", argument=False)
+            == f"/q{char}x"
+        )
+
+    @pytest.mark.parametrize("argument", [True, False])
+    def test_the_percent_sign_is_refused_for_every_line_naming_it(self, argument: bool) -> None:
+        with pytest.raises(UnitSettingError) as excinfo:
+            require_plain_unit_path("/q%h", "the queue directory", argument=argument)
+        assert repr("%") in str(excinfo.value)
+        assert "the queue directory '/q%h'" in str(excinfo.value)
+
+    def test_the_unit_text_refuses_a_queue_directory_with_a_percent_sign(self) -> None:
+        with pytest.raises(UnitSettingError, match=r"the queue directory .* holds '%'"):
             build_unit_text(
                 supervisor_command="/usr/bin/claude-task-runner supervisor start",
-                queue_dir=Path("/my queue"),
+                queue_dir=Path("/my%queue"),
                 watchdog=_DEFAULTS,
                 task_caps=_CAPS,
             )
+
+    def test_the_unit_text_takes_a_queue_directory_with_a_space_in_its_value(self) -> None:
+        text = build_unit_text(
+            supervisor_command="/usr/bin/claude-task-runner supervisor start",
+            queue_dir=Path("/my queue"),
+            watchdog=_DEFAULTS,
+            task_caps=_CAPS,
+        )
+        assert "WorkingDirectory=/my queue\n" in text
 
     def test_the_install_plan_refuses_it_before_reading_or_writing_anything(
         self, tmp_path: Path

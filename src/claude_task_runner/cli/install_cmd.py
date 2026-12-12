@@ -59,14 +59,15 @@ def _supervisor_command(queue_dir: Path, config: Path | None = None) -> str:
     if exe is None:
         typer.echo("claude-task-runner not found on PATH; is the package installed?", err=True)
         raise typer.Exit(code=2)
-    # The unit carries these without quoting; a path systemd would split or expand is refused
-    # (UnitSettingError, which `install` reports and exits 2 on).
+    # The unit holds these three as ExecStart= words without quoting or escaping; a path with a
+    # character systemd would read there raises UnitSettingError, which `install` reports and
+    # exits 2 on.
     cmd = (
-        f"{systemd_mod.require_plain_unit_path(exe, 'the claude-task-runner executable')}"
-        f" supervisor start --queue {systemd_mod.require_plain_unit_path(queue_dir, '--queue')}"
+        f"{systemd_mod.require_plain_unit_path(exe, 'the claude-task-runner executable', argument=True)}"
+        f" supervisor start --queue {systemd_mod.require_plain_unit_path(queue_dir, '--queue', argument=True)}"
     )
     if config is not None:
-        cmd += f" --config {systemd_mod.require_plain_unit_path(config, '--config')}"
+        cmd += f" --config {systemd_mod.require_plain_unit_path(config, '--config', argument=True)}"
     return cmd
 
 
@@ -384,11 +385,11 @@ def uninstall(
     with its own queue.
     """
     console = Console()
-    load_settings_or_exit(config, console)  # a config that does not load stops here, as before
+    load_settings_or_exit(config, console)  # a config that does not load ends the command here
 
-    # Both are checked whatever [supervisor].preferred_init_system says: a unit installed
-    # while it said systemd stays behind, and keeps restarting the supervisor, if it was
-    # changed to cron since. Each is harmless to look for when absent.
+    # The unit file is looked for whichever init system [supervisor].preferred_init_system
+    # names, since a unit installed under another setting would otherwise remain and keep
+    # restarting the supervisor. Looking for either one is harmless when it is absent.
     console.print("[bold]Uninstalling watchdog:[/] both systemd and cron will be checked.")
 
     # systemd
