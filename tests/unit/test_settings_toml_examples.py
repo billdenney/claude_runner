@@ -282,8 +282,11 @@ class TestSettingsExamples:
         _lineno, example = _example_after(SETTINGS_TEXT, QUEUE_EXAMPLE)
         settings = _load_queue_settings(example, tmp_path)
         payload = tomllib.loads(example)
-        # An example that came out empty would have no "accounts" key.
-        assert list(payload) == ["accounts"]
+        # An example that came out empty would have no "accounts" key. The usage
+        # source it sets is the API's: the TTY capture is refused for an account that
+        # runs as another Linux user.
+        assert list(payload) == ["usage", "accounts"]
+        assert payload["usage"] == {"source": "api"}
         # Loaded as declared, not replaced by the synthesised "default".
         loaded = [acct.model_dump(exclude_unset=True) for acct in settings.accounts]
         assert loaded == payload["accounts"]

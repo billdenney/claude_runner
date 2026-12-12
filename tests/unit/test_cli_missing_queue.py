@@ -353,13 +353,14 @@ class TestMissingQueue:
             "account_policies",
             "dispatch_pct_legacy",
             "account_sudo",
+            "usage_capture_accounts",
             "queue_perms_multi_user",
             "global_lock",
             "queue_layout",
             "skills_installed",
             "watchdog_installed",
         ]
-        assert payload["results"][9] == {
+        assert payload["results"][10] == {
             "name": "queue_layout",
             "status": "fail",
             "detail": f"queue dir is not an existing directory: {queue.resolve()}; "

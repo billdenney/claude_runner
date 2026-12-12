@@ -284,7 +284,7 @@ class ClaudeBackend:
             # The TTY capture reads the account's claude.ai login whether or not
             # a long-lived token exists; without that login it fails with
             # UsageCaptureLoginRequired (ADR-0039). No composite to undo.
-            return self._tty_source(settings, queue_path, config_dir)
+            return self._tty_source(settings, queue_path, config_dir, linux_user)
         if mode == "api":
             return self._api_source(settings, config_dir, linux_user)
         if mode == "api_then_tty":
@@ -292,18 +292,23 @@ class ClaudeBackend:
                 return self._api_source(settings, config_dir, linux_user)
             return ApiThenTtyUsageSource(
                 api=self._api_source(settings, config_dir, linux_user),
-                tty=self._tty_source(settings, queue_path, config_dir),
+                tty=self._tty_source(settings, queue_path, config_dir, linux_user),
             )
         raise ValueError(f"unknown [usage].source: {mode!r}")
 
     @staticmethod
-    def _tty_source(settings: Settings, queue_path: Path, config_dir: str) -> ClaudeUsageSource:
+    def _tty_source(
+        settings: Settings, queue_path: Path, config_dir: str, linux_user: str | None
+    ) -> ClaudeUsageSource:
+        """The TTY capture source; never for an account run as another Linux user, which
+        the capture would read as the supervisor (the source refuses it, as the settings do)."""
         return ClaudeUsageSource(
             settings.usage,
             RealClock(),
             captures_dir=queue_path / ".claude_task_runner" / "usage_captures",
             claude_executable=settings.claude.executable,
             claude_config_dir=config_dir,
+            linux_user=linux_user,
         )
 
     @staticmethod

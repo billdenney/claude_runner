@@ -48,6 +48,7 @@ from pathlib import Path
 import pexpect
 
 from claude_task_runner.clock import Clock
+from claude_task_runner.config.linux_user import capture_refusal
 from claude_task_runner.config.paths import ConfigDirError, existing_config_dir
 from claude_task_runner.config.schema import UsageSettings
 from claude_task_runner.usage import parser as parser_mod
@@ -404,6 +405,7 @@ def capture(
     captures_dir: Path,
     claude_executable: str = "claude",
     claude_config_dir: str = "",
+    linux_user: str | None,
 ) -> tuple[bytes, Path | None]:
     """Spawn ``claude``, send ``/usage``, and return the raw PTY bytes.
 
@@ -431,11 +433,17 @@ def capture(
         credentials from the given directory instead of ``~/.claude``.
         Used to target non-default accounts (work vs personal).
 
+    linux_user
+        The Linux user the account runs as (``None``: the supervisor's own). The capture
+        runs ``claude`` as the supervisor, so for another user it is refused
+        (:func:`config.linux_user.capture_refusal`) instead of reading the supervisor's
+        usage under that account's name.
+
     Raises
     ------
     UsageCaptureSpawnError
-        If the ``claude`` binary cannot be located or launched, or
-        ``captures_dir`` cannot be created.
+        If the ``claude`` binary cannot be located or launched,
+        ``captures_dir`` cannot be created, or ``linux_user`` is another user.
     UsageCaptureLoginRequired
         If the banner shows API billing, or ``claude`` asks for a login
         method: it has no claude.ai plan login in that config dir. A
@@ -445,6 +453,9 @@ def capture(
         complete, within its configured timeout, or if the panel says its
         fetch failed.
     """
+    refusal = capture_refusal(linux_user)
+    if refusal is not None:
+        raise UsageCaptureSpawnError(refusal)
     if shutil.which(claude_executable) is None:
         raise UsageCaptureSpawnError(f"binary not found in PATH: {claude_executable}")
 
@@ -465,9 +476,8 @@ def capture(
     # inside the helper) so fresh accounts don't hit the trust dialog.
     from claude_task_runner.claude_init import ensure_initialized as _ensure_claude_init
 
-    # The capture runs claude as the supervisor, so it prepares the supervisor's own
-    # directory; an account that runs as another user would need the capture itself
-    # run as that user.
+    # claude runs as the supervisor, and so does this preparation (``linux_user`` is the
+    # supervisor's own here: another user's capture is refused above).
     _ensure_claude_init(claude_config_dir or None, Path.cwd())
 
     log_buf = io.BytesIO()

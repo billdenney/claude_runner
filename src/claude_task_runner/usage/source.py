@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Protocol
 
 from claude_task_runner.clock import Clock
+from claude_task_runner.config.linux_user import capture_refusal
 from claude_task_runner.config.schema import UsageSettings
 from claude_task_runner.usage import capture as capture_mod
 from claude_task_runner.usage import parser as parser_mod
@@ -58,12 +59,20 @@ class ClaudeUsageSource:
         captures_dir: Path,
         claude_executable: str = "claude",
         claude_config_dir: str = "",
+        linux_user: str | None,
     ) -> None:
+        # The capture runs claude as the supervisor: a source for another user's account
+        # would report the supervisor's own usage under that account's name. Settings
+        # validation refuses it up front; this is for a caller that gets here another way.
+        refusal = capture_refusal(linux_user)
+        if refusal is not None:
+            raise ValueError(f"a TTY usage source cannot be built for {linux_user!r}: {refusal}")
         self._settings = settings
         self._clock = clock
         self._captures_dir = captures_dir
         self._claude_executable = claude_executable
         self._claude_config_dir = claude_config_dir
+        self._linux_user = linux_user
 
     def read(self) -> UsageReading:
         raw, cap_path = capture_mod.capture(
@@ -72,6 +81,7 @@ class ClaudeUsageSource:
             captures_dir=self._captures_dir,
             claude_executable=self._claude_executable,
             claude_config_dir=self._claude_config_dir,
+            linux_user=self._linux_user,
         )
         reading = parser_mod.parse(raw, self._clock.now(), self._clock)
         # None when the forensics .cap could not be written.
