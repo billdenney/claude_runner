@@ -105,7 +105,22 @@ def test_supervisor_command_raises_when_not_on_path(capsys: pytest.CaptureFixtur
     assert captured.err == "claude-task-runner not found on PATH; is the package installed?\n"
 
 
-@pytest.mark.parametrize("bad", ["My Queue", "q%h", "q$HOME", 'q"x', "q'x", "q\\x", "q\tx"])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "My Queue",
+        "q%h",
+        "q$HOME",
+        'q"x',
+        "q'x",
+        "q\\x",
+        "q\tx",
+        "q\nExecStartPre=/bin/evil",
+        "q\rx",
+        "q\x00x",
+        "q\x7fx",
+    ],
+)
 def test_supervisor_command_refuses_a_path_the_unit_cannot_carry(bad: str) -> None:
     """Each path becomes a word of ExecStart=, which systemd splits on whitespace and reads for
     quotes, backslash, ``$`` and ``%``."""
@@ -115,7 +130,7 @@ def test_supervisor_command_refuses_a_path_the_unit_cannot_carry(bad: str) -> No
             _supervisor_command(Path("/home/u") / bad)
         with pytest.raises(UnitSettingError, match="--config"):
             _supervisor_command(Path("/q"), Path("/home/u") / bad / "c.toml")
-    assert repr(next(c for c in bad if c in " %$\"'\\\t")) in str(queue_error.value)
+    assert repr(next(c for c in bad if c in " %$\"'\\\t\n\r\x00\x7f")) in str(queue_error.value)
     with (
         patch("claude_task_runner.cli.install_cmd.shutil.which", return_value=f"/opt/{bad}/ctr"),
         pytest.raises(UnitSettingError, match="the claude-task-runner executable"),
