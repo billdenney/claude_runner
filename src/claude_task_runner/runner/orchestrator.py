@@ -49,7 +49,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 from claude_task_runner.backends.base import Refusal
-from claude_task_runner.backends.routing import account_filters, backend_of, capability_refusal
+from claude_task_runner.backends.routing import (
+    account_filters,
+    backend_of,
+    capability_refusal,
+    model_refusal,
+)
 from claude_task_runner.once import first_time
 from claude_task_runner.queue.schema import RunRecord, Task, TaskHold, TaskState
 from claude_task_runner.queue.sidecar import list_open_sidecars
@@ -486,6 +491,7 @@ def tick_dispatch(
         now=clock.now(),
         block_file=block_file,
         effort_levels=settings.effort_levels,
+        servable=_servable_by(settings),
         skips=skips,
         on_park=tracker.note_park,
         may_complete_ids=state_ids.may_complete,
@@ -1194,6 +1200,20 @@ def _unpark(
     return new_state
 
 
+def _servable_by(settings: Settings) -> Callable[[Task], str | None] | None:
+    """The selector's check that some account's backend serves a task's (model, effort),
+    as the ``deferred_reason`` to park it with, or ``None`` for a queue whose accounts
+    all use ``claude``: its ``[effort_levels]`` check is then the whole check."""
+    if all(a.backend == "claude" for a in getattr(settings, "accounts", ())):
+        return None
+
+    def reason(task: Task) -> str | None:
+        refusal = model_refusal(task.model, task.effort, settings)
+        return None if refusal is None else effort_levels_mod.HOLD_REASON_PREFIX + refusal.detail
+
+    return reason
+
+
 def _effort_hold_reason(task: Task, effort_levels: dict[str, list[str]]) -> str | None:
     """The ``deferred_reason`` to park ``task`` with, or ``None`` if its pair is accepted.
 
@@ -1438,6 +1458,7 @@ def _eligible_candidates(
     block_file: str | None = None,
     *,
     effort_levels: dict[str, list[str]],
+    servable: Callable[[Task], str | None] | None = None,
     skips: Counter[str] | None = None,
     held: dict[str, list[Task]] | None = None,
     read_only: bool = False,
@@ -1538,6 +1559,7 @@ def _eligible_candidates(
             blocked_ids=blocked_ids,
             now=now,
             effort_levels=effort_levels,
+            servable=servable,
             read_only=read_only,
             on_park=on_park,
             dependencies=view,
@@ -1570,6 +1592,7 @@ def _skip_category(
     effort_levels: dict[str, list[str]],
     read_only: bool,
     on_park: ParkCallback | None = None,
+    servable: Callable[[Task], str | None] | None = None,
     dependencies: _DependencyView,
     admitted_states: dict[str, TaskState | None] | None = None,
 ) -> str | None:
@@ -1728,7 +1751,9 @@ def _skip_category(
     # re-parked because [effort_levels] changed under it. It sits BEFORE
     # depends_on so an authoring error surfaces as soon as the task is
     # queued, not only once its dependencies finish.
-    effort_reason = _effort_hold_reason(task, effort_levels)
+    effort_reason = (
+        servable(task) if servable is not None else _effort_hold_reason(task, effort_levels)
+    )
     if effort_reason is not None:
         if not read_only and not _is_parked_with(state, effort_reason):
             # Once per transition, not once per tick.
@@ -2023,6 +2048,7 @@ def preview_selection(
         now=now,
         block_file=getattr(getattr(settings, "dispatch", None), "dispatch_block_file", None),
         effort_levels=settings.effort_levels,
+        servable=_servable_by(settings),
         skips=skips,
         held=held,
         read_only=True,
