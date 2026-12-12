@@ -196,6 +196,27 @@ class TestPlanNextSpawnAccountDir:
         )
         assert plan.strategy is ResumeStrategy.FRESH
 
+    def test_an_account_run_as_another_user_resumes_from_that_users_home(
+        self, task: Task, home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Dispatch runs it through ``sudo -n -u`` with no CLAUDE_CONFIG_DIR, so claude
+        keeps its sessions in that user's ``~/.claude``, not the supervisor's."""
+        import pwd
+        from types import SimpleNamespace
+
+        from claude_task_runner.config import linux_user as linux_user_mod
+
+        bobs = tmp_path / "bobs-home"
+        monkeypatch.setattr(linux_user_mod, "current_username", lambda: "alice")
+        monkeypatch.setattr(pwd, "getpwnam", lambda name: SimpleNamespace(pw_dir=str(bobs)))
+        state = TaskState(task_id=task.id, session_id="sess-1")
+        _seed_account_session(home / ".claude", "sess-1")  # the supervisor's, not bob's
+        mine = plan_next_spawn(task, state, settings=_settings(), config_dir="", linux_user="bob")
+        assert mine.strategy is ResumeStrategy.FRESH
+        _seed_account_session(bobs / ".claude", "sess-1")
+        theirs = plan_next_spawn(task, state, settings=_settings(), config_dir="", linux_user="bob")
+        assert theirs.strategy is ResumeStrategy.RESUME
+
     @pytest.mark.parametrize("both", [False, True])
     def test_the_account_must_be_named(self, task: Task, tmp_path: Path, both: bool) -> None:
         extra: dict[str, object] = (

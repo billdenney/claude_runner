@@ -63,11 +63,10 @@ import re
 import urllib.error
 import urllib.request
 from datetime import datetime
-from pathlib import Path
 from typing import Any
 
 from claude_task_runner.clock import Clock, utc_from_timestamp
-from claude_task_runner.config.paths import ConfigDirError, expand_config_dir
+from claude_task_runner.config.paths import ConfigDirError, effective_config_dir
 from claude_task_runner.usage.drift import (
     UsageApiAuthExpired,
     UsageApiHeaderMissing,
@@ -279,7 +278,7 @@ def _read_oauth_token(config_dir: str) -> str:
     (recommended) or ``claude /login`` to populate one of the two.
     """
     try:
-        base = expand_config_dir(config_dir) if config_dir else Path.home() / ".claude"
+        base = effective_config_dir(config_dir)
     except ConfigDirError as exc:
         raise CredentialsNotFound(str(exc)) from exc
     long_lived = read_long_lived_token(str(base))

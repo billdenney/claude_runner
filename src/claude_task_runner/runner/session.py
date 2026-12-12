@@ -18,14 +18,16 @@ for the dispatcher. The actual subprocess management is in
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
-from claude_task_runner.config.paths import ConfigDirError
-from claude_task_runner.config.paths import claude_projects_dir as _account_projects_dir
+from claude_task_runner.config.paths import ConfigDirError, effective_config_dir
 from claude_task_runner.config.schema import SessionSettings
 from claude_task_runner.queue.schema import Task, TaskState
+
+logger = logging.getLogger(__name__)
 
 
 class ResumeStrategy(StrEnum):
@@ -73,7 +75,7 @@ def session_jsonl_exists(session_id: str, *, claude_projects_dir: Path) -> bool:
     Scans recursively because Claude Code namespaces sessions by
     project directory; the project dir name is a slug we can't recover
     from the session id alone. The directory is the ``projects`` folder of
-    the account the session lives in (:func:`config.paths.claude_projects_dir`):
+    the account the session lives in (:func:`config.paths.effective_config_dir`):
     each account keeps its sessions under its own ``CLAUDE_CONFIG_DIR``, so
     ``claude --resume`` finds a session only when run with that account's.
     """
@@ -96,6 +98,7 @@ def plan_next_spawn(
     settings: SessionSettings,
     extra_args: list[str] | None = None,
     config_dir: str | None = None,
+    linux_user: str | None = None,
     claude_projects_dir: Path | None = None,
 ) -> SpawnPlan:
     """Decide whether the next attempt resumes or starts fresh.
@@ -115,10 +118,12 @@ def plan_next_spawn(
     session lives; neither has a default, so a caller cannot leave the account
     out and silently look in ``~/.claude``. ``config_dir`` is the
     ``CLAUDE_CONFIG_DIR`` of the account the attempt is dispatched through
-    (empty: claude's default), which hosts the task's session whenever it has
-    one (ADR-0024). A ``config_dir`` that cannot be expanded finds no session,
-    so the plan is FRESH and the dispatch then refuses the same directory with
-    its own reason. ``claude_projects_dir`` names the ``projects`` folder
+    (empty: claude's default) and ``linux_user`` that account's, which
+    together say where it keeps its sessions
+    (:func:`config.paths.effective_config_dir`); it hosts the task's session
+    whenever it has one (ADR-0024). A ``config_dir`` that cannot be expanded
+    finds no session, so the plan is FRESH and the dispatch then refuses the
+    same directory with its own reason. ``claude_projects_dir`` names the ``projects`` folder
     itself, for a caller that already has it.
     """
     if (config_dir is None) == (claude_projects_dir is None):
@@ -137,14 +142,16 @@ def plan_next_spawn(
     if state.resume_attempts >= settings.max_resume_attempts:
         return fresh
 
-    if config_dir is not None:
-        try:
-            projects = _account_projects_dir(config_dir)
-        except ConfigDirError:
-            return fresh
-    else:
-        assert claude_projects_dir is not None  # narrowed by the check above
+    if claude_projects_dir is not None:
         projects = claude_projects_dir
+    else:
+        try:
+            projects = effective_config_dir(config_dir, linux_user) / "projects"
+        except ConfigDirError as exc:
+            logger.debug(
+                "task %s plans FRESH, its account's config_dir is unusable: %s", task.id, exc
+            )
+            return fresh
     if not session_jsonl_exists(state.session_id, claude_projects_dir=projects):
         return fresh
 

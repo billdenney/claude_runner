@@ -2187,7 +2187,13 @@ def _dispatch_one_safely(
         return
 
     try:
-        plan = plan_next_spawn(task, state, settings=settings.session, config_dir=claude_config_dir)
+        plan = plan_next_spawn(
+            task,
+            state,
+            settings=settings.session,
+            config_dir=claude_config_dir,
+            linux_user=linux_user,
+        )
         outcome = dispatcher_mod.dispatch(
             task=task,
             state=state,
