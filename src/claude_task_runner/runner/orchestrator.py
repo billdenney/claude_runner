@@ -49,11 +49,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 from claude_task_runner.backends.base import Refusal
+from claude_task_runner.backends.registry import BackendLoadError
 from claude_task_runner.backends.routing import (
     account_filters,
     backend_of,
     capability_refusal,
-    model_refusal,
+    hold_reason,
 )
 from claude_task_runner.once import first_time
 from claude_task_runner.queue.schema import RunRecord, Task, TaskHold, TaskState
@@ -1201,17 +1202,12 @@ def _unpark(
 
 
 def _servable_by(settings: Settings) -> Callable[[Task], str | None] | None:
-    """The selector's check that some account's backend serves a task's (model, effort),
-    as the ``deferred_reason`` to park it with, or ``None`` for a queue whose accounts
-    all use ``claude``: its ``[effort_levels]`` check is then the whole check."""
-    if all(a.backend == "claude" for a in getattr(settings, "accounts", ())):
+    """The selector's check that some account may take a task, as the ``deferred_reason``
+    to park it with (:func:`backends.routing.hold_reason`), or ``None`` for a queue whose
+    accounts all use ``claude``: its ``[effort_levels]`` check is then the whole check."""
+    if all(a.backend == "claude" for a in settings.accounts):
         return None
-
-    def reason(task: Task) -> str | None:
-        refusal = model_refusal(task.model, task.effort, settings)
-        return None if refusal is None else effort_levels_mod.HOLD_REASON_PREFIX + refusal.detail
-
-    return reason
+    return lambda task: hold_reason(task, settings)
 
 
 def _effort_hold_reason(task: Task, effort_levels: dict[str, list[str]]) -> str | None:
@@ -2205,7 +2201,13 @@ def _dispatch_one_safely(
             _park_live_worker(queue_dir, live, _BACKSTOP_PARK, on_park)
             return
 
-    backend = backend_of(settings, account)
+    try:
+        backend = backend_of(settings, account)
+    except BackendLoadError as exc:
+        reason = effort_levels_mod.NO_BACKEND_HOLD_PREFIX + str(exc)
+        logger.warning("refusing to dispatch task %s: %s", task.id, reason)
+        _park_deferred(queue_dir, task.id, state, reason)
+        return
     if backend.name != "claude":
         # The caller's executable is ``[claude].executable`` (or a test's shim);
         # another backend is started from its own settings.
@@ -2243,7 +2245,9 @@ def _dispatch_one_safely(
             task,
             state,
             settings=settings.session,
-            session_exists=lambda session_id: backend.session_exists(session_id, claude_config_dir),
+            session_exists=lambda session_id: backend.session_exists(
+                session_id, claude_config_dir, linux_user
+            ),
         )
         outcome = dispatcher_mod.dispatch(
             task=task,
@@ -2271,6 +2275,7 @@ def _dispatch_one_safely(
             on_park=on_park,
             backend=backend,
             backend_settings=settings,
+            resolution=served,
         )
     except Exception:
         logger.exception("dispatch failed for task %s", task.id)

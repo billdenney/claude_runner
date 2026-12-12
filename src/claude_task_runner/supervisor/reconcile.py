@@ -30,7 +30,8 @@ them up. Crucially, ``TaskState.session_id`` is preserved across the
 demotion — so when the dispatcher hits
 :func:`runner.session.plan_next_spawn` on the re-dispatch, it sees
 a present ``session_id`` and a still-existing
-``~/.claude/projects/<dir>/<id>.jsonl`` and plans
+``<config_dir>/projects/<dir>/<id>.jsonl`` (under the config directory of the
+account that hosts the session) and plans
 ``claude --resume <session_id>`` with a continuation nudge.
 
 The end-to-end recovery:
@@ -59,7 +60,7 @@ Edge cases:
 
 * ``session_id`` never recorded (claude crashed before its init event,
   or the write failed): ``plan_next_spawn`` falls back to FRESH.
-* JSONL missing (Claude Code's projects dir was cleaned up):
+* JSONL missing (the account's ``projects`` directory was cleaned up):
   ``plan_next_spawn`` falls back to FRESH.
 * The previous supervisor was actually still alive when this one
   ran (lock-file race): :mod:`pidfile` would have refused to start.

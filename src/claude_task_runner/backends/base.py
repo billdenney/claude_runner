@@ -57,6 +57,13 @@ class RefusalCode(StrEnum):
     CAPABILITY_MISSING = "capability_missing"
     """The task needs a capability the backend cannot give this account."""
 
+    BACKEND_UNAVAILABLE = "backend_unavailable"
+    """The account's backend is off, not installed, or does not load."""
+
+    NO_ACCOUNT_SERVES = "no_account_serves"
+    """Several accounts refuse the task for different reasons; each is named in the
+    detail."""
+
     UNSUPPORTED_TASK_FIELD = "unsupported_task_field"
     """The task sets a field that has no meaning for the backend. It is refused,
     never ignored."""
@@ -108,12 +115,19 @@ class SpawnRequest:
     plan: SpawnPlan
     executable: str
     add_dirs: list[Path]
+    model: str
+    """The model the backend is started with: :attr:`ModelResolution.model`."""
+    effort: str
+    """The effort the backend is started with: :attr:`ModelResolution.effort`."""
     config_dir: str
+    """The account's state root: its ``config_dir``."""
     account: str | None = None
     """The account's name, where a backend keeps per-account state."""
     settings: Settings | None = None
     """The merged settings, for a backend whose argv depends on them (its own
     ``[backends.<name>]`` table, the model table). ``claude`` ignores it."""
+    linux_user: str | None = None
+    """The Linux user the worker runs as (``None``: the supervisor's own)."""
 
 
 @runtime_checkable
@@ -162,8 +176,9 @@ class Backend(Protocol):
         and so its own source."""
         ...
 
-    def session_exists(self, session_id: str, config_dir: str) -> bool:
-        """Whether resuming ``session_id`` can work for the account at ``config_dir``."""
+    def session_exists(self, session_id: str, config_dir: str, linux_user: str | None) -> bool:
+        """Whether resuming ``session_id`` can work for the account at ``config_dir``
+        whose workers run as ``linux_user`` (``None``: the supervisor's own user)."""
         ...
 
     def prepare(self, request: SpawnRequest) -> None:

@@ -28,10 +28,12 @@ from unittest.mock import patch
 
 import pytest
 
+from claude_task_runner.backends.base import Backend, ModelResolution
 from claude_task_runner.backends.claude import session_jsonl_exists
 from claude_task_runner.clock import FakeClock
 from claude_task_runner.config.loader import load_defaults, load_settings
 from claude_task_runner.config.schema import (
+    AccountSettings,
     DispatchSettings,
     FailureClassifierSettings,
     HookSettings,
@@ -154,6 +156,9 @@ def _dispatch(
     spawn_gate: SpawnGate | None = None,
     state: TaskState = PRIOR,
     plan: SpawnPlan | None = None,
+    backend: Backend | None = None,
+    executable: str = "claude",
+    resolution: ModelResolution | None = None,
 ) -> dispatcher_mod.DispatchOutcome:
     write_state_atomic(state, state_path_for(queue_dir, task.id))
     return dispatch(
@@ -179,13 +184,15 @@ def _dispatch(
             failure_circuit_breaker_threshold=3, deferral_recheck_cooldown_s=COOLDOWN_S
         ),
         settings_dispatch=DispatchSettings(auto_detect_paths_in_prompt=False),
-        claude_executable="claude",
+        claude_executable=executable,
         claude_config_dir=claude_config_dir,
         linux_user=linux_user,
         account="work",
         persist_state=True,
         adopt_workers=adopt_workers,
         spawn_gate=spawn_gate,
+        backend=backend,
+        resolution=resolution,
     )
 
 
@@ -574,6 +581,7 @@ def test_a_fixed_config_dir_runs_the_task_after_the_cooldown(
     settings = load_settings(None)
     settings = settings.model_copy(
         update={
+            "accounts": [AccountSettings(name="work", config_dir="")],
             "failure_classifier": settings.failure_classifier.model_copy(
                 update={"deferral_recheck_cooldown_s": COOLDOWN_S}
             ),
@@ -620,6 +628,49 @@ def test_a_fixed_config_dir_runs_the_task_after_the_cooldown(
     assert len(after.runs) == 1
     assert after.status != "deferred"
     assert [started["env"]["CLAUDE_CONFIG_DIR"] for started in _FakePopen.started] == [str(mount)]
+
+
+@pytest.mark.usefixtures("home", "no_worker")
+def test_a_config_dir_that_cannot_be_expanded_plans_fresh_and_the_dispatch_refuses_it(
+    queue_dir: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Through the orchestrator's dispatch thread, with the real planner and the real
+    dispatch: a task with a session on an account whose ``config_dir`` cannot be
+    expanded plans FRESH, says why at DEBUG, and is parked before a worker starts."""
+    (queue_dir / "todo" / "t1.yaml").write_text(
+        "id: t1\ntitle: T\nprompt: do the thing\n", encoding="utf-8"
+    )
+    write_state_atomic(
+        PRIOR.model_copy(update={"session_id": "sess-1", "session_account": "work"}),
+        state_path_for(queue_dir, "t1"),
+    )
+    settings = load_settings(None)
+    settings = settings.model_copy(
+        update={
+            "accounts": [AccountSettings(name="work", config_dir="")],
+            "hooks": settings.hooks.model_copy(
+                update={"pre_dispatch_command": "", "post_dispatch_command": ""}
+            ),
+            "supervisor": settings.supervisor.model_copy(update={"adopt_workers": False}),
+        }
+    )
+    why = f"config_dir '{GONE}/.claude' cannot be expanded: Could not determine home directory."
+    with (
+        _which("claude"),
+        caplog.at_level(logging.DEBUG, logger="claude_task_runner.backends.claude"),
+    ):
+        orchestrator_mod._dispatch_one_safely(
+            _task(), queue_dir, settings, FakeClock(NOW), "claude", f"{GONE}/.claude", None, "work"
+        )
+    parked = load_state(state_path_for(queue_dir, "t1"))
+    assert (parked.status, parked.deferred_reason, parked.resume_attempts) == (
+        "deferred",
+        f"cannot start the worker: {why}",
+        PRIOR.resume_attempts,
+    )
+    assert [
+        r.getMessage() for r in caplog.records if r.name == "claude_task_runner.backends.claude"
+    ] == [f"no session sess-1: the account's config_dir is unusable: {why}"]
 
 
 # ---------------------------------------------------------------------------

@@ -108,7 +108,8 @@ def test_the_argv_is_byte_for_byte_what_it_was(executable: str) -> None:
                     plan=plan,
                     executable=executable,
                     add_dirs=list(add_dirs),
-                    config_dir="/home/u/.claude_personal",
+                    model=task.model,
+                    effort=task.effort,
                 )
             )
             assert got == want
@@ -210,10 +211,43 @@ class TestSessionsAndStreams:
         (account / "projects" / "slug").mkdir(parents=True)
         (account / "projects" / "slug" / "s1.jsonl").write_text("{}\n")
         backend = ClaudeBackend()
-        assert backend.session_exists("s1", str(account)) is True
-        assert backend.session_exists("s1", "") is False
-        assert backend.session_exists("s2", str(account)) is False
-        assert backend.session_exists("s1", "~no-such-user-zz9/.claude") is False
+        assert backend.session_exists("s1", str(account), None) is True
+        assert backend.session_exists("s1", "", None) is False
+        assert backend.session_exists("s2", str(account), None) is False
+        assert backend.session_exists("s1", "~no-such-user-zz9/.claude", None) is False
+
+    def test_an_account_run_as_another_user_looks_in_that_users_home(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Dispatch runs it through ``sudo -n -u`` with no CLAUDE_CONFIG_DIR, so claude
+        keeps its sessions in that user's ``~/.claude``, not the supervisor's."""
+        import pwd
+        from types import SimpleNamespace
+
+        from claude_task_runner.config import linux_user as linux_user_mod
+
+        home, bobs = tmp_path / "home", tmp_path / "bobs-home"
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setattr(linux_user_mod, "current_username", lambda: "alice")
+        monkeypatch.setattr(pwd, "getpwnam", lambda name: SimpleNamespace(pw_dir=str(bobs)))
+        for root in (home / ".claude", bobs / ".claude"):
+            (root / "projects" / "slug").mkdir(parents=True)
+        (home / ".claude" / "projects" / "slug" / "mine.jsonl").write_text("{}\n")
+        (bobs / ".claude" / "projects" / "slug" / "theirs.jsonl").write_text("{}\n")
+        backend = ClaudeBackend()
+        assert backend.session_exists("mine", "", "bob") is False
+        assert backend.session_exists("theirs", "", "bob") is True
+        assert backend.session_exists("theirs", "", None) is False
+
+    def test_an_unusable_config_dir_says_why_at_debug(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level("DEBUG", logger="claude_task_runner.backends.claude"):
+            assert ClaudeBackend().session_exists("s1", "~no-such-user-zz9/.claude", None) is False
+        assert [r.getMessage() for r in caplog.records] == [
+            "no session s1: the account's config_dir is unusable: config_dir "
+            "'~no-such-user-zz9/.claude' cannot be expanded: Could not determine home directory."
+        ]
 
     def test_the_stream_is_the_one_the_runner_always_read(self) -> None:
         lines = [

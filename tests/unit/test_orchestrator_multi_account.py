@@ -88,6 +88,7 @@ def _settings(*, names: list[str], max_c: int = 5) -> Any:
         hooks=SimpleNamespace(),
         failure_classifier=None,
         dispatch=SimpleNamespace(auto_detect_paths_in_prompt=False),
+        backends={},
         claude=SimpleNamespace(config_dir=""),
         accounts=[AccountSettings(name=n, config_dir="") for n in names],
     )

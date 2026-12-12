@@ -11,7 +11,8 @@ instead, which each caller turns into its own error:
 * :func:`expand_config_dir` for an account's ``config_dir``
   (:class:`ConfigDirError`). The queue TOML refuses one that cannot be
   expanded when it loads; later it fails only that account.
-* :func:`claude_projects_dir` for where an account's sessions are kept.
+* :func:`effective_config_dir` for the directory a worker of an account
+  really uses, the one place that says what an empty ``config_dir`` means.
 * :func:`expand_task_path` for a task's ``working_dir`` or
   ``additional_dirs`` entry, or ``[worktree_reclaim].lock_file``
   (:class:`TaskPathError`). A dispatch parks only that task, ``--add-dir``
@@ -22,6 +23,11 @@ instead, which each caller turns into its own error:
 from __future__ import annotations
 
 from pathlib import Path
+
+from claude_task_runner.config.linux_user import needs_sudo
+
+DEFAULT_CONFIG_DIR = "~/.claude"
+"""Where ``claude`` keeps its state when ``CLAUDE_CONFIG_DIR`` is not set."""
 
 
 class PathExpansionError(ValueError):
@@ -73,15 +79,30 @@ def existing_config_dir(config_dir: str) -> Path:
     return path
 
 
-def claude_projects_dir(config_dir: str) -> Path:
-    """The ``projects`` directory under an account's ``CLAUDE_CONFIG_DIR``.
+def effective_config_dir(config_dir: str | Path | None, linux_user: str | None = None) -> Path:
+    """The directory a worker of an account keeps its state in.
 
-    Claude Code keeps each session as ``<config_dir>/projects/<slug>/<id>.jsonl``.
-    An empty ``config_dir`` is the account on claude's default, ``~/.claude``.
-    Raises :class:`ConfigDirError` when ``config_dir`` cannot be expanded. The
-    directory is not checked to exist: an account that has run nothing has none.
+    The one place that says what an empty ``config_dir`` means. A set
+    ``config_dir`` is expanded as dispatch expands it, with the supervisor's
+    ``~``: dispatch exports it as ``CLAUDE_CONFIG_DIR`` and the worker uses it
+    as given. An empty one is ``claude``'s default, ``~/.claude`` of the user
+    the worker runs as. That is the supervisor's, unless ``linux_user`` is
+    another user: dispatch then runs the worker through ``sudo -n -u
+    <linux_user>`` and exports nothing, and sudo's ``env_reset`` gives that
+    user their own ``HOME``, so it is ``~<linux_user>/.claude``.
+
+    Raises :class:`ConfigDirError` when it cannot be expanded, or when
+    ``linux_user`` names no user. The directory is not checked to exist: an
+    account that has run nothing has none.
     """
-    return (expand_config_dir(config_dir or "~/.claude")) / "projects"
+    text = "" if config_dir is None else str(config_dir)
+    if text:
+        return expand_config_dir(text)
+    if linux_user and needs_sudo(linux_user):
+        if "/" in linux_user:
+            raise ConfigDirError(f"linux_user {linux_user!r} is not a user name")
+        return expand_config_dir(f"~{linux_user}/.claude")
+    return expand_config_dir(DEFAULT_CONFIG_DIR)
 
 
 def expand_task_path(path: str | Path, what: str) -> Path:

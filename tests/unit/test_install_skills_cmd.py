@@ -26,8 +26,11 @@ from claude_task_runner.cli.install_skills_cmd import (
     _supports_symlinks,
     app,
     skill_state,
-    skills_dir,
+    skills_dirs,
 )
+from claude_task_runner.config.loader import load_settings
+from claude_task_runner.config.paths import ConfigDirError
+from claude_task_runner.config.schema import Settings
 
 from ._fs_faults import read_only, unsearchable
 from ._skill_installs import gone, make
@@ -48,6 +51,10 @@ def home_tmp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     home = tmp_path / "home[dir]"
     home.mkdir()
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setenv("HOME", str(home))
+    # The queue is the current directory; one with no claude_runner.toml has
+    # the default account only.
+    monkeypatch.chdir(tmp_path)
     return home
 
 
@@ -64,8 +71,8 @@ def skills(home_tmp: Path) -> Path:
 # ---------------------------------------------------------------------------
 
 
-def test_skills_dir_is_under_home_and_not_created(home_tmp: Path) -> None:
-    assert skills_dir() == home_tmp / ".claude" / "skills"
+def test_skills_dirs_without_settings_is_the_default_one_and_not_created(home_tmp: Path) -> None:
+    assert skills_dirs() == [("default", home_tmp / ".claude" / "skills")]
     assert not (home_tmp / ".claude").exists()
 
 
@@ -472,7 +479,8 @@ def test_install_skills_missing_skills_package_exits_2(
         f"missing skill: packaged skill {SKILL_NAMES[0]!r} not found: "
         f"the claude_task_runner.skills package is missing ({import_error})\n"
     )
-    assert list((home_tmp / ".claude" / "skills").iterdir()) == []
+    # The packaged skills are checked before any target is touched.
+    assert not (home_tmp / ".claude").exists()
 
 
 def test_install_skills_continues_on_per_skill_os_error(runner: CliRunner, home_tmp: Path) -> None:
@@ -850,3 +858,140 @@ def test_list_unsearchable_target_exits_2(
         f"  ? {name}: cannot check: [Errno {errno.EACCES}] Permission denied: '{skills / name}'\n"
         for name in SKILL_NAMES
     ) + (f"Could not check {len(SKILL_NAMES)} of {len(SKILL_NAMES)} skills.\n")
+
+
+# ---------------------------------------------------------------------------
+# One target per account
+# ---------------------------------------------------------------------------
+
+
+def _accounts_toml(tmp_path: Path, *accounts: tuple[str, str]) -> Path:
+    """A queue settings file naming accounts as ``(name, config_dir)``."""
+    path = tmp_path / "claude_runner.toml"
+    path.write_text(
+        "".join(f'[[accounts]]\nname = "{n}"\nconfig_dir = "{d}"\n\n' for n, d in accounts),
+        encoding="utf-8",
+    )
+    return path
+
+
+class TestSkillsDirs:
+    def _settings(self, tmp_path: Path, *accounts: tuple[str, str]) -> Settings:
+        return load_settings(_accounts_toml(tmp_path, *accounts))
+
+    def test_the_default_then_each_account_in_order(self, home_tmp: Path, tmp_path: Path) -> None:
+        a, b = tmp_path / "a", tmp_path / "b"
+        assert skills_dirs(self._settings(tmp_path, ("a", str(a)), ("b", str(b)))) == [
+            ("default", home_tmp / ".claude" / "skills"),
+            ("account a", a / "skills"),
+            ("account b", b / "skills"),
+        ]
+
+    def test_an_account_on_the_default_or_sharing_a_directory_appears_once(
+        self, home_tmp: Path, tmp_path: Path
+    ) -> None:
+        shared = tmp_path / "shared"
+        settings = self._settings(
+            tmp_path,
+            ("main", ""),
+            ("one", str(shared)),
+            ("two", str(shared)),
+            ("tilde", "~/.claude"),
+        )
+        assert skills_dirs(settings) == [
+            ("default", home_tmp / ".claude" / "skills"),
+            ("account one", shared / "skills"),
+        ]
+
+    def test_an_account_run_as_another_user_is_that_users_directory(
+        self, home_tmp: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import pwd
+        from types import SimpleNamespace
+
+        from claude_task_runner.config import linux_user as linux_user_mod
+
+        bobs = tmp_path / "bobs-home"
+        monkeypatch.setattr(linux_user_mod, "current_username", lambda: "alice")
+        monkeypatch.setattr(pwd, "getpwnam", lambda name: SimpleNamespace(pw_dir=str(bobs)))
+        path = tmp_path / "claude_runner.toml"
+        path.write_text('[[accounts]]\nname = "bob"\nconfig_dir = ""\nlinux_user = "bob"\n')
+        assert skills_dirs(load_settings(path)) == [
+            ("default", home_tmp / ".claude" / "skills"),
+            ("account bob", bobs / ".claude" / "skills"),
+        ]
+
+    def test_an_account_whose_directory_cannot_be_worked_out_is_named(
+        self, home_tmp: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from claude_task_runner.config import linux_user as linux_user_mod
+
+        monkeypatch.setattr(linux_user_mod, "current_username", lambda: "alice")
+        path = tmp_path / "claude_runner.toml"
+        path.write_text(
+            '[[accounts]]\nname = "ghost"\nconfig_dir = ""\nlinux_user = "no-such-user-zz9"\n'
+        )
+        with pytest.raises(ConfigDirError, match=r"^account ghost: .*no-such-user-zz9"):
+            skills_dirs(load_settings(path))
+
+
+class TestEveryAccountGetsTheSkills:
+    def test_install_writes_each_accounts_directory(
+        self, runner: CliRunner, home_tmp: Path, tmp_path: Path
+    ) -> None:
+        other = tmp_path / "claude_personal"
+        config = _accounts_toml(tmp_path, ("work", ""), ("personal", str(other)))
+        result = runner.invoke(app, ["--yes", "--copy", "--config", str(config)])
+        assert result.exit_code == 0, result.stdout
+        for skills_root in (home_tmp / ".claude" / "skills", other / "skills"):
+            for name in SKILL_NAMES:
+                assert skill_state(skills_root / name) is SkillState.COPIED
+        assert f"{other / 'skills'}:" in result.stdout
+
+    def test_the_queue_option_finds_the_queues_settings(
+        self, runner: CliRunner, home_tmp: Path, tmp_path: Path
+    ) -> None:
+        queue = tmp_path / "queue"
+        queue.mkdir()
+        other = tmp_path / "claude_personal"
+        (queue / "claude_runner.toml").write_text(
+            f'[[accounts]]\nname = "personal"\nconfig_dir = "{other}"\n'
+        )
+        result = runner.invoke(app, ["--yes", "--copy", "--queue", str(queue)])
+        assert result.exit_code == 0, result.stdout
+        assert skill_state(other / "skills" / SKILL_NAMES[0]) is SkillState.COPIED
+
+    def test_a_directory_that_cannot_be_made_fails_it_and_installs_the_rest(
+        self, runner: CliRunner, home_tmp: Path, tmp_path: Path
+    ) -> None:
+        blocked = tmp_path / "blocked"
+        blocked.write_text("a file where the config directory should be")
+        config = _accounts_toml(tmp_path, ("blocked", str(blocked)))
+        result = runner.invoke(app, ["--yes", "--copy", "--config", str(config)])
+        assert result.exit_code == 2
+        assert "cannot create" in result.stdout
+        assert skill_state(home_tmp / ".claude" / "skills" / SKILL_NAMES[0]) is SkillState.COPIED
+
+    def test_a_broken_settings_file_is_a_configuration_error(
+        self, runner: CliRunner, home_tmp: Path, tmp_path: Path
+    ) -> None:
+        config = tmp_path / "claude_runner.toml"
+        config.write_text("this is not toml = = =\n")
+        result = runner.invoke(app, ["--yes", "--config", str(config)])
+        assert result.exit_code == 78
+        assert result.stdout.startswith("configuration error: ")
+        assert not (home_tmp / ".claude").exists()
+
+    def test_list_and_uninstall_cover_the_same_directories(
+        self, runner: CliRunner, home_tmp: Path, tmp_path: Path
+    ) -> None:
+        other = tmp_path / "claude_personal"
+        config = _accounts_toml(tmp_path, ("personal", str(other)))
+        runner.invoke(app, ["--yes", "--copy", "--config", str(config)])
+        listed = runner.invoke(app, ["list", "--config", str(config)])
+        assert listed.exit_code == 0
+        assert listed.stdout.count("copied at") == 2 * len(SKILL_NAMES)
+        removed = runner.invoke(app, ["uninstall", "--yes", "--config", str(config)])
+        assert removed.exit_code == 0, removed.stdout
+        assert [p.name for p in (other / "skills").iterdir()] == []
+        assert [p.name for p in (home_tmp / ".claude" / "skills").iterdir()] == []

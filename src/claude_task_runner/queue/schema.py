@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -82,6 +82,11 @@ Priority = Literal["low", "normal", "high"]
 class _StrictBase(BaseModel):
     """Forbid unknown keys to surface schema drift early.
 
+    A field named in :attr:`OMIT_AT_DEFAULT` is left out of the YAML the runner writes
+    while it holds its default (:func:`queue.store._model_to_yaml_dict`). A file
+    that only the default says nothing about then reads the same on an older
+    runner, whose strict schema would refuse the key.
+
     ``use_attribute_docstrings`` lifts each field's trailing ``\"\"\"docstring\"\"\"``
     into its ``FieldInfo.description`` so the authoring help (``queue template``)
     and the friendly load-error messages stay in sync with the model with no
@@ -89,6 +94,9 @@ class _StrictBase(BaseModel):
     """
 
     model_config = ConfigDict(extra="forbid", use_attribute_docstrings=True)
+
+    OMIT_AT_DEFAULT: ClassVar[tuple[str, ...]] = ()
+    """The fields the runner writes only when they differ from their default."""
 
 
 class TokenUsage(_StrictBase):
@@ -273,6 +281,8 @@ class Task(_StrictBase):
     validated then so authoring errors surface fast.
     """
 
+    OMIT_AT_DEFAULT: ClassVar[tuple[str, ...]] = ("needs_capabilities",)
+
     schema_version: int = CURRENT_SCHEMA_VERSION
     """Queue schema version; always ``2``."""
     id: str = Field(min_length=1)
@@ -385,12 +395,20 @@ class TaskState(_StrictBase):
     temp-file-rename guard against torn reads (see ``queue.store``).
     """
 
+    OMIT_AT_DEFAULT: ClassVar[tuple[str, ...]] = ("backend",)
+
     schema_version: int = CURRENT_SCHEMA_VERSION
     task_id: str = Field(min_length=1)
     status: TaskStatus = "pending"
     session_id: str | None = None
     """Most recent claude session id this task has run under. Used by
     ``runner.session.plan_next_spawn``."""
+    backend: str | None = None
+    """The backend of the worker last started for this task, so a worker still
+    running when the supervisor restarts is read with the backend that started it,
+    even if its account has been removed since (ADR-0045). ``None`` is ``claude``:
+    the runner started no other backend before that ADR, and a claude-only queue never
+    writes the key."""
     session_account: str | None = None
     """Account name (matches an entry in :class:`AccountSettings`) under
     which the current ``session_id`` was created. The dispatcher must

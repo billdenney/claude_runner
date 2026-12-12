@@ -31,7 +31,7 @@ import logging
 import os
 from pathlib import Path
 
-from claude_task_runner.config.paths import expand_config_dir, expand_task_path
+from claude_task_runner.config.paths import effective_config_dir, expand_task_path
 
 logger = logging.getLogger(__name__)
 
@@ -76,12 +76,9 @@ def ensure_initialized(
     creates it on first launch, and a subsequent call will flip the
     flags then.
     """
-    if config_dir is None or str(config_dir) == "":
-        cfg_path = Path.home() / ".claude"
-    else:
-        # Both callers, the dispatcher and the usage capture, have expanded
-        # config_dir already and turned a failure into their own error.
-        cfg_path = expand_config_dir(str(config_dir))
+    # Both callers, the dispatcher and the usage capture, have expanded
+    # config_dir already and turned a failure into their own error.
+    cfg_path = effective_config_dir(config_dir)
     config_file = cfg_path / ".claude.json"
     try:
         if not config_file.is_file():

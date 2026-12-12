@@ -65,7 +65,12 @@ from pathlib import Path
 from typing import IO, Any
 
 from claude_task_runner import process_signals
-from claude_task_runner.backends.base import Backend, BackendUnavailable, SpawnRequest
+from claude_task_runner.backends.base import (
+    Backend,
+    BackendUnavailable,
+    ModelResolution,
+    SpawnRequest,
+)
 from claude_task_runner.backends.claude import ClaudeBackend
 from claude_task_runner.clock import Clock, utc_from_timestamp
 from claude_task_runner.config.linux_user import current_username as _resolve_self_user
@@ -170,6 +175,8 @@ def build_argv(
             plan=plan,
             executable=claude_executable,
             add_dirs=list(add_dirs or []),
+            model=task.model,
+            effort=task.effort,
             config_dir="",
         )
     )
@@ -2102,6 +2109,7 @@ def dispatch(
     on_park: Callable[[TaskState, str], None] | None = None,
     backend: Backend | None = None,
     backend_settings: Settings | None = None,
+    resolution: ModelResolution | None = None,
 ) -> DispatchOutcome:
     """Run one attempt for ``task`` and return the resulting state delta.
 
@@ -2109,7 +2117,10 @@ def dispatch(
     on its own table or model rows; ``claude`` ignores it.
 
     ``backend`` is the agent CLI the account runs (ADR-0045); ``None`` is
-    ``claude``. ``claude_executable`` and ``claude_config_dir`` keep their names
+    ``claude``. ``resolution`` is how that backend serves the task's (model,
+    effort) (:meth:`backends.base.Backend.resolve_model`), which the worker is
+    started with and the log names when it differs from the task's; ``None`` is
+    the task's own pair. ``claude_executable`` and ``claude_config_dir`` keep their names
     and mean the backend's executable and the account's state root.
 
     Side effects (when ``persist_state=True``, the default):
@@ -2170,6 +2181,17 @@ def dispatch(
     # fails to start after it replaces that write, so no task is left
     # ``running`` with no worker.
     backend = backend if backend is not None else _DEFAULT_BACKEND
+    resolution = resolution if resolution is not None else ModelResolution(task.model, task.effort)
+    if (resolution.model, resolution.effort) != (task.model, task.effort):
+        logger.info(
+            "task %s: the %s backend serves model %r at effort %r as model %r at effort %r",
+            task.id,
+            backend.name,
+            task.model,
+            task.effort,
+            resolution.model,
+            resolution.effort,
+        )
     unstartable = _UnstartableContext(
         task=task,
         state=state,
@@ -2270,6 +2292,8 @@ def dispatch(
             backend=backend,
             account=account,
             backend_settings=backend_settings,
+            resolution=resolution,
+            linux_user=linux_user,
         )
     except Exception as exc:
         return _defer_unstartable(unstartable, exc)
@@ -2281,6 +2305,9 @@ def dispatch(
             "attempts": state.attempts + 1,
             "last_started_at": started_at,
             "pre_dispatch_sha": pre_sha,
+            # What reads this worker's stream if the supervisor restarts. Only a
+            # backend other than claude is written (``queue.schema.TaskState.backend``).
+            "backend": None if backend.name == "claude" else backend.name,
             # A state demoted at a restart keeps its old worker's pid and
             # log. Until this attempt's own are recorded below, the state
             # must not point at that worker.
@@ -3580,8 +3607,10 @@ def _task_spawn(
     claude_config_dir: str,
     sudo_prefix: list[str],
     backend: Backend,
+    resolution: ModelResolution,
     account: str | None = None,
     backend_settings: Settings | None = None,
+    linux_user: str | None = None,
 ) -> tuple[list[str], list[Path]]:
     """The worker's argv, behind ``sudo_prefix``, and its ``--add-dir``
     list, with the account prepared for the task.
@@ -3606,9 +3635,12 @@ def _task_spawn(
         plan=plan,
         executable=claude_executable,
         add_dirs=resolved_add_dirs,
+        model=resolution.model,
+        effort=resolution.effort,
         config_dir=claude_config_dir,
         account=account,
         settings=backend_settings,
+        linux_user=linux_user,
     )
 
     # The backend's per-run setup of the account for the task (``claude``: pre-trust

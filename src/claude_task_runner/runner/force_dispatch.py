@@ -53,6 +53,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from claude_task_runner.backends.base import Refusal
+from claude_task_runner.backends.registry import BackendLoadError
 from claude_task_runner.backends.routing import (
     account_filters,
     backend_of,
@@ -743,11 +745,17 @@ def dispatch_synchronously(
         raise ForceDispatchError(f"task {task.id}: {pick.reason}")
     picked = pick.account
 
-    backend = backend_of(settings, picked.name)
+    try:
+        backend = backend_of(settings, picked.name)
+    except BackendLoadError as exc:
+        raise ForceDispatchError(f"task {task.id}: {exc}") from exc
     if backend.name != "claude":
         # The caller's executable is ``[claude].executable`` (or a test's shim);
         # another backend is started from its own settings.
         claude_executable = backend.default_executable(settings)
+    served = backend.resolve_model(task.model, task.effort, settings)
+    if isinstance(served, Refusal):
+        raise ForceDispatchError(f"task {task.id}: {served}")
     missing = capability_refusal(backend, task, picked.config_dir, settings)
     if missing is not None:
         raise ForceDispatchError(f"task {task.id}: {missing}")
@@ -756,7 +764,9 @@ def dispatch_synchronously(
         task,
         state,
         settings=settings.session,
-        session_exists=lambda session_id: backend.session_exists(session_id, picked.config_dir),
+        session_exists=lambda session_id: backend.session_exists(
+            session_id, picked.config_dir, picked.linux_user
+        ),
     )
     outcome = dispatcher_mod.dispatch(
         task=task,
@@ -773,5 +783,6 @@ def dispatch_synchronously(
         account=picked.name,
         backend=backend,
         backend_settings=settings,
+        resolution=served,
     )
     return outcome.new_state

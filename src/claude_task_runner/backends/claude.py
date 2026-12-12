@@ -1,10 +1,11 @@
 """The ``claude`` backend: Anthropic's Claude Code CLI (ADR-0045).
 
-Every behaviour here was inline in the dispatcher, the session planner, the
-effort validator and the doctor before the interface existed, and it is moved
-unchanged: the argv is byte-for-byte what ``dispatcher.build_argv`` built, and
-``tests/unit/test_backend_claude.py`` pins that against the old function kept as
-a literal oracle.
+Its argv is what the runner has always passed to ``claude --print``, an
+account's environment is ``CLAUDE_CONFIG_DIR`` and its long-lived OAuth token,
+and a session is a JSONL under the account's own config directory.
+``tests/unit/test_backend_claude.py`` and ``tests/unit/test_claude_spawn_oracle.py``
+pin all three against literal copies of the code that built them before the
+interface.
 """
 
 from __future__ import annotations
@@ -27,7 +28,11 @@ from claude_task_runner.backends.base import (
 )
 from claude_task_runner.capabilities import Capability
 from claude_task_runner.clock import RealClock
-from claude_task_runner.config.paths import ConfigDirError, claude_projects_dir, existing_config_dir
+from claude_task_runner.config.paths import (
+    ConfigDirError,
+    effective_config_dir,
+    existing_config_dir,
+)
 from claude_task_runner.runner.effort_levels import UnknownEffortLevel, validate_effort
 from claude_task_runner.runner.session import ResumeStrategy
 from claude_task_runner.runner.stream import StreamSummary, parse_lines
@@ -167,7 +172,7 @@ class ClaudeBackend:
         flag is required by the claude CLI when ``--print`` is paired with
         stream-json output.
 
-        Always emits ``--effort <task.effort>`` too. ``claude`` does not fail
+        Always emits ``--effort <request.effort>`` too. ``claude`` does not fail
         on an effort it does not know; it warns on stderr and uses its default,
         so the level must be one the CLI accepts. ``[effort_levels]`` is what
         guarantees that: the supervisor parks a task whose (model, effort) it
@@ -212,13 +217,13 @@ class ClaudeBackend:
             "--settings",
             _bash_allow_settings_json(),
         ]
-        if task.model:
-            argv.extend(["--model", task.model])
-        # The task's effort, which the supervisor has already checked against
-        # [effort_levels] (ADR-0010). Always passed, resumes included: without it
+        if request.model:
+            argv.extend(["--model", request.model])
+        # The effort :meth:`resolve_model` served, which for claude is the task's, checked
+        # against [effort_levels] (ADR-0010). Always passed, resumes included: without it
         # claude runs at its per-model default (medium for claude-opus-5-5 in
         # Claude Code 2.1.281), whatever the task asks for.
-        argv.extend(["--effort", task.effort])
+        argv.extend(["--effort", request.effort])
         if task.allowed_tools:
             argv.extend(["--allowedTools", ",".join(task.allowed_tools)])
         for extra_dir in request.add_dirs:
@@ -309,15 +314,18 @@ class ClaudeBackend:
             timeout_s=settings.usage.api_timeout_s,
         )
 
-    def session_exists(self, session_id: str, config_dir: str) -> bool:
-        """Whether ``<config_dir>/projects/<slug>/<session_id>.jsonl`` exists.
+    def session_exists(self, session_id: str, config_dir: str, linux_user: str | None) -> bool:
+        """Whether ``<account dir>/projects/<slug>/<session_id>.jsonl`` exists.
 
-        An empty ``config_dir`` is claude's default ``~/.claude``. One that
-        cannot be expanded holds no session.
+        The account dir is :func:`config.paths.effective_config_dir`: an empty
+        ``config_dir`` is the default ``~/.claude`` of the user the worker runs
+        as. One that cannot be expanded holds no session; the dispatch then
+        refuses the same directory with its own reason.
         """
         try:
-            projects = claude_projects_dir(config_dir)
-        except ConfigDirError:
+            projects = effective_config_dir(config_dir, linux_user) / "projects"
+        except ConfigDirError as exc:
+            logger.debug("no session %s: the account's config_dir is unusable: %s", session_id, exc)
             return False
         return session_jsonl_exists(session_id, claude_projects_dir=projects)
 

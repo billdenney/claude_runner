@@ -12,6 +12,7 @@ from pydantic import ValidationError
 
 from claude_task_runner.backends.base import RefusalCode
 from claude_task_runner.backends.claude import ClaudeBackend
+from claude_task_runner.backends.registry import BackendLoadError
 from claude_task_runner.backends.routing import backend_of, capability_refusal
 from claude_task_runner.capabilities import (
     DEFAULT_CAPABILITIES,
@@ -118,19 +119,28 @@ class TestEveryCapability:
 
 
 class TestBackendOf:
-    def test_an_account_names_its_backend(self) -> None:
-        settings = SimpleNamespace(
-            accounts=[SimpleNamespace(name="a", backend="claude")],
+    def _settings(self) -> Any:
+        return SimpleNamespace(
+            accounts=[SimpleNamespace(name="a", config_dir="", backend="claude")], backends={}
         )
-        assert backend_of(settings, "a").name == "claude"
 
-    def test_no_account_and_an_unknown_account_are_claude(self) -> None:
-        settings = SimpleNamespace(accounts=[SimpleNamespace(name="a", backend="claude")])
-        assert backend_of(settings, None).name == "claude"
-        assert backend_of(settings, "removed-since").name == "claude"
+    def test_an_account_names_its_backend(self) -> None:
+        assert backend_of(self._settings(), "a").name == "claude"
 
-    def test_settings_with_no_accounts_are_claude(self) -> None:
-        assert backend_of(SimpleNamespace(), "a").name == "claude"
+    def test_no_account_is_claude(self) -> None:
+        # An attempt that predates accounts, from before the runner had another backend.
+        assert backend_of(self._settings(), None).name == "claude"
+
+    def test_an_account_that_is_not_configured_is_an_error_naming_the_accounts(self) -> None:
+        with pytest.raises(BackendLoadError, match=r"no account named 'removed-since'.*are: a"):
+            backend_of(self._settings(), "removed-since")
+
+    def test_a_backend_that_is_off_is_an_error(self) -> None:
+        settings = SimpleNamespace(
+            accounts=[SimpleNamespace(name="a", config_dir="", backend="recording")], backends={}
+        )
+        with pytest.raises(BackendLoadError, match=r"backend 'recording' is off"):
+            backend_of(settings, "a")
 
 
 @pytest.fixture
@@ -150,7 +160,8 @@ def _settings(backend: str) -> Any:
         hooks=SimpleNamespace(),
         failure_classifier=None,
         dispatch=SimpleNamespace(),
-        accounts=[SimpleNamespace(name="acct", backend=backend)],
+        accounts=[SimpleNamespace(name="acct", config_dir="", backend=backend)],
+        backends={"recording": {"enabled": True}},
     )
 
 

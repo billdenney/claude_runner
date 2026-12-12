@@ -240,7 +240,7 @@ class AgyBackend:
         """``agy --output-format=stream-json`` lines, as :func:`agy.stream.parse_lines`."""
         return parse_agy_lines(lines, summary=summary)
 
-    def session_exists(self, session_id: str, config_dir: str) -> bool:
+    def session_exists(self, session_id: str, config_dir: str, linux_user: str | None) -> bool:
         """Whether ``<HOME>/.gemini/antigravity-cli/conversations/<id>.db`` exists."""
         try:
             home = expand_config_dir(config_dir or "~")

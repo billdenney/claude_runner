@@ -120,9 +120,9 @@ table above that is `claude`-shaped goes behind one of them.
 | `name`, `data_egress`, `api_version`, `settings_model` (class attributes) | `[claude]`, `ClaudeSettings` | the name accounts use, who receives the prompts and files (shown in `account list` and the doctor), the interface version, and the pydantic model of the backend's `[backends.<name>]` table (`None` for `claude`, which keeps `[claude]`) |
 | `default_executable(settings)` | `[claude].executable` | the executable to start |
 | `account_env(config_dir) -> dict` | `_account_spawn`'s environment, `usage/capture._build_spawn_env` | the variables to add to the worker's environment for the account, in the order the `sudo -n -u … env` prefix names them; raises `BackendUnavailable` when the account cannot start a worker (the directory is missing, not signed in) |
-| `build_argv(request) -> list[str]` | `build_argv` | the full argv for one attempt (`SpawnRequest`: task, plan, executable, add-dirs, `config_dir`) |
+| `build_argv(request) -> list[str]` | `build_argv` | the full argv for one attempt (`SpawnRequest`: task, plan, executable, add-dirs, and the model and effort `resolve_model` served, which are what the worker is started with) |
 | `parse_lines(lines, summary=) -> Iterator[Event]` | `stream.parse_lines` | yields the normalised events of §4, mutating a `StreamSummary` |
-| `session_exists(session_id, config_dir) -> bool` | `session_jsonl_exists` | whether a resume of this session id can work for this account |
+| `session_exists(session_id, config_dir, linux_user) -> bool` | `session_jsonl_exists` | whether a resume of this session id can work for this account, whose workers run as `linux_user` (none: the supervisor's own user) |
 | `usage_source(settings, queue_path, config_dir) -> UsageSource` | `cli/supervisor_cmd` builders | the account's source of quota readings; for a pooled backend one `read()` yields one `UsageReading` per pool (§6) |
 | `resolve_model(model, effort, settings) -> ModelResolution \| Refusal` | `effort_levels.validate_effort` | the backend's model id, effort, quota pool, or a typed refusal (§5, §7) |
 | `capabilities(config_dir, settings) -> Capabilities` | nothing | what the backend can honour for this account now: `skills`, `git_guard` (§8), with a reason for each it cannot |
@@ -136,8 +136,23 @@ account, settings)` (whether the guard the worker ran under is as built; §8).
 `usage_source` takes the account, so a pooled backend's source reads its pool, and
 `prepare` takes the request (the task, the account, the settings).
 `plan_next_spawn` takes the backend's `session_exists` for the account it dispatches
-through; the dispatch backstop, `queue add`, `queue list`, force dispatch, the doctor
-and the selector (for a queue with a backend other than `claude`) ask `resolve_model`.
+through. The dispatch backstop, force dispatch, `queue add`, `queue list` and the doctor
+ask `resolve_model`, and so does the selector's per-tick check of a queue with a
+non-`claude` account (`routing.hold_reason`, which asks every account the question
+dispatch asks, so a task is admitted exactly when some account may run it and
+`choose_account` never picks one that may not); a queue of `claude` accounts keeps its
+`[effort_levels]` check as the whole check. What `resolve_model` returns is passed to
+the dispatch and into the argv, so a backend that maps an effort is never silently
+ignored, and the dispatch log names both pairs when they differ.
+
+A backend that is off, not installed or does not load is a typed refusal
+(`backend_unavailable`), never an exception: the settings refuse it at load when a
+queue names it, a registry clash between two plugins fails only a queue that names the
+name, `supervisor start` exits 78 naming it, and the dispatch thread parks the task.
+The backend of a running worker is recorded in its task state (`TaskState.backend`,
+written only for a backend other than `claude`, so a claude-only deployment writes no
+new key), so adoption after a restart reads its stream with the backend that started
+it, whether or not the account still exists.
 
 The dispatcher, the supervisor and the selector call these; no module outside
 `backends/` names a flag, an environment variable or a stream shape of one

@@ -29,6 +29,7 @@ from claude_task_runner.config.loader import load_defaults, load_settings
 from claude_task_runner.config.schema import (
     AccountConcurrencyPolicy,
     AccountPolicy,
+    AccountSettings,
     ResolvedAccount,
 )
 from claude_task_runner.queue.schema import Task, TaskState
@@ -334,6 +335,8 @@ def _settings(max_c: int = 5) -> Any:
         hooks=SimpleNamespace(),
         failure_classifier=None,
         dispatch=SimpleNamespace(auto_detect_paths_in_prompt=False),
+        backends={},
+        accounts=[AccountSettings(name="default", config_dir="")],
         claude=SimpleNamespace(config_dir=""),
     )
 
