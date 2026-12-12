@@ -5,10 +5,13 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from pathlib import Path
 
+import pytest
+
 from claude_task_runner.clock import FakeClock
 from claude_task_runner.cron.install import (
     BEGIN_MARKER,
     END_MARKER,
+    CrontabError,
     backup_crontab,
     build_block,
     build_install_plan,
@@ -90,6 +93,9 @@ class TestCrontabSubprocess:
         * ``"populated"`` — prints a sample crontab on -l; for ``-`` reads stdin
           (success).
         * ``"broken"`` — exits 5 with arbitrary stderr.
+        * ``"denied"`` — exits 1 with a refusal on stderr, as ``cron.deny`` does.
+        * ``"silent_failure"`` — exits 1 with nothing on stderr.
+        * ``"locale"`` — like ``"empty"``, and records ``$LC_ALL`` in ``locale.txt``.
         """
         if mode == "empty":
             body = '#!/usr/bin/env bash\nif [ "$1" = "-l" ]; then echo "no crontab for user" 1>&2; exit 1; fi\nexit 0\n'
@@ -106,6 +112,16 @@ class TestCrontabSubprocess:
             )
         elif mode == "broken":
             body = '#!/usr/bin/env bash\necho "kaboom" 1>&2\nexit 5\n'
+        elif mode == "denied":
+            body = '#!/usr/bin/env bash\necho "You (bill) are not allowed to use this program (crontab)" 1>&2\nexit 1\n'
+        elif mode == "silent_failure":
+            body = "#!/usr/bin/env bash\nexit 1\n"
+        elif mode == "locale":
+            body = (
+                "#!/usr/bin/env bash\n"
+                f'printf "%s" "$LC_ALL" > "{tmp_path}/locale.txt"\n'
+                'echo "no crontab for user" 1>&2\nexit 1\n'
+            )
         else:
             raise ValueError(mode)
         path = tmp_path / "crontab"
@@ -116,6 +132,30 @@ class TestCrontabSubprocess:
     def test_crontab_l_empty(self, tmp_path: Path) -> None:
         binary = self._make_fake_crontab(tmp_path, "empty")
         assert crontab_l(crontab_executable=str(binary)) == ""
+
+    @pytest.mark.parametrize("mode", ["denied", "silent_failure", "broken"])
+    def test_crontab_l_failure_is_an_error_not_an_empty_crontab(
+        self, tmp_path: Path, mode: str
+    ) -> None:
+        binary = self._make_fake_crontab(tmp_path, mode)
+        with pytest.raises(CrontabError, match=r"crontab -l failed with code [15]"):
+            crontab_l(crontab_executable=str(binary))
+
+    @pytest.mark.parametrize("mode", ["denied", "silent_failure"])
+    def test_a_failed_read_plans_no_install_and_no_uninstall(
+        self, tmp_path: Path, mode: str
+    ) -> None:
+        """A crontab planned from a failed read would replace the user's jobs with one block."""
+        binary = self._make_fake_crontab(tmp_path, mode)
+        with pytest.raises(CrontabError):
+            build_install_plan(watchdog_path=WATCHDOG, crontab_executable=str(binary))
+        with pytest.raises(CrontabError):
+            build_uninstall_plan(crontab_executable=str(binary))
+
+    def test_crontab_l_runs_in_the_c_locale(self, tmp_path: Path) -> None:
+        binary = self._make_fake_crontab(tmp_path, "locale")
+        assert crontab_l(crontab_executable=str(binary)) == ""
+        assert (tmp_path / "locale.txt").read_text() == "C"
 
     def test_crontab_l_populated(self, tmp_path: Path) -> None:
         binary = self._make_fake_crontab(tmp_path, "populated")

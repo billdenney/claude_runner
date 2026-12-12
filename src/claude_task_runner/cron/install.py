@@ -19,6 +19,7 @@ without TTY interaction.
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -73,8 +74,12 @@ def crontab_l(crontab_executable: str = "crontab") -> str:
     """Return the current crontab as text. Empty string if none.
 
     Differentiates "no crontab" (returns "") from a real failure
-    (raises). ``crontab -l`` exits non-zero on missing crontab on most
-    systems, with a recognizable stderr.
+    (raises). A missing crontab makes ``crontab -l`` exit 1 with
+    ``no crontab for <user>`` on stderr, which is how it is told apart: an
+    exit 1 without that message (a ``cron.deny`` refusal, a spool error)
+    raises, because treating it as empty would plan, and then write, a
+    crontab that drops every job the user has. The command runs with
+    ``LC_ALL=C`` so the message is in English.
     """
     if shutil.which(crontab_executable) is None:
         raise CrontabError(f"{crontab_executable!r} not found on PATH")
@@ -83,11 +88,11 @@ def crontab_l(crontab_executable: str = "crontab") -> str:
         capture_output=True,
         text=True,
         check=False,
+        env={**os.environ, "LC_ALL": "C"},
     )
     if proc.returncode == 0:
         return proc.stdout
-    stderr = (proc.stderr or "").lower()
-    if "no crontab" in stderr or proc.returncode == 1:
+    if proc.returncode == 1 and "no crontab" in (proc.stderr or "").lower():
         return ""
     raise CrontabError(f"crontab -l failed with code {proc.returncode}: {proc.stderr.strip()}")
 
