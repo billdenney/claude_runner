@@ -210,5 +210,8 @@ class AgySettings(_Strict):
 
 
 def agy_settings(table: Any) -> AgySettings:
-    """``[backends.agy]`` (``Settings.backends["agy"]``, ``{}`` when absent) as :class:`AgySettings`."""
+    """``[backends.agy]`` as :class:`AgySettings`.
+
+    ``table`` is ``Settings.backends["agy"]``, ``{}`` when absent.
+    """
     return AgySettings.model_validate(table or {})

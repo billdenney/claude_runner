@@ -1,4 +1,7 @@
-"""An agy worker runs as its own Linux user, and nothing of the operator's reaches it (ADR-0045 section 8)."""
+"""An agy worker runs as its own Linux user, and nothing of the operator's reaches it.
+
+ADR-0045 section 8.
+"""
 
 from __future__ import annotations
 

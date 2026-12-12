@@ -34,7 +34,7 @@ from claude_task_runner.usage.oauth_token_file import read_long_lived_token
 def old_account_spawn(
     claude_config_dir: str, linux_user: str | None
 ) -> tuple[dict[str, str] | None, list[str]]:
-    """The oracle: ``_account_spawn`` of ``runner/dispatcher.py`` at the last commit before ADR-0045."""
+    """The oracle: ``_account_spawn`` of ``runner/dispatcher.py`` before ADR-0045."""
     spawn_env: dict[str, str] | None = None
     if claude_config_dir:
         try:
@@ -180,9 +180,11 @@ def test_the_worker_environment_and_sudo_prefix_are_what_they_were(
 def test_dispatch_pins_home_for_another_user_before_anything_else_it_exports(
     tmp_path: Path, home: Path, bob_lives_in: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Where the worker's claude keeps its state does not depend on a sudoers policy (env_reset gives the target user's HOME, but a policy
-    that keeps the caller's would not), so what the planner and the readers resolve
-    (``~bob/.claude``) is where claude looks."""
+    """Where the worker's claude keeps its state does not depend on a sudoers policy.
+
+    ``env_reset`` gives the target user's HOME, but a policy that keeps the caller's would
+    not, so what the planner and the readers resolve (``~bob/.claude``) is where claude
+    looks."""
     monkeypatch.setattr(dispatcher_mod, "_resolve_self_user", lambda: "alice")
     monkeypatch.setattr(shutil, "which", lambda name, *a, **k: f"/usr/bin/{name}")
     configs = _config_dirs(tmp_path)
