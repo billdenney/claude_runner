@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -450,6 +451,21 @@ class TestAccountAndSessions:
             AgyBackend().account_env(str(tmp_path / "nope"))
         with pytest.raises(BackendUnavailable, match="cannot be expanded"):
             AgyBackend().account_env("~no-such-user-zz9/x")
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root searches a mode-000 directory")
+    def test_a_home_that_cannot_be_looked_at_is_not_called_missing(self, tmp_path: Path) -> None:
+        locked = tmp_path / "locked"
+        (locked / "home").mkdir(parents=True)
+        locked.chmod(0)
+        try:
+            with pytest.raises(BackendUnavailable) as excinfo:
+                AgyBackend().account_env(str(locked / "home"))
+        finally:
+            locked.chmod(0o755)
+        assert str(excinfo.value) == (
+            f"the agy account's HOME {str(locked / 'home')!r}: [Errno 13] Permission denied: "
+            f"'{locked / 'home'}'"
+        )
 
     def test_a_conversation_is_found_under_the_accounts_home(
         self, tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch

@@ -46,6 +46,7 @@ import logging
 from pathlib import Path
 from typing import NamedTuple
 
+from claude_task_runner import path_stat
 from claude_task_runner.queue.schema import ReadinessRequirement, Task
 from claude_task_runner.queue.sidecar import list_open_sidecars
 
@@ -112,10 +113,10 @@ def unmet_details(
             assert req.path is not None
             target = _resolve(queue_dir, req.path)
             try:
-                present = target.exists()
+                present = path_stat.exists(target)
             except OSError as exc:
-                # Path.exists() re-raises every OSError but "no such file" on Python 3.11 to 3.13
-                # (a directory without search permission, a path too long, a stale handle).
+                # Anything but "nothing is there" (a directory without search permission, a
+                # path too long, a stale handle).
                 # The requirement is unmet, in a category of its own, since the file may well
                 # exist; it is logged with the reason, and it must not abort the pass over every
                 # other task.

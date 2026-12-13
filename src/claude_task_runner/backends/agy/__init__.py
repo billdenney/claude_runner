@@ -32,6 +32,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
+from claude_task_runner import path_stat
 from claude_task_runner.as_user import can
 from claude_task_runner.backends.agy.guard import self_test
 from claude_task_runner.backends.agy.root import (
@@ -115,7 +116,7 @@ class AgyBackend:
             )
         try:
             home = expand_config_dir(config_dir)
-            exists = home.is_dir()
+            exists = path_stat.is_dir(home)
         except (ConfigDirError, OSError) as exc:
             raise BackendUnavailable(f"the agy account's HOME {config_dir!r}: {exc}") from exc
         if not exists:

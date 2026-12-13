@@ -310,7 +310,7 @@ class ClaudeBackend:
         linux_user = account.linux_user
         mode = settings.usage.source
         try:
-            long_lived = oauth_token_path(config_dir, linux_user).exists()
+            long_lived = path_stat.exists(oauth_token_path(config_dir, linux_user))
         except (ConfigDirError, OSError) as exc:
             # The user behind a ~user config_dir was removed after the settings
             # loaded, or the file cannot be checked: build the composite source,

@@ -640,7 +640,7 @@ def _screen(
             f"working_dir is named by {len(sharers)} tasks: {', '.join(sorted(sharers))}",
         )
     try:
-        linked = (working_dir / ".git").is_file()
+        linked = path_stat.is_file(working_dir / ".git")
     except OSError as exc:
         return _kept(task_id, working_dir, KeepReason.GIT_ERROR, _cannot_look(".git", exc))
     if not linked:
@@ -790,8 +790,8 @@ def _check_clean(
         return _result(cand, Outcome.KEPT, reason=KeepReason.DIRTY, detail=_describe_dirt(blocking))
     for rel in cand.deliverables:
         try:
-            present = (cand.working_dir / rel).exists()
-            is_dir = present and (cand.working_dir / rel).is_dir()
+            present = path_stat.exists(cand.working_dir / rel)
+            is_dir = present and path_stat.is_dir(cand.working_dir / rel)
         except OSError as exc:
             return _result(
                 cand, Outcome.KEPT, reason=KeepReason.GIT_ERROR, detail=_cannot_look(rel, exc)
@@ -881,7 +881,7 @@ def _remove(
                     detail=f"status changed to {status or why} before removal",
                 )
             try:
-                still_there = (cand.working_dir / ".git").is_file()
+                still_there = path_stat.is_file(cand.working_dir / ".git")
             except OSError as exc:
                 return _result(
                     cand,
