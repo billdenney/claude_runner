@@ -118,6 +118,5 @@ def doctor(
                 for line in r.remediation.splitlines():
                     console.print(literal("      ", styled(line, "dim")))
 
-    failures = sum(1 for r in results if r.status is CheckStatus.FAIL)
-    if failures:
+    if any(r.status is CheckStatus.FAIL for r in results):
         raise typer.Exit(code=1)
