@@ -652,18 +652,26 @@ class TestVerifyWhileRootsAreRemoved:
     def test_a_root_that_vanished_after_the_listing_is_skipped(
         self, settings: AgySettings, home: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        """A prune that removes a root after verify_account listed it, while an earlier root
+        is being verified: the removed root is skipped, not reported as gone."""
         root = _build(settings, home)
-        real_glob = Path.glob
+        # Sorts after any real digest, so it is verified second; an empty directory, since
+        # the guard must skip it before it is read.
+        pruned = root.parent / f"{root_module.ROOT_PREFIX}{'f' * 16}"
+        pruned.mkdir()
+        assert root.name < pruned.name
+        real_verify = root_module.verify_root
+        verified: list[str] = []
 
-        def listing(self: Path, pattern: str, **kwargs: Any) -> Any:
-            # 3.14's rglob calls glob with case_sensitive= and friends.
-            found = list(real_glob(self, pattern, **kwargs))
-            if pattern.startswith("root-"):
-                found.append(self / "root-0000000000000000")  # pruned since it was listed
-            return iter(found)
+        def verify_then_prune(path: Path) -> str | None:
+            verified.append(path.name)
+            problem = real_verify(path)
+            pruned.rmdir()  # the concurrent prune, after the listing and before its turn
+            return problem
 
-        monkeypatch.setattr(Path, "glob", listing)
+        monkeypatch.setattr(root_module, "verify_root", verify_then_prune)
         assert verify_account(root.parent) is None
+        assert verified == [root.name], "the pruned root was never verified"
 
     def test_a_root_that_exists_with_the_wrong_digest_is_still_found(
         self, settings: AgySettings, home: Path
