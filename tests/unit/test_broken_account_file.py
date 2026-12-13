@@ -19,7 +19,7 @@ import json
 import logging
 import os
 import shutil
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -654,6 +654,52 @@ class TestSnapshot:
             update={"last_capture_at": NOW}
         )
         assert after.accounts["work"] == before.accounts["work"]
+
+    def test_expiry_for_a_broken_account_is_mirrored_into_the_top_level_view(
+        self, tmp_path: Path, two_accounts: dict[str, Path]
+    ) -> None:
+        """The account read this tick had a clean reading too old to dispatch on, so it moves
+        to NO_READING; the top-level view `supervisor status` prints must say so as well."""
+        _break(two_accounts["personal"])
+        settings = queue_toml(tmp_path / "q.toml", two_accounts)
+        resolution = resolve_accounts(settings)
+        stale = NOW - timedelta(seconds=settings.usage.max_reading_age_s + 600)
+        base = _two_account_snapshot()
+        accounts = {
+            name: acct.model_copy(update={"last_reading_at": stale})
+            for name, acct in base.accounts.items()
+        }
+        before = base.model_copy(
+            update={
+                "accounts": accounts,
+                "state": SupervisorState.DISPATCHING,
+                "target_concurrency": 5,
+                "last_reading_at": stale,
+            }
+        )
+        reading = UsageReading(
+            captured_at=NOW,
+            five_hour=WindowReading(utilization_pct=10, resets_at_raw="x", resets_at=None),
+            seven_day=WindowReading(utilization_pct=10, resets_at_raw="x", resets_at=None),
+            account="personal",
+        )
+        after, actions = run_one_tick(
+            before,
+            TickContext(
+                settings=settings,
+                poll_result=reading,
+                pending_count=3,
+                in_flight_count=0,
+                account_policies=resolution.policies,
+                broken_accounts=resolution.broken_names,
+            ),
+            FakeClock(NOW),
+        )
+        assert after.accounts["personal"].state is SupervisorState.NO_READING
+        assert len(actions) == 4  # a warning and a transition for each of the two accounts
+        assert after.state is SupervisorState.NO_READING
+        assert after.target_concurrency is None
+        assert after.since == NOW
 
 
 # ---------------------------------------------------------------------------

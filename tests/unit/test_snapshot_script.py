@@ -88,6 +88,16 @@ def snapshot_calls(queue: Path) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
+def test_queue_without_a_directory_exits_2_before_anything_runs(
+    tmp_path: Path, bin_dir: Path
+) -> None:
+    """``--queue`` as the last argument is a bad argument (2), not an unbound variable (1)."""
+    log = real_cli(bin_dir)
+    proc = _run(bin_dir, "--queue", cwd=tmp_path)
+    assert (proc.returncode, proc.stdout, proc.stderr) == (2, "", "--queue needs a directory\n")
+    assert not log.exists()
+
+
 @pytest.mark.parametrize("name", ["missing", ""], ids=["missing-path", "empty-string"])
 def test_missing_queue_exits_2_before_anything_runs(
     name: str, tmp_path: Path, bin_dir: Path

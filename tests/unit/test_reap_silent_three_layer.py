@@ -41,6 +41,7 @@ from claude_task_runner.queue.store import (
 )
 from claude_task_runner.runner.heartbeat import HeartbeatVerdict
 from claude_task_runner.supervisor.reconcile_silent import (
+    _FUTURE_MTIME_SLACK,
     KILL_STOP_REASON,
     STEADY_SILENT_STOP_REASON,
     ReapResult,
@@ -470,6 +471,106 @@ def test_fs_mtime_exactly_window_old_counts_as_activity(tmp_path: Path) -> None:
     assert load_state(state_path_for(qd, "t-fs-at-window")) == before.model_copy(
         update={"last_heartbeat_at": mtime}
     )
+
+
+def _seed_fs_attempt(tmp_path: Path, task_id: str, started: datetime) -> Path:
+    """A running task started at ``started`` with no heartbeat of its own, and its queue."""
+    qd = _queue(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    _seed_task_and_state(
+        qd,
+        task_id,
+        started_at=started,
+        last_heartbeat_at=None,
+        dispatcher_alive_at=None,
+        pid=42,
+        working_dir=work,
+    )
+    return qd
+
+
+def test_fs_mtime_from_before_this_attempt_is_not_activity(tmp_path: Path) -> None:
+    """A file last written more than the clock-skew slack before the attempt started, though
+    within the 600 s window, is an earlier attempt's: it must neither hide the silent worker
+    nor become its heartbeat."""
+    started = _now() - timedelta(seconds=400)
+    qd = _seed_fs_attempt(tmp_path, "t-fs-before-start", started)
+    mtime = started - _FUTURE_MTIME_SLACK - timedelta(seconds=1)
+
+    results = reap_silent_orphans_tick(
+        qd,
+        {"t-fs-before-start"},
+        settings=_settings(alert=300, kill=0, fs_window=600),
+        clock=FakeClock(_now()),
+        fs_mtime_fn=lambda _path, _now: mtime.timestamp(),
+        worker_probe_fn=worker_gone,
+    )
+
+    assert [(r.task_id, r.verdict, r.silence_s) for r in results] == [
+        ("t-fs-before-start", HeartbeatVerdict.SILENT, 400.0)
+    ]
+    after = load_state(state_path_for(qd, "t-fs-before-start"))
+    assert after.status == "possibly_hung"
+    assert after.last_heartbeat_at is None
+
+
+@pytest.mark.parametrize(
+    ("offset", "id_"),
+    [
+        (timedelta(0), "at-start"),
+        (-timedelta(seconds=1), "one-second-before"),
+        (-_FUTURE_MTIME_SLACK, "exactly-the-slack-before"),
+    ],
+)
+def test_fs_mtime_up_to_the_slack_before_the_start_is_activity_dated_at_the_start(
+    tmp_path: Path, offset: timedelta, id_: str
+) -> None:
+    """The slack that lets an mtime run ahead of now lets one trail the start: a shared file
+    system's clock may be that far behind. The heartbeat is the start, never earlier, since an
+    earlier one would be read as an earlier attempt's."""
+    started = _now() - timedelta(seconds=400)
+    qd = _seed_fs_attempt(tmp_path, f"t-fs-{id_}", started)
+    mtime = started + offset
+
+    results = reap_silent_orphans_tick(
+        qd,
+        {f"t-fs-{id_}"},
+        settings=_settings(alert=300, kill=0, fs_window=600),
+        clock=FakeClock(_now()),
+        fs_mtime_fn=lambda _path, _now: mtime.timestamp(),
+    )
+
+    assert results == []
+    assert load_state(state_path_for(qd, f"t-fs-{id_}")).last_heartbeat_at == started
+
+
+def test_fs_mtime_a_little_ahead_of_now_is_a_heartbeat_of_now(tmp_path: Path) -> None:
+    """A heartbeat dated after now makes the liveness verdict raise until now catches up."""
+    qd = _queue(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    _seed_task_and_state(
+        qd,
+        "t-fs-ahead",
+        started_at=_now() - timedelta(seconds=3600),
+        last_heartbeat_at=_now() - timedelta(seconds=2000),
+        dispatcher_alive_at=None,
+        pid=42,
+        working_dir=work,
+    )
+    ahead = _now() + timedelta(seconds=5)
+
+    results = reap_silent_orphans_tick(
+        qd,
+        {"t-fs-ahead"},
+        settings=_settings(alert=300, kill=0, fs_window=600),
+        clock=FakeClock(_now()),
+        fs_mtime_fn=lambda _path, _now: ahead.timestamp(),
+    )
+
+    assert results == []
+    assert load_state(state_path_for(qd, "t-fs-ahead")).last_heartbeat_at == _now()
 
 
 def test_fs_mtime_one_second_past_window_is_not_activity(tmp_path: Path) -> None:

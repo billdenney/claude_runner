@@ -133,21 +133,76 @@ class TestWhichBandDegenerate:
             assert which_band(now, night_start=ns, night_end=ne) == "day"
 
 
+SCHEDULES = [
+    (time(21, 0), time(6, 0), 9 * 60),  # wrap
+    (time(1, 0), time(10, 0), 9 * 60),  # no wrap
+    (time(0, 0), time(8, 30), 8 * 60 + 30),  # starts at midnight
+    (time(20, 0), time(0, 0), 4 * 60),  # wraps and ends at midnight
+    (time(23, 59), time(0, 0), 1),  # one minute
+    (time(0, 0), time(23, 59), 23 * 60 + 59),  # all but the last minute
+]
+
+
 class TestWhichBandExclusivity:
-    """Property: exactly one of {day, night} for every minute, never both, never neither."""
+    """Every minute of the day is in exactly one band, and the night is one stretch of the
+    length the schedule gives, whatever the schedule."""
+
+    @staticmethod
+    def _bands(night_start: time, night_end: time) -> list[str]:
+        return [
+            which_band(
+                datetime(2026, 5, 27, minute // 60, minute % 60, tzinfo=UTC),
+                night_start=night_start,
+                night_end=night_end,
+            )
+            for minute in range(24 * 60)
+        ]
+
+    @pytest.mark.parametrize(("night_start", "night_end", "night_minutes"), SCHEDULES)
+    def test_every_minute_is_in_one_band_and_the_night_has_the_scheduled_length(
+        self, night_start: time, night_end: time, night_minutes: int
+    ) -> None:
+        bands = self._bands(night_start, night_end)
+        assert set(bands) <= {"day", "night"}
+        assert bands.count("night") == night_minutes
+        # One stretch: the band changes exactly twice around the clock.
+        assert sum(a != b for a, b in zip(bands, [*bands[1:], bands[0]], strict=True)) == 2
 
     @pytest.mark.parametrize(
-        ("night_start", "night_end"),
+        ("night_start", "night_end", "edges"),
         [
-            (time(21, 0), time(6, 0)),  # wrap
-            (time(1, 0), time(10, 0)),  # no-wrap
-            (time(0, 0), time(8, 30)),  # boundary at midnight
-            (time(20, 0), time(0, 0)),  # boundary at midnight (wrap, end at 00:00)
+            (
+                time(20, 0),
+                time(0, 0),
+                {(19, 59): "day", (20, 0): "night", (23, 59): "night", (0, 0): "day"},
+            ),
+            (
+                time(0, 0),
+                time(8, 30),
+                {(0, 0): "night", (8, 29): "night", (8, 30): "day", (23, 59): "day"},
+            ),
+            (
+                time(21, 0),
+                time(6, 0),
+                {(20, 59): "day", (21, 0): "night", (5, 59): "night", (6, 0): "day"},
+            ),
+            (
+                time(1, 0),
+                time(10, 0),
+                {(0, 59): "day", (1, 0): "night", (9, 59): "night", (10, 0): "day"},
+            ),
         ],
     )
-    def test_total_and_exclusive(self, night_start: time, night_end: time) -> None:
-        for hh in range(24):
-            for mm in (0, 15, 30, 45, 59):
-                now = datetime(2026, 5, 27, hh, mm, tzinfo=UTC)
-                band = which_band(now, night_start=night_start, night_end=night_end)
-                assert band in {"day", "night"}, f"{hh}:{mm} → {band!r}"
+    def test_the_band_flips_exactly_at_the_scheduled_minutes(
+        self, night_start: time, night_end: time, edges: dict[tuple[int, int], str]
+    ) -> None:
+        for (hh, mm), band in edges.items():
+            now = datetime(2026, 5, 27, hh, mm, tzinfo=UTC)
+            assert which_band(now, night_start=night_start, night_end=night_end) == band, (hh, mm)
+
+    def test_seconds_within_the_minute_do_not_move_the_edge(self) -> None:
+        for second in (0, 30, 59):
+            now = datetime(2026, 5, 27, 20, 0, second, tzinfo=UTC)
+            assert which_band(now, night_start=time(20, 0), night_end=time(0, 0)) == "night"
+            now = datetime(2026, 5, 27, 19, 59, second, tzinfo=UTC)
+            assert which_band(now, night_start=time(20, 0), night_end=time(0, 0)) == "day"

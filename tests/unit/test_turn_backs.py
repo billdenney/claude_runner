@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import threading
 from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
 
 from claude_task_runner.runner.turn_backs import RECENT_DISPATCH_WINDOW, TurnBackLog
 from claude_task_runner.supervisor.states import RecentDispatch
@@ -69,6 +72,39 @@ def test_seeded_from_the_last_snapshot() -> None:
     log = TurnBackLog(seed, window=3)
     assert log.recent() == seed[1:]
     assert not log.refill_requested()
+
+
+def test_a_dispatch_noted_while_a_report_is_being_recorded_waits_for_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The tick notes a dispatch at the moment a dispatch thread's report is half recorded.
+
+    ``note_turned_back`` finds the entry's index, copies the entry marked, and writes the copy
+    back at that index. A dispatch noted in between would shift the window and the copy would
+    land on its neighbour, losing an entry. The test makes the tick's call happen exactly there,
+    from another thread: under the lock it waits for the report and lands after it."""
+    log = TurnBackLog(window=2)
+    log.note_dispatch("a", NOW)
+    log.note_dispatch("b", NOW)
+    noted: list[threading.Thread] = []
+    real_model_copy = RecentDispatch.model_copy
+
+    def copy_while_the_tick_notes(self: RecentDispatch, **kwargs: Any) -> RecentDispatch:
+        tick = threading.Thread(target=log.note_dispatch, args=("c", NOW))
+        tick.start()
+        tick.join(timeout=0.5)  # under the lock it cannot finish until this report has
+        noted.append(tick)
+        return real_model_copy(self, **kwargs)
+
+    monkeypatch.setattr(RecentDispatch, "model_copy", copy_while_the_tick_notes)
+    log.note_turned_back("b")
+    noted[0].join(timeout=5)
+    assert not noted[0].is_alive()
+    assert log.recent() == [
+        RecentDispatch(task_id="b", at=NOW, turned_back=True),
+        RecentDispatch(task_id="c", at=NOW),
+    ]
+    assert log.take_refill() == ["b"]
 
 
 def test_threads_can_report_while_the_tick_notes() -> None:

@@ -373,3 +373,32 @@ def initial_snapshot(
         since=since,
         accounts=accounts,
     )
+
+
+def sync_accounts(
+    snapshot: SupervisorSnapshot,
+    *,
+    since: datetime,
+    account_names: list[str],
+) -> SupervisorSnapshot:
+    """``snapshot`` with exactly one entry for each of ``account_names``.
+
+    A configured account the snapshot has no entry for gets a ``NO_READING`` one, dated
+    ``since``. Without it the usage source's round-robin picks that account on every tick
+    (no ``last_capture_at`` to rank it by), the per-account update skips it, and the accounts
+    that do have entries are never polled, so their readings go stale. An entry for an
+    account that is no longer configured is dropped: it would stay in the file forever,
+    and appear in ``supervisor status`` and the account listings. Every entry of an account
+    that stays is kept as it is.
+
+    With no ``account_names`` the snapshot is returned as it is.
+    """
+    if not account_names:
+        return snapshot
+    wanted = set(account_names)
+    accounts = {name: acct for name, acct in snapshot.accounts.items() if name in wanted}
+    for name in account_names:
+        accounts.setdefault(name, AccountState(state=SupervisorState.NO_READING, since=since))
+    if accounts == snapshot.accounts:
+        return snapshot
+    return snapshot.model_copy(update={"accounts": accounts})

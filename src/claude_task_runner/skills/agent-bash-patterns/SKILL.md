@@ -98,7 +98,7 @@ rm -f .cmd-done
 ' ) &
 
 # Call 2 — wait for the marker file, with a FINITE retry cap:
-for _ in $(seq 1 120); do
+for _ in $(seq 1 36); do
   [ -f .cmd-done ] && break
   sleep 5
 done
@@ -106,9 +106,13 @@ test -f .cmd-done && echo OK || { echo TIMEOUT; exit 1; }
 ```
 
 File existence is monotonic — once the marker exists it stays, so
-there is no race with process exit. The `seq 1 120 * sleep 5 = 600 s`
+there is no race with process exit. The `seq 1 36 * sleep 5 = 180 s`
 ceiling guarantees the loop terminates even if the command dies before
-writing the marker. Never poll on `pgrep`; poll on the artifact.
+writing the marker, and keeps one call's silence well under the
+runner's kill threshold for a sleep loop
+(`[task_caps].stuck_sleep_loop_kill_threshold_s`, 600 s by default). A
+command that needs longer is waited for with the same call again: each
+call is a fresh bounded wait. Never poll on `pgrep`; poll on the artifact.
 
 ### Pattern C — foreground `&&`-chain (when later commands depend on completion)
 
@@ -141,5 +145,9 @@ cross-tool-call wait.
   `while`/`until`/`for` + `sleep` loop by behaviour + time (silent past
   the kill threshold while the monitor is alive), so a *bounded* poll
   like Pattern B above — which self-terminates at its `seq … × sleep`
-  ceiling and lets your agent resume emitting events — never trips it;
-  only an unbounded loop that stays silent does.
+  ceiling, well under that threshold, and lets your agent resume
+  emitting events — does not trip it; a loop that stays silent past the
+  threshold does. Keep a poll's ceiling well below
+  `stuck_sleep_loop_kill_threshold_s`: the heartbeat the reaper compares
+  with is persisted at most every `heartbeat_persist_interval_s` (30 s
+  by default), so it can lag the agent's last event.

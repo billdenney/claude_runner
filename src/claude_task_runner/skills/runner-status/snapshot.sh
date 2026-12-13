@@ -41,7 +41,9 @@ QUEUE="${PWD}"
 QUEUE_FROM="the working directory (no --queue given)"
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --queue) QUEUE="$2"; QUEUE_FROM="--queue"; shift 2 ;;
+    --queue)
+      [[ $# -ge 2 ]] || { echo "--queue needs a directory" >&2; exit 2; }
+      QUEUE="$2"; QUEUE_FROM="--queue"; shift 2 ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done

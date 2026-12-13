@@ -10,9 +10,9 @@ from __future__ import annotations
 
 import errno
 import json as _json
-import os
 import re
 import signal
+import subprocess
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -451,8 +451,23 @@ def test_status_with_snapshot_human_readable(runner: CliRunner, queue_dir: Path)
     assert "dispatching" in result.stdout
     assert "18%" in result.stdout
     assert "42%" in result.stdout
-    assert "Pending:" in result.stdout
-    assert "In-flight:" in result.stdout
+    lines = result.stdout.splitlines()
+    assert "Pending:          2" in lines  # both task files are in todo/
+    assert "In-flight:        1" in lines  # only the one with a running state
+
+
+def test_status_json_counts_a_populated_queue(runner: CliRunner, queue_dir: Path) -> None:
+    supervisor_write_atomic(
+        _make_snapshot(SupervisorState.DISPATCHING),
+        queue_dir / ".claude_task_runner" / "supervisor.json",
+    )
+    _make_task(queue_dir, "pending1")
+    _make_task(queue_dir, "running1")
+    _seed_state(queue_dir, "running1", "running")
+    result = runner.invoke(app, ["status", "--queue", str(queue_dir), "--json"])
+    assert result.exit_code == 0
+    payload = _json.loads(result.stdout)
+    assert (payload["pending"], payload["in_flight"]) == (2, 1)
 
 
 def test_status_json_output(runner: CliRunner, queue_dir: Path) -> None:
@@ -540,16 +555,31 @@ def test_status_with_scheduled_wakeup(runner: CliRunner, queue_dir: Path) -> Non
     assert "2026-05-17" in result.stdout
 
 
-def test_status_with_alive_pid(runner: CliRunner, queue_dir: Path) -> None:
-    """PID file points at a live process — status prints 'alive'."""
+def test_status_with_alive_pid(runner: CliRunner, queue_dir: Path, live_worker_pid: int) -> None:
+    """PID file points at a live process: its line says (alive), and --json says so."""
     snap = _make_snapshot(SupervisorState.DISPATCHING)
     state_path = queue_dir / ".claude_task_runner" / "supervisor.json"
     supervisor_write_atomic(snap, state_path)
     pid_path = queue_dir / ".claude_task_runner" / "supervisor.pid"
-    pid_path.write_text(f"{os.getpid()}\n", encoding="utf-8")  # our own PID, definitely alive
+    pid_path.write_text(f"{live_worker_pid}\n", encoding="utf-8")
     result = runner.invoke(app, ["status", "--queue", str(queue_dir)])
     assert result.exit_code == 0
-    assert "alive" in result.stdout
+    assert f"Supervisor PID:   {live_worker_pid} (alive)" in result.stdout.splitlines()
+    as_json = runner.invoke(app, ["status", "--queue", str(queue_dir), "--json"])
+    assert _json.loads(as_json.stdout)["supervisor_alive"] is True
+
+
+def test_status_with_a_pid_that_is_gone(runner: CliRunner, queue_dir: Path) -> None:
+    """A PID file left by a supervisor that has ended: (not running), and --json says so."""
+    gone = subprocess.Popen(["true"])
+    gone.wait()
+    snap = _make_snapshot(SupervisorState.DISPATCHING)
+    supervisor_write_atomic(snap, queue_dir / ".claude_task_runner" / "supervisor.json")
+    (queue_dir / ".claude_task_runner" / "supervisor.pid").write_text(f"{gone.pid}\n")
+    result = runner.invoke(app, ["status", "--queue", str(queue_dir)])
+    assert f"Supervisor PID:   {gone.pid} (not running)" in result.stdout.splitlines()
+    as_json = runner.invoke(app, ["status", "--queue", str(queue_dir), "--json"])
+    assert _json.loads(as_json.stdout)["supervisor_alive"] is False
 
 
 def test_drain_accepts_config_flag(runner: CliRunner, queue_dir: Path, tmp_path: Path) -> None:

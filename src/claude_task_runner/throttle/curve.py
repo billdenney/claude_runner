@@ -156,6 +156,14 @@ def elapsed_for_target_pct(
     for every observed value up to and including ``eow_pct``, since the
     step reaches ``eow_pct`` there. Above ``eow_pct``, or with a
     zero-length segment that never opens, it is ``1.0``, the reset.
+
+    ``observed_pct`` is finite (an integer percent from a reading) and ``early_pct >= 0``, so
+    after the early returns ``0 < observed_pct < eow_pct``, and every division below is by a
+    positive number: the whole-week-A case divides by ``early_pct``, which is not zero or
+    :func:`end_of_week_only` would have returned; the whole-week-B case by ``eow_pct``; segment A
+    by ``early_pct >= observed_pct``; segment B by ``eow_pct - early_pct``, where
+    ``early_pct < observed_pct < eow_pct``. None of it needs ``early_pct < eow_pct``, which a
+    per-account override can break after the queue-wide validator has run.
     """
     f = max(0.0, min(1.0, eow_window_fraction))
     b = 1.0 - f
@@ -175,29 +183,14 @@ def elapsed_for_target_pct(
 
     if f == 1.0:
         # All segment B across the full week; curve hits eow_pct at t=1.
-        if eow_pct == 0.0:  # pragma: no cover
-            # Unreachable: ``observed_pct >= eow_pct`` short-circuits at
-            # the top of the function, so eow_pct == 0 + observed_pct > 0
-            # cannot reach this branch. Kept as a defensive guard.
-            return 1.0
         return min(1.0, observed_pct / eow_pct)
 
     if observed_pct <= early_pct:
         # Segment A: observed = (t / B) * early_pct → t = observed * B / early_pct.
-        if early_pct == 0.0:  # pragma: no cover
-            # Unreachable: ``observed_pct <= 0`` short-circuits at the top
-            # so observed_pct <= 0 + early_pct == 0 cannot reach here.
-            # Kept as a defensive guard.
-            return 0.0
         return observed_pct * b / early_pct
 
     # Segment B: observed = early_pct + ((t - B) / f) * (eow_pct - early_pct)
     #          → t = B + f * (observed - early_pct) / (eow_pct - early_pct).
-    if eow_pct == early_pct:  # pragma: no cover
-        # Unreachable: ``observed_pct >= eow_pct`` short-circuits at the
-        # top of the function, so eow_pct == early_pct + observed_pct >
-        # early_pct cannot reach here. Kept as a defensive guard.
-        return 1.0
     return b + f * (observed_pct - early_pct) / (eow_pct - early_pct)
 
 

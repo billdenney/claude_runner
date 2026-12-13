@@ -84,7 +84,6 @@ Expected error format (sample)::
 from __future__ import annotations
 
 import argparse
-import re
 import subprocess
 import sys
 import traceback
@@ -92,8 +91,6 @@ from pathlib import Path
 
 import dedup_canonical_headers as register
 import merge_set
-
-H2_RE = re.compile(r"^## (.+)$", re.M)
 
 
 def fail(message: str) -> int:
@@ -110,8 +107,10 @@ def is_work_tree(repo: Path) -> bool:
 
 def extract_headers(text: str) -> tuple[set[str], set[str]]:
     """The ``##`` headers, and every name the ``###`` headers declare."""
-    heads, _ = register._parse(text.split("\n"))
-    return set(H2_RE.findall(text)), {name for _, names, _ in heads for name in names}
+    lines = text.split("\n")
+    heads, _ = register._parse(lines)
+    sections = {m.group(1) for line in lines if (m := register.SECT2.match(line))}
+    return sections, {name for _, names, _ in heads for name in names}
 
 
 def main(argv: list[str]) -> int:

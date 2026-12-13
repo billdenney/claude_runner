@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 import subprocess
 from decimal import Decimal
@@ -18,6 +19,7 @@ from claude_task_runner.config.schema import (
     TaskCapsSettings,
     WatchdogSettings,
 )
+from claude_task_runner.cron import systemd_unit
 from claude_task_runner.cron.systemd_unit import (
     _SYSTEMD_MAX_UNSIGNED,
     _SYSTEMD_MAX_WHOLE_SECONDS,
@@ -885,7 +887,7 @@ class TestUninstall:
         unit_path.write_text("[Unit]\nDescription=Test\n")
         existed = uninstall(
             unit_path=unit_path,
-            systemctl_executable="/usr/bin/false",  # tolerated failure
+            systemctl_executable="/usr/bin/true",
         )
         assert existed is True
         assert not unit_path.exists()
@@ -894,35 +896,29 @@ class TestUninstall:
         unit_path = tmp_path / f"{UNIT_NAME}.service"
         existed = uninstall(
             unit_path=unit_path,
-            systemctl_executable="/usr/bin/false",
+            systemctl_executable="/usr/bin/true",
         )
         assert existed is False
 
-    def _make_failing_systemctl(self, tmp_path: Path) -> Path:
-        """A fake systemctl that fails (rc=1) and writes to stderr."""
-        p = tmp_path / "systemctl"
-        p.write_text('#!/usr/bin/env bash\necho "Failed to disable unit" 1>&2\nexit 1\n')
-        p.chmod(0o755)
-        return p
-
-    def test_disable_failure_is_logged_not_silent(
+    def test_a_reload_that_exits_non_zero_is_logged_and_the_file_is_still_removed(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """A non-zero rc from ``systemctl --user disable`` must be logged at
-        WARNING — a silent failure would leave the unit enabled/active even
-        though the operator asked to uninstall it (audit finding)."""
+        """The file is already gone, so a reload that fails is something to see, not to stop at."""
         unit_path = tmp_path / f"{UNIT_NAME}.service"
         unit_path.write_text("[Unit]\nDescription=Test\n")
-        binary = self._make_failing_systemctl(tmp_path)
+        binary = tmp_path / "systemctl"
+        binary.write_text(
+            '#!/usr/bin/env bash\nif [ "$2" = daemon-reload ]; then\n'
+            '  echo "Failed to reload" 1>&2\n  exit 1\nfi\n'
+        )
+        binary.chmod(0o755)
         with caplog.at_level("WARNING", logger="claude_task_runner.cron.systemd_unit"):
             existed = uninstall(unit_path=unit_path, systemctl_executable=str(binary))
-        # Tolerant behaviour preserved: the file is still removed.
         assert existed is True
         assert not unit_path.exists()
-        # But the failure is now visible.
-        warnings = [r for r in caplog.records if r.levelname == "WARNING"]
-        assert any("disable" in r.getMessage() for r in warnings)
-        assert any("Failed to disable unit" in r.getMessage() for r in warnings)
+        assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == [
+            f"systemctl uninstall step '{binary} --user daemon-reload' returned 1: Failed to reload"
+        ]
 
     def test_successful_uninstall_logs_nothing(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
@@ -936,6 +932,189 @@ class TestUninstall:
         with caplog.at_level("WARNING", logger="claude_task_runner.cron.systemd_unit"):
             uninstall(unit_path=unit_path, systemctl_executable=str(good))
         assert [r for r in caplog.records if r.levelname == "WARNING"] == []
+
+
+class TestUninstallOrder:
+    """What systemd is told, and what is on disk each time it is told."""
+
+    @staticmethod
+    def _recording_systemctl(tmp_path: Path, unit_path: Path) -> tuple[Path, Path]:
+        log = tmp_path / "calls.log"
+        script = tmp_path / "systemctl"
+        script.write_text(
+            "#!/usr/bin/env bash\n"
+            f'if [ -e "{unit_path}" ]; then seen=present; else seen=absent; fi\n'
+            f'echo "$* unit=$seen" >> "{log}"\n'
+        )
+        script.chmod(0o755)
+        return script, log
+
+    def test_the_reload_comes_after_the_unit_file_is_gone(self, tmp_path: Path) -> None:
+        unit_path = tmp_path / f"{UNIT_NAME}.service"
+        unit_path.write_text("[Unit]\nDescription=Test\n")
+        script, log = self._recording_systemctl(tmp_path, unit_path)
+        assert uninstall(unit_path=unit_path, systemctl_executable=str(script)) is True
+        assert log.read_text().splitlines() == [
+            f"--user disable --now {UNIT_NAME}.service unit=present",
+            "--user daemon-reload unit=absent",
+        ]
+
+    def test_with_no_unit_file_both_steps_still_run(self, tmp_path: Path) -> None:
+        unit_path = tmp_path / f"{UNIT_NAME}.service"
+        script, log = self._recording_systemctl(tmp_path, unit_path)
+        assert uninstall(unit_path=unit_path, systemctl_executable=str(script)) is False
+        assert log.read_text().splitlines() == [
+            f"--user disable --now {UNIT_NAME}.service unit=absent",
+            "--user daemon-reload unit=absent",
+        ]
+
+    def test_a_file_that_cannot_be_removed_still_gets_the_reload_and_the_error(
+        self, tmp_path: Path
+    ) -> None:
+        unit_path = tmp_path / f"{UNIT_NAME}.service"
+        unit_path.mkdir()  # exists, and unlink() refuses a directory
+        script, log = self._recording_systemctl(tmp_path, unit_path)
+        with pytest.raises(OSError):
+            uninstall(unit_path=unit_path, systemctl_executable=str(script))
+        assert log.read_text().splitlines()[-1] == "--user daemon-reload unit=present"
+
+    @staticmethod
+    def _failing_disable(tmp_path: Path, message: str, code: int = 1) -> tuple[Path, Path]:
+        """A systemctl whose ``disable`` exits ``code`` with ``message`` on stderr."""
+        log = tmp_path / "calls.log"
+        script = tmp_path / "systemctl"
+        script.write_text(
+            "#!/usr/bin/env bash\n"
+            f'echo "$*" >> "{log}"\n'
+            'if [ "$2" = disable ]; then\n'
+            f"  echo {shlex.quote(message)} >&2\n"
+            f"  exit {code}\n"
+            "fi\n"
+        )
+        script.chmod(0o755)
+        return script, log
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            f"Failed to disable unit: Unit file {UNIT_NAME}.service does not exist.",
+            f"Failed to disable unit: Unit {UNIT_NAME}.service does not exist",
+            f"Failed to stop {UNIT_NAME}.service: Unit {UNIT_NAME}.service not loaded.",
+        ],
+        ids=["file missing", "unit missing", "not loaded"],
+    )
+    def test_a_unit_systemd_does_not_know_is_not_a_failure(
+        self, tmp_path: Path, message: str
+    ) -> None:
+        unit_path = tmp_path / f"{UNIT_NAME}.service"
+        unit_path.write_text("[Unit]\n")
+        script, log = self._failing_disable(tmp_path, message)
+        assert uninstall(unit_path=unit_path, systemctl_executable=str(script)) is True
+        assert not unit_path.exists()
+        assert log.read_text().splitlines()[-1] == "--user daemon-reload"
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "Failed to connect to user scope bus via local transport: No such file or directory",
+            "Failed to disable unit: Access denied",
+            "Failed to disable unit: Unit other.service does not exist",
+            "",
+        ],
+        ids=["no bus", "access denied", "another unit", "no message"],
+    )
+    def test_any_other_failure_to_disable_is_an_error_that_leaves_everything_in_place(
+        self, tmp_path: Path, message: str
+    ) -> None:
+        unit_path = tmp_path / f"{UNIT_NAME}.service"
+        unit_path.write_text("[Unit]\n")
+        script, log = self._failing_disable(tmp_path, message, code=3)
+        with pytest.raises(SystemdError) as excinfo:
+            uninstall(unit_path=unit_path, systemctl_executable=str(script))
+        assert f"--user disable --now {UNIT_NAME}.service failed with exit 3: {message}" in str(
+            excinfo.value
+        )
+        assert unit_path.exists()
+        assert log.read_text().splitlines() == [f"--user disable --now {UNIT_NAME}.service"]
+
+    def test_a_reload_that_raises_does_not_replace_the_error_of_removing_the_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        unit_path = tmp_path / f"{UNIT_NAME}.service"
+        unit_path.mkdir()  # exists, and unlink() refuses a directory
+        script, _log = self._recording_systemctl(tmp_path, unit_path)
+        real = systemd_unit._run_uninstall_step
+
+        def reload_explodes(argv: list[str]) -> None:
+            if argv[-1] == "daemon-reload":
+                raise OSError("the reload went wrong")
+            real(argv)
+
+        monkeypatch.setattr(systemd_unit, "_run_uninstall_step", reload_explodes)
+        with pytest.raises(OSError) as excinfo:
+            uninstall(unit_path=unit_path, systemctl_executable=str(script))
+        assert isinstance(excinfo.value, IsADirectoryError | PermissionError)
+        assert excinfo.value.__notes__ == [
+            f"{script} --user daemon-reload also failed: OSError('the reload went wrong')"
+        ]
+
+    def test_without_systemctl_the_file_is_still_removed(self, tmp_path: Path) -> None:
+        unit_path = tmp_path / f"{UNIT_NAME}.service"
+        unit_path.write_text("[Unit]\n")
+        assert (
+            uninstall(unit_path=unit_path, systemctl_executable="no-such-systemctl-12345") is True
+        )
+        assert not unit_path.exists()
+
+
+class TestWhatSystemctlSaysInAnotherLanguage:
+    """The wording of systemctl follows the locale; what is matched is read in English.
+
+    Each stub answers in German unless it is run with ``LC_ALL=C``, as the real one does when
+    the user's locale is German."""
+
+    @staticmethod
+    def _german_unless_c(tmp_path: Path, body: str) -> Path:
+        script = tmp_path / "systemctl"
+        script.write_text("#!/usr/bin/env bash\n" + body)
+        script.chmod(0o755)
+        return script
+
+    def test_an_unknown_unit_reads_as_not_installed_whatever_the_users_locale(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("LC_ALL", "de_DE.UTF-8")
+        script = self._german_unless_c(
+            tmp_path,
+            'if [ "$2" = disable ]; then\n'
+            '  if [ "${LC_ALL:-}" = C ]; then\n'
+            f'    echo "Failed to disable unit: Unit file {UNIT_NAME}.service does not exist." >&2\n'
+            "  else\n"
+            f'    echo "Deaktivieren der Unit fehlgeschlagen: Unit-Datei {UNIT_NAME}.service existiert nicht." >&2\n'
+            "  fi\n  exit 1\nfi\n",
+        )
+        unit_path = tmp_path / f"{UNIT_NAME}.service"
+        unit_path.write_text("[Unit]\n")
+        assert uninstall(unit_path=unit_path, systemctl_executable=str(script)) is True
+        assert not unit_path.exists()
+
+    def test_a_unit_that_is_active_reads_as_active(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("LC_ALL", "de_DE.UTF-8")
+        script = self._german_unless_c(
+            tmp_path, 'if [ "${LC_ALL:-}" = C ]; then echo active; else echo aktiv; fi\n'
+        )
+        assert is_unit_active(systemctl_executable=str(script)) is True
+
+    def test_a_running_user_manager_reads_as_running(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("LC_ALL", "de_DE.UTF-8")
+        script = self._german_unless_c(
+            tmp_path, 'if [ "${LC_ALL:-}" = C ]; then echo running; else echo laeuft; fi\n'
+        )
+        assert is_systemd_user_available(systemctl_executable=str(script)) is True
 
 
 class TestIsSystemdUserAvailable:

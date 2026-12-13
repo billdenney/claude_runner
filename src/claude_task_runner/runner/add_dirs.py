@@ -84,15 +84,8 @@ def _detect_paths_in_prompt(prompt: str) -> list[Path]:
     The regex captures candidate substrings; the caller filters them
     to existing directories.
     """
-    seen: set[str] = set()
-    out: list[Path] = []
-    for match in _ABSOLUTE_PATH_RE.finditer(prompt):
-        token = match.group(0).rstrip(".,;:!?)")
-        if token in seen:
-            continue
-        seen.add(token)
-        out.append(Path(token))
-    return out
+    tokens = (match.group(0).rstrip(".,;:!?)") for match in _ABSOLUTE_PATH_RE.finditer(prompt))
+    return [Path(token) for token in dict.fromkeys(tokens)]
 
 
 def resolve_add_dirs(

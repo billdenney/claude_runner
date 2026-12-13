@@ -33,7 +33,7 @@ from claude_task_runner.cron.registry import (
     queues_registry_path,
     register_queue,
 )
-from claude_task_runner.cron.systemd_unit import UnitSettingError
+from claude_task_runner.cron.systemd_unit import SystemdError, UnitSettingError
 from claude_task_runner.supervisor.pidfile import acquire_global_lock
 
 
@@ -279,7 +279,6 @@ def test_install_systemd_aborts_on_no(runner: CliRunner, tmp_path: Path) -> None
 
 
 def test_install_systemd_apply_failure(runner: CliRunner, tmp_path: Path) -> None:
-    from claude_task_runner.cron.systemd_unit import SystemdError
 
     with (
         patch(
@@ -1249,6 +1248,31 @@ def test_uninstall_systemd_unit_present(runner: CliRunner, tmp_path: Path) -> No
         result = runner.invoke(app, ["uninstall", "--yes"])
     assert result.exit_code == 0
     assert "systemd unit removed" in result.stdout
+
+
+def test_uninstall_stops_at_a_systemd_unit_that_cannot_be_disabled(
+    runner: CliRunner, tmp_path: Path
+) -> None:
+    """The unit may still be running: say so, exit non-zero, and leave the cron block alone."""
+    fake_unit = tmp_path / "ctr.service"
+    fake_unit.write_text("", encoding="utf-8")
+    with (
+        patch(
+            "claude_task_runner.cli.install_cmd.systemd_mod.systemd_unit_path",
+            return_value=fake_unit,
+        ),
+        patch(
+            "claude_task_runner.cli.install_cmd.systemd_mod.uninstall",
+            side_effect=systemd_mod.SystemdError("x failed: no bus"),
+        ),
+        patch("claude_task_runner.cli.install_cmd.cron_install.build_uninstall_plan") as cron_plan,
+    ):
+        result = runner.invoke(app, ["uninstall", "--yes"])
+    assert result.exit_code == 2
+    assert "systemd uninstall failed: x failed: no bus" in result.stdout
+    assert "Nothing was removed" in result.stdout
+    assert "systemd unit removed" not in result.stdout
+    cron_plan.assert_not_called()
 
 
 @pytest.mark.parametrize("init_system", ["cron", "systemd"])

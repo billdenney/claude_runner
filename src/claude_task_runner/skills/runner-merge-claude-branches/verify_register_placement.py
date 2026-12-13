@@ -123,7 +123,7 @@ def _read(repo: Path, commit: str, path: str, cache: dict[str, Read]) -> Read | 
     if blob is None:
         return None
     if blob not in cache:
-        text = merge_set.read_file(repo, commit, path) or ""
+        text = merge_set.git(repo, "cat-file", "blob", blob)
         cache[blob] = (parse(text), aliases(text))
     return cache[blob] if any(cache[blob]) else None
 

@@ -36,23 +36,17 @@ INPUT_HOLD_PREFIX = "input hold: "
 REVIEW_HOLD_PREFIX = "review hold: "
 """Starts the ``deferred_reason`` of a task on a review hold."""
 
-_HASH_CHUNK = 1 << 20
-"""Bytes read at a time while hashing a file."""
-
 _NUL_IN_PATH_ERROR = "path contains a NUL byte"
 """The error recorded for an input path that has a NUL byte in it."""
 
 
 def _sha256(path: str) -> tuple[str | None, str | None]:
     """``(hex digest, None)`` of ``path``'s contents, or ``(None, why)``."""
-    digest = hashlib.sha256()
     try:
         with open(path, "rb") as fh:
-            while chunk := fh.read(_HASH_CHUNK):
-                digest.update(chunk)
+            return hashlib.file_digest(fh, "sha256").hexdigest(), None
     except OSError as exc:
         return None, exc.strerror or str(exc)
-    return digest.hexdigest(), None
 
 
 def _stat(path: str) -> tuple[os.stat_result | None, str | None]:

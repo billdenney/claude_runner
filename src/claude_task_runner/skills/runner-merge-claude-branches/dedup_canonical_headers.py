@@ -41,7 +41,9 @@ wording stays and the merge reverts none of it. It carries:
   that is no entry of the keeper's, as written, with its annotation (a
   bare filename when it has none). A field is read whole: the label
   line, the lines that continue it, and its ``-`` or ``*`` sub-bullets,
-  under an inline list too. An entry starts at every backticked ``*.R``
+  under an inline list too; a line that starts in the first column, after a
+  blank line or as a rule, a heading or a list item that is no field, is not
+  part of it but text of the block after it. An entry starts at every backticked ``*.R``
   filename outside parentheses, whatever joins it to the one before
   (``, ``, ``; ``, ``and``, prose); a filename inside an entry's
   parentheses is part of that entry's annotation. A ``(`` that nothing
@@ -212,6 +214,11 @@ def find_dups(lines: list[str], global_unique: bool = False) -> dict[Key, list[i
 
 FIELD = re.compile(r"^- \*\*([^*]+?):\*\*(.*)$")
 SUBITEM = re.compile(r"^\s+[-*] ")
+BREAK = re.compile(r"^(?:#{1,6}\s|[-*+]\s|(?:-{3,}|\*{3,}|_{3,})\s*$)")
+"""A first-column line that ends a field wherever it stands: a heading, a list item
+that is no field, or a thematic break."""
+AFTER_FIELDS = "text after the fields"
+"""The name of the text that follows a field without belonging to it."""
 MODEL = re.compile(r"`([A-Za-z0-9_.\-]+\.R)`")
 EXAMPLES = "Example models"
 ALIASES = "Source aliases"
@@ -298,15 +305,39 @@ def _parse_block(lines: list[str]) -> _Block:
         end -= 1
     preamble: list[str] = []
     fields: list[_Field] = []
+    after_blank = False
     for line in body[:end]:
         match = FIELD.match(line)
         if match:
             fields.append(_Field(match.group(1).strip(), [line]))
+        elif fields and _ends_a_field(line, after_blank) and fields[-1].name != AFTER_FIELDS:
+            fields.append(_Field(AFTER_FIELDS, [line]))
         elif fields:
             fields[-1].lines.append(line)
         else:
             preamble.append(line)
+        after_blank = not line.strip()
     return _Block(lines[0], preamble, fields, body[end:])
+
+
+def _ends_a_field(line: str, after_blank: bool) -> bool:
+    """Whether ``line`` is text after the field before it, not a continuation of it.
+
+    A continuation is indented, or follows its label line directly (a lazily
+    wrapped line). A first-column line after a blank line is a new paragraph,
+    and a heading, a rule or a list item that is no field is never a continuation.
+    """
+    if not line.strip() or line[0].isspace():
+        return False
+    return after_blank or BREAK.match(line) is not None
+
+
+def _end_of_fields(fields: list[_Field]) -> int:
+    """Where a field the block lacks goes: before the text that trails its fields."""
+    end = len(fields)
+    while end > 0 and fields[end - 1].name == AFTER_FIELDS:
+        end -= 1
+    return end
 
 
 @dataclass
@@ -375,7 +406,7 @@ def _prose(piece: str) -> str:
     return LEADING.sub("", CONNECTOR.sub("", piece))
 
 
-def _split_entries(text: str) -> tuple[list[str], list[_Entry]]:
+def _split_entries(text: str, in_bullet: bool = False) -> tuple[list[str], list[_Entry]]:
     """The prose of ``text`` that belongs to no entry, and its entries.
 
     An entry starts at every backticked ``*.R`` filename outside
@@ -384,10 +415,16 @@ def _split_entries(text: str) -> tuple[list[str], list[_Entry]]:
     annotation. An entry's text is the filename and its note: the
     parenthesised annotation that follows it, then any text up to the next
     entry, a ``;`` or the full stop that ends a sentence, outside
-    parentheses and code. It is the same wherever the entry stands: a
-    closing remark after the last entry belongs to the field, not to that
-    entry. The prose is what lies before the first entry, between two and
-    after the last, without the separators.
+    parentheses and code. It is the same wherever the entry stands (but for a
+    ``;`` in a sub-bullet, below): a closing remark after the last entry
+    belongs to the field, not to that entry. The prose is what lies before
+    the first entry, between two and after the last, without the separators.
+
+    In a sub-bullet (``in_bullet``) a ``;`` is punctuation within what the
+    line says about its model, not a boundary: inline it separates an entry
+    from the next clause, but a note cut there would leave the rest of the line
+    as text after the entry, and rewriting the entry with a longer note would
+    copy that text a second time.
     """
     pairs = _pairs(text)
     depth = [0] * (len(text) + 1)
@@ -423,7 +460,9 @@ def _split_entries(text: str) -> tuple[list[str], list[_Entry]]:
         for i in range(end, stop):
             if open_at[i]:
                 continue
-            if text[i] == ";" or (text[i] == "." and SENTENCE_END.match(text, i)):
+            if (text[i] == ";" and not in_bullet) or (
+                text[i] == "." and SENTENCE_END.match(text, i)
+            ):
                 cut = i
                 break
         entries.append(_Entry(match.group(1), CONNECTOR.sub("", text[start:cut]), start, end))
@@ -499,7 +538,7 @@ def _examples(field: _Field) -> _Examples:
     prose: list[str] = []
     entries: list[_Entry] = []
     for n, run in enumerate(runs):
-        found_prose, found = _split_entries(run.text)
+        found_prose, found = _split_entries(run.text, in_bullet=run.bullet)
         prose += found_prose
         for entry in found:
             entry.run = n
@@ -673,7 +712,10 @@ def _carry_examples(keeper: _Block, other: _Block) -> tuple[list[str], list[Diff
         target = mine_fields[0]
     if target is None:
         inline = ", ".join(_as_inline(text) for text, _ in new)
-        keeper.fields.append(_Field(EXAMPLES, [f"- **{EXAMPLES}:** {inline}.{eol}"]))
+        keeper.fields.insert(
+            _end_of_fields(keeper.fields),
+            _Field(EXAMPLES, [f"- **{EXAMPLES}:** {inline}.{eol}"]),
+        )
     else:
         _insert_entries(target, new, eol)
     return models, differences
@@ -700,7 +742,7 @@ def _carry_aliases(keeper: _Block, other: _Block) -> int:
         if target is None:
             target = _Field(ALIASES, [f"- **{ALIASES}:**{_eol(theirs.lines[0])}"])
             at = next((i for i, f in enumerate(keeper.fields) if f.name == EXAMPLES), None)
-            keeper.fields.insert(len(keeper.fields) if at is None else at, target)
+            keeper.fields.insert(_end_of_fields(keeper.fields) if at is None else at, target)
         have = {_norm(item) for f in keeper.named(ALIASES) for item in f.items()}
         new = [item for item in theirs.items() if _norm(item) not in have]
         if new:

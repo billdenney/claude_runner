@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -215,7 +216,10 @@ class TestRefillPass:
         thread.start()
         slots = {"a": DispatchSlot(task_id="a", account="default", started_at=NOW, thread=thread)}
         log.note_turned_back("a")
-        finish.set()
+        # The thread ends only after the pass has begun, so only the pass's own join can
+        # have it ended by the time the dispatch step runs.
+        releaser = threading.Timer(0.2, finish.set)
+        releaser.start()
         seen: dict[str, Any] = {}
 
         def fake_tick(**kw: Any) -> SupervisorSnapshot:
@@ -226,15 +230,20 @@ class TestRefillPass:
 
         monkeypatch.setattr(orch_mod, "tick_dispatch", fake_tick)
         state_path = persist_mod.supervisor_state_path(qd)
-        out = run_refill_pass(
-            _snapshot(),
-            queue_dir=qd,
-            settings=_settings(),
-            clock=FakeClock(NOW),
-            in_flight_slots=slots,
-            turn_backs=log,
-            state_path=state_path,
-        )
+        try:
+            out = run_refill_pass(
+                _snapshot(),
+                queue_dir=qd,
+                settings=_settings(),
+                clock=FakeClock(NOW),
+                in_flight_slots=slots,
+                turn_backs=log,
+                state_path=state_path,
+            )
+        finally:
+            releaser.cancel()
+            finish.set()
+            thread.join()
         assert seen["alive"] is False
         assert seen["in_flight_slots"] is slots
         assert seen["turn_backs"] is log
@@ -247,6 +256,62 @@ class TestRefillPass:
         assert saved is not None
         assert saved.recent_dispatches == expected
         assert not log.refill_requested()
+
+    def test_answer_waits_for_each_requesting_thread_to_end(self) -> None:
+        log = TurnBackLog()
+        finish = threading.Event()
+        thread = threading.Thread(target=finish.wait, args=(5,))
+        thread.start()
+        slots = {"a": DispatchSlot(task_id="a", account="default", started_at=NOW, thread=thread)}
+        log.note_turned_back("a")
+        releaser = threading.Timer(0.1, finish.set)
+        releaser.start()
+        try:
+            answer_refill_requests(log, slots)
+            ended = not thread.is_alive()
+        finally:
+            releaser.cancel()
+            finish.set()
+            thread.join()
+        assert ended
+        assert not log.refill_requested()
+
+    def test_answer_does_not_wait_for_a_thread_that_was_not_asked_about(self) -> None:
+        log = TurnBackLog()
+        finish = threading.Event()
+        thread = threading.Thread(target=finish.wait, args=(5,))
+        thread.start()
+        slots = {"b": DispatchSlot(task_id="b", account="default", started_at=NOW, thread=thread)}
+        log.note_turned_back("a")
+        try:
+            answer_refill_requests(log, slots)
+            still_running = thread.is_alive()
+        finally:
+            finish.set()
+            thread.join()
+        assert still_running
+        assert not log.refill_requested()
+
+    def test_answer_gives_up_on_a_thread_stuck_past_the_join_bound(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(daemon_mod, "REFILL_JOIN_TIMEOUT_S", 0.05)
+        log = TurnBackLog()
+        finish = threading.Event()
+        thread = threading.Thread(target=finish.wait, args=(5,))
+        thread.start()
+        slots = {"a": DispatchSlot(task_id="a", account="default", started_at=NOW, thread=thread)}
+        log.note_turned_back("a")
+        started = time.monotonic()
+        try:
+            answer_refill_requests(log, slots)
+            waited = time.monotonic() - started
+            still_running = thread.is_alive()
+        finally:
+            finish.set()
+            thread.join()
+        assert still_running
+        assert 0.04 <= waited < 2.0
 
     def test_answer_skips_a_task_with_no_slot(self) -> None:
         log = TurnBackLog()

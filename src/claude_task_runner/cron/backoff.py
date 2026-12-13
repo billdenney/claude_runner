@@ -42,6 +42,7 @@ maybe restart → write state).
 from __future__ import annotations
 
 import json
+import logging
 import os
 import tempfile
 from dataclasses import dataclass
@@ -49,11 +50,13 @@ from datetime import datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 
 from claude_task_runner.clock import Clock
 from claude_task_runner.config.schema import WatchdogSettings
 from claude_task_runner.queue.schema import CURRENT_SCHEMA_VERSION
+
+logger = logging.getLogger(__name__)
 
 WATCHDOG_STATE_FILENAME = "watchdog_state.json"
 
@@ -95,11 +98,11 @@ class WatchdogState(BaseModel):
     one queue's restarts never hold back another's. ``None`` in a file
     written before the field existed."""
 
-    recent_restarts: list[datetime] = Field(default_factory=list)
+    recent_restarts: list[AwareDatetime] = Field(default_factory=list)
     """The restarts since the supervisor last stayed up, oldest first,
     none older than 24 h (see :func:`decide`)."""
 
-    transient_config_since: datetime | None = None
+    transient_config_since: AwareDatetime | None = None
     """When the tick first found a configuration file (the queue TOML or an
     account's ``runner-account.toml``) that cannot be read but may come
     back, in the spell that is still going; ``None`` when there is no such
@@ -212,12 +215,31 @@ nothing about a crash loop now. A live crash loop restarts at least once
 every ``restart_backoff_max_s`` plus a tick, far more often than this."""
 
 
+MAX_BACKOFF_EXPONENT = 32
+"""The largest power of two :func:`decide` multiplies the cooldown by (a factor of about 4e9)."""
+
+
 def _forget_stale(state: WatchdogState, *, now: datetime) -> WatchdogState:
-    """Drop the restarts older than :data:`STALE_RESTART_AGE`."""
+    """Drop the restarts older than :data:`STALE_RESTART_AGE`, and any stamped after ``now``.
+
+    A restart cannot be in the future; one is, when the wall clock stepped back after it was
+    recorded (a resumed virtual machine, a time-sync step). Kept, it would hold every later restart
+    back until the clock caught up with it, and make a supervisor that is up look as if it had
+    been up for a negative time.
+    """
     cutoff = now - STALE_RESTART_AGE
-    kept = [t for t in state.recent_restarts if t > cutoff]
+    kept = [t for t in state.recent_restarts if cutoff < t <= now]
     if len(kept) == len(state.recent_restarts):
         return state
+    future = [t for t in state.recent_restarts if t > now]
+    if future:
+        logger.warning(
+            "dropped %d restart stamp(s) later than now (%s), the newest %s: "
+            "the clock stepped back since they were recorded",
+            len(future),
+            now.isoformat(),
+            max(future).isoformat(),
+        )
     return state.model_copy(update={"recent_restarts": kept})
 
 
@@ -307,8 +329,10 @@ def decide(
         # Compute exponential backoff: each crash beyond the threshold
         # doubles the wait, up to ``restart_backoff_max_s``.
         excess = len(state.recent_restarts) - settings.crash_loop_threshold + 1
+        # The exponent is capped: 2 ** 1024 does not convert to a float, and a loop that
+        # restarts that often waits the maximum long before the cap changes the answer.
         backoff_s = min(
-            settings.restart_cooldown_s * (2**excess),
+            settings.restart_cooldown_s * (2 ** min(excess, MAX_BACKOFF_EXPONENT)),
             settings.restart_backoff_max_s,
         )
         last = state.recent_restarts[-1]

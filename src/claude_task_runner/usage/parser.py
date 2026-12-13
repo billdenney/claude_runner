@@ -169,12 +169,10 @@ def _classify_header(header: str | None) -> str:
         return "five_hour"
     if _HEADER_WEEKLY_ALL_RE.match(header):
         return "weekly_all"
+    # A label that reads "all models" in any spelling is _HEADER_WEEKLY_ALL_RE's, tested above.
     weekly_other = _HEADER_WEEKLY_OTHER_RE.match(header)
     if weekly_other is not None:
-        label = weekly_other.group(1).strip()
-        if label.lower() != "all models":
-            return f"weekly_other:{label}"
-        return "weekly_all"
+        return f"weekly_other:{weekly_other.group(1).strip()}"
     return "unknown"
 
 
@@ -205,11 +203,7 @@ class _BlockBuilder:
         # Section header — replaces any pending header. We don't reset
         # pending_pct here because some renders place the header before
         # the bar and others after; the pct slot accumulates either way.
-        if (
-            _HEADER_5H_RE.match(stripped)
-            or _HEADER_WEEKLY_ALL_RE.match(stripped)
-            or _HEADER_WEEKLY_OTHER_RE.match(stripped)
-        ):
+        if _classify_header(stripped) != "unknown":
             self.pending_header = stripped
             return
 

@@ -46,6 +46,13 @@ class TestParseFiveHour:
         result = parse_five_hour("12pm (UTC)", clock)
         assert result == datetime(2026, 5, 4, 12, 0, 0, tzinfo=UTC)
 
+    def test_a_reset_at_this_very_minute_is_the_next_one(self, clock: FakeClock) -> None:
+        """``now`` is 18:00:00; a reset at exactly 6pm has happened, so the next is tomorrow's."""
+        assert parse_five_hour("6:00pm (UTC)", clock) == datetime(2026, 5, 4, 18, 0, tzinfo=UTC)
+
+    def test_a_reset_a_minute_ahead_is_today(self, clock: FakeClock) -> None:
+        assert parse_five_hour("6:01pm (UTC)", clock) == datetime(2026, 5, 3, 18, 1, tzinfo=UTC)
+
     def test_returns_none_on_garbage(self, clock: FakeClock) -> None:
         assert parse_five_hour("not a time", clock) is None
         assert parse_five_hour("", clock) is None
@@ -99,18 +106,22 @@ class TestParseWeekly:
         assert parse_weekly("not a date", clock) is None
         assert parse_weekly("Maybe 4, 3am (UTC)", clock) is None
 
-    def test_feb_29_leap_year_handling(self) -> None:
-        # 2027 is not a leap year; Feb 29 should fall back to Feb 28.
-        clock = FakeClock(datetime(2026, 3, 1, tzinfo=UTC))
-        # We're past Feb 29, 2026 (which exists, since 2024 was leap; 2026 is not!)
-        # In fact Feb 29 2026 doesn't exist either. So this string is malformed.
-        # Use Feb 28 instead and verify behavior.
-        assert parse_weekly("Feb 29, 3am (UTC)", clock) is None
+    @pytest.mark.parametrize(
+        "now", [datetime(2026, 1, 15, tzinfo=UTC), datetime(2026, 3, 1, tzinfo=UTC)]
+    )
+    def test_feb_29_of_a_year_that_has_none_is_none(self, now: datetime) -> None:
+        """2026 has no Feb 29, so the string names no date, before or after Feb."""
+        assert parse_weekly("Feb 29, 3am (UTC)", FakeClock(now)) is None
 
-    def test_year_boundary_fallback(self) -> None:
-        # We're on Mar 1, 2026. "Feb 29" rolls forward to next year.
-        # But Feb 29, 2027 doesn't exist either, so fallback to Feb 28.
-        # Since Feb 29 itself isn't a valid date in 2026, parse returns None
-        # before the rollover logic. Verify that explicitly.
-        clock = FakeClock(datetime(2026, 1, 15, tzinfo=UTC))
-        assert parse_weekly("Feb 29, 3am (UTC)", clock) is None
+    def test_feb_29_in_a_leap_year_that_has_not_come_yet(self) -> None:
+        clock = FakeClock(datetime(2028, 1, 15, tzinfo=UTC))
+        assert parse_weekly("Feb 29, 3am (UTC)", clock) == datetime(2028, 2, 29, 3, 0, tzinfo=UTC)
+
+    def test_feb_29_in_a_leap_year_that_has_passed_falls_to_feb_28_of_the_next(self) -> None:
+        """2029 has no Feb 29: the roll forward keeps the month and takes the 28th."""
+        clock = FakeClock(datetime(2028, 3, 1, tzinfo=UTC))
+        assert parse_weekly("Feb 29, 3am (UTC)", clock) == datetime(2029, 2, 28, 3, 0, tzinfo=UTC)
+
+    def test_a_reset_at_this_very_minute_is_the_next_one(self, clock: FakeClock) -> None:
+        """``now`` is 18:00:00; a reset at exactly 18:00 has happened, so the next is a cycle on."""
+        assert parse_weekly("May 3, 6pm (UTC)", clock) == datetime(2027, 5, 3, 18, 0, tzinfo=UTC)

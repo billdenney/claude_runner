@@ -288,7 +288,7 @@ def compute(
         if is_ancestor(repo, tip, base_sha):
             on_base.append(ref)
             continue
-        merged = tip if is_ancestor(repo, tip, branch_sha) else merge_base(repo, tip, branch_sha)
+        merged = merge_base(repo, tip, branch_sha)  # the tip itself when the branch has all of it
         if merged is None or is_ancestor(repo, merged, base_sha):
             not_merged.append(ref)
             continue

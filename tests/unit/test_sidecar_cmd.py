@@ -183,6 +183,8 @@ class TestAnswer:
             ],
         )
         assert result.exit_code == 0, result.stdout
+        body = json.loads(response_path(queue_dir, "001", 1).read_text())
+        assert [(a["id"], a["value"]) for a in body["answers"]] == [("encoding", "B")]
 
     def test_invalid_json_rejected(self, runner: CliRunner, queue_dir: Path) -> None:
         _seed_request(queue_dir, task_id="001", sequence=1)

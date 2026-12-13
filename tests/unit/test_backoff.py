@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from pydantic import ValidationError
 from claude_task_runner.clock import FakeClock
 from claude_task_runner.config.schema import WatchdogSettings
 from claude_task_runner.cron.backoff import (
+    MAX_BACKOFF_EXPONENT,
     RETIRED_STATE_KEYS,
     STALE_RESTART_AGE,
     WATCHDOG_STATE_FILENAME,
@@ -477,3 +479,141 @@ class TestStateQueue:
                 clock=clock,
             )
             assert out.new_state.queue == tmp_path / "q"
+
+
+class TestAClockThatSteppedBack:
+    """A restart stamped later than now is the clock's, not the supervisor's."""
+
+    def test_a_restart_in_the_future_does_not_hold_back_a_restart(self, clock: FakeClock) -> None:
+        state = WatchdogState(recent_restarts=[clock.now() + timedelta(hours=6)])
+        out = decide(state=state, supervisor_alive=False, settings=_settings(), clock=clock)
+        assert out.verdict is WatchdogVerdict.RESTART
+        assert out.new_state.recent_restarts == [clock.now()]  # this restart, not the future one
+
+    def test_a_restart_in_the_future_is_dropped_while_the_supervisor_is_up(
+        self, clock: FakeClock
+    ) -> None:
+        state = WatchdogState(recent_restarts=[clock.now() + timedelta(seconds=1)])
+        out = decide(state=state, supervisor_alive=True, settings=_settings(), clock=clock)
+        assert out.verdict is WatchdogVerdict.SKIP
+        assert out.new_state.recent_restarts == []
+
+    def test_dropping_future_stamps_is_logged_once_with_their_count_and_the_newest(
+        self, clock: FakeClock, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A clock step is otherwise invisible: the stamps vanish without a trace."""
+        stamps = [
+            clock.now() - timedelta(minutes=5),
+            clock.now() + timedelta(hours=1),
+            clock.now() + timedelta(hours=6),
+            clock.now() + timedelta(hours=2),
+        ]
+        state = WatchdogState(recent_restarts=stamps)
+        with caplog.at_level(logging.DEBUG, logger="claude_task_runner.cron.backoff"):
+            decide(state=state, supervisor_alive=False, settings=_settings(), clock=clock)
+        assert [(r.name, r.levelno, r.getMessage()) for r in caplog.records] == [
+            (
+                "claude_task_runner.cron.backoff",
+                logging.WARNING,
+                f"dropped 3 restart stamp(s) later than now ({clock.now().isoformat()}), "
+                f"the newest {(clock.now() + timedelta(hours=6)).isoformat()}: "
+                "the clock stepped back since they were recorded",
+            )
+        ]
+
+    def test_stamps_that_are_merely_old_or_current_are_not_a_warning(
+        self, clock: FakeClock, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        state = WatchdogState(
+            recent_restarts=[
+                clock.now() - STALE_RESTART_AGE - timedelta(hours=1),
+                clock.now() - timedelta(minutes=5),
+                clock.now(),
+            ]
+        )
+        with caplog.at_level(logging.DEBUG, logger="claude_task_runner.cron.backoff"):
+            decide(state=state, supervisor_alive=False, settings=_settings(), clock=clock)
+        assert caplog.records == []
+
+    def test_a_restart_at_this_very_moment_still_counts_and_so_do_the_ones_before_it(
+        self, clock: FakeClock
+    ) -> None:
+        earlier = clock.now() - timedelta(minutes=5)
+        state = WatchdogState(recent_restarts=[earlier, clock.now()])
+        out = decide(state=state, supervisor_alive=False, settings=_settings(), clock=clock)
+        assert out.verdict is WatchdogVerdict.COOLDOWN
+        assert out.new_state.recent_restarts == [earlier, clock.now()]
+
+
+class TestAVeryLongCrashLoop:
+    def test_a_thousand_restarts_in_a_day_wait_the_maximum_and_do_not_overflow(
+        self, clock: FakeClock
+    ) -> None:
+        """2 ** 1100 is not a float; with a maximum of 60 s a loop that fast is possible."""
+        last = clock.now() - timedelta(seconds=1)
+        restarts = [last - timedelta(seconds=60 * i) for i in range(1100)][::-1]
+        out = decide(
+            state=WatchdogState(recent_restarts=restarts),
+            supervisor_alive=False,
+            settings=_settings(cooldown=30.0, backoff_max=60.0, threshold=5),
+            clock=clock,
+        )
+        assert out.verdict is WatchdogVerdict.BACKOFF
+        assert out.next_check_at == last + timedelta(seconds=60.0)
+
+    @pytest.mark.parametrize("excess", [1, 5, 28, 29, MAX_BACKOFF_EXPONENT + 1, 5000])
+    def test_the_wait_is_cooldown_times_two_to_the_excess_up_to_the_maximum(
+        self, clock: FakeClock, excess: int
+    ) -> None:
+        """The cap on the exponent is above where the maximum the settings allow (ten years)
+        already binds, so it changes no answer; it only keeps the arithmetic finite."""
+        threshold, maximum = 5, 315_360_000.0
+        last = clock.now() - timedelta(seconds=1)
+        restarts = [last - timedelta(microseconds=n) for n in range(threshold + excess - 1)][::-1]
+        out = decide(
+            state=WatchdogState(recent_restarts=restarts),
+            supervisor_alive=False,
+            settings=_settings(cooldown=1.0, backoff_max=maximum, threshold=threshold),
+            clock=clock,
+        )
+        assert out.verdict is WatchdogVerdict.BACKOFF
+        assert out.next_check_at is not None
+        assert (out.next_check_at - last).total_seconds() == pytest.approx(min(2**excess, maximum))
+
+
+class TestATimestampWithNoZone:
+    def test_a_restart_without_a_zone_is_refused_by_the_model(self) -> None:
+        with pytest.raises(ValidationError, match="timezone"):
+            WatchdogState(recent_restarts=[datetime(2026, 10, 1, 11, 59)])
+
+    def test_a_spell_start_without_a_zone_is_refused_by_the_model(self) -> None:
+        with pytest.raises(ValidationError, match="timezone"):
+            WatchdogState(transient_config_since=datetime(2026, 10, 1, 11, 59))
+
+    def test_a_state_file_with_such_a_timestamp_is_a_state_error_not_a_later_crash(
+        self, tmp_path: Path
+    ) -> None:
+        """A naive datetime compared with the clock's aware one raised TypeError on every tick."""
+        path = tmp_path / "watchdog_state.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "schema_version": CURRENT_SCHEMA_VERSION,
+                    "recent_restarts": ["2026-10-01T11:59:00"],
+                }
+            )
+        )
+        with pytest.raises(WatchdogStateError, match="timezone"):
+            load_state(path)
+
+    def test_a_state_file_with_zoned_timestamps_loads(self, tmp_path: Path) -> None:
+        path = tmp_path / "watchdog_state.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "schema_version": CURRENT_SCHEMA_VERSION,
+                    "recent_restarts": ["2026-10-01T11:59:00Z", "2026-10-01T12:00:00+00:00"],
+                }
+            )
+        )
+        assert len(load_state(path).recent_restarts) == 2

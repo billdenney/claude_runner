@@ -15,8 +15,9 @@ check finds that block its own way) and both answer with :class:`Block`:
 * every other line, a heading included, is kept only when the block has it
   word for word.
 
-Within a line, a run of whitespace counts as one space; trailing whitespace
-is ignored, and the indent counts, so a sub-bullet is not its parent bullet.
+Within a line, a run of whitespace counts as one space and the list marker
+``-`` or ``*`` counts as the same marker; trailing whitespace is ignored, and
+the indent counts, so a sub-bullet is not its parent bullet.
 """
 
 from __future__ import annotations
@@ -39,10 +40,15 @@ def _norm(text: str) -> str:
     return " ".join(text.split())
 
 
+BULLET_MARKER = re.compile(r"^[-*]\s+")
+# A list marker, ``- `` or ``* ``: a file may use either, and NEWS.md does.
+
+
 def _line(line: str) -> str:
-    """``line`` with its indent and with every other whitespace run as one space."""
+    """``line`` with its indent, its list marker as ``- `` and every other whitespace run
+    as one space: ``* Add X.`` and ``- Add X.`` are one line, as the NEWS union counts them."""
     body = line.lstrip()
-    return line[: len(line) - len(body)] + _norm(body)
+    return line[: len(line) - len(body)] + _norm(BULLET_MARKER.sub("- ", body, count=1))
 
 
 def field_of(line: str) -> tuple[str, str] | None:

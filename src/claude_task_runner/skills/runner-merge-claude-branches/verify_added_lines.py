@@ -55,6 +55,7 @@ crash.
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 import traceback
 from collections import defaultdict
@@ -177,7 +178,11 @@ class SetAside:
     def has_entry(self, filename: str, note: str) -> bool:
         name = f"`{filename}`"
         bare = _norm(register._bare(note))
-        return any(name in line and bare in line for line in self.lines)
+        if bare:
+            return any(name in line and bare in line for line in self.lines)
+        # An entry with no note has no wording to find. A line that gives the model a note is
+        # that note's, so only a line that names the model and goes no further counts.
+        return any(re.search(re.escape(name) + r"\s*(?:[,;.]|$)", line) for line in self.lines)
 
 
 @dataclass

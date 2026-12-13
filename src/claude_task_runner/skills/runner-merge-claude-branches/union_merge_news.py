@@ -56,11 +56,16 @@ Usage:
     union_merge_news.py --repo REPO --branch BR --base origin/main \
         --pattern 'origin/claude/*' [--extra-ref REF ...] [--file NEWS.md] [--check]
 
-Exit codes: 0 done (or the file is not in the worktree); 1 with --check,
-bullets are missing or a bullet a branch reworded still has its old wording;
-2 it could not run: a bad argument, a --base, --branch or --extra-ref that does
-not resolve, no worktree with --branch checked out, no branch matching
---pattern, an empty merge set, an unreadable base file, a branch that deletes
+A --base that has no NEWS.md is an empty base: the file the branches create is
+rebuilt from their bullets.
+
+Exit codes: 0 done (or the file is not in the worktree); 1 with --check, the
+file is not what the rebuild would write: bullets or other lines of the base
+are missing, a bullet a branch reworded still has its old wording, or it holds
+a bullet that is neither the base's nor a merged branch's; 2 it could not run:
+a bad argument, a --base, --branch or --extra-ref that does not resolve, no
+worktree with --branch checked out, no branch matching --pattern, an empty
+merge set, a base file that exists but cannot be read, a branch that deletes
 more bullets than MAX_DELETIONS allows, or a crash.
 """
 
@@ -130,6 +135,13 @@ def bullets(text: str) -> list[str]:
     """Bullet blocks: a `- ` / `* ` line plus any wrapped continuation lines."""
     lines = text.splitlines()
     return ["\n".join(lines[a:b]).rstrip() for a, b in bullet_spans(lines)]
+
+
+def plain_lines(text: str) -> list[str]:
+    """The non-blank lines outside every bullet: headings and prose, stripped."""
+    lines = text.splitlines()
+    inside = {i for first, end in bullet_spans(lines) for i in range(first, end)}
+    return [line.strip() for i, line in enumerate(lines) if i not in inside and line.strip()]
 
 
 def key(block: str) -> str:
@@ -235,10 +247,10 @@ def main() -> int:
         print(f"{args.file} not present; nothing to do")
         return 0
 
-    base_text = merge_set.read_file(repo, args.base, args.file)
-    if not base_text:
-        print(f"cannot read {args.base}:{args.file}; refusing to rewrite", file=sys.stderr)
-        return 2
+    try:
+        base_text = merge_set.read_file(repo, args.base, args.file) or ""
+    except merge_set.GitError as err:
+        return fail(f"cannot read {args.base}:{args.file}; refusing to rewrite: {err}")
     base_keys = {key(b) for b in bullets(base_text)}
 
     found = merge_set.compute(repo, args.branch, args.base, refs)
@@ -252,6 +264,7 @@ def main() -> int:
     # disagrees is named.
     in_place: dict[str, str | None] = {}
     replacements: set[str] = set()
+    rejected: set[str] = set()
     notes: list[str] = []
     added: list[str] = []
     for member in found.members:
@@ -279,6 +292,8 @@ def main() -> int:
                         f"{member.ref} also changes a bullet another merged branch changed; the"
                         f" first change is kept: {old.splitlines()[0]}"
                     )
+                    if new is not None:
+                        rejected.add(key(new))
                 continue
             in_place[k_old] = new
             if new is not None:
@@ -290,7 +305,7 @@ def main() -> int:
     top: list[str] = []
     for b in added:
         k = key(b)
-        if k not in seen:
+        if k not in seen and k not in rejected:
             seen.add(k)
             top.append(b)
     added = top
@@ -307,15 +322,27 @@ def main() -> int:
     missing_added += [
         new for new in in_place.values() if new is not None and key(new) not in current_keys
     ]
+    # Bullets the merge result has that neither the base nor a merged branch has: a bullet
+    # main deleted that -X theirs brought back, or an older wording of one main changed.
+    dropped = [b for b in current if key(b) not in seen]
+    # The base's other lines (release headings, prose), which a stale copy of the file lacks.
+    current_plain = set(plain_lines(target.read_text(encoding="utf-8")))
+    lost_plain = [line for line in plain_lines(base_text) if line not in current_plain]
 
     print(f"# base bullets: {len(base_keys)}   branch-added: {len(added)}")
     print(f"# base bullets missing from the merge result: {len(lost_from_base)}")
     print(f"# branch bullets missing from the merge result: {len(missing_added)}")
     print(f"# base bullets a merged branch reworded or deleted: {len(in_place)}")
+    if dropped:
+        print(
+            f"# bullets in the merge result that no merged branch or {args.base} has: {len(dropped)}"
+        )
+    if lost_plain:
+        print(f"# non-bullet lines of {args.base} missing from the merge result: {len(lost_plain)}")
     for note in notes:
         print(f"# NOTE: {note}")
 
-    if not lost_from_base and not missing_added and not stale_in_place:
+    if not (lost_from_base or missing_added or stale_in_place or dropped or lost_plain):
         print("# NEWS.md already complete; nothing to do")
         return 0
     if args.check:
@@ -324,7 +351,6 @@ def main() -> int:
     # Base is authoritative for accumulated history; re-apply every branch bullet.
     # Anything else in the merge result goes: a stale branch's copy brings back
     # bullets main has since reworded or removed. Named, so the drop is not silent.
-    dropped = [b for b in current if key(b) not in seen]
     if dropped:
         print(
             f"# dropping {len(dropped)} bullet(s) that are neither on {args.base} nor added by a"
