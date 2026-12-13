@@ -205,11 +205,7 @@ class _BlockBuilder:
         # Section header — replaces any pending header. We don't reset
         # pending_pct here because some renders place the header before
         # the bar and others after; the pct slot accumulates either way.
-        if (
-            _HEADER_5H_RE.match(stripped)
-            or _HEADER_WEEKLY_ALL_RE.match(stripped)
-            or _HEADER_WEEKLY_OTHER_RE.match(stripped)
-        ):
+        if _classify_header(stripped) != "unknown":
             self.pending_header = stripped
             return
 
