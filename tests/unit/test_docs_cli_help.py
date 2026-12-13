@@ -730,7 +730,9 @@ class TestGroupHelp:
                 "Install the watchdog for one queue (systemd preferred, cron fallback). "
                 "Installing it for another queue replaces the first."
             ),
-            ("install-skills",): "Install the task-runner skills into ~/.claude/skills/.",
+            ("install-skills",): (
+                "Install the task-runner skills into each account's Claude config directory."
+            ),
             ("usage",): "Usage capture, parse, and drift check.",
         }
         # The bracket and layout gates read these lines too.
@@ -810,9 +812,7 @@ class TestListing:
                 "Reverse ``account pause <name>``; dispatch includes it again."
             ),
             (("install",), "uninstall"): "Remove the watchdog's systemd unit and/or cron block.",
-            (("install-skills",), "list"): (
-                "Show which task-runner skills are in ``~/.claude/skills/``."
-            ),
+            (("install-skills",), "list"): ("Show which task-runner skills are installed."),
             (("queue",), "backfill-working-dir"): (
                 "Fill in a null ``working_dir`` on ``todo/`` tasks."
             ),

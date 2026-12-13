@@ -25,7 +25,7 @@ first.
 For a comprehensive, consistent snapshot in one shell call:
 
 ```bash
-bash /home/bill/.claude/skills/runner-status/snapshot.sh --queue <CWD>
+bash "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/runner-status/snapshot.sh" --queue <CWD>
 ```
 
 The bundled `snapshot.sh` prints, first, **In plain words**, a summary a

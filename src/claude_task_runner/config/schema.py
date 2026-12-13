@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import re
 import zoneinfo
-from typing import Final, Literal
+from typing import Any, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from claude_task_runner.config.duration import DurationParseError, parse_duration
+from claude_task_runner.config.linux_user import capture_refusal
 from claude_task_runner.config.paths import (
     ConfigDirError,
     TaskPathError,
@@ -71,6 +72,11 @@ checks each one.
 MAX_DURATION_MS: Final = MAX_DURATION_S * 1000
 """:data:`MAX_DURATION_S` for the settings counted in milliseconds."""
 
+
+LINUX_USER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.\-]{0,31}\$?")
+"""A Linux user name: what ``useradd`` accepts by default (1 to 32 characters, no
+whitespace, ``/`` or NUL), so a mistyped one fails when the settings load, not at the
+first dispatch as a ``sudo`` the host rejects."""
 
 ACCOUNT_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]{0,63}$")
 """Account names must be filesystem- and CLI-safe.
@@ -762,6 +768,12 @@ class AccountSettings(_StrictModel):
     this account. ``None`` (the default) spawns as the supervisor's
     own user."""
 
+    backend: str = "claude"
+    """Which agent CLI serves this account: a name registered in the
+    ``claude_task_runner.backends`` entry-point group (ADR-0045). A block with
+    no ``backend`` is ``claude``, so every existing queue TOML reads as before.
+    ``config_dir`` is the account's state root as the backend defines it."""
+
     @model_validator(mode="after")
     def _validate_name(self) -> AccountSettings:
         if not ACCOUNT_NAME_RE.match(self.name):
@@ -772,6 +784,12 @@ class AccountSettings(_StrictModel):
             )
         if self.linux_user is not None and not self.linux_user.strip():
             raise ValueError("linux_user must be a non-empty Linux username when set")
+        if self.linux_user is not None and not LINUX_USER_RE.fullmatch(self.linux_user):
+            raise ValueError(
+                f"linux_user {self.linux_user!r} is not a Linux user name: it must match "
+                f"{LINUX_USER_RE.pattern!r} (1 to 32 characters, no spaces, slashes or "
+                "surrounding whitespace)"
+            )
         if self.config_dir:
             try:
                 expand_config_dir(self.config_dir)
@@ -1029,6 +1047,7 @@ class ResolvedAccount(_StrictModel):
     name: str
     config_dir: str
     linux_user: str | None = None
+    backend: str = "claude"
     policy: AccountPolicy = Field(default_factory=AccountPolicy)
 
 
@@ -1140,6 +1159,11 @@ class Settings(_StrictModel):
     worktree_reclaim: WorktreeReclaimSettings = Field(default_factory=WorktreeReclaimSettings)
     """``[worktree_reclaim]`` block — reclaiming finished tasks' git
     worktrees (ADR-0034). Defaulted so pre-existing TOMLs keep parsing."""
+    backends: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    """``[backends.<name>]``: each backend's own settings (ADR-0045), kept as
+    tables until the backend validates its own. ``claude`` keeps the top-level
+    ``[claude]`` table; any other backend an account names must be switched on
+    with ``enabled = true`` here."""
     accounts: list[AccountSettings] = Field(default_factory=list)
     """One or more Claude accounts the supervisor may dispatch through.
 
@@ -1194,6 +1218,69 @@ class Settings(_StrictModel):
         dupes = sorted({n for n in names if names.count(n) > 1})
         if dupes:
             raise ValueError(f"duplicate account names: {dupes}")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_account_backends(self) -> Settings:
+        """Every account names a registered backend, and a backend other than
+        ``claude`` is switched on (ADR-0045).
+
+        ``[backends.<name>]`` for a name nothing registers is a typo and is
+        refused too. An account that uses a backend which is off is the operator
+        forgetting the explicit step that says this queue may use it: ``agy``
+        sends its input to Google.
+        """
+        # Local import: the registry reads entry-point metadata, which a settings
+        # model that never names a backend has no need to touch at import.
+        from claude_task_runner.backends.registry import backend_enabled, backend_names, clashes
+
+        known = backend_names()
+        clashing = clashes()
+        listed = ", ".join(known)
+        for table in self.backends:
+            if table not in known:
+                raise ValueError(
+                    f"[backends.{table}] names no registered backend (is its package "
+                    f"installed?); the backends are: {listed}"
+                )
+            if table in clashing:
+                raise ValueError(f"[backends.{table}]: {clashing[table]}")
+        for acct in self.accounts:
+            if acct.backend not in known:
+                raise ValueError(
+                    f"account {acct.name!r}: backend {acct.backend!r} is not registered "
+                    f"(is its package installed?); the backends are: {listed}"
+                )
+            if acct.backend in clashing:
+                raise ValueError(f"account {acct.name!r}: {clashing[acct.backend]}")
+            if not backend_enabled(self.backends, acct.backend):
+                raise ValueError(
+                    f"account {acct.name!r} uses backend {acct.backend!r}, which is off: "
+                    f"set enabled = true in [backends.{acct.backend}]"
+                )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_the_capture_source_is_not_for_another_users_account(self) -> Settings:
+        """Refuse the TTY capture for an account that runs as another Linux user.
+
+        ``[usage].source`` of ``tty`` or ``api_then_tty`` captures ``claude /usage`` as
+        the supervisor, which for such an account reports the supervisor's own usage under
+        its name (or writes the other user's directory as the supervisor). The API source
+        reads that user's own token and has neither problem. Only the ``claude`` backend
+        reads its usage through ``[usage].source``; another backend has a source of its own.
+        """
+        if self.usage.source == "api":
+            return self
+        for acct in self.accounts:
+            if acct.backend != "claude":
+                continue
+            refusal = capture_refusal(acct.linux_user)
+            if refusal is not None:
+                raise ValueError(
+                    f"account {acct.name!r} runs as {acct.linux_user!r} and "
+                    f"[usage].source = {self.usage.source!r}: {refusal}"
+                )
         return self
 
     @model_validator(mode="after")

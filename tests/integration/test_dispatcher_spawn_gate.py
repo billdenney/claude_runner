@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from claude_task_runner.backends.claude import ClaudeBackend
 from claude_task_runner.clock import RealClock
 from claude_task_runner.config.schema import HookSettings, TaskCapsSettings
 from claude_task_runner.queue.schema import Task, TaskState
@@ -83,6 +84,7 @@ class _RecordingGate(SpawnGate):
 
 def _dispatch(queue_dir: Path, task: Task, *, adopt: bool, gate: SpawnGate) -> DispatchOutcome:
     return dispatch(
+        backend=ClaudeBackend(),
         task=task,
         state=TaskState(task_id=task.id),
         plan=SpawnPlan(

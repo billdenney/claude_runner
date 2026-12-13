@@ -107,6 +107,17 @@ def hold_reason(exc: UnknownEffortLevel) -> str:
     return HOLD_REASON_PREFIX + str(exc)
 
 
+NO_BACKEND_HOLD_PREFIX = "no backend can serve this task: "
+"""Prefix of the ``deferred_reason`` written when the account's backend refuses a
+task for a reason other than its (model, effort) pair: a capability the task needs
+that the backend cannot give, a task field it has no meaning for, a backend that
+cannot be used (ADR-0045). The selector checks the task against every account
+(:func:`backends.routing.hold_reason`) and un-parks it, with the effort hold, only
+once some account may take it, so fixing the configuration releases the task and
+nothing else does."""
+
+
 def is_hold_reason(reason: str | None) -> bool:
-    """True iff ``reason`` is a ``deferred_reason`` :func:`hold_reason` wrote."""
-    return reason is not None and reason.startswith(HOLD_REASON_PREFIX)
+    """True iff ``reason`` is a ``deferred_reason`` :func:`hold_reason` wrote, or
+    one that parks a task its backend refused (:data:`NO_BACKEND_HOLD_PREFIX`)."""
+    return reason is not None and reason.startswith((HOLD_REASON_PREFIX, NO_BACKEND_HOLD_PREFIX))

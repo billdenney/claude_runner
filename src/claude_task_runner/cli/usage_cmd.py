@@ -76,20 +76,35 @@ def _account(ctx: typer.Context) -> AccountSettings:
     With several accounts and no ``--account`` it is a usage error (exit
     2) naming them, rather than a guess: ``[claude].config_dir`` is
     ignored once ``[[accounts]]`` is declared, and the supervisor reads
-    each account from its own ``config_dir``.
+    each account from its own ``config_dir``. The ``usage`` commands read
+    ``claude`` accounts only (ADR-0045): another backend's usage comes from
+    its own source, and its ``config_dir`` is not a Claude config directory.
     """
     settings: Settings = ctx.obj["settings"]
     name: str | None = ctx.obj["account"]
     if name is not None:
-        return _named_account(settings, name)
-    if len(settings.accounts) == 1:
-        return settings.accounts[0]
-    raise typer.BadParameter(
-        f"the queue declares {len(settings.accounts)} accounts ("
-        + ", ".join(a.name for a in settings.accounts)
-        + "); name the one to read with --account",
-        param_hint="'--account'",
-    )
+        account = _named_account(settings, name)
+    elif len(settings.accounts) == 1:
+        account = settings.accounts[0]
+    else:
+        raise typer.BadParameter(
+            f"the queue declares {len(settings.accounts)} accounts ("
+            + ", ".join(a.name for a in settings.accounts)
+            + "); name the one to read with --account",
+            param_hint="'--account'",
+        )
+    return _claude_only(account)
+
+
+def _claude_only(account: AccountSettings) -> AccountSettings:
+    """``account``, or a usage error (exit 2) when it is not a ``claude`` account."""
+    if account.backend != "claude":
+        raise typer.BadParameter(
+            f"account {account.name!r} uses the {account.backend!r} backend; the usage "
+            "commands read claude accounts only",
+            param_hint="'--account'",
+        )
+    return account
 
 
 def _bar(pct: int) -> str:
@@ -149,7 +164,8 @@ def _root(
 def render(ctx: typer.Context) -> None:
     """Print a colored snapshot of the current 5h and 7d windows."""
     settings = ctx.obj["settings"]
-    config_dir = _account(ctx).config_dir
+    account = _account(ctx)
+    config_dir = account.config_dir
     captures_dir: Path = ctx.obj["captures_dir"]
     console = Console()
     clock = RealClock()
@@ -160,6 +176,7 @@ def render(ctx: typer.Context) -> None:
             captures_dir=captures_dir,
             claude_executable=settings.claude.executable,
             claude_config_dir=config_dir,
+            linux_user=account.linux_user,
         )
         reading = parser_mod.parse(raw, clock.now(), clock)
     except UsageCaptureSpawnError as exc:
@@ -212,7 +229,8 @@ def render(ctx: typer.Context) -> None:
 def to_json(ctx: typer.Context) -> None:
     """Print machine-readable JSON of the current windows."""
     settings = ctx.obj["settings"]
-    config_dir = _account(ctx).config_dir
+    account = _account(ctx)
+    config_dir = account.config_dir
     captures_dir: Path = ctx.obj["captures_dir"]
     clock = RealClock()
     try:
@@ -222,6 +240,7 @@ def to_json(ctx: typer.Context) -> None:
             captures_dir=captures_dir,
             claude_executable=settings.claude.executable,
             claude_config_dir=config_dir,
+            linux_user=account.linux_user,
         )
         reading = parser_mod.parse(raw, clock.now(), clock)
     except UsageCaptureSpawnError as exc:
@@ -264,7 +283,8 @@ def healthcheck(ctx: typer.Context) -> None:
       4  unexpected
     """
     settings = ctx.obj["settings"]
-    config_dir = _account(ctx).config_dir
+    account = _account(ctx)
+    config_dir = account.config_dir
     captures_dir: Path = ctx.obj["captures_dir"]
     console = Console()
     clock = RealClock()
@@ -275,6 +295,7 @@ def healthcheck(ctx: typer.Context) -> None:
             captures_dir=captures_dir,
             claude_executable=settings.claude.executable,
             claude_config_dir=config_dir,
+            linux_user=account.linux_user,
         )
         reading = parser_mod.parse(raw, clock.now(), clock)
     except UsageCaptureSpawnError as exc:
@@ -320,7 +341,8 @@ def capture_only(
 ) -> None:
     """Capture raw `claude /usage` output to a file (no parsing)."""
     settings = ctx.obj["settings"]
-    config_dir = _account(ctx).config_dir
+    account = _account(ctx)
+    config_dir = account.config_dir
     captures_dir: Path = ctx.obj["captures_dir"]
     clock = RealClock()
     try:
@@ -330,6 +352,7 @@ def capture_only(
             captures_dir=captures_dir,
             claude_executable=settings.claude.executable,
             claude_config_dir=config_dir,
+            linux_user=account.linux_user,
         )
     except UsageCaptureSpawnError as exc:
         sys.stderr.write(f"spawn error: {exc}\n")
@@ -363,12 +386,14 @@ def whoami(
     confirms which account is being read.
     """
     settings = ctx.obj["settings"]
-    config_dir = _account(ctx).config_dir
+    account = _account(ctx)
+    config_dir = account.config_dir
+    linux_user = account.linux_user
     captures_dir: Path = ctx.obj["captures_dir"]
     console = Console()
 
     if quick:
-        snap = whoami_mod.from_credentials_only(config_dir)
+        snap = whoami_mod.from_credentials_only(config_dir, linux_user)
     else:
         clock = RealClock()
         try:
@@ -378,6 +403,7 @@ def whoami(
                 captures_dir=captures_dir,
                 claude_executable=settings.claude.executable,
                 claude_config_dir=config_dir,
+                linux_user=linux_user,
             )
         except UsageCaptureSpawnError as exc:
             console.print(literal(styled("spawn error:", "bold red"), " ", exc))
@@ -389,9 +415,9 @@ def whoami(
                     f" {exc}\nFalling back to credentials-only identity.",
                 )
             )
-            snap = whoami_mod.from_credentials_only(config_dir)
+            snap = whoami_mod.from_credentials_only(config_dir, linux_user)
         else:
-            snap = whoami_mod.from_capture(raw, config_dir)
+            snap = whoami_mod.from_capture(raw, config_dir, linux_user)
 
     config_label = snap.config_dir or "<default ~/.claude>"
     console.print(literal(styled("Config dir:", "bold"), "      ", config_label))
@@ -427,7 +453,8 @@ def whoami(
 def refresh(ctx: typer.Context) -> None:
     """Refresh the OAuth token of every configured account.
 
-    With ``--account``, only that account's.
+    With ``--account``, only that account's. Accounts of another backend are left out; one
+    named with ``--account`` is a usage error (exit 2).
 
     Each refresh spawns ``claude /usage`` in a PTY against the account's
     ``config_dir``. The TUI's OAuth-backed call rewrites the credentials
@@ -455,8 +482,21 @@ def refresh(ctx: typer.Context) -> None:
     # refresh helper transitively pulls in pexpect via capture.py.
     from claude_task_runner.usage.oauth_refresh import refresh_all_accounts
 
-    # The callback has refused an --account that names no account.
-    accounts = [a for a in settings.accounts if ctx.obj["account"] in (None, a.name)]
+    # The callback has refused an --account that names no account. One that is named and is
+    # not a claude account is refused here, as every other subcommand does: it is not left
+    # out and reported as a success.
+    if ctx.obj["account"] is not None:
+        _claude_only(_named_account(settings, ctx.obj["account"]))
+    accounts = [
+        a
+        for a in settings.accounts
+        if ctx.obj["account"] in (None, a.name) and a.backend == "claude"
+    ]
+    if not accounts:
+        console.print(
+            "[dim]no claude account to refresh (other backends have no OAuth token here)[/]"
+        )
+        return
     results = refresh_all_accounts(
         accounts=accounts,
         settings=settings.usage,

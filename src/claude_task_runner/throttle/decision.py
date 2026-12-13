@@ -23,6 +23,12 @@ Decision order (per ADR-0022):
        (at stop).
      * else → ``DISPATCHING`` at ``max_concurrency``.
 
+A weekly window with no reset time cannot be placed on the curve, so the curve is
+not followed: the account is ``THROTTLED_WEEKLY`` while it has used more than
+``eow_pct`` (the highest the curve ever allows), re-read after ``poll_interval_s``,
+and dispatches below it. A source that reports a used window without its reset time
+is therefore held to the hard cap, not trusted with the whole week.
+
 A reading with no 5-hour window (``reading.five_hour is None``,
 ADR-0038) skips step 2: the 5h thresholds do not apply, so the weekly
 check alone decides between ``THROTTLED_WEEKLY`` and ``DISPATCHING``,
@@ -319,6 +325,11 @@ def decide(
                 resets_at=reading.seven_day.resets_at,
                 weekly_window_s=weekly_window_s,
             )
+    elif float(observed_weekly) > float(policy.week.eow_pct):
+        # No reset time: there is no elapsed fraction to read a target from, so the
+        # only limit that holds whatever the time is the curve's ceiling.
+        weekly_target = float(policy.week.eow_pct)
+        weekly_throttled = True
 
     # ---- 5h band selection ---------------------------------------------
     now_local = _tod.to_local(now, policy.timezone)
@@ -334,10 +345,28 @@ def decide(
     min_wakeup = now + timedelta(seconds=poll_interval_s)
 
     # ---- Decision -------------------------------------------------------
+    if weekly_throttled and reading.seven_day.resets_at is None:
+        assert weekly_target is not None  # set with weekly_throttled
+        return Decision(
+            state=SupervisorState.THROTTLED_WEEKLY,
+            target_concurrency=0,
+            wakeup_at=min_wakeup,
+            message=(
+                f"weekly utilization {observed_weekly}% > hard cap {weekly_target:g}% and the "
+                "reading has no weekly reset time (the curve cannot be followed); "
+                "pausing dispatch until a reading says otherwise"
+            ),
+            target_pct=weekly_target,
+            observed_5h_pct=observed_5h,
+            observed_weekly_pct=observed_weekly,
+            band=band_name,
+            fivehr_slowdown_pct=slow_pct,
+            fivehr_stop_pct=stop_pct,
+        )
     if weekly_throttled:
         # Clamp: never sleep past the next 5h reset, never busy-spin.
         candidate = catch_up_at
-        assert candidate is not None  # weekly_throttled implies resets_at present
+        assert candidate is not None  # a reset time is present: catch_up_at was set above
         if five_hour is not None:
             five_h_reset = _next_5h_reset_wakeup(
                 five_hour, now, window_start_delay_s=window_start_delay_s

@@ -58,6 +58,7 @@ class _AccountLike(Protocol):
 
     name: str
     config_dir: str
+    linux_user: str | None
 
 
 class OAuthRefreshFailed(RuntimeError):
@@ -99,6 +100,7 @@ def refresh_oauth_token(
     captures_dir: Path,
     clock: Clock,
     claude_executable: str = "claude",
+    linux_user: str | None,
 ) -> UsageReading:
     """Spawn ``claude /usage`` non-interactively to refresh the OAuth bearer.
 
@@ -107,15 +109,23 @@ def refresh_oauth_token(
     worked can check the timestamp.
 
     Raises :class:`OAuthRefreshFailed` on capture timeout, spawn
-    error, or format drift. The underlying exception is chained.
+    error, or format drift, and for an account that runs as another Linux user (the
+    capture runs ``claude`` as the supervisor). The underlying exception is chained.
     """
-    src = ClaudeUsageSource(
-        settings,
-        clock,
-        captures_dir=captures_dir,
-        claude_executable=claude_executable,
-        claude_config_dir=config_dir,
-    )
+    try:
+        src = ClaudeUsageSource(
+            settings,
+            clock,
+            captures_dir=captures_dir,
+            claude_executable=claude_executable,
+            claude_config_dir=config_dir,
+            linux_user=linux_user,
+        )
+    except ValueError as exc:
+        raise OAuthRefreshFailed(
+            f"OAuth refresh via TTY /usage capture is not possible for "
+            f"config_dir={config_dir!r}: {exc}"
+        ) from exc
     try:
         return src.read()
     except (UsageCaptureSpawnError, UsageCaptureTimeout, UsageFormatDrift) as exc:
@@ -135,8 +145,8 @@ def refresh_all_accounts(
 ) -> list[RefreshResult]:
     """Refresh every account's OAuth bearer; return per-account results.
 
-    Each ``accounts`` element must expose ``.name`` and ``.config_dir``
-    (this matches :class:`AccountSettings`). Failures on one account
+    Each ``accounts`` element must expose ``.name``, ``.config_dir`` and
+    ``.linux_user`` (this matches :class:`AccountSettings`). Failures on one account
     do NOT stop the others — every account is attempted, and the
     caller decides how to surface the per-account status.
 
@@ -152,6 +162,7 @@ def refresh_all_accounts(
                 captures_dir=captures_dir,
                 clock=clock,
                 claude_executable=claude_executable,
+                linux_user=acct.linux_user,
             )
             results.append(
                 RefreshResult(

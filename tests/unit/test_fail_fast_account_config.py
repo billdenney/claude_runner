@@ -52,7 +52,8 @@ from ._concurrency_fixtures import (
     write_account_cap,
 )
 
-SUPERVISOR_CMD_LOGGER = "claude_task_runner.cli.supervisor_cmd"
+# The usage source is built by the account's backend, which logs the warning.
+SUPERVISOR_CMD_LOGGER = "claude_task_runner.backends.claude"
 
 BAD_TOML = "max_concurrency 5\n"
 PARSE_ERROR = "Expected '=' after a key in a key/value pair (at line 1, column 17)"
@@ -148,7 +149,8 @@ class TestStartRefuses:
         queue = _queue(tmp_path, accounts)
         text = (queue / "claude_runner.toml").read_text(encoding="utf-8")
         (queue / "claude_runner.toml").write_text(
-            text.replace('name = "work"\n', 'name = "work"\nlinux_user = "bill-work"\n'),
+            '[usage]\nsource = "api"\n\n'
+            + text.replace('name = "work"\n', 'name = "work"\nlinux_user = "bill-work"\n'),
             encoding="utf-8",
         )
         with (

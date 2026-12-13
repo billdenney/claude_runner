@@ -1,10 +1,11 @@
-"""Session resume logic — try ``claude --resume <id>`` then fall back to fresh.
+"""Session resume logic — try ``--resume <id>`` then fall back to fresh.
 
 See ADR-0005. The resume path is:
 
-1. If the task has a ``session_id`` AND a session JSONL exists at the
-   conventional Claude Code location, try ``claude --resume <id>`` with
-   a continuation prompt.
+1. If the task has a ``session_id`` AND the backend of the account the attempt
+   is dispatched through says that session exists (for ``claude``, a JSONL
+   under the account's own ``CLAUDE_CONFIG_DIR``), resume it with a
+   continuation prompt.
 2. Every resume attempt, whatever its outcome, increments
    ``TaskState.resume_attempts``. A resume that fails is not retried
    fresh within the same attempt; the next attempt is planned again.
@@ -18,9 +19,10 @@ for the dispatcher. The actual subprocess management is in
 
 from __future__ import annotations
 
+import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
-from pathlib import Path
 
 from claude_task_runner.config.schema import SessionSettings
 from claude_task_runner.queue.schema import Task, TaskState
@@ -60,36 +62,24 @@ class SpawnPlan:
     extra_args: list[str]
 
 
+SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+"""What a conversation id looks like, for every backend: one file name, with no separator, no
+dot at the start and no glob character, so an id is never taken for a path."""
+
+
+def is_session_id(session_id: str) -> bool:
+    """Whether ``session_id`` is a plain id (:data:`SESSION_ID`) and may be looked up as a file."""
+    return SESSION_ID.fullmatch(session_id) is not None
+
+
+class SessionLookupError(RuntimeError):
+    """The place a session would be kept could not be searched. It is not "no session": a
+    resume the runner could not look for must not start the task again from its prompt."""
+
+
 CONTINUATION_PROMPT = "Continue where you left off."
 """The prompt sent on a successful ``--resume`` to nudge the model
 forward without restating the full task."""
-
-
-def session_jsonl_exists(
-    session_id: str,
-    *,
-    claude_projects_dir: Path | None = None,
-) -> bool:
-    """True iff a JSONL for ``session_id`` is found under the projects dir.
-
-    Scans recursively because Claude Code namespaces sessions by
-    project directory; the project dir name is a slug we can't recover
-    from the session id alone.
-    """
-    base = (
-        claude_projects_dir
-        if claude_projects_dir is not None
-        else Path.home() / ".claude" / "projects"
-    )
-    if not base.exists():
-        return False
-    target = f"{session_id}.jsonl"
-    for project_dir in base.iterdir():
-        if not project_dir.is_dir():
-            continue
-        if (project_dir / target).exists():
-            return True
-    return False
 
 
 def plan_next_spawn(
@@ -97,8 +87,8 @@ def plan_next_spawn(
     state: TaskState,
     *,
     settings: SessionSettings,
+    session_exists: Callable[[str], bool],
     extra_args: list[str] | None = None,
-    claude_projects_dir: Path | None = None,
 ) -> SpawnPlan:
     """Decide whether the next attempt resumes or starts fresh.
 
@@ -107,37 +97,35 @@ def plan_next_spawn(
     * No ``state.session_id`` → FRESH.
     * ``state.resume_attempts >= max_resume_attempts`` → FRESH (the
       dispatcher counts every resume attempt, successful or not).
-    * Session JSONL doesn't exist on disk → FRESH.
+    * ``session_exists(state.session_id)`` is false → FRESH.
     * Otherwise → RESUME.
 
     There is no fast fall-through: a ``--resume`` that fails counts
     toward the cap like any other, and the next attempt is planned here.
+
+    ``session_exists`` is the backend's answer, for the account the attempt is
+    dispatched through (:meth:`backends.base.Backend.session_exists`): a session
+    lives where its own account keeps it, and the planner has no default place
+    to look, so a caller cannot leave the account out (ADR-0005, ADR-0045). A backend that
+    cannot tell raises :class:`SessionLookupError` rather than answer no: the attempt is not
+    dispatched, since planning FRESH would throw the session away.
     """
     args = list(extra_args or [])
+    fresh = SpawnPlan(
+        strategy=ResumeStrategy.FRESH,
+        session_id=None,
+        prompt=task.prompt,
+        extra_args=args,
+    )
 
     if not state.session_id:
-        return SpawnPlan(
-            strategy=ResumeStrategy.FRESH,
-            session_id=None,
-            prompt=task.prompt,
-            extra_args=args,
-        )
+        return fresh
 
     if state.resume_attempts >= settings.max_resume_attempts:
-        return SpawnPlan(
-            strategy=ResumeStrategy.FRESH,
-            session_id=None,
-            prompt=task.prompt,
-            extra_args=args,
-        )
+        return fresh
 
-    if not session_jsonl_exists(state.session_id, claude_projects_dir=claude_projects_dir):
-        return SpawnPlan(
-            strategy=ResumeStrategy.FRESH,
-            session_id=None,
-            prompt=task.prompt,
-            extra_args=args,
-        )
+    if not session_exists(state.session_id):
+        return fresh
 
     return SpawnPlan(
         strategy=ResumeStrategy.RESUME,

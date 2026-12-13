@@ -64,6 +64,7 @@ def _make_settings(*, initial: int = 1, max_c: int = 2) -> Any:
         effort_levels=load_defaults()["effort_levels"],
         hooks=SimpleNamespace(),
         failure_classifier=None,
+        backends={},
         claude=SimpleNamespace(executable="claude", config_dir=""),
         dispatch=SimpleNamespace(auto_detect_paths_in_prompt=False),
         accounts=[AccountSettings(name="default", config_dir="")],
@@ -335,25 +336,25 @@ class TestTickConsume:
 
 
 class TestLoadStateOrNone:
-    """``_load_state_or_none`` must distinguish a *missing* state file
+    """``load_state_or_none`` must distinguish a *missing* state file
     (legitimately "no prior state" → ``None``) from a *corrupt* one
     (refuse — surfacing a ``ForceDispatchError`` rather than silently
     treating it as "no prior state", which would re-dispatch a task that
     may already be running or completed)."""
 
     def test_missing_state_returns_none(self, queue_dir: Path) -> None:
-        assert fd_mod._load_state_or_none(queue_dir, "never-dispatched") is None
+        assert fd_mod.load_state_or_none(queue_dir, "never-dispatched") is None
 
     def test_valid_state_round_trips(self, queue_dir: Path) -> None:
         _seed_state(queue_dir, "t1", "failed")
-        state = fd_mod._load_state_or_none(queue_dir, "t1")
+        state = fd_mod.load_state_or_none(queue_dir, "t1")
         assert state is not None
         assert state.status == "failed"
 
     def test_corrupt_state_raises(self, queue_dir: Path) -> None:
         state_path_for(queue_dir, "t1").write_text("not yaml: ][", encoding="utf-8")
         with pytest.raises(fd_mod.ForceDispatchError, match="unreadable/corrupt"):
-            fd_mod._load_state_or_none(queue_dir, "t1")
+            fd_mod.load_state_or_none(queue_dir, "t1")
 
 
 class TestTickConsumeCorruptState:
@@ -446,6 +447,7 @@ def _make_multi_account_settings(queue_dir: Path, *, max_c: int = 2) -> Any:
         effort_levels=load_defaults()["effort_levels"],
         hooks=SimpleNamespace(),
         failure_classifier=None,
+        backends={},
         claude=SimpleNamespace(executable="claude", config_dir=""),
         dispatch=SimpleNamespace(auto_detect_paths_in_prompt=False),
         accounts=[
@@ -919,17 +921,80 @@ class TestForceDispatchCLI:
         assert result.exit_code == 2
         assert "not dispatchable" in result.stdout
 
-    def test_corrupt_state_treated_as_dispatchable(
-        self, queue_dir: Path, runner_cli: CliRunner
+    @pytest.mark.parametrize("supervisor_alive", [False, True], ids=["synchronous", "supervised"])
+    @pytest.mark.parametrize("as_json", [False, True], ids=["human", "json"])
+    def test_a_corrupt_state_is_refused_on_both_paths_and_no_request_is_written(
+        self,
+        queue_dir: Path,
+        runner_cli: CliRunner,
+        monkeypatch: pytest.MonkeyPatch,
+        supervisor_alive: bool,
+        as_json: bool,
     ) -> None:
-        """A corrupt state YAML falls through to current_status=None, which
-        the policy treats as dispatchable. Covers the
-        (QueueIOError, QueueSchemaError) branch at queue_cmd.py:787-788.
-        """
+        """A state file that cannot be read is not "no state": the task may be completed or
+        have a worker. The supervisor refuses the same file, so a request written for it would
+        only be dropped later. Both paths refuse it, with one exit code and one message, against
+        a real corrupt file (nothing is mocked: the loader and the dispatch are the real ones)."""
+        from claude_task_runner.cli import queue_cmd
         from claude_task_runner.cli.queue_cmd import app
 
         _make_task(queue_dir, "t1")
         state_path_for(queue_dir, "t1").write_text("not yaml: ][", encoding="utf-8")
+        monkeypatch.setattr(queue_cmd, "_supervisor_is_alive", lambda qd: supervisor_alive)
+        # No wait: the supervised path polls for the task to start (60 s by default), so a
+        # regression that wrote the request would hang here instead of failing the exit code.
+        args = ["force-dispatch", "t1", "--queue", str(queue_dir), "--wait-seconds", "0"]
+        result = runner_cli.invoke(app, [*args, "--json"] if as_json else args)
+        assert result.exit_code == 2, result.output
+        if as_json:
+            payload = json.loads(result.stdout)
+            assert payload["ok"] is False
+            message = payload["error"]
+        else:
+            assert "force-dispatch failed:" in result.stdout
+            message = " ".join(result.stdout.split())
+        assert "state YAML is unreadable/corrupt" in message
+        if as_json:  # the console wraps a long path in the human form
+            assert str(state_path_for(queue_dir, "t1")) in message
+        # Nothing was written for the supervisor to pick up, and nothing was dispatched.
+        requests = fd_mod.force_dispatch_dir(queue_dir)
+        assert not requests.exists() or list(requests.iterdir()) == []
+        assert not fd_mod.request_path(queue_dir, "t1").exists()
+
+    def test_both_paths_give_the_same_message(
+        self, queue_dir: Path, runner_cli: CliRunner, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from claude_task_runner.cli import queue_cmd
+        from claude_task_runner.cli.queue_cmd import app
+
+        _make_task(queue_dir, "t1")
+        state_path_for(queue_dir, "t1").write_text("not yaml: ][", encoding="utf-8")
+        errors = []
+        for alive in (False, True):
+            monkeypatch.setattr(queue_cmd, "_supervisor_is_alive", lambda qd, alive=alive: alive)
+            result = runner_cli.invoke(
+                app,
+                [
+                    "force-dispatch",
+                    "t1",
+                    "--queue",
+                    str(queue_dir),
+                    "--wait-seconds",
+                    "0",
+                    "--json",
+                ],
+            )
+            assert result.exit_code == 2
+            errors.append(json.loads(result.stdout)["error"])
+        assert errors[0] == errors[1]
+
+    def test_a_missing_state_is_still_dispatchable(
+        self, queue_dir: Path, runner_cli: CliRunner
+    ) -> None:
+        """No state file at all is a task never dispatched, which is what a force is for."""
+        from claude_task_runner.cli.queue_cmd import app
+
+        _make_task(queue_dir, "t1")
         fake_state = TaskState(task_id="t1", status="completed", attempts=1, stop_reason="end_turn")
         with patch(
             "claude_task_runner.cli.queue_cmd.fd_mod.dispatch_synchronously",
@@ -939,8 +1004,7 @@ class TestForceDispatchCLI:
                 app, ["force-dispatch", "t1", "--queue", str(queue_dir), "--json"]
             )
         assert result.exit_code == 0
-        payload = json.loads(result.stdout)
-        assert payload["status"] == "completed"
+        assert json.loads(result.stdout)["status"] == "completed"
 
     def test_synchronous_error_human_output(self, queue_dir: Path, runner_cli: CliRunner) -> None:
         """ForceDispatchError surfaces as a red error line in non-JSON mode."""

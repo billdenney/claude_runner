@@ -22,10 +22,11 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, ClassVar, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from claude_task_runner.capabilities import DEFAULT_CAPABILITIES, Capability, parse_capabilities
 from claude_task_runner.process_signals import PID_T_MAX
 
 CURRENT_SCHEMA_VERSION = 2
@@ -81,6 +82,11 @@ Priority = Literal["low", "normal", "high"]
 class _StrictBase(BaseModel):
     """Forbid unknown keys to surface schema drift early.
 
+    A field named in :attr:`OMIT_AT_DEFAULT` is left out of the YAML the runner writes
+    while it holds its default (:func:`queue.store._model_to_yaml_dict`). A file
+    that only the default says nothing about then reads the same on an older
+    runner, whose strict schema would refuse the key.
+
     ``use_attribute_docstrings`` lifts each field's trailing ``\"\"\"docstring\"\"\"``
     into its ``FieldInfo.description`` so the authoring help (``queue template``)
     and the friendly load-error messages stay in sync with the model with no
@@ -88,6 +94,9 @@ class _StrictBase(BaseModel):
     """
 
     model_config = ConfigDict(extra="forbid", use_attribute_docstrings=True)
+
+    OMIT_AT_DEFAULT: ClassVar[tuple[str, ...]] = ()
+    """The fields the runner writes only when they differ from their default."""
 
 
 class TokenUsage(_StrictBase):
@@ -272,6 +281,8 @@ class Task(_StrictBase):
     validated then so authoring errors surface fast.
     """
 
+    OMIT_AT_DEFAULT: ClassVar[tuple[str, ...]] = ("needs_capabilities",)
+
     schema_version: int = CURRENT_SCHEMA_VERSION
     """Queue schema version; always ``2``."""
     id: str = Field(min_length=1)
@@ -312,6 +323,15 @@ class Task(_StrictBase):
     satisfied. Empty (default) → no mechanical gate; backward compatible
     with task YAMLs that pre-date this field. See ADR-0030 and
     :mod:`claude_task_runner.runner.readiness`."""
+    needs_capabilities: list[Capability] = Field(default_factory=lambda: list(DEFAULT_CAPABILITIES))
+    """What the task needs from the backend that runs it: ``skills`` (the packaged
+    agent skills load) and ``git_guard`` (the forbidden git, gh and glab commands
+    are refused on the worker's shell). The default is both, since every queue
+    task works in a git worktree and may commit and push. A backend that cannot
+    give one is refused the task with a typed reason; it is never run degraded
+    (ADR-0045). ``needs_capabilities: []`` says the task needs neither. A name
+    outside the registry is an error. Not named ``needs`` because ``requires``
+    (above) already holds the readiness gates."""
     allowed_tools: list[str] = Field(default_factory=list)
     """Claude tool names the agent may use (e.g. ``Read``, ``Edit``, ``Write``,
     ``Bash``). Empty = the dispatcher's default tool set."""
@@ -357,6 +377,16 @@ class Task(_StrictBase):
     and defers. Backward compatible with v2 task YAMLs that pre-date
     this field."""
 
+    @field_validator("needs_capabilities", mode="before")
+    @classmethod
+    def _check_capability_names(cls, value: object) -> object:
+        """Read each name through the registry, so an unknown one is
+        :class:`~claude_task_runner.capabilities.UnknownCapability`, which lists
+        the capabilities there are."""
+        if isinstance(value, list):
+            return parse_capabilities(value)
+        return value
+
 
 class TaskState(_StrictBase):
     """Runtime state for one task, persisted under ``state/<id>.yaml``.
@@ -365,12 +395,20 @@ class TaskState(_StrictBase):
     temp-file-rename guard against torn reads (see ``queue.store``).
     """
 
+    OMIT_AT_DEFAULT: ClassVar[tuple[str, ...]] = ("backend",)
+
     schema_version: int = CURRENT_SCHEMA_VERSION
     task_id: str = Field(min_length=1)
     status: TaskStatus = "pending"
     session_id: str | None = None
     """Most recent claude session id this task has run under. Used by
     ``runner.session.plan_next_spawn``."""
+    backend: str | None = None
+    """The backend of the worker last started for this task, so a worker still
+    running when the supervisor restarts is read with the backend that started it,
+    even if its account has been removed since (ADR-0045). ``None`` is ``claude``:
+    the runner started no other backend before that ADR, and a claude-only queue never
+    writes the key."""
     session_account: str | None = None
     """Account name (matches an entry in :class:`AccountSettings`) under
     which the current ``session_id`` was created. The dispatcher must

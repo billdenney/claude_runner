@@ -14,10 +14,13 @@ is wedged. ``doctor``'s ``state_yamls`` check flags them, but nothing
 recovers them at runtime.
 
 This module is the missing layer. It scans the state dir, and for each
-file that fails to parse it moves the file into ``state/.corrupt/``
-(atomic ``os.replace`` within the same filesystem). Because
+file that fails to parse it keeps a copy in ``state/.corrupt/`` and then
+replaces the file with the state the task is left with (below), or removes
+it. The replacement is written, atomically, before the corrupt file is
+retired, so a failure on the way leaves the file for the next scan instead
+of a task that reads as pending with its worker still running. Because
 :func:`queue.store.list_state_files` globs the state dir
-*non-recursively*, a quarantined file disappears from every sweep.
+*non-recursively*, the copy is not seen by any sweep.
 
 With its state file gone, the task reverts to the **no-state == pending**
 baseline (the orchestrator's ``_DISPATCHABLE_STATUSES`` includes
@@ -37,15 +40,20 @@ are read from the head too, and when they name a running worker
 writing the task's stream log), a state parked ``possibly_hung`` with
 that worker on record is written instead
 (:func:`runner.dispatcher.park_live_worker`).
+
+A file whose worker could not be looked for, or whose live worker's state could not be
+written, is **not** retired: it is kept, uncopied, logged at ERROR and dealt with on the
+next scan, since removing it would read as pending with that worker running.
 """
 
 from __future__ import annotations
 
+import contextlib
 import logging
-import os
 import re
+import shutil
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import yaml
@@ -105,9 +113,10 @@ def _salvage_status(raw: str) -> str | None:
     return None
 
 
-_WORKER_FIELDS = frozenset({"pid", "log_path", "last_started_at", "attempts"})
+_WORKER_FIELDS = frozenset({"pid", "log_path", "last_started_at", "attempts", "backend"})
 """Top-level fields read from a corrupt file's head to find a worker that
-may still run."""
+may still run, and to read its stream: ``backend`` names the backend whose
+parser reads the worker's log (ADR-0045), which a parked state must keep."""
 
 
 def _salvage_worker(raw: str) -> dict[str, object]:
@@ -130,8 +139,53 @@ def _salvage_worker(raw: str) -> dict[str, object]:
             TaskState.model_validate({"task_id": "salvage", name: parsed[name]})
         except ValueError:
             continue
-        found[name] = parsed[name]
+        found.setdefault(name, parsed[name])  # the first, as _salvage_status keeps
     return found
+
+
+def salvage_backend(state_path: Path) -> str | None:
+    """The ``backend:`` readable from the head of the unparseable state file at
+    ``state_path``, or ``None`` (none recorded, an unreadable line, no file).
+
+    A state rebuilt for a task whose own file does not parse starts from this, so a
+    worker of a backend other than ``claude`` that is still running is parked with
+    its backend and read with that backend's parser, not ``claude``'s.
+    """
+    try:
+        raw = state_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    found = _salvage_worker(raw).get("backend")
+    return found if isinstance(found, str) else None
+
+
+STUCK_LOG_REPEAT = timedelta(hours=1)
+"""How long a file that cannot be dealt with is logged once and then left quiet, when the
+reason has not changed."""
+
+_STUCK_LOGGED: dict[str, tuple[tuple[str, str, int | None], datetime]] = {}
+"""The state file's path -> what was last logged for it (the kind of reason, the exception's type
+and its errno) and when. A file kept for the next scan is looked at again every tick: it is logged
+at ERROR when it first happens, when that changes, and once per :data:`STUCK_LOG_REPEAT` after
+that. The text of the exception is in the line but not in the key, since a message that carries a
+pid or a counter would be new every time and the throttle would never hold."""
+
+
+def _log_stuck(path: Path, kind: str, exc: BaseException, message: str, when: datetime) -> None:
+    """Log ``message`` (why ``path`` is kept) at ERROR unless this kind of failure was logged for
+    the file within :data:`STUCK_LOG_REPEAT`. A clock that stepped back (``when`` earlier than
+    the last line) makes the line due, so the log is not muted until time catches up."""
+    key = str(path)
+    signature = (kind, type(exc).__name__, exc.errno if isinstance(exc, OSError) else None)
+    kept = _STUCK_LOGGED.get(key)
+    if (
+        kept is not None
+        and kept[0] == signature
+        and timedelta(0) <= when - kept[1] < STUCK_LOG_REPEAT
+    ):
+        return
+    _STUCK_LOGGED[key] = (signature, when)
+    logger.error("%s", message)
 
 
 def _live_worker_state(queue_dir: Path, task_id: str, raw: str) -> TaskState | None:
@@ -156,11 +210,22 @@ def quarantine_corrupt_state_files(
     Returns one :class:`CorruptQuarantineResult` per quarantined file
     (empty when the state dir is clean). Safe to call repeatedly: a
     parseable file is left untouched, and a quarantined file is gone from
-    the next scan. Never raises on a single bad file — a quarantine that
-    itself fails (e.g. a transient ``OSError``) is logged and skipped so
-    one stuck file can't wedge the whole sweep.
+    the next scan. Never raises on a single bad file.
+
+    A copy of the corrupt file is kept in the quarantine dir, and the file is replaced by
+    a rebuilt state (a live worker's, or a finished task's) or removed, so the task reads as
+    pending. **A file is left where it is, uncopied and looked at again on the next scan,
+    when what it holds cannot be dealt with:** the look for its worker failed (it may be
+    running), a worker was found and its state could not be written (the task would read
+    as pending with that worker running), the copy failed, or the file could not be removed.
+    Each is logged at ERROR, and one stuck file does not stop the sweep. A file that stays
+    stuck is logged when it first happens, when the kind of failure changes (the step that
+    failed, the exception's type or its errno), and once an hour after that
+    (:data:`STUCK_LOG_REPEAT`), not on every scan.
     """
-    stamp = (now or datetime.now(UTC)).strftime("%Y%m%dT%H%M%SZ")
+    when = now or datetime.now(UTC)
+    stamp = when.strftime("%Y%m%dT%H%M%SZ")
+    stuck: set[str] = set()
     sdir = state_dir(queue_dir)
     corrupt_dir = sdir / CORRUPT_DIRNAME
     results: list[CorruptQuarantineResult] = []
@@ -184,9 +249,37 @@ def quarantine_corrupt_state_files(
             raw = ""
         salvaged = _salvage_status(raw)
 
-        # Atomic move into the quarantine dir (same filesystem as the
-        # state dir, so os.replace is atomic). A unique suffix avoids
-        # clobbering an earlier quarantine of the same task_id.
+        # What the task is left with is worked out before the corrupt file is touched, and
+        # written before it is retired: a failure on the way leaves the file for the next scan
+        # instead of a task that reads as pending with a worker still running.
+        parked: TaskState | None = None
+        try:
+            parked = _live_worker_state(queue_dir, task_id, raw)
+        except Exception as exc:
+            stuck.add(str(sp))
+            _log_stuck(
+                sp,
+                "look",
+                exc,
+                f"corrupt-state quarantine: could not look for {task_id}'s worker ({exc}); the "
+                "file is kept and looked at again on the next scan",
+                when,
+            )
+            continue
+        rebuilt: TaskState | None = None
+        if parked is not None:
+            rebuilt = parked
+        elif salvaged in _SALVAGE_STATUSES:
+            # A minimal valid state so a finished task is not redone. Run history /
+            # session_id can't be trusted from a corrupt file, so they are dropped.
+            rebuilt = TaskState(
+                task_id=task_id,
+                status="completed",
+                stop_reason=CORRUPT_STOP_REASON,
+            )
+
+        # The corrupt copy is kept in the quarantine dir first (a unique suffix avoids
+        # clobbering an earlier one).
         try:
             corrupt_dir.mkdir(parents=True, exist_ok=True)
             dest = corrupt_dir / f"{task_id}.{stamp}.yaml"
@@ -194,51 +287,62 @@ def quarantine_corrupt_state_files(
             while dest.exists():
                 dest = corrupt_dir / f"{task_id}.{stamp}.{n}.yaml"
                 n += 1
-            os.replace(sp, dest)
+            shutil.copy2(sp, dest)
         except OSError as exc:
-            logger.error(
-                "corrupt-state quarantine: FAILED to move %s (%s); leaving in place",
+            stuck.add(str(sp))
+            _log_stuck(
                 sp,
+                "copy",
                 exc,
+                f"corrupt-state quarantine: FAILED to copy {sp} ({exc}); leaving in place",
+                when,
             )
             continue
 
         preserved: str | None = None
-        parked = _live_worker_state(queue_dir, task_id, raw)
-        if parked is not None:
+        if rebuilt is not None:
             try:
-                write_state_atomic(parked, sp)
-                preserved = parked.status
+                write_state_atomic(rebuilt, sp)  # replaces the corrupt file in one step
+                preserved = rebuilt.status
             except Exception as exc:
+                if parked is not None:
+                    # A worker is running and its state cannot be recorded: removing the file
+                    # would put the task back to pending with the worker still running.
+                    stuck.add(str(sp))
+                    _log_stuck(
+                        sp,
+                        "write",
+                        exc,
+                        f"corrupt-state quarantine: could not write {task_id}'s rebuilt state "
+                        f"({exc}) although its worker pid={parked.pid} runs; the file is kept "
+                        "and looked at again on the next scan",
+                        when,
+                    )
+                    with contextlib.suppress(OSError):
+                        dest.unlink()  # a copy per scan would pile up
+                    continue
                 logger.error(
-                    "corrupt-state quarantine: %s's worker pid=%s still runs but its "
-                    "parked state could not be written (%s); task reverts to pending",
+                    "corrupt-state quarantine: could not write %s's rebuilt state (%s); "
+                    "task reverts to pending",
                     task_id,
-                    parked.pid,
                     exc,
                 )
-        elif salvaged in _SALVAGE_STATUSES:
-            # Rebuild a minimal valid state so a finished task is not
-            # redone. Run history / session_id can't be trusted from a
-            # corrupt file, so they are intentionally dropped.
+        if preserved is None:
             try:
-                write_state_atomic(
-                    TaskState(
-                        task_id=task_id,
-                        status="completed",
-                        stop_reason=CORRUPT_STOP_REASON,
-                    ),
+                sp.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                stuck.add(str(sp))
+                _log_stuck(
                     sp,
-                )
-                preserved = salvaged
-            except Exception as exc:
-                logger.error(
-                    "corrupt-state quarantine: salvaged status=%s for %s but "
-                    "failed to rebuild state (%s); task reverts to pending",
-                    salvaged,
-                    task_id,
+                    "remove",
                     exc,
+                    f"corrupt-state quarantine: copied {sp} to {dest} but could not remove it "
+                    f"({exc}); it will be found again",
+                    when,
                 )
+                continue
 
         logger.warning(
             "corrupt-state quarantine: %s was unparseable (%s); moved to %s; %s",
@@ -260,4 +364,8 @@ def quarantine_corrupt_state_files(
             )
         )
 
+    # A file that is no longer stuck (dealt with, or gone) is forgotten, so a later failure of
+    # the same file is logged as the first.
+    for key in [k for k in _STUCK_LOGGED if Path(k).parent == sdir and k not in stuck]:
+        del _STUCK_LOGGED[key]
     return results

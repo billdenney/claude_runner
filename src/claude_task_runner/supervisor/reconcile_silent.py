@@ -841,7 +841,7 @@ def reconcile_silent_orphans(
     if stuck_loop_detect_fn is None:
         stuck_loop_detect_fn = _detect_stuck_sleep_loop
     if terminate_fn is None:
-        terminate_fn = terminate_worker
+        terminate_fn = reaper_terminate
     if worker_probe_fn is None:
         worker_probe_fn = functools.partial(
             dispatcher_mod.probe_recorded_worker, queue_dir=queue_dir
@@ -931,7 +931,7 @@ def reap_silent_orphans_tick(
     if stuck_loop_detect_fn is None:
         stuck_loop_detect_fn = _detect_stuck_sleep_loop
     if terminate_fn is None:
-        terminate_fn = terminate_worker
+        terminate_fn = reaper_terminate
     if worker_probe_fn is None:
         worker_probe_fn = functools.partial(
             dispatcher_mod.probe_recorded_worker, queue_dir=queue_dir
@@ -1662,7 +1662,14 @@ def _maybe_kill_stuck_sleep_loop(
     )
 
 
-def terminate_worker(pid: int) -> bool:
+def reaper_terminate(pid: int) -> bool:
+    """:func:`terminate_worker` for the silent-orphan reaper, which does not know the
+    account's user and so passes none (a worker run as another user is stopped at its
+    ``sudo`` wrapper only, as :func:`terminate_worker` says)."""
+    return terminate_worker(pid, None)
+
+
+def terminate_worker(pid: int, linux_user: str | None) -> bool:
     """SIGTERM → grace → SIGKILL → post-verify the process group led by
     ``pid``; return ``True`` iff the worker is confirmed gone afterward.
 
@@ -1685,6 +1692,12 @@ def terminate_worker(pid: int) -> bool:
     process until its own process is reaped, so the probe needs no
     identity hints here.
 
+    ``linux_user`` is the account's, for a worker run through ``sudo -n -u <user>``: its
+    group is then also stopped as that user (:func:`runner.dispatcher._stop_group_as_user`).
+    The silent-orphan reaper does not know it, and passes none: a reaper kill of a worker
+    run as another user reaches the ``sudo`` wrapper only, and is reported unconfirmed while
+    the worker lives. The parked-worker duration cap passes it.
+
     Returns ``True`` iff the worker is gone after the sequence, recorded
     as :attr:`ReapResult.sigtermed` so the operator can tell a confirmed
     kill from a could-not-confirm one (EPERM under a Linux-user dispatch,
@@ -1698,7 +1711,9 @@ def terminate_worker(pid: int) -> bool:
         return dispatcher_mod.probe_worker(pid, log_path=None, started_at=None) is WorkerProbe.ALIVE
 
     try:
-        dispatcher_mod._terminate_by_pid(pid, alive=_alive, sleep_fn=time.sleep)
+        dispatcher_mod._terminate_by_pid(
+            pid, alive=_alive, sleep_fn=time.sleep, linux_user=linux_user
+        )
     except Exception as exc:
         logger.warning(
             "silent-orphan reaper: _terminate_by_pid(pid=%s) raised %s; reporting unconfirmed kill",
@@ -1718,6 +1733,7 @@ __all__ = [
     "ReapResult",
     "liveness_verdict",
     "reap_silent_orphans_tick",
+    "reaper_terminate",
     "reconcile_silent_orphans",
     "terminate_worker",
 ]

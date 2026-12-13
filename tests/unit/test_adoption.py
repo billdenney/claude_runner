@@ -892,9 +892,9 @@ def test_finalize_exited_stands_down_for_concurrent_writer(
     )
     real_reparse = dispatcher_mod._reparse_stdout_file
 
-    def _reparse_after_other_writer(path: Path) -> object:
+    def _reparse_after_other_writer(path: Path, *args: object) -> object:
         write_state_atomic(other, state_path_for(queue_dir, "409-race"))
-        return real_reparse(path)
+        return real_reparse(path, *args)  # type: ignore[arg-type]
 
     monkeypatch.setattr(dispatcher_mod, "_reparse_stdout_file", _reparse_after_other_writer)
 

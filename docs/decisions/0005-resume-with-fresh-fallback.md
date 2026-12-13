@@ -68,3 +68,36 @@ step, and it has been removed, along with the never-called
 `fall_through_to_fresh`. The loader rejects a queue TOML that still sets
 the key, with a message saying to delete it. `tests/integration/test_dispatcher.py`
 (`TestResumeAttemptCounting`) pins the behaviour described here.
+
+## Update (2026-12-12)
+
+The session JSONL is looked up under the `CLAUDE_CONFIG_DIR` of the account
+the attempt is dispatched through (`<config_dir>/projects/<proj>/<session_id>.jsonl`,
+`~/.claude` when the account's `config_dir` is empty), as ADR-0024 says a
+session is namespaced. The first step above names only `~/.claude`, and the
+code did the same: `runner.session.plan_next_spawn` took no account, so a
+task on an account with a non-default `config_dir` found no session and
+planned a fresh dispatch every time, and one whose session sat in
+`~/.claude` would have planned a resume that `claude --resume` could not
+honour. `plan_next_spawn` now takes the account's `config_dir` (or the
+`projects` folder itself) and has no default for either, so a caller cannot
+leave the account out. A `config_dir` that cannot be expanded finds no
+session; the dispatch then refuses that directory with its own reason.
+`tests/unit/test_resume_account_dir.py` pins both entry points that plan a
+spawn.
+
+For an account that runs as another Linux user (`linux_user`), dispatch pins the
+worker's `HOME` (`sudo -n -u <user> env HOME=<that user's home> ...`) instead of leaving
+it to `sudo`'s `env_reset`, so where the worker keeps its sessions is where the planner and
+every reader of the account's state look (`config.paths.effective_config_dir` with the
+account's `linux_user`), whatever the sudoers policy keeps of the caller's environment.
+**The TTY usage capture is refused for such an account.** It starts `claude` as the
+supervisor, so it would report the supervisor's own usage under the account's name (an
+empty `config_dir`) or write the other user's directory as the supervisor (a set one), and
+running it through `sudo` is not supported. `[usage].source = "tty"` and `"api_then_tty"`
+are therefore refused when the settings load for an account whose `linux_user` is another
+user, the doctor's `usage_capture_accounts` check fails it for settings that got here
+another way, the TTY source cannot be built for one, and `capture()` raises a spawn error
+for it, which every `usage` subcommand that captures (`render`, `json`, `healthcheck`,
+`capture`, `whoami` without `--quick`, `refresh`) reports. `[usage].source = "api"` reads
+that user's own token and has neither problem. `tests/unit/test_capture_refusal.py` pins it.

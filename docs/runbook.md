@@ -185,6 +185,46 @@ Before a first task completes in the queue, a set
 4. Keep `max_concurrency` only as a deliberate global cap. The warning
    repeats on each reload while it binds.
 
+## An account that runs as another Linux user is not read through the TTY capture
+
+**Symptom:** the settings do not load, with an error that names the account and says the TTY
+usage capture runs claude as the supervisor, not as the account's user; or the doctor's
+`usage_capture_accounts` check FAILs; or `claude-task-runner usage render` (or `json`,
+`healthcheck`, `capture`, `whoami`, `refresh`) says the same for the account.
+
+**Cause:** an account with a `linux_user` other than the supervisor's own runs its workers
+through `sudo -n -u <user>`, but the TTY capture (`[usage].source = "tty"` or
+`"api_then_tty"`) runs `claude /usage` as the supervisor. For an account with an empty
+`config_dir` that reports the supervisor's own usage under the account's name; for one
+with a `config_dir` it prepares and reads another user's directory as the supervisor. The
+runner refuses both rather than throttle on the wrong numbers.
+
+**Fix:** read such an account through the API source, which reads that user's own token:
+`[usage].source = "api"` in the queue's `claude_runner.toml`. The account's token is the
+`oauth-token` file of its `config_dir` (a `claude setup-token` token) or its
+`.credentials.json`. `usage whoami --quick` still works for it; the form that captures does
+not.
+
+## The supervisor acts in another user's home as that user
+
+**Symptom:** a task on an account with a `linux_user` is not dispatched, with `could not ask
+'<user>' whether session <id> is under ...` in the supervisor's log (or `claude-task-runner queue
+force-dispatch` says it), or the dispatch is refused with `cannot prepare <home>/.claude.json
+as '<user>'`; the doctor's `account_sudo` check FAILs naming `sh`; the `accounts` check says
+it `cannot check` the account's directory.
+
+**Cause:** the account's sessions and its `.claude.json` are in that user's home, which the
+supervisor may not be able to enter. It looks for a session with `find`, and reads and
+replaces `.claude.json` (to trust the task's directory), as that user, through `sudo -n -u
+<user> env HOME=<home> sh -c ...`. A `sudoers` rule that lists commands has to allow `sh`
+(and `kill`, for stopping a worker) for the supervisor's user, as `/etc/sudoers.d/` in the
+doctor's remediation does with `NOPASSWD: ALL`. A session that cannot be looked for is not
+taken for "no session": the task keeps it and is not dispatched until the question can be
+asked, since planning from its prompt would discard it.
+
+**Fix:** make `sudo -n -u <user> sh -c 'exit 0'` work for the supervisor's user, then
+`claude-task-runner doctor`.
+
 ## An account file is broken
 
 A broken account file is fatal when the supervisor starts and non-fatal
@@ -576,6 +616,23 @@ that status after its questions are answered, until it runs again.
 2. Walk through them; each click resolves one (no typing needed for the
    common case).
 
+## The doctor says `backends` is out of date
+
+**Symptom:** `claude-task-runner doctor` warns that the installed entry-point
+metadata lacks the built-in backend `claude`.
+
+**Cause:** the package was updated (`git pull` on an editable install, or a copy
+over the installed files) without being reinstalled. Python records a package's
+entry points when it is installed. The runner loads its built-in backends from a
+table that matches `pyproject.toml`, so nothing stops, but a backend that a plugin
+package registers is found only from fresh metadata.
+
+**Steps:**
+1. Reinstall the package the way it was installed: `pipx reinstall
+   claude-task-runner`, or `pip install -e .` in the checkout for an editable
+   install.
+2. Restart the supervisor, and run `claude-task-runner doctor` again.
+
 ## A task stays `deferred`
 
 **Symptom:** `claude-task-runner queue states --status deferred` lists a
@@ -593,6 +650,13 @@ task that does not run.
      task's (model, effort) pair (ADR-0010). Fix the task's model or effort,
      or add the pair to `[effort_levels]` and send the supervisor SIGHUP.
      The task goes back to `pending` on the next tick.
+   - `no backend can serve this task:` — the backend of the account the task was
+     dispatched to cannot give a capability the task needs (`needs_capabilities`,
+     which defaults to `skills` and `git_guard`), and the reason names it and why
+     (ADR-0045). The task is never run without it. Give the capability to the
+     backend, or set `needs_capabilities` in the task file to what it really
+     needs (an empty list for a task that needs neither). It goes back to
+     `pending` on the next tick.
    - `missing dependency:` — the task's `depends_on` names a task id that
      has no task file in `todo/` and whose state is not `completed`,
      `running` or `possibly_hung`, so it can never complete (ADR-0036).

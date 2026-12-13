@@ -63,11 +63,10 @@ import re
 import urllib.error
 import urllib.request
 from datetime import datetime
-from pathlib import Path
 from typing import Any
 
 from claude_task_runner.clock import Clock, utc_from_timestamp
-from claude_task_runner.config.paths import ConfigDirError, expand_config_dir
+from claude_task_runner.config.paths import ConfigDirError, effective_config_dir
 from claude_task_runner.usage.drift import (
     UsageApiAuthExpired,
     UsageApiHeaderMissing,
@@ -191,12 +190,14 @@ class ApiUsageSource:
         clock: Clock,
         *,
         config_dir: str = "",
+        linux_user: str | None = None,
         probe_model: str = DEFAULT_PROBE_MODEL,
         api_url: str = ANTHROPIC_API_URL,
         timeout_s: float = 10.0,
     ) -> None:
         self._clock = clock
         self._config_dir = config_dir
+        self._linux_user = linux_user
         self._probe_model = probe_model
         self._api_url = api_url
         self._timeout_s = timeout_s
@@ -218,7 +219,7 @@ class ApiUsageSource:
             Connection failed, TLS failed, DNS failed, or any non-
             auth HTTP error code.
         """
-        token = _read_oauth_token(self._config_dir)
+        token = _read_oauth_token(self._config_dir, self._linux_user)
         payload = json.dumps(
             {
                 "model": self._probe_model,
@@ -260,7 +261,7 @@ class ApiUsageSource:
         return _headers_to_reading(headers, self._clock.now())
 
 
-def _read_oauth_token(config_dir: str) -> str:
+def _read_oauth_token(config_dir: str, linux_user: str | None = None) -> str:
     """Extract the OAuth bearer for ``config_dir``.
 
     Priority (PR 14):
@@ -279,7 +280,7 @@ def _read_oauth_token(config_dir: str) -> str:
     (recommended) or ``claude /login`` to populate one of the two.
     """
     try:
-        base = expand_config_dir(config_dir) if config_dir else Path.home() / ".claude"
+        base = effective_config_dir(config_dir, linux_user)
     except ConfigDirError as exc:
         raise CredentialsNotFound(str(exc)) from exc
     long_lived = read_long_lived_token(str(base))

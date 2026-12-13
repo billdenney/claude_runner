@@ -48,7 +48,11 @@ config_dir = ""        # LEGACY single-account alias; superseded by [[accounts]]
 # runs up to their sum.
 #
 # Example two-account setup (personal + work; work runs under a separate
-# Linux user for audit clarity):
+# Linux user for audit clarity, so its usage is read through the API source,
+# since the TTY capture runs claude as the supervisor):
+#
+#   [usage]
+#   source = "api"
 #
 #   [[accounts]]
 #   name = "personal"
@@ -108,7 +112,7 @@ config_dir = ""        # LEGACY single-account alias; superseded by [[accounts]]
 #                      of several: TTY cannot recover a revoked token.
 # ---------------------------------------------------------------------------
 [usage]
-source                      = "tty"     # "tty" | "api" | "api_then_tty"
+source                      = "tty"     # "tty" | "api" | "api_then_tty"; "api" for an account with a linux_user
 api_timeout_s               = 10        # per-request HTTP timeout for the API source
 api_probe_model             = "claude-haiku-4-5"  # cheapest model for the probe call
 capture_trust_timeout_s     = 10        # Phase 1: trust prompt vs TUI ready

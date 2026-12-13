@@ -14,6 +14,7 @@ import fcntl
 import json
 import os
 import shutil
+import subprocess
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -319,6 +320,35 @@ def test_check_accounts_no_credentials_warns(settings: Settings, tmp_path: Path)
     result = check_accounts(s)
     assert result.status == CheckStatus.WARN
     assert "no .credentials.json" in result.remediation
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root searches everything")
+def test_check_accounts_a_home_the_supervisor_cannot_search_is_a_fail_naming_it(
+    settings: Settings, tmp_path: Path
+) -> None:
+    """A claude account of another user whose home is mode 0750: reported, not raised, and
+    the other accounts are still checked."""
+    sealed = tmp_path / "sealed"
+    (sealed / ".claude").mkdir(parents=True)
+    ok = tmp_path / "ok"
+    ok.mkdir()
+    (ok / ".credentials.json").write_text("{}")
+    s = _set_accounts(
+        settings,
+        [
+            AccountSettings(name="theirs", config_dir=str(sealed / ".claude")),
+            AccountSettings(name="mine", config_dir=str(ok)),
+        ],
+    )
+    sealed.chmod(0)
+    try:
+        result = check_accounts(s)
+    finally:
+        sealed.chmod(0o755)
+    assert result.status == CheckStatus.FAIL
+    assert "1 of 2 accounts have a missing or unreadable directory" in result.detail
+    assert f"theirs: cannot check {sealed / '.claude'}: " in result.remediation
+    assert "Permission denied" in result.remediation
 
 
 def test_check_accounts_multi_mixed_states(settings: Settings, tmp_path: Path) -> None:
@@ -742,13 +772,51 @@ def test_check_queue_perms_unknown_linux_user(settings: Settings, queue_dir: Pat
             AccountSettings(
                 name="work",
                 config_dir="",
-                linux_user="user-that-does-not-exist-on-any-host",
+                linux_user="no-such-user-on-any-host",
             )
         ],
     )
     result = check_queue_perms_for_linux_users(s, queue_dir)
     assert result.status == CheckStatus.FAIL
     assert "does not exist" in result.remediation
+
+
+@pytest.mark.parametrize(
+    ("mode", "status"),
+    [(0o2750, CheckStatus.FAIL), (0o2770, CheckStatus.PASS), (0o2720, CheckStatus.PASS)],
+    ids=["group-read-only", "group-read-write", "group-write-only"],
+)
+def test_check_queue_perms_wants_the_groups_write_bit(
+    settings: Settings, tmp_path: Path, mode: int, status: CheckStatus
+) -> None:
+    """A queue directory the group can read but not write does not let another account's
+    files be created: only the write bit decides."""
+    import os
+    import pwd
+
+    me = pwd.getpwuid(os.getuid()).pw_name
+    queue = tmp_path / "queue"
+    for sub in (
+        "",
+        "todo",
+        ".claude_task_runner",
+        ".claude_task_runner/state",
+        ".claude_task_runner/sidecar",
+    ):
+        (queue / sub).mkdir(parents=True, exist_ok=True)
+    for path in (
+        queue,
+        queue / "todo",
+        queue / ".claude_task_runner",
+        queue / ".claude_task_runner" / "state",
+        queue / ".claude_task_runner" / "sidecar",
+    ):
+        path.chmod(mode)
+    s = _set_accounts(settings, [AccountSettings(name="work", config_dir="", linux_user=me)])
+    got = check_queue_perms_for_linux_users(s, queue)
+    assert got.status == status, got.remediation
+    if status is CheckStatus.FAIL:
+        assert "not group-writable (mode=0o750)" in got.remediation
 
 
 # ---------------------------------------------------------------------------
@@ -1244,7 +1312,7 @@ def skills_home(tmp_path: Path) -> Iterator[Path]:
     """An empty ``~/.claude/skills/`` in a HOME of this test's own."""
     home = tmp_path / "homedir"
     (home / ".claude" / "skills").mkdir(parents=True)
-    with patch.object(Path, "home", return_value=home):
+    with patch.object(Path, "home", return_value=home), patch.dict(os.environ, {"HOME": str(home)}):
         yield home / ".claude" / "skills"
 
 
@@ -1264,6 +1332,55 @@ def test_check_skills_installed_some_missing(settings: Settings, skills_home: Pa
     assert result.detail == f"{len(SKILL_NAMES)} of {len(SKILL_NAMES)} skills missing or broken"
     assert result.remediation == (
         f"Run `claude-task-runner install-skills --yes`.\nMissing: {', '.join(SKILL_NAMES)}"
+    )
+
+
+def test_check_skills_installed_checks_each_accounts_directory(
+    tmp_path: Path, skills_home: Path
+) -> None:
+    """A worker reads the skills of its own account's config directory: an account
+    on another one is checked there, and each problem names its directory."""
+    other = tmp_path / "claude_personal"
+    path = tmp_path / "claude_runner.toml"
+    path.write_text(f'[[accounts]]\nname = "personal"\nconfig_dir = "{other}"\n')
+    multi = load_settings(path)
+    for name in SKILL_NAMES:
+        make(SkillState.COPIED, skills_home / name)
+    result = check_skills_installed(multi)
+    assert result.status == CheckStatus.WARN
+    assert result.detail == f"{len(SKILL_NAMES)} of {2 * len(SKILL_NAMES)} skills missing or broken"
+    assert result.remediation == (
+        "Run `claude-task-runner install-skills --yes`.\n"
+        "It reads the accounts from the queue in the current directory; from elsewhere, "
+        "add --queue DIR.\n"
+        "Missing: " + ", ".join(f"{other / 'skills'}: {n}" for n in SKILL_NAMES)
+    )
+    (other / "skills").mkdir(parents=True)
+    for name in SKILL_NAMES:
+        make(SkillState.SYMLINKED, other / "skills" / name)
+    result = check_skills_installed(multi)
+    assert result.status == CheckStatus.PASS
+    assert result.detail == (
+        f"all {len(SKILL_NAMES)} task-runner skills present at {skills_home}, {other / 'skills'}"
+    )
+
+
+def test_check_skills_installed_an_account_directory_that_cannot_be_worked_out(
+    tmp_path: Path, skills_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from claude_task_runner.config import linux_user as linux_user_mod
+
+    monkeypatch.setattr(linux_user_mod, "current_username", lambda: "alice")
+    path = tmp_path / "claude_runner.toml"
+    path.write_text(
+        '[usage]\nsource = "api"\n\n'
+        '[[accounts]]\nname = "ghost"\nconfig_dir = ""\nlinux_user = "no-such-user-zz9"\n'
+    )
+    result = check_skills_installed(load_settings(path))
+    assert result.status == CheckStatus.WARN
+    assert result.detail.startswith("cannot work out where the skills belong: account ghost: ")
+    assert (
+        result.remediation == "Fix the account's config_dir or linux_user, then re-run the doctor."
     )
 
 
@@ -1760,6 +1877,15 @@ def test_check_watchdog_cron_queue_behind_an_unsearchable_directory(
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture
+def fresh_install() -> Iterator[None]:
+    """The installed entry-point metadata lists the built-in backends, as a fresh
+    install's does (an editable install from before the entry points were declared
+    lacks them, and the doctor then adds a ``backends`` warning)."""
+    with patch("claude_task_runner.backends.registry.stale_builtins", return_value=[]):
+        yield
+
+
 def test_all_checks_returns_runnable_callables(settings: Settings, queue_dir: Path) -> None:
     checks = list(all_checks(settings, queue_dir))
     # 15 checks as of multi-account PR1 (added accounts, legacy,
@@ -1788,6 +1914,7 @@ _QUEUE_CHECKS = [
 """The checks that read the queue's files, in battery order."""
 
 
+@pytest.mark.usefixtures("fresh_install")
 def test_all_checks_missing_queue_leaves_out_the_queue_checks(
     settings: Settings, tmp_path: Path, watchdog_home: Path
 ) -> None:
@@ -1807,23 +1934,25 @@ def test_all_checks_missing_queue_leaves_out_the_queue_checks(
         "account_policies",
         "dispatch_pct_legacy",
         "account_sudo",
+        "usage_capture_accounts",
         "queue_perms_multi_user",
         "global_lock",
         "queue_layout",
         "skills_installed",
         "watchdog_installed",
     ]
-    assert results[9].status is CheckStatus.FAIL
+    assert results[10].status is CheckStatus.FAIL
     assert not gone.exists()
 
 
+@pytest.mark.usefixtures("fresh_install")
 def test_all_checks_existing_queue_runs_the_queue_checks(
     settings: Settings, queue_dir: Path, tmp_path: Path, watchdog_home: Path
 ) -> None:
     """The contrast to the test above: the same battery plus the queue checks."""
     present = [fn().name for fn in all_checks(settings, queue_dir)]
     missing = [fn().name for fn in all_checks(settings, tmp_path / "gone")]
-    assert present[10:17] == _QUEUE_CHECKS
+    assert present[11:18] == _QUEUE_CHECKS
     assert [name for name in present if name not in _QUEUE_CHECKS] == missing
 
 
@@ -2025,3 +2154,116 @@ def test_check_working_dir_template_no_null_tasks_passes(
     result = check_working_dir_template(s, queue_dir)
     assert result.status == CheckStatus.PASS
     assert "no pending tasks with working_dir: null" in result.detail
+
+
+def test_check_account_sudo_asks_for_every_command_the_supervisor_runs_as_the_user(
+    settings: Settings,
+) -> None:
+    """``sh`` is how the supervisor reads and replaces the user's files: a sudoers rule that
+    lists commands and lacks it is found here, naming the command."""
+    from types import SimpleNamespace
+
+    s = _set_accounts(
+        settings, [AccountSettings(name="work", config_dir="", linux_user="bill-work")]
+    )
+    asked: list[list[str]] = []
+
+    def run(cmd: list[str], **kw: object) -> SimpleNamespace:
+        asked.append(cmd[4:])
+        refuse = cmd[4:6] == ["sh", "-c"]
+        return SimpleNamespace(
+            returncode=1 if refuse else 0, stderr="sudo: command not allowed\n" if refuse else ""
+        )
+
+    with (
+        patch("claude_task_runner.doctor.checks._current_username", return_value="me"),
+        patch("claude_task_runner.doctor.checks.shutil.which", return_value="/usr/bin/sudo"),
+        patch("claude_task_runner.as_user.subprocess.run", run),
+    ):
+        result = check_account_sudo(s)
+    assert [argv[0] for argv in asked] == ["/bin/true", "sh"]  # it stops at the first refused
+    assert result.status == CheckStatus.FAIL
+    assert "sudo -n -u bill-work sh failed (rc=1): sudo: command not allowed" in result.remediation
+
+
+_REAL_RUN = subprocess.run  # kept before a test patches ``subprocess.run`` with a stand-in
+
+
+def _sudo_run_in_place(cmd: list[str], **kw: object) -> object:
+    """``sudo -n -u <user>`` replaced by running the rest here: the wrapper's own script runs."""
+    return _REAL_RUN(
+        cmd[4:], input=kw.get("input"), capture_output=True, text=True, check=False, cwd="/"
+    )
+
+
+def test_check_account_sudo_runs_the_secret_hand_off_and_passes_when_it_works(
+    settings: Settings,
+) -> None:
+    """The account's token reaches the worker on its standard input, through the user's ``sh``:
+    the probe sends a value that way and asks for it back."""
+    s = _set_accounts(
+        settings, [AccountSettings(name="work", config_dir="", linux_user="bill-work")]
+    )
+    with (
+        patch("claude_task_runner.doctor.checks._current_username", return_value="me"),
+        patch("claude_task_runner.doctor.checks.shutil.which", return_value="/usr/bin/sudo"),
+        patch("claude_task_runner.as_user.subprocess.run", _sudo_run_in_place),
+    ):
+        result = check_account_sudo(s)
+    assert result.status == CheckStatus.PASS, result.remediation
+
+
+def test_check_account_sudo_names_the_secret_hand_off_when_it_does_not_arrive(
+    settings: Settings,
+) -> None:
+    from types import SimpleNamespace
+
+    s = _set_accounts(
+        settings, [AccountSettings(name="work", config_dir="", linux_user="bill-work")]
+    )
+
+    def run(cmd: list[str], **kw: object) -> object:
+        if kw.get("input") is not None:  # the hand-off: the value never arrives
+            return SimpleNamespace(returncode=1, stderr="")
+        return _sudo_run_in_place(cmd, **kw)
+
+    with (
+        patch("claude_task_runner.doctor.checks._current_username", return_value="me"),
+        patch("claude_task_runner.doctor.checks.shutil.which", return_value="/usr/bin/sudo"),
+        patch("claude_task_runner.as_user.subprocess.run", run),
+    ):
+        result = check_account_sudo(s)
+    assert result.status == CheckStatus.FAIL
+    assert "sudo -n -u bill-work the secret hand-off failed (rc=1)" in result.remediation
+
+
+def test_check_account_sudo_asks_for_kill_too_and_names_it_when_refused(
+    settings: Settings,
+) -> None:
+    """A worker is stopped as its user with ``kill``: a rule that lacks it turns every cap kill
+    into a task that could not be stopped, which is found here instead."""
+    from types import SimpleNamespace
+
+    s = _set_accounts(
+        settings, [AccountSettings(name="work", config_dir="", linux_user="bill-work")]
+    )
+    asked: list[list[str]] = []
+
+    def run(cmd: list[str], **kw: object) -> object:
+        asked.append(cmd[4:])
+        if cmd[4] == "kill":
+            return SimpleNamespace(returncode=1, stderr="sudo: a terminal is required\n")
+        return _sudo_run_in_place(cmd, **kw)
+
+    with (
+        patch("claude_task_runner.doctor.checks._current_username", return_value="me"),
+        patch("claude_task_runner.doctor.checks.shutil.which", return_value="/usr/bin/sudo"),
+        patch("claude_task_runner.as_user.subprocess.run", run),
+    ):
+        result = check_account_sudo(s)
+    assert [argv[0] for argv in asked] == ["/bin/true", "sh", "sh", "kill"]
+    assert asked[-1] == ["kill", "-l"]
+    assert result.status == CheckStatus.FAIL
+    assert "sudo -n -u bill-work kill failed (rc=1): sudo: a terminal is required" in (
+        result.remediation
+    )

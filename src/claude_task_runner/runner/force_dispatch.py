@@ -53,6 +53,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from claude_task_runner.backends.base import Refusal
+from claude_task_runner.backends.registry import BackendLoadError
+from claude_task_runner.backends.routing import (
+    account_server,
+    backend_of,
+    capability_refusal,
+    model_refusal,
+)
 from claude_task_runner.config.loader import AccountResolution, resolve_accounts
 from claude_task_runner.queue.schema import Task, TaskState
 from claude_task_runner.queue.store import (
@@ -65,9 +73,8 @@ from claude_task_runner.queue.store import (
 from claude_task_runner.runner import dispatcher as dispatcher_mod
 from claude_task_runner.runner import readiness
 from claude_task_runner.runner.account_dispatch import account_in_flight_count, dispatch_headroom
-from claude_task_runner.runner.effort_levels import UnknownEffortLevel, validate_effort
 from claude_task_runner.runner.in_flight import DispatchSlot, to_in_flight_records
-from claude_task_runner.runner.session import plan_next_spawn
+from claude_task_runner.runner.session import SessionLookupError, plan_next_spawn
 from claude_task_runner.runner.spawn_gate import SpawnGate
 from claude_task_runner.supervisor.states import InFlightRecord
 
@@ -116,7 +123,7 @@ def unstarted_reason(queue_dir: Path, task_id: str, *, since: datetime) -> str |
     """Why a dispatch at or after ``since`` could not start ``task_id``'s
     worker (its ``deferred_reason``), or ``None`` when none did."""
     try:
-        state = _load_state_or_none(queue_dir, task_id)
+        state = load_state_or_none(queue_dir, task_id)
     except ForceDispatchError:
         return None
     if (
@@ -224,7 +231,7 @@ def consume_request(queue_dir: Path, task_id: str) -> None:
         path.unlink()
 
 
-def _load_state_or_none(queue_dir: Path, task_id: str) -> TaskState | None:
+def load_state_or_none(queue_dir: Path, task_id: str) -> TaskState | None:
     """Load the task's state YAML, or ``None`` when it legitimately doesn't exist.
 
     A *missing* state file is normal (the task was never dispatched) and
@@ -323,6 +330,7 @@ def _pick_account(
     affined: str | None,
     resolution: AccountResolution,
     in_flight: Sequence[InFlightRecord] = (),
+    settings: Settings | None = None,
 ) -> _AccountPick:
     """Session affinity, then ``task.account`` pinning, then a free account.
 
@@ -338,9 +346,25 @@ def _pick_account(
     every request waits. A session host no longer in ``[[accounts]]`` is
     dropped with the ``queue restart-fresh`` hint (ADR-0024). A pin to an
     unknown account falls through to the unbound choice.
+
+    With ``settings`` and a queue that has an account on a backend other than
+    ``claude`` (ADR-0045), an account that may not take the task (its backend does
+    not serve the model or effort, or cannot give a capability the task needs) is
+    never picked, and an affinity or a pin that names one is declined with the
+    reason; the unbound choice takes the first account that may. Force bypasses
+    throttling and pauses, not eligibility: a request for a task that the first
+    free account's backend would refuse goes to one that serves it.
     """
     by_name = {acct.name: acct for acct in resolution.accounts}
     broken = {b.name: b for b in resolution.broken}
+    serves = account_server(task, settings) if settings is not None else None
+    if serves is not None:
+        # The account the request is bound to: the session's host account, whose session
+        # only it can resume, else the task's pin. A pin is ignored while an affinity holds
+        # (ADR-0024), so it is not asked about then.
+        bound = affined if affined is not None else task.account
+        if bound in by_name and (why := serves(by_name[bound])) is not None:
+            return _AccountPick(None, f"account {bound!r} cannot take this task: {why}")
     if affined is not None:
         if affined in broken:
             return _AccountPick(
@@ -367,10 +391,20 @@ def _pick_account(
     if not by_name:
         return _AccountPick(None, "no account can take tasks")
     in_flight = list(in_flight)
-    for acct in by_name.values():
+    candidates = list(by_name.values())
+    if serves is not None:
+        reasons = {a.name: serves(a) for a in candidates}
+        candidates = [a for a in candidates if reasons[a.name] is None]
+        if not candidates:
+            return _AccountPick(
+                None,
+                "no account can take this task: "
+                + "; ".join(f"{name}: {why}" for name, why in reasons.items()),
+            )
+    for acct in candidates:
         if account_in_flight_count(acct.name, in_flight) < acct.policy.concurrency.max_concurrency:
             return _AccountPick(acct)
-    return _AccountPick(next(iter(by_name.values())))
+    return _AccountPick(candidates[0])
 
 
 def tick_consume(
@@ -444,7 +478,7 @@ def tick_consume(
             continue
 
         try:
-            state = _load_state_or_none(queue_dir, task.id)
+            state = load_state_or_none(queue_dir, task.id)
         except ForceDispatchError as exc:
             # Corrupt state YAML: we cannot tell whether the task is
             # already running/completed, so we must NOT dispatch. Leave
@@ -486,19 +520,19 @@ def tick_consume(
             consume_request(queue_dir, task.id)
             continue
 
-        # Effort gate (ADR-0010). A (model, effort) pair [effort_levels]
-        # rejects is an authoring error, not a throttle, so force does not
-        # override it. Drop the request like the readiness branch below; the
-        # selector parks the task as `deferred` with the same message, and
-        # un-parks it once the task or [effort_levels] is fixed.
-        try:
-            validate_effort(task.model, task.effort, settings.effort_levels)
-        except UnknownEffortLevel as exc:
+        # Effort gate (ADR-0010). A (model, effort) pair that no account's
+        # backend serves (for claude, one [effort_levels] rejects) is an
+        # authoring error, not a throttle, so force does not override it. Drop
+        # the request like the readiness branch below; the selector parks the
+        # task as `deferred` with the same message, and un-parks it once the
+        # task or [effort_levels] is fixed.
+        refusal = model_refusal(task.model, task.effort, settings)
+        if refusal is not None:
             logger.warning(
                 "force-dispatch %s: invalid effort (%s); dropping request — "
                 "force overrides the throttle, not the task's configuration",
                 task.id,
-                exc,
+                refusal.detail,
             )
             consume_request(queue_dir, task.id)
             continue
@@ -560,7 +594,7 @@ def tick_consume(
         #   does not load, say) takes none, forced or not (ADR-0035): a
         #   request bound to one waits.
         affined = state.session_host_account() if state is not None else None
-        pick = _pick_account(task, affined, resolution, in_flight)
+        pick = _pick_account(task, affined, resolution, in_flight, settings)
         if pick.account is None:
             if pick.drop:
                 logger.warning("force-dispatch %s: %s; dropping request", task.id, pick.reason)
@@ -677,7 +711,7 @@ def dispatch_synchronously(
     except Exception as exc:
         raise ForceDispatchError(f"cannot parse task {task_id}: {exc}") from exc
 
-    state = _load_state_or_none(queue_dir, task.id) or TaskState(task_id=task.id)
+    state = load_state_or_none(queue_dir, task.id) or TaskState(task_id=task.id)
     if dispatcher_mod.is_parked_live_worker(state):
         raise ForceDispatchError(parked_worker_message(state))
     if state.status not in FORCE_DISPATCHABLE:
@@ -687,11 +721,10 @@ def dispatch_synchronously(
         raise ForceDispatchError(live_worker_message(live))
 
     # ADR-0010, same reasoning as tick_consume: force overrides the throttle,
-    # not a (model, effort) pair the queue's [effort_levels] rejects.
-    try:
-        validate_effort(task.model, task.effort, settings.effort_levels)
-    except UnknownEffortLevel as exc:
-        raise ForceDispatchError(f"task {task.id} has an invalid effort: {exc}") from exc
+    # not a (model, effort) pair no account's backend serves.
+    refusal = model_refusal(task.model, task.effort, settings)
+    if refusal is not None:
+        raise ForceDispatchError(f"task {task.id} has an invalid effort: {refusal.detail}")
 
     # ADR-0030, same reasoning as tick_consume: force overrides the throttle,
     # not a missing input. Raising (rather than dispatching into a guaranteed
@@ -707,12 +740,39 @@ def dispatch_synchronously(
     # both are set. A session opened on account X is invisible to
     # claude running with account Y's CLAUDE_CONFIG_DIR, so this is
     # a correctness gate, not a policy choice.
-    pick = _pick_account(task, state.session_host_account(), resolve_accounts(settings))
+    pick = _pick_account(
+        task, state.session_host_account(), resolve_accounts(settings), settings=settings
+    )
     if pick.account is None:
         raise ForceDispatchError(f"task {task.id}: {pick.reason}")
     picked = pick.account
 
-    plan = plan_next_spawn(task, state, settings=settings.session)
+    try:
+        backend = backend_of(settings, picked.name)
+    except BackendLoadError as exc:
+        raise ForceDispatchError(f"task {task.id}: {exc}") from exc
+    if backend.name != "claude":
+        # The caller's executable is ``[claude].executable`` (or a test's shim);
+        # another backend is started from its own settings.
+        claude_executable = backend.default_executable(settings)
+    served = backend.resolve_model(task.model, task.effort, settings)
+    if isinstance(served, Refusal):
+        raise ForceDispatchError(f"task {task.id}: {served}")
+    missing = capability_refusal(backend, task, picked.config_dir, settings)
+    if missing is not None:
+        raise ForceDispatchError(f"task {task.id}: {missing}")
+
+    try:
+        plan = plan_next_spawn(
+            task,
+            state,
+            settings=settings.session,
+            session_exists=lambda session_id: backend.session_exists(
+                session_id, picked.config_dir, picked.linux_user
+            ),
+        )
+    except SessionLookupError as exc:
+        raise ForceDispatchError(f"task {task.id}: {exc}") from exc
     outcome = dispatcher_mod.dispatch(
         task=task,
         state=state,
@@ -722,9 +782,14 @@ def dispatch_synchronously(
         settings_caps=settings.task_caps,
         settings_hooks=settings.hooks,
         settings_failure_classifier=settings.failure_classifier,
+        # As the supervisor's dispatch thread passes it: without it a forced dispatch has no
+        # ADR-0033 terminal-close auto-gating and no --add-dir auto-detection from the prompt.
+        settings_dispatch=settings.dispatch,
         claude_executable=claude_executable,
         claude_config_dir=picked.config_dir,
         linux_user=picked.linux_user,
         account=picked.name,
+        backend=backend,
+        resolution=served,
     )
     return outcome.new_state

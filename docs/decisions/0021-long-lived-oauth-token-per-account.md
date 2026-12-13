@@ -108,10 +108,32 @@ clean polls.
   for long-lived accounts.
 - **Backward compatible:** when `<config_dir>/oauth-token` is absent
   the supervisor behaves exactly as PR 13.
-- **Sudo path:** the multi-Linux-user dispatch (PR 3) propagates
-  `CLAUDE_CODE_OAUTH_TOKEN` across the sudo boundary via the
-  explicit `env` wrapper, matching how `CLAUDE_CONFIG_DIR` is
-  already propagated. No new sudo configuration needed.
+- **Sudo path (amended):** the multi-Linux-user dispatch (PR 3) first carried
+  `CLAUDE_CODE_OAUTH_TOKEN` across the sudo boundary in the `env` wrapper's arguments, as it
+  carries `CLAUDE_CONFIG_DIR`. That put the token in `/proc/<pid>/cmdline` of the `sudo`
+  process, which every local user can read for as long as the worker runs (hours). **A
+  secret is never on a command line.** It travels on the worker's standard input:
+  `sudo -n -u <user> env HOME=... CLAUDE_CONFIG_DIR=... sh -c 'IFS= read -r NAME && export
+  NAME && exec "$@"' sh claude ...`, with the token written to the pipe the supervisor opens
+  and closed at once. The user's own `sh` reads it and `exec`s `claude`, so the token is in the
+  environment of the command, which is the user's, and in neither `sudo`'s arguments nor its
+  environment. The command runs with an empty standard input. Chosen over `sudo
+  --preserve-env=NAME` (which needs a sudoers `SETENV` tag, or an `env_keep`, that a rule
+  listing commands does not give, and which behaves differently across `sudo` and `sudo-rs`)
+  and over a file the user reads (a path and a permission to get right, and a token left on
+  disk): it asks `sudo` for one more thing, `sh`, which the supervisor needs anyway. One
+  builder, `config.linux_user.sudo_command`, makes every `sudo` command line. The variables that
+  travel as `NAME=value` arguments of its `env` wrapper are an exact list of names (`HOME`,
+  `TASK_ID`, `CLAUDE_CONFIG_DIR`: paths and an id); any other name is refused with a message
+  saying a secret goes through `secrets=`, because a name does not say what a value is (a
+  substring rule refused `MAX_TOKENS` and let a secret under a harmless name through). The names
+  a secret is handed over under are an exact list too (the token's, and the doctor's probe's),
+  since the user's `sh` exports each one before it runs the command, and a name `sh` or the
+  loader reads (`PATH`, `IFS`, `ENV`, `BASH_ENV`, `CDPATH`, `PS4`, `SHELLOPTS`, `LD_*`,
+  `BASH_FUNC_*`) would change what runs as that user. A backend that needs another name of
+  either kind adds it to the list, in the one place. Tests cover an allowed name, a harmless
+  name that is refused, a token name given as an argument, and each name a shell reads; the
+  doctor's `account_sudo` check runs the hand-off as each user.
 - **Limitation:** when a long-lived token is itself revoked
   (e.g. operator-initiated logout from claude.ai), the supervisor
   still requires an interactive `claude setup-token` cycle to

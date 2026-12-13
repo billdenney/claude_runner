@@ -51,6 +51,7 @@ def test_claude_usage_source_constructor_stores_args(tmp_path: Path) -> None:
         captures_dir=tmp_path / "caps",
         claude_executable="/custom/path/claude",
         claude_config_dir="/home/user/.claude_alt",
+        linux_user=None,
     )
     # Private attributes are intentionally introspected here to confirm
     # they round-trip into capture_mod.capture in the next test.
@@ -81,6 +82,7 @@ def test_claude_usage_source_read_returns_parsed_reading(tmp_path: Path) -> None
             captures_dir=captures_dir,
             claude_executable="claude",
             claude_config_dir="",
+            linux_user=None,
         )
         result = src.read()
 
@@ -105,7 +107,7 @@ def test_claude_usage_source_read_without_a_capture_file(tmp_path: Path) -> None
             return_value=_make_reading(util_5h=33, util_wk=12),
         ),
     ):
-        result = ClaudeUsageSource(settings, clock, captures_dir=tmp_path).read()
+        result = ClaudeUsageSource(settings, clock, captures_dir=tmp_path, linux_user=None).read()
     assert (result.five_hour.utilization_pct, result.capture_path) == (33, None)
 
 
@@ -138,6 +140,7 @@ def test_claude_usage_source_read_propagates_capture_args(tmp_path: Path) -> Non
             captures_dir=captures_dir,
             claude_executable="/custom/claude",
             claude_config_dir="/home/.cdir",
+            linux_user=None,
         )
         src.read()
 

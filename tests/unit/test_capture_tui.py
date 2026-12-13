@@ -589,6 +589,7 @@ def _run_capture(
         captures_dir=tmp_path / "caps",
         claude_executable=sys.executable,
         claude_config_dir=str(config_dir),
+        linux_user=None,
     )
 
 

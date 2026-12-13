@@ -48,6 +48,9 @@ ARGV: dict[tuple[str, ...], tuple[str, ...]] = {
     ("account", "resume"): ("default",),
     ("doctor",): ("--no-check-paths",),
     ("install",): ("--yes",),
+    ("install-skills",): ("--yes",),
+    ("install-skills", "list"): (),
+    ("install-skills", "uninstall"): ("--yes",),
     ("queue", "add"): ("--id", "t1", "--title", "t", "--prompt", "p"),
     ("queue", "backfill-working-dir"): ("--config", CONFIG),
     ("queue", "force-dispatch"): ("t1", "--wait-seconds", "0"),
@@ -113,6 +116,9 @@ OUTCOMES: dict[tuple[str, ...], Outcome] = {
         exact=False,
     ),
     ("install",): Outcome(2, REFUSED),
+    ("install-skills",): Outcome(2, REFUSED),
+    ("install-skills", "list"): Outcome(2, REFUSED),
+    ("install-skills", "uninstall"): Outcome(2, REFUSED),
     ("queue", "add"): Outcome(2, REFUSED),
     ("queue", "backfill-working-dir"): Outcome(2, REFUSED),
     ("queue", "force-dispatch"): Outcome(2, REFUSED),
@@ -329,7 +335,12 @@ class TestMissingQueue:
         queue = tmp_path / "gone" / "queue"
         # effort_levels_cli would otherwise run the machine's own claude.
         silent = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
-        with patch("claude_task_runner.doctor.checks._run_claude_version", return_value=silent):
+        with (
+            patch("claude_task_runner.doctor.checks._run_claude_version", return_value=silent),
+            # A fresh install's metadata lists the built-in backends; an editable
+            # install older than that makes the doctor add a `backends` warning.
+            patch("claude_task_runner.backends.registry.stale_builtins", return_value=[]),
+        ):
             result = _run(("doctor",), queue, tmp_path, "--json")
         assert result.exit_code == 1, result.output
         payload = json.loads(result.stdout)
@@ -342,13 +353,14 @@ class TestMissingQueue:
             "account_policies",
             "dispatch_pct_legacy",
             "account_sudo",
+            "usage_capture_accounts",
             "queue_perms_multi_user",
             "global_lock",
             "queue_layout",
             "skills_installed",
             "watchdog_installed",
         ]
-        assert payload["results"][9] == {
+        assert payload["results"][10] == {
             "name": "queue_layout",
             "status": "fail",
             "detail": f"queue dir is not an existing directory: {queue.resolve()}; "

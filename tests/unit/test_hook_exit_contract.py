@@ -21,6 +21,7 @@ from pathlib import Path
 
 import pytest
 
+from claude_task_runner.backends.claude import ClaudeBackend
 from claude_task_runner.clock import Clock, RealClock
 from claude_task_runner.config.schema import (
     FailureClassifierSettings,
@@ -222,6 +223,7 @@ def _dispatch(
     queue_dir: Path, hook: str, state: TaskState | None = None, *, clock: Clock | None = None
 ) -> DispatchOutcome:
     return dispatcher_mod.dispatch(
+        backend=ClaudeBackend(),
         task=_task(),
         state=state if state is not None else TaskState(task_id="t1"),
         plan=_plan(),

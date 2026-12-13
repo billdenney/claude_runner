@@ -354,7 +354,7 @@ def test_terminate_refuses_a_worker_in_its_own_group(sent: Recorder) -> None:
     process.pid = 4242
     process.returncode = None
     with pytest.raises(dispatcher_mod.TerminateFailed) as exc_info:
-        dispatcher_mod._terminate(process)
+        dispatcher_mod._terminate(process, linux_user=None)
     assert str(exc_info.value) == (
         f"task pid 4242: refusing to send SIGTERM to process group {os.getpgrp()}: "
         "it is this process's own group"
@@ -366,7 +366,7 @@ def test_terminate_refuses_a_worker_in_its_own_group(sent: Recorder) -> None:
 def test_terminate_by_pid_refuses_before_sending_or_polling(sent: Recorder) -> None:
     alive = MagicMock(return_value=True)
     with pytest.raises(UnsafeSignalTarget):
-        dispatcher_mod._terminate_by_pid(1, alive=alive, sleep_fn=lambda _s: None)
+        dispatcher_mod._terminate_by_pid(1, alive=alive, sleep_fn=lambda _s: None, linux_user=None)
     alive.assert_not_called()
     assert sent.calls == []
 

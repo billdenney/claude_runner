@@ -103,6 +103,20 @@ We want the runner to handle it.
   obsolete (the helper does it automatically) but the comment is
   kept as documentation of the underlying flags.
 
+## Another user's file
+
+An account with a `linux_user` other than the supervisor's keeps its `.claude.json` in that
+user's own home, which the supervisor may not be able to enter, and the file is the user's:
+written by the supervisor it would be a mode-0600 file the user cannot read (the dispatcher
+runs the worker as that user). `ensure_initialized` therefore reads and replaces it **as that
+user**, through `sudo -n -u <user>` (`as_user.run_as_user`): `sh` runs `cat` to read, and
+`cat > file.tmp && mv` with `umask 077` to replace it atomically, so the new file is the
+user's, mode 0600. A file that is not there is left for `claude` to create, as for the
+supervisor's own. One that is there and cannot be read or replaced raises
+`ClaudeInitError`, and the dispatch refuses the task with that reason: skipping it would send
+the worker to a trust dialog nobody can answer. This needs `sudo` to let the supervisor run
+`sh` as the user (the doctor's `account_sudo` check asks for it, naming the command).
+
 ## Reversibility
 
 Low. Removing the two call sites in `capture.py` /

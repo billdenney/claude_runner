@@ -20,6 +20,8 @@ requires:
 - kind: sidecar_response
   path: null
   note: null
+needs_capabilities:
+- git_guard
 allowed_tools:
 - Read
 - Edit

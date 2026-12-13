@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 from typer.testing import CliRunner
@@ -32,6 +33,55 @@ class TestPackagedSkillDir:
             path = _packaged_skill_dir(name)
             assert path.exists()
             assert (path / "SKILL.md").exists()
+
+
+class TestPackagedSkillsNameNoUsersHome:
+    """The installer copies a skill as it is, so a path in its text is read by every user."""
+
+    HOME_PREFIXES = ("/home/", "/Users/", "/root/", "C:\\Users")
+
+    FILES: ClassVar[dict[str, int]] = {
+        "agent-bash-patterns": 1,
+        "agent-stop-and-ask": 1,
+        "runner-add-task": 1,
+        "runner-answer-sidecar": 2,
+        "runner-merge-claude-branches": 15,
+        "runner-status": 3,
+        "runner-usage": 1,
+    }
+    """How many files each packaged skill has (a skill added or a file added to one is a
+    change here, so the walk below is known to have found all of them)."""
+
+    @staticmethod
+    def _files(name: str) -> list[Path]:
+        return sorted(
+            p
+            for p in _packaged_skill_dir(name).rglob("*")
+            if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"
+        )
+
+    def test_the_walk_finds_exactly_the_skills_files(self) -> None:
+        assert set(self.FILES) == set(SKILL_NAMES)
+        assert {name: len(self._files(name)) for name in SKILL_NAMES} == self.FILES
+
+    def test_no_packaged_skill_file_names_a_users_home(self) -> None:
+        offenders: list[str] = []
+        for name in SKILL_NAMES:
+            for path in self._files(name):
+                for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                    if any(prefix in line for prefix in self.HOME_PREFIXES):
+                        offenders.append(f"{name}/{path.name}:{number}: {line.strip()[:80]}")
+        assert offenders == [], (
+            "a skill's text must name its directory as ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/..."
+        )
+
+    def test_the_helper_scripts_are_named_relative_to_the_config_dir(self) -> None:
+        for name, helper in (
+            ("runner-status", "snapshot.sh"),
+            ("runner-answer-sidecar", "fetch_all.sh"),
+        ):
+            text = (_packaged_skill_dir(name) / "SKILL.md").read_text(encoding="utf-8")
+            assert f'"${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}/skills/{name}/{helper}"' in text
 
 
 class TestInstall:

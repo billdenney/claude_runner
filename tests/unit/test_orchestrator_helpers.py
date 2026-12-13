@@ -123,6 +123,7 @@ def _make_settings(*, initial: int = 1, max_c: int = 5):
         hooks=SimpleNamespace(),
         failure_classifier=None,
         dispatch=SimpleNamespace(auto_detect_paths_in_prompt=False),
+        backends={},
         claude=SimpleNamespace(config_dir=""),
         accounts=[AccountSettings(name="default", config_dir="")],
     )

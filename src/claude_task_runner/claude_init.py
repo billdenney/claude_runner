@@ -30,10 +30,29 @@ import json
 import logging
 import os
 from pathlib import Path
+from typing import Any
 
-from claude_task_runner.config.paths import expand_config_dir, expand_task_path
+from claude_task_runner.as_user import AsUserError, Runner, run_as_user
+from claude_task_runner.config.linux_user import needs_sudo
+from claude_task_runner.config.paths import effective_config_dir, expand_task_path
 
 logger = logging.getLogger(__name__)
+
+_ABSENT = 3
+"""The status the read script exits with when ``.claude.json`` is not there."""
+
+_READ_SCRIPT = 'if test -f "$1"; then cat -- "$1"; else exit 3; fi'
+_WRITE_SCRIPT = (
+    'set -e; umask 077; trap \'rm -f -- "$1.tmp"\' EXIT; cat > "$1.tmp"; mv -f -- "$1.tmp" "$1"'
+)
+"""What the other user's shell runs: the new content comes on stdin and replaces the file
+whole (mode 0600, the user's own), so a reader sees the old file or the new one."""
+
+
+class ClaudeInitError(RuntimeError):
+    """The state of an account that runs as another user could not be prepared. Raised, not
+    logged: the worker would stop at the trust dialog of a directory nobody can answer."""
+
 
 FULLSCREEN_UPSELL_LIMIT = 3
 """The ``fullscreenUpsellSeenCount`` at which Claude Code stops offering the
@@ -41,9 +60,81 @@ fullscreen renderer: ``M3t`` in the 2.1.318 bundle, which shows the offer
 only while the count is below it and counts each showing."""
 
 
+def _set_flags(data: dict[str, Any], trust_key: str) -> bool:
+    """Set the three flags in ``data`` and say whether any changed; ``False`` as well for a
+    ``projects`` or an entry of another shape, which is left alone."""
+    changed = False
+    if data.get("hasCompletedOnboarding") is not True:
+        data["hasCompletedOnboarding"] = True
+        changed = True
+
+    seen = data.get("fullscreenUpsellSeenCount")
+    if isinstance(seen, bool) or not isinstance(seen, int) or seen < FULLSCREEN_UPSELL_LIMIT:
+        data["fullscreenUpsellSeenCount"] = FULLSCREEN_UPSELL_LIMIT
+        changed = True
+
+    projects = data.setdefault("projects", {})
+    if not isinstance(projects, dict):
+        return False
+    entry = projects.setdefault(trust_key, {})
+    if not isinstance(entry, dict):
+        return False
+    if entry.get("hasTrustDialogAccepted") is not True:
+        entry["hasTrustDialogAccepted"] = True
+        changed = True
+    return changed
+
+
+def _ensure_initialized_as_user(
+    linux_user: str, config_file: Path, trust_dir: str | Path, run: Runner | None
+) -> bool:
+    """:func:`ensure_initialized` for the file of another user, read and replaced as that user.
+
+    A file that is not there is left for ``claude`` to make. One that is there and cannot be
+    read or replaced is a :class:`ClaudeInitError`: written by the supervisor it would be a
+    file the user cannot read, and not written the worker would block on the trust dialog.
+    """
+    trust_key = str(expand_task_path(trust_dir, "working_dir").resolve())
+    try:
+        read = run_as_user(
+            linux_user, ["sh", "-c", _READ_SCRIPT, "sh", str(config_file)], set_home=True, run=run
+        )
+        if read.returncode == _ABSENT:
+            return False
+        if read.returncode != 0:
+            raise ClaudeInitError(
+                f"cannot read {config_file} as {linux_user!r} (exit {read.returncode}): "
+                f"{(read.stderr or '').strip() or 'no message'}"
+            )
+        try:
+            data = json.loads(read.stdout)
+        except ValueError as exc:
+            logger.debug("ensure_initialized: cannot parse %s: %s", config_file, exc)
+            return False
+        if not isinstance(data, dict) or not _set_flags(data, trust_key):
+            return False
+        written = run_as_user(
+            linux_user,
+            ["sh", "-c", _WRITE_SCRIPT, "sh", str(config_file)],
+            set_home=True,
+            input=json.dumps(data, indent=2, ensure_ascii=False),
+            run=run,
+        )
+    except AsUserError as exc:
+        raise ClaudeInitError(f"cannot prepare {config_file} as {linux_user!r}: {exc}") from exc
+    if written.returncode != 0:
+        raise ClaudeInitError(
+            f"cannot write {config_file} as {linux_user!r} (exit {written.returncode}): "
+            f"{(written.stderr or '').strip() or 'no message'}"
+        )
+    return True
+
+
 def ensure_initialized(
     config_dir: str | Path | None,
     trust_dir: str | Path,
+    linux_user: str | None = None,
+    run: Runner | None = None,
 ) -> bool:
     """Ensure ``config_dir/.claude.json`` is past onboarding and trusts ``trust_dir``.
 
@@ -62,6 +153,11 @@ def ensure_initialized(
         Directory that the spawned ``claude`` will run in. Resolved to
         an absolute canonical path before being used as the
         ``projects`` dict key.
+    linux_user
+        The user the worker runs as. Another user's ``.claude.json`` is theirs, so it is
+        read and replaced as that user through ``sudo``; this raises
+        :class:`ClaudeInitError` when that cannot be done, where the supervisor's own
+        file is prepared on a best-effort basis.
 
     Returns
     -------
@@ -76,13 +172,12 @@ def ensure_initialized(
     creates it on first launch, and a subsequent call will flip the
     flags then.
     """
-    if config_dir is None or str(config_dir) == "":
-        cfg_path = Path.home() / ".claude"
-    else:
-        # Both callers, the dispatcher and the usage capture, have expanded
-        # config_dir already and turned a failure into their own error.
-        cfg_path = expand_config_dir(str(config_dir))
+    # Both callers, the dispatcher and the usage capture, have expanded
+    # config_dir already and turned a failure into their own error.
+    cfg_path = effective_config_dir(config_dir, linux_user)
     config_file = cfg_path / ".claude.json"
+    if needs_sudo(linux_user):
+        return _ensure_initialized_as_user(str(linux_user), config_file, trust_dir, run)
     try:
         if not config_file.is_file():
             return False
@@ -106,27 +201,7 @@ def ensure_initialized(
     if not isinstance(data, dict):
         return False
 
-    changed = False
-
-    if data.get("hasCompletedOnboarding") is not True:
-        data["hasCompletedOnboarding"] = True
-        changed = True
-
-    seen = data.get("fullscreenUpsellSeenCount")
-    if isinstance(seen, bool) or not isinstance(seen, int) or seen < FULLSCREEN_UPSELL_LIMIT:
-        data["fullscreenUpsellSeenCount"] = FULLSCREEN_UPSELL_LIMIT
-        changed = True
-
-    projects = data.setdefault("projects", {})
-    if not isinstance(projects, dict):
-        return False
-    entry = projects.setdefault(trust_key, {})
-    if not isinstance(entry, dict):
-        return False
-    if entry.get("hasTrustDialogAccepted") is not True:
-        entry["hasTrustDialogAccepted"] = True
-        changed = True
-
+    changed = _set_flags(data, trust_key)
     if not changed:
         return False
 

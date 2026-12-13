@@ -46,7 +46,11 @@ def _write_queue_config(
     accounts: list[tuple[str, str, str | None]],
 ) -> Path:
     """Write a claude_runner.toml in ``dir_`` with the given (name, config_dir, linux_user) tuples."""
-    lines: list[str] = []
+    # An account that runs as another user is read through the API source (the TTY
+    # capture is refused for it).
+    lines: list[str] = (
+        ["[usage]", 'source = "api"', ""] if any(a[2] is not None for a in accounts) else []
+    )
     for name, config_dir, linux_user in accounts:
         lines.append("[[accounts]]")
         lines.append(f'name = "{name}"')
@@ -833,6 +837,20 @@ class TestAccountListNoFiveHourWindow:
         assert by_name["personal"]["last_5h_util_pct"] is None
         assert by_name["personal"]["last_weekly_util_pct"] == 12
         assert by_name["work"]["last_5h_util_pct"] == 11
+
+    def test_json_names_each_accounts_backend(self, runner: CliRunner, tmp_path: Path) -> None:
+        result = self._list(runner, tmp_path, "--json")
+        by_name = {r["name"]: r for r in json.loads(result.stdout)["accounts"]}
+        assert {name: row["backend"] for name, row in by_name.items()} == {
+            "personal": "claude",
+            "work": "claude",
+        }
+
+    def test_text_stays_as_it_was_for_a_claude_only_queue(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        # The backend is named only where it is not the default.
+        assert "backend:" not in self._list(runner, tmp_path).stdout
 
     def test_text_says_not_reported(self, runner: CliRunner, tmp_path: Path) -> None:
         result = self._list(runner, tmp_path)

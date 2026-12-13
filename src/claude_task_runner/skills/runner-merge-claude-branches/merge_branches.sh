@@ -2175,7 +2175,7 @@ markdown lines that multiple branches independently rewrote. This
 commit reconstructs the file by parsing each branch's diff,
 unioning per-key annotations, and emitting deduplicated lists.
 
-See /home/bill/.claude/skills/runner-merge-claude-branches for the
+See union_merge_lines.py in the runner-merge-claude-branches skill for the
 union-merger script and the procedural rationale." >/dev/null
       echo "    committed union-merge reconstruction"
     fi

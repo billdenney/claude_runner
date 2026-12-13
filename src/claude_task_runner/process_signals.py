@@ -24,6 +24,12 @@ pid would otherwise escape every ``except OSError`` around a probe.
 
 ``tests/unit/test_process_signals.py`` fails if code under ``src`` calls
 ``os.kill`` or ``os.killpg`` anywhere else.
+
+A worker that runs as another Linux user (``sudo -n -u <user>``) is a process the
+supervisor may not signal: its process group holds the ``sudo`` wrapper, which the
+supervisor can signal, and the command, which only that user can. So
+:func:`signal_group_as_user` and :func:`group_alive_as_user` do the same to a group
+*as that user*, through ``sudo``, behind the same refusals.
 """
 
 from __future__ import annotations
@@ -31,6 +37,12 @@ from __future__ import annotations
 import logging
 import os
 import signal
+import subprocess
+from collections.abc import Callable
+from typing import Any
+
+from claude_task_runner.config.linux_user import SudoUnavailable, sudo_command
+from claude_task_runner.config.paths import ConfigDirError, user_home
 
 logger = logging.getLogger(__name__)
 
@@ -141,3 +153,88 @@ def signal_group_of(pid: int, sig: int) -> None:
     """
     refuse_unsafe_pid(pid, _action(sig))
     killpg(os.getpgid(pid), sig)
+
+
+class UserSignalFailed(RuntimeError):
+    """A signal, or a probe, meant to run as another user could not be made.
+
+    ``sudo`` is missing or refused, the user is not known, the command timed out, or
+    ``kill`` failed for a reason other than the group being gone. Whether the group
+    survives is then unknown, and a caller treats that as it treats a worker it could not
+    stop.
+    """
+
+
+_USER_KILL_TIMEOUT_S = 15
+
+
+def _kill_as_user(
+    linux_user: str, pgid: int, sig: int, run: Callable[..., Any] | None
+) -> subprocess.CompletedProcess[str]:
+    hazard = _pgid_hazard(pgid)
+    if hazard is not None:
+        raise _refuse(f"signal as {linux_user!r}", f"process group {pgid}", hazard)
+    if sig == 0:
+        name, flags = "0", ["-0"]  # a probe: is any member of the group there
+    else:
+        name = signal.Signals(sig).name.removeprefix("SIG")
+        flags = ["-s", name]
+    try:
+        argv = sudo_command(
+            linux_user, ["kill", *flags, "--", f"-{pgid}"], home=str(user_home(linux_user))
+        ).argv
+        return (run or subprocess.run)(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=_USER_KILL_TIMEOUT_S,
+            check=False,
+            cwd="/",
+            env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+        )
+    except (SudoUnavailable, ConfigDirError, OSError, subprocess.SubprocessError) as exc:
+        raise UserSignalFailed(
+            f"kill -s {name} -{pgid} as {linux_user!r} could not run: {exc}"
+        ) from exc
+
+
+_NO_SUCH_GROUP = "No such process"
+
+
+def signal_group_as_user(
+    linux_user: str, pgid: int, sig: int, *, run: Callable[..., Any] | None = None
+) -> None:
+    """Send ``sig`` to process group ``pgid`` as ``linux_user``.
+
+    The command is ``sudo -n -u <user> kill -s SIG -- -<pgid>``.
+
+    A group that is gone is not an error. Raises :class:`UnsafeSignalTarget` (nothing run)
+    for a group the runner must never signal, and :class:`UserSignalFailed` when the
+    signal could not be sent.
+    """
+    done = _kill_as_user(linux_user, pgid, sig, run)
+    if done.returncode == 0 or _NO_SUCH_GROUP in done.stderr:
+        return
+    raise UserSignalFailed(
+        f"kill as {linux_user!r} of process group {pgid} exited {done.returncode}: "
+        f"{done.stderr.strip() or '(no message)'}"
+    )
+
+
+def group_alive_as_user(
+    linux_user: str, pgid: int, *, run: Callable[..., Any] | None = None
+) -> bool:
+    """Whether process group ``pgid`` still has a member ``linux_user`` can signal.
+
+    ``kill -0`` as that user. Raises :class:`UserSignalFailed` when that cannot be asked,
+    so a refusal by ``sudo`` is never read as "gone".
+    """
+    done = _kill_as_user(linux_user, pgid, 0, run)
+    if done.returncode == 0:
+        return True
+    if _NO_SUCH_GROUP in done.stderr:
+        return False
+    raise UserSignalFailed(
+        f"kill -0 as {linux_user!r} of process group {pgid} exited {done.returncode}: "
+        f"{done.stderr.strip() or '(no message)'}"
+    )

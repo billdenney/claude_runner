@@ -43,6 +43,7 @@ from claude_task_runner.cli._helpers import (
 )
 from claude_task_runner.config.loader import (
     BrokenAccount,
+    account_policy_dir,
     per_account_toml_shown,
     resolve_accounts,
 )
@@ -159,10 +160,11 @@ def _account_row(
     dp = policy.dispatch_pct
     return {
         "name": acct.name,
+        "backend": acct.backend,
         "config_dir": acct.config_dir,
         "linux_user": acct.linux_user,
         "policy_error": None,
-        "policy_file": per_account_toml_shown(acct.config_dir),
+        "policy_file": per_account_toml_shown(account_policy_dir(settings, acct.name)),
         "max_concurrency": policy.concurrency.max_concurrency,
         "dispatch_pct": {
             "day": {
@@ -207,6 +209,7 @@ def _broken_row(
     """
     return {
         "name": decl.name,
+        "backend": decl.backend,
         "config_dir": decl.config_dir,
         "linux_user": decl.linux_user,
         "policy_error": broken.error,
@@ -337,6 +340,9 @@ def _print_account(
         util_5h_s = f"{util_5h}%"
     util_w_s = f"{row['last_weekly_util_pct']}%" if row["state"] is not None else "—"
     console.print(literal(styled(decl.name, "bold"), paused_tag))
+    if decl.backend != "claude":
+        # The backend is named only where it is not the default.
+        console.print(literal("  backend:         ", decl.backend))
     console.print(literal("  config_dir:      ", decl.config_dir or "(default ~/.claude)"))
     if decl.linux_user:
         console.print(literal("  linux_user:      ", decl.linux_user))

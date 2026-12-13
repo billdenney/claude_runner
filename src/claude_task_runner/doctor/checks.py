@@ -21,13 +21,16 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
+from claude_task_runner.as_user import AsUserError, run_as_user
+from claude_task_runner.backends.routing import model_refusal
 from claude_task_runner.config.linux_user import current_username
 from claude_task_runner.config.loader import (
     ConfigError,
+    account_policy_dir,
     per_account_toml_path,
     resolve_accounts,
 )
-from claude_task_runner.config.paths import expand_config_dir
+from claude_task_runner.config.paths import ConfigDirError, expand_config_dir
 from claude_task_runner.config.schema import Settings
 from claude_task_runner.cron import registry as registry_mod
 from claude_task_runner.cron import systemd_unit as systemd_mod
@@ -40,7 +43,6 @@ from claude_task_runner.queue.store import (
     load_task,
     queue_runtime_dir,
 )
-from claude_task_runner.runner.effort_levels import UnknownEffortLevel, validate_effort
 from claude_task_runner.supervisor import persistence as persist_mod
 from claude_task_runner.supervisor import pidfile as pidfile_mod
 
@@ -193,7 +195,8 @@ def check_accounts(settings: Settings) -> CheckResult:
 
     Iterates ``settings.accounts`` (which the loader always populates —
     legacy ``[claude].config_dir`` is folded into a single
-    ``"default"`` entry). FAILs on any missing directory; WARNs on a
+    ``"default"`` entry). FAILs on any missing directory, and on one the
+    supervisor cannot check (it names the path and the error); WARNs on a
     directory without ``.credentials.json``; PASSes when all accounts
     are wired up.
     """
@@ -211,20 +214,37 @@ def check_accounts(settings: Settings) -> CheckResult:
     warns: list[str] = []
     oks: list[str] = []
     for acct in settings.accounts:
+        if acct.backend != "claude":
+            # Another backend's account directory is its worker's home, which the
+            # supervisor may not be able to enter; its own doctor checks cover it.
+            oks.append(f"{acct.name} ({acct.backend} backend: checked by its own checks)")
+            continue
         if not acct.config_dir:
             oks.append(f"{acct.name} (default ~/.claude)")
             continue
         # load_settings refused a config_dir that cannot be expanded.
         path = expand_config_dir(acct.config_dir)
-        if not path.exists():
+        creds = path / ".credentials.json"
+        try:
+            exists = path.exists()
+            has_creds = exists and creds.exists()
+        except OSError as exc:
+            # An account home the supervisor may not enter (another user's, mode 0750):
+            # a diagnostic that raised here would hide every other account's state.
+            fails.append(
+                f"{acct.name}: cannot check {path}: {exc}\n"
+                f"      Fix: make it searchable by the supervisor, or run the check as "
+                f"the account's user"
+            )
+            continue
+        if not exists:
             fails.append(
                 f"{acct.name}: CLAUDE_CONFIG_DIR does not exist: {path}\n"
                 f"      Fix: mkdir -p {path} && "
                 f"CLAUDE_CONFIG_DIR={path} claude /login"
             )
             continue
-        creds = path / ".credentials.json"
-        if not creds.exists():
+        if not has_creds:
             warns.append(
                 f"{acct.name}: {path} exists but has no .credentials.json\n"
                 f"      Fix: CLAUDE_CONFIG_DIR={path} claude /login"
@@ -236,7 +256,10 @@ def check_accounts(settings: Settings) -> CheckResult:
         return CheckResult(
             name="accounts",
             status=CheckStatus.FAIL,
-            detail=f"{len(fails)} of {len(settings.accounts)} accounts have missing dirs",
+            detail=(
+                f"{len(fails)} of {len(settings.accounts)} accounts have a missing or "
+                "unreadable directory"
+            ),
             remediation="\n".join(fails + warns),
         )
     if warns:
@@ -338,7 +361,7 @@ def check_account_policies(settings: Settings) -> CheckResult:
     rows: list[str] = []
     for acct in resolution.accounts:
         policy = acct.policy
-        path = per_account_toml_path(acct.config_dir)
+        path = per_account_toml_path(account_policy_dir(settings, acct.name))
         source = "defaults" if path is None or not path.is_file() else str(path)
 
         def _fmt(v: object) -> str:
@@ -385,8 +408,9 @@ def check_dispatch_pct_legacy(settings: Settings, queue_dir: Path) -> CheckResul
     file with it as broken (``config.loader.BrokenAccount``); this check
     points to the exact files that need editing.
 
-    Scans the queue's ``claude_runner.toml`` and every resolved
-    account's ``<config_dir>/runner-account.toml`` for a top-level
+    Scans the queue's ``claude_runner.toml`` and every account's
+    ``runner-account.toml``, from the directory its backend names
+    (:func:`config.loader.account_policy_dir`), for a top-level
     ``[throttle]`` table.
     """
     import tomllib
@@ -397,7 +421,7 @@ def check_dispatch_pct_legacy(settings: Settings, queue_dir: Path) -> CheckResul
         candidates.append(queue_toml)
     for acct in settings.accounts:
         try:
-            path = per_account_toml_path(acct.config_dir)
+            path = per_account_toml_path(account_policy_dir(settings, acct.name))
             present = path is not None and path.is_file()
         except (ConfigError, OSError):
             # No path can be built, or its directory cannot be read;
@@ -444,6 +468,40 @@ def check_dispatch_pct_legacy(settings: Settings, queue_dir: Path) -> CheckResul
     )
 
 
+SUDO_PROBES: list[tuple[str, list[str], dict[str, str]]] = [
+    ("true", ["/bin/true"], {}),
+    ("sh", ["sh", "-c", "exit 0"], {}),
+    (
+        "the secret hand-off",
+        ["sh", "-c", 'test "$CTR_PROBE_TOKEN" = handed-over'],
+        {"CTR_PROBE_TOKEN": "handed-over"},
+    ),
+    ("kill", ["kill", "-l"], {}),
+]
+"""What the supervisor runs as an account's user, each ``(name, argv, secrets)``: the worker
+itself (``true`` stands for it, since a probe must not start a worker), and ``sh``, through which
+it reads and replaces the user's ``.claude.json`` and asks yes/no questions of its files, and
+which is also how an account's secrets (its long-lived OAuth token) reach the worker, on its
+standard input and never on a command line (the third probe runs that hand-off and asks
+for the secret back). ``kill`` is how a worker is stopped as its user: the runner's own
+``killpg`` reaches the ``sudo`` wrapper and not the command, so without it every cap kill ends
+as a task that could not be stopped. ``kill -l`` lists the signals and so asks for the command
+without signalling anything. A ``sudoers`` rule that lists commands has to list each."""
+
+
+def _refused_sudo_probe(target: str) -> str | None:
+    """Why ``sudo -n -u <target>`` does not run one of :data:`SUDO_PROBES`, or ``None``."""
+    for name, argv, secrets in SUDO_PROBES:
+        try:
+            completed = run_as_user(target, argv, secrets=secrets or None, timeout=5)
+        except AsUserError as exc:
+            return f"sudo invocation could not run {name!r}: {exc}"
+        if completed.returncode != 0:
+            tail = (completed.stderr or "").strip().splitlines()[-1:] or [""]
+            return f"sudo -n -u {target} {name} failed (rc={completed.returncode}): {tail[0]}"
+    return None
+
+
 def check_account_sudo(settings: Settings) -> CheckResult:
     """Each account with ``linux_user`` set has passwordless sudo wired up.
 
@@ -482,25 +540,11 @@ def check_account_sudo(settings: Settings) -> CheckResult:
         if target == self_user:
             same_user.append(f"{acct.name} (linux_user={target!r} == supervisor user)")
             continue
-        try:
-            completed = subprocess.run(
-                [sudo_path, "-n", "-u", target, "/bin/true"],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=5,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            failures.append(f"{acct.name}: sudo invocation raised {type(exc).__name__}: {exc}")
-            continue
-        if completed.returncode == 0:
+        refused = _refused_sudo_probe(target)
+        if refused is None:
             ok.append(f"{acct.name} -> {target}")
         else:
-            stderr_tail = (completed.stderr or "").strip().splitlines()[-1:] or [""]
-            failures.append(
-                f"{acct.name}: sudo -n -u {target} failed (rc={completed.returncode}): "
-                f"{stderr_tail[0]}"
-            )
+            failures.append(f"{acct.name}: {refused}")
 
     if failures:
         suid = self_user or "<unknown>"
@@ -616,7 +660,7 @@ def check_queue_perms_for_linux_users(settings: Settings, queue_dir: Path) -> Ch
         if target_group is None:
             target_group = st.st_gid
         mode = st.st_mode
-        if not (mode & 0o060):
+        if not mode & 0o020:  # the group's write bit alone: read does not let it create files
             issues.append(
                 f"{path}: not group-writable (mode={oct(mode & 0o777)}). "
                 "Newly-created files will not inherit write access for other "
@@ -824,10 +868,9 @@ def check_task_yamls(settings: Settings, queue_dir: Path) -> CheckResult:
         except (QueueIOError, QueueSchemaError) as exc:
             bad.append(f"{path.name}: {exc}")
             continue
-        try:
-            validate_effort(task.model, task.effort, settings.effort_levels)
-        except UnknownEffortLevel as exc:
-            bad.append(f"{path.name}: invalid effort: {exc}")
+        refusal = model_refusal(task.model, task.effort, settings)
+        if refusal is not None:
+            bad.append(f"{path.name}: invalid effort: {refusal.detail}")
     if bad:
         return CheckResult(
             name="task_yamls",
@@ -1116,43 +1159,67 @@ def check_supervisor_state(settings: Settings, queue_dir: Path) -> CheckResult:
     )
 
 
-def check_skills_installed(_settings: Settings) -> CheckResult:
-    """Every skill should be in ``~/.claude/skills/``, with its ``SKILL.md``.
+def check_skills_installed(settings: Settings) -> CheckResult:
+    """Every skill should be in the ``skills/`` of each account's config directory.
 
-    A symlink to nothing or a directory without a ``SKILL.md`` counts as
-    broken, not installed. A skill that cannot be checked, for instance
-    because ``~/.claude`` is not readable, is reported instead of raised,
-    so the rest of the doctor still runs.
+    The directories are those ``install-skills`` installs into
+    (:func:`cli.install_skills_cmd.skills_dirs`): the default
+    ``~/.claude/skills/`` and one per account, where that account's workers
+    read the agent skills. A symlink to nothing or a directory without a
+    ``SKILL.md`` counts as broken, not installed. A skill that cannot be
+    checked, for instance because the config directory is not readable, is
+    reported instead of raised, so the rest of the doctor still runs.
     """
     from claude_task_runner.cli.install_skills_cmd import (
         SKILL_NAMES,
         SkillState,
         skill_state,
-        skills_dir,
+        skills_dirs,
     )
 
-    target = skills_dir()
-    found: dict[SkillState, list[str]] = {state: [] for state in SkillState}
+    try:
+        targets = [path for _label, path in skills_dirs(settings)]
+    except ConfigDirError as exc:
+        return CheckResult(
+            name="skills_installed",
+            status=CheckStatus.WARN,
+            detail=f"cannot work out where the skills belong: {exc}",
+            remediation="Fix the account's config_dir or linux_user, then re-run the doctor.",
+        )
+    many = len(targets) > 1
+    missing: list[str] = []
+    dangling: list[str] = []
+    incomplete: list[str] = []
     unchecked: list[str] = []
-    for name in SKILL_NAMES:
-        try:
-            found[skill_state(target / name)].append(name)
-        except OSError as exc:
-            unchecked.append(f"  {name}: {exc}")
-    missing = found[SkillState.MISSING]
-    dangling = found[SkillState.DANGLING]
-    incomplete = found[SkillState.INCOMPLETE]
+    for target in targets:
+        where = f"{target}: " if many else ""
+        for name in SKILL_NAMES:
+            try:
+                state = skill_state(target / name)
+            except OSError as exc:
+                unchecked.append(f"  {where}{name}: {exc}")
+                continue
+            if state is SkillState.MISSING:
+                missing.append(f"{where}{name}")
+            elif state is SkillState.DANGLING:
+                dangling.append(f"{where}{name}")
+            elif state is SkillState.INCOMPLETE:
+                incomplete.append(f"{where}{name}")
+    total = len(SKILL_NAMES) * len(targets)
     bad = len(missing) + len(dangling) + len(incomplete)
     if not bad and not unchecked:
         return CheckResult(
             name="skills_installed",
             status=CheckStatus.PASS,
-            detail=f"all {len(SKILL_NAMES)} task-runner skills present at {target}",
+            detail=(
+                f"all {len(SKILL_NAMES)} task-runner skills present at "
+                f"{', '.join(str(t) for t in targets)}"
+            ),
         )
     details: list[str] = []
     remediation: list[str] = []
     if bad:
-        details.append(f"{bad} of {len(SKILL_NAMES)} skills missing or broken")
+        details.append(f"{bad} of {total} skills missing or broken")
         # install-skills replaces a broken symlink by itself, but only
         # --overwrite replaces something without a SKILL.md. Both commands
         # are written out so test_docs_cli_refs.py checks them.
@@ -1161,6 +1228,11 @@ def check_skills_installed(_settings: Settings) -> CheckResult:
             if incomplete
             else "Run `claude-task-runner install-skills --yes`."
         )
+        if many:
+            remediation.append(
+                "It reads the accounts from the queue in the current directory; "
+                "from elsewhere, add --queue DIR."
+            )
         for label, names in (
             ("Missing", missing),
             ("Broken symlink", dangling),
@@ -1169,7 +1241,7 @@ def check_skills_installed(_settings: Settings) -> CheckResult:
             if names:
                 remediation.append(f"{label}: {', '.join(names)}")
     if unchecked:
-        details.append(f"could not check {len(unchecked)} of {len(SKILL_NAMES)} skills")
+        details.append(f"could not check {len(unchecked)} of {total} skills")
         remediation.append("Could not check these; fix the error, then re-run the doctor:")
         remediation.extend(unchecked)
     return CheckResult(
@@ -1177,6 +1249,45 @@ def check_skills_installed(_settings: Settings) -> CheckResult:
         status=CheckStatus.WARN,
         detail="; ".join(details),
         remediation="\n".join(remediation),
+    )
+
+
+def check_usage_capture_accounts(settings: Settings) -> CheckResult:
+    """No account that runs as another Linux user is read through the TTY capture.
+
+    The capture runs ``claude`` as the supervisor, so for such an account it would report
+    the supervisor's own usage under the account's name (or write the other user's
+    directory as the supervisor). Settings validation refuses the combination when the
+    settings load; this is the check for settings that got here another way, and it names
+    each account with the way out (``[usage].source = "api"``).
+    """
+    from claude_task_runner.config.linux_user import capture_refusal
+
+    if settings.usage.source == "api":
+        return CheckResult(
+            name="usage_capture_accounts",
+            status=CheckStatus.PASS,
+            detail='[usage].source = "api": no account is read through the TTY capture',
+        )
+    problems = [
+        f"{acct.name}: {refusal}"
+        for acct in settings.accounts
+        if acct.backend == "claude" and (refusal := capture_refusal(acct.linux_user)) is not None
+    ]
+    if problems:
+        return CheckResult(
+            name="usage_capture_accounts",
+            status=CheckStatus.FAIL,
+            detail=(
+                f"{len(problems)} account(s) run as another Linux user and "
+                f"[usage].source = {settings.usage.source!r} reads them through the TTY capture"
+            ),
+            remediation="\n".join(problems),
+        )
+    return CheckResult(
+        name="usage_capture_accounts",
+        status=CheckStatus.PASS,
+        detail="every account the TTY capture reads runs as the supervisor's own user",
     )
 
 
@@ -1222,9 +1333,12 @@ def check_api_usage_source(settings: Settings) -> CheckResult:
     rows: list[str] = []
     failures: list[str] = []
     for acct in settings.accounts:
+        if acct.backend != "claude":
+            continue  # the API usage source reads a claude account's login
         src = ApiUsageSource(
             RealClock(),
             config_dir=acct.config_dir,
+            linux_user=acct.linux_user,
             probe_model=settings.usage.api_probe_model,
             timeout_s=settings.usage.api_timeout_s,
         )
@@ -1494,6 +1608,82 @@ def check_watchdog_installed(settings: Settings, queue_dir: Path) -> CheckResult
     )
 
 
+def _backends_in_use(settings: Settings) -> list[str]:
+    """The names of the backends the accounts use, ``claude`` first, then in declaration order."""
+    names = [acct.backend for acct in settings.accounts]
+    ordered = [n for n in ("claude",) if n in names]
+    ordered += [n for n in dict.fromkeys(names) if n != "claude"]
+    return ordered
+
+
+def check_backends(settings: Settings) -> CheckResult:
+    """Every backend an account uses loads, and the built-ins are registered (ADR-0045).
+
+    FAILs naming the account and the distribution when a backend cannot be loaded:
+    its package is not installed, does not import, or does not implement the
+    interface. WARNs when the installed entry-point metadata lacks a built-in
+    (the package was updated without being reinstalled); the built-ins still load,
+    from the table the registry keeps for that case.
+    """
+    from claude_task_runner.backends.registry import BackendLoadError, load_backend, stale_builtins
+
+    problems: list[str] = []
+    notes: list[str] = []
+    for name in _backends_in_use(settings):
+        try:
+            backend = load_backend(name)
+        except BackendLoadError as exc:
+            users = ", ".join(a.name for a in settings.accounts if a.backend == name)
+            problems.append(f"accounts {users}: {exc}")
+            continue
+        if name != "claude":
+            notes.append(f"{name} (prompts and files go to {backend.data_egress})")
+    if problems:
+        return CheckResult(
+            name="backends",
+            status=CheckStatus.FAIL,
+            detail=f"{len(problems)} backend(s) cannot be loaded",
+            remediation="\n".join(problems),
+        )
+    stale = stale_builtins()
+    if stale:
+        return CheckResult(
+            name="backends",
+            status=CheckStatus.WARN,
+            detail=f"the installed entry-point metadata lacks the built-in backend(s) {stale}",
+            remediation=(
+                "The package was updated without being reinstalled. The backends still "
+                "load, but a new plugin is found only from fresh metadata. Reinstall the "
+                "package (e.g. `pipx reinstall claude-task-runner`, or `pip install -e .` "
+                "for an editable install)."
+            ),
+        )
+    return CheckResult(
+        name="backends",
+        status=CheckStatus.PASS,
+        detail="; ".join(notes) if notes else "claude",
+    )
+
+
+def _backend_checks(settings: Settings) -> list[Callable[[], CheckResult]]:
+    """The checks of each backend an account uses, then the registry check when it has news.
+
+    A claude-only queue with a fresh install gets exactly the checks it always had.
+    """
+    from claude_task_runner.backends.registry import BackendLoadError, load_backend, stale_builtins
+
+    checks: list[Callable[[], CheckResult]] = []
+    in_use = _backends_in_use(settings)
+    if stale_builtins() or any(name != "claude" for name in in_use):
+        checks.append(lambda: check_backends(settings))
+    for name in in_use:
+        try:
+            checks.extend(load_backend(name).doctor_checks(settings))
+        except BackendLoadError:
+            continue  # check_backends reports it
+    return checks
+
+
 def all_checks(
     settings: Settings,
     queue_dir: Path,
@@ -1520,13 +1710,13 @@ def all_checks(
     an empty queue.
     """
     checks: list[Callable[[], CheckResult]] = [
-        lambda: check_claude_binary(settings),
-        lambda: check_effort_levels_cli(settings),
+        *_backend_checks(settings),
         lambda: check_accounts(settings),
         lambda: check_legacy_claude_config_dir(settings),
         lambda: check_account_policies(settings),
         lambda: check_dispatch_pct_legacy(settings, queue_dir),
         lambda: check_account_sudo(settings),
+        lambda: check_usage_capture_accounts(settings),
         lambda: check_queue_perms_for_linux_users(settings, queue_dir),
         lambda: check_global_lock(settings),
         lambda: check_queue_layout(settings, queue_dir),

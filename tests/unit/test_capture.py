@@ -51,7 +51,7 @@ def test_a_captures_dir_that_cannot_be_created(settings: UsageSettings, tmp_path
         patch.object(capture_mod.pexpect, "spawn", side_effect=AssertionError("spawned")),
         pytest.raises(UsageCaptureSpawnError) as caught,
     ):
-        capture_mod.capture(settings, FakeClock(NOW), captures_dir=captures_dir)
+        capture_mod.capture(settings, FakeClock(NOW), captures_dir=captures_dir, linux_user=None)
     assert str(caught.value) == (
         f"cannot create the usage captures directory {captures_dir}: "
         f"[Errno 20] Not a directory: '{captures_dir}'"
@@ -76,6 +76,8 @@ def test_a_claude_that_cannot_be_spawned(
         patch.object(capture_mod.pexpect, "spawn", side_effect=error),
         pytest.raises(UsageCaptureSpawnError) as caught,
     ):
-        capture_mod.capture(settings, FakeClock(NOW), captures_dir=tmp_path / "caps")
+        capture_mod.capture(
+            settings, FakeClock(NOW), captures_dir=tmp_path / "caps", linux_user=None
+        )
     assert str(caught.value) == f"cannot start claude: {shown}"
     assert caught.value.__cause__ is error
