@@ -413,6 +413,25 @@ class TestTickCommand:
         assert result.exit_code == 0
         assert "bad state file" in result.stdout
 
+    def test_a_state_file_with_a_stamp_that_has_no_zone_is_reset_not_a_crash(
+        self,
+        runner: CliRunner,
+        isolated_home: Path,
+    ) -> None:
+        """Nothing the runner wrote has one (the stamps are the clock's, in UTC), so only a hand
+        edit gets here: the tick says so and goes on with an empty history."""
+        import json
+
+        from claude_task_runner.cron.backoff import watchdog_state_path
+
+        state_path = watchdog_state_path()
+        state_path.write_text(json.dumps({"recent_restarts": ["2026-10-01T11:59:00"]}))
+        result = runner.invoke(app, ["tick"])
+        assert result.exit_code == 0, result.stdout
+        assert "watchdog: bad state file (" in result.stdout
+        assert "recent_restarts.0" in result.stdout
+        assert "; resetting\nwatchdog: no queues registered; nothing to do\n" in result.stdout
+
     def test_tick_forwards_config_to_spawned_supervisor(
         self,
         runner: CliRunner,
