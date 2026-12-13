@@ -241,6 +241,32 @@ class TestWhatTheInverseIsGiven:
                         observed,
                     )
 
+    @pytest.mark.parametrize("fraction", FRACTIONS)
+    def test_every_integer_pair_gives_a_fraction_in_range_even_an_inverted_one(
+        self, fraction: float
+    ) -> None:
+        """``resolve()`` merges a per-account ``early_pct`` or ``eow_pct`` into the queue's after
+        the queue-wide validator ran, so ``early_pct >= eow_pct`` does reach the curve. Every
+        integer pair from 0 to 100, with every integer percent: no error, and a fraction in
+        [0, 1]. The inverse's divisions are safe because of the early returns, not the pair."""
+        bad = []
+        for early in range(101):
+            for eow in range(101):
+                for observed in range(101):
+                    try:
+                        t = elapsed_for_target_pct(
+                            float(observed),
+                            early_pct=float(early),
+                            eow_pct=float(eow),
+                            eow_window_fraction=fraction,
+                        )
+                    except Exception as exc:
+                        bad.append((early, eow, observed, type(exc).__name__))
+                        continue
+                    if not 0.0 <= t <= 1.0:
+                        bad.append((early, eow, observed, t))
+        assert bad == []
+
     @pytest.mark.parametrize(
         ("early", "eow"), [(0, 0), (5, 5), (60, 59), (10, 0), (100, 100)], ids=repr
     )

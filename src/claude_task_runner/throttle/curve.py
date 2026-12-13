@@ -157,9 +157,13 @@ def elapsed_for_target_pct(
     step reaches ``eow_pct`` there. Above ``eow_pct``, or with a
     zero-length segment that never opens, it is ``1.0``, the reset.
 
-    ``observed_pct`` is finite (an integer percent from a reading) and ``0 <= early_pct <
-    eow_pct`` (the policy validator), so after the early returns ``0 < observed_pct < eow_pct``
-    and every division below is by a positive number.
+    ``observed_pct`` is finite (an integer percent from a reading) and ``early_pct >= 0``, so
+    after the early returns ``0 < observed_pct < eow_pct``, and every division below is by a
+    positive number: the whole-week-A case divides by ``early_pct``, which is not zero or
+    :func:`end_of_week_only` would have returned; the whole-week-B case by ``eow_pct``; segment A
+    by ``early_pct >= observed_pct``; segment B by ``eow_pct - early_pct``, where
+    ``early_pct < observed_pct < eow_pct``. None of it needs ``early_pct < eow_pct``, which a
+    per-account override can break after the queue-wide validator has run.
     """
     f = max(0.0, min(1.0, eow_window_fraction))
     b = 1.0 - f
