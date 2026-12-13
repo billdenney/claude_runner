@@ -256,8 +256,8 @@ or recent failures), follow the prioritized triage flow below.
       with one; without `--config` it reads the package's default account,
       not the queue's), or invoke `/runner-usage`. On a multi-account
       queue also name the account, `usage --config <toml> --account <name>
-      healthcheck`, once `usage` has `--account`; until then it checks
-      the queue's `[claude].config_dir`. Stop here unless the user wants
+      healthcheck`; without `--account` the command exits 2 when the
+      queue declares several accounts. Stop here unless the user wants
       more.
 
    2. **Account that cannot take tasks** — if `account_errors` is

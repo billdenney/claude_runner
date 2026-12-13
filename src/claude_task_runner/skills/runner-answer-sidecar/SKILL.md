@@ -86,6 +86,19 @@ agent-loop turns and lets new sidecars sneak in mid-pass.
    redundant once `summary` is in hand. Tabulate task_id ↔ summary so
    the operator sees the scope of the batch before answering.
 
+   A row whose `questions[]` is empty is a **notice**, not a question:
+   it asks for nothing but is open until someone acknowledges it. Show
+   its summary in the table, and ask the operator once, for all the
+   notices together, whether to acknowledge them. Acknowledge each one
+   with an empty answer list, in the submission block of step 5:
+
+   ```bash
+   claude-task-runner sidecar answer <tid> <seq> --queue $QUEUE --answers '[]'
+   ```
+
+   Leave a notice the operator does not acknowledge open; it appears
+   again on the next pass. A pass that has only notices has no step 4.
+
 4. **Build the AskUserQuestion batches.** Count the total number of
    `questions[]` across all sidecars (some sidecars have 2–4 questions;
    most have 1). Group them into batches of **at most 4** questions per
@@ -217,10 +230,13 @@ answering an upstream-missing sidecar is:
    python3 <queue>/_scripts/handle_upstream_dependency.py \
        --queue-dir <queue path> \
        --current-task-id "<downstream task id>" \
-       --upstream-pmid <PMID>             # or --upstream-doi <DOI>
+       --upstream-pmid <PMID> \
        --upstream-citation '<citation>' \
        --upstream-drug <drug>
    ```
+
+   When only a DOI is known, give `--upstream-doi <DOI>` in place of
+   `--upstream-pmid <PMID>`.
 
    The helper: tries the OA-PDF ladder (queue-specific); on success
    drops a `trim_queue` marker; on failure writes a
