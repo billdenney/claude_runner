@@ -12,7 +12,12 @@ import pytest
 from claude_task_runner.clock import FakeClock
 from claude_task_runner.usage.drift import UsageFormatDrift
 from claude_task_runner.usage.models import ExtraWindow, WindowReading
-from claude_task_runner.usage.parser import panel_pending, panel_refresh_failure, parse
+from claude_task_runner.usage.parser import (
+    _classify_header,
+    panel_pending,
+    panel_refresh_failure,
+    parse,
+)
 from claude_task_runner.usage.render import render
 
 USAGE_FIXTURES = Path(__file__).parent.parent / "fixtures" / "usage"
@@ -224,6 +229,44 @@ class TestExtraWindows:
     ) -> None:
         reading = parse(_two_block(38, 20), captured_at, fake_clock)
         assert reading.extra_windows == []
+
+
+class TestClassifyHeader:
+    """What _classify_header makes of the weekly headers: the all-models one in any spelling is
+    the all-models window, and the label of any other is kept, stripped."""
+
+    SPACES = (" ", "  ", "\t", "\u00a0", "\u2003")
+
+    @pytest.mark.parametrize("space", SPACES)
+    def test_every_casing_of_all_models_is_the_all_models_window(self, space: str) -> None:
+        for mask in range(1 << len("all models")):
+            word = "".join(
+                c.upper() if mask >> i & 1 else c for i, c in enumerate("all" + space + "models")
+            )
+            for padded in (word, f" {word} ", f"{space}{word}{space}"):
+                assert _classify_header(f"Current week ({padded})") == "weekly_all", padded
+
+    @pytest.mark.parametrize(
+        ("label", "kept"),
+        [
+            ("Sonnet only", "Sonnet only"),
+            ("  Opus  ", "Opus"),
+            ("all models only", "all models only"),
+            ("all models.", "all models."),
+            ("not all models", "not all models"),
+        ],
+    )
+    def test_any_other_label_is_kept_stripped(self, label: str, kept: str) -> None:
+        assert _classify_header(f"Current week ({label})") == f"weekly_other:{kept}"
+
+    def test_no_label_is_no_window_and_a_blank_one_is_another_window_with_no_name(self) -> None:
+        assert _classify_header("Current week ()") == "unknown"
+        assert _classify_header("Current week (  )") == "weekly_other:"
+
+    def test_the_other_headers(self) -> None:
+        assert _classify_header("Current session") == "five_hour"
+        assert _classify_header("Usage") == "unknown"
+        assert _classify_header(None) == "unknown"
 
 
 class TestPyteSquashedHeaders:

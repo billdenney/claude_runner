@@ -5,7 +5,10 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from pydantic import ValidationError
 
+from claude_task_runner.config.schema import DispatchPctWeek
+from claude_task_runner.supervisor.states import SupervisorSnapshot, SupervisorState
 from claude_task_runner.throttle.curve import (
     SEVEN_DAYS_S,
     elapsed_for_target_pct,
@@ -14,6 +17,7 @@ from claude_task_runner.throttle.curve import (
     target_pct,
     window_open,
 )
+from claude_task_runner.usage.models import WindowReading
 
 
 class TestElapsedFraction:
@@ -182,6 +186,124 @@ class TestElapsedForTargetPct:
                             f"round-trip failed: early={early}, eow={eow}, ews={ews}, "
                             f"o={o_pct} → t={t} → target={back}"
                         )
+
+
+class TestWhatTheInverseIsGiven:
+    """The inverse divides by ``early_pct``, ``eow_pct`` or their difference without a guard for
+    zero, which holds for what the policy allows and a reading can hold. These tests pin the
+    range it is given and why nothing outside it gets there."""
+
+    FRACTIONS = (0.0, 0.01, 0.05, 0.2, 0.4, 0.8, 0.99, 1.0)
+
+    @staticmethod
+    def _policies() -> list[tuple[int, int]]:
+        """Every ``(early_pct, eow_pct)`` the policy validator accepts, on a coarse grid."""
+        edges = (0, 1, 2, 10, 30, 60, 94, 98, 99, 100)
+        return [(early, eow) for early in edges for eow in edges if early < eow]
+
+    def test_every_valid_policy_gives_a_fraction_that_rises_with_the_observed_percent(self) -> None:
+        for early, eow in self._policies():
+            for fraction in self.FRACTIONS:
+                previous = 0.0
+                for observed in range(0, 101):
+                    t = elapsed_for_target_pct(
+                        float(observed),
+                        early_pct=float(early),
+                        eow_pct=float(eow),
+                        eow_window_fraction=fraction,
+                    )
+                    where = (early, eow, fraction, observed)
+                    assert 0.0 <= t <= 1.0, where
+                    assert t >= previous, where
+                    previous = t
+
+    def test_the_inverse_of_a_percent_the_curve_reaches_is_the_first_time_it_reaches_it(
+        self,
+    ) -> None:
+        for early, eow in self._policies():
+            for fraction in (0.05, 0.4, 0.8):
+                if early == 0:
+                    continue  # an end-of-week-only curve is a step: its inverse is the opening
+                for observed in range(1, min(eow, 100)):
+                    t = elapsed_for_target_pct(
+                        float(observed),
+                        early_pct=float(early),
+                        eow_pct=float(eow),
+                        eow_window_fraction=fraction,
+                    )
+                    reached = target_pct(
+                        t, early_pct=float(early), eow_pct=float(eow), eow_window_fraction=fraction
+                    )
+                    assert reached == pytest.approx(observed, abs=1e-6), (
+                        early,
+                        eow,
+                        fraction,
+                        observed,
+                    )
+
+    @pytest.mark.parametrize("fraction", FRACTIONS)
+    def test_every_integer_pair_gives_a_fraction_in_range_even_an_inverted_one(
+        self, fraction: float
+    ) -> None:
+        """``resolve()`` merges a per-account ``early_pct`` or ``eow_pct`` into the queue's after
+        the queue-wide validator ran, so ``early_pct >= eow_pct`` does reach the curve. Every
+        integer pair from 0 to 100, with every integer percent: no error, and a fraction in
+        [0, 1]. The inverse's divisions are safe because of the early returns, not the pair."""
+        bad = []
+        for early in range(101):
+            for eow in range(101):
+                for observed in range(101):
+                    try:
+                        t = elapsed_for_target_pct(
+                            float(observed),
+                            early_pct=float(early),
+                            eow_pct=float(eow),
+                            eow_window_fraction=fraction,
+                        )
+                    except Exception as exc:
+                        bad.append((early, eow, observed, type(exc).__name__))
+                        continue
+                    if not 0.0 <= t <= 1.0:
+                        bad.append((early, eow, observed, t))
+        assert bad == []
+
+    @pytest.mark.parametrize(
+        ("early", "eow"), [(0, 0), (5, 5), (60, 59), (10, 0), (100, 100)], ids=repr
+    )
+    def test_the_policy_validator_refuses_the_parameters_the_division_cannot_take(
+        self, early: int, eow: int
+    ) -> None:
+        with pytest.raises(ValidationError, match="must be <"):
+            DispatchPctWeek(early_pct=early, eow_pct=eow, eow_time_switch="40h")
+
+    @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"), 50.5, -1, 101])
+    def test_a_percent_that_is_not_an_integer_from_0_to_100_does_not_make_a_reading(
+        self, bad: float
+    ) -> None:
+        """The two producers of the observed percent: the parsed reading and the saved state."""
+        with pytest.raises(ValidationError):
+            WindowReading(utilization_pct=bad, resets_at_raw="x", resets_at=None)  # type: ignore[arg-type]
+        with pytest.raises(ValidationError):
+            SupervisorSnapshot(
+                state=SupervisorState.IDLE,
+                since=datetime(2026, 5, 27, tzinfo=UTC),
+                last_weekly_util_pct=bad,  # type: ignore[arg-type]
+            )
+
+    def test_nan_with_parameters_the_policy_refuses_raises_where_a_guard_once_returned_one(
+        self,
+    ) -> None:
+        """A NaN percent on a zero ``eow_pct`` with a whole-week segment, or on equal percents
+        with a partial segment, divides by zero. Neither parameter set can be configured, and
+        no percent can be NaN, so this is unreachable; the error is the loud answer."""
+        with pytest.raises(ZeroDivisionError):
+            elapsed_for_target_pct(
+                float("nan"), early_pct=10.0, eow_pct=0.0, eow_window_fraction=1.0
+            )
+        with pytest.raises(ZeroDivisionError):
+            elapsed_for_target_pct(
+                float("nan"), early_pct=5.0, eow_pct=5.0, eow_window_fraction=0.5
+            )
 
 
 class TestEndOfWeekOnly:
