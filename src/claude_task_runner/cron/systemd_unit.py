@@ -32,6 +32,7 @@ from pathlib import Path
 
 from claude_task_runner.config.loader import CONFIG_ERROR_EXIT_STATUS
 from claude_task_runner.config.schema import TaskCapsSettings, WatchdogSettings
+from claude_task_runner.cron.command_env import c_locale_env
 
 logger = logging.getLogger(__name__)
 
@@ -141,6 +142,7 @@ def is_systemd_user_available(systemctl_executable: str = "systemctl") -> bool:
             text=True,
             timeout=5,
             check=False,
+            env=c_locale_env(),
         )
     except (subprocess.TimeoutExpired, OSError):
         return False
@@ -571,6 +573,7 @@ def is_unit_active(systemctl_executable: str = "systemctl") -> bool:
         capture_output=True,
         text=True,
         check=False,
+        env=c_locale_env(),
     )
     return proc.returncode == 0 and proc.stdout.strip() == "active"
 
@@ -625,31 +628,71 @@ def uninstall(
     unit_path: Path | None = None,
     systemctl_executable: str = "systemctl",
 ) -> bool:
-    """Disable + stop the unit and remove its file. Returns True if the
+    """Disable + stop the unit, remove its file and reload systemd. Returns True if the
     unit existed and was removed; False if there was nothing to do.
 
-    Errors during ``disable``/``daemon-reload`` are tolerated (the unit
-    may already be gone) but no longer silent: a non-zero return code is
-    logged at WARNING with the failing command and stderr. A silent
-    ``disable`` failure would otherwise leave the unit enabled/active
-    even though the operator asked to uninstall it. Failure to remove an
-    existing unit file still raises (via ``unlink``).
+    A ``disable --now`` that fails raises :class:`SystemdError` with systemctl's message, and
+    nothing is removed: the unit may still be running, and its file is what a retry needs. A
+    unit that systemd does not know (``does not exist``, ``not loaded``) is not a failure.
+
+    The reload comes after the file is gone: a reload while it is still there
+    re-reads it, and nothing reloads afterwards, so systemd would keep the
+    definition of a unit that no longer exists until the next reload. A reload that exits
+    non-zero is logged at WARNING. Failure to remove an existing unit file raises (via
+    ``unlink``), after the reload; a reload that itself raises then is attached to that error
+    as a note, not put in its place.
     """
     target = unit_path if unit_path is not None else systemd_unit_path()
     existed = target.exists()
-    if shutil.which(systemctl_executable):
-        for argv in (
-            [systemctl_executable, "--user", "disable", "--now", f"{UNIT_NAME}.service"],
-            [systemctl_executable, "--user", "daemon-reload"],
-        ):
-            proc = subprocess.run(argv, capture_output=True, text=True, check=False)
-            if proc.returncode != 0:
-                logger.warning(
-                    "systemctl uninstall step %r returned %d: %s",
-                    " ".join(argv),
-                    proc.returncode,
-                    (proc.stderr or "").strip(),
-                )
-    if existed:
-        target.unlink()
+    has_systemctl = shutil.which(systemctl_executable) is not None
+    if has_systemctl:
+        _disable_unit([systemctl_executable, "--user", "disable", "--now", f"{UNIT_NAME}.service"])
+    reload_argv = [systemctl_executable, "--user", "daemon-reload"]
+    try:
+        if existed:
+            target.unlink()
+    except BaseException as first:
+        # The reload then re-reads what is still there.
+        if has_systemctl:
+            try:
+                _run_uninstall_step(reload_argv)
+            except Exception as second:
+                first.add_note(f"{' '.join(reload_argv)} also failed: {second!r}")
+        raise
+    if has_systemctl:
+        _run_uninstall_step(reload_argv)
     return existed
+
+
+_UNIT_UNKNOWN = re.compile(
+    rf"Unit (?:file )?{re.escape(UNIT_NAME)}\.service (?:does not exist|not loaded)"
+)
+"""What ``systemctl disable --now`` says of a unit systemd has no file for or has not loaded."""
+
+
+def _disable_unit(argv: list[str]) -> None:
+    """Run ``systemctl --user disable --now`` for :func:`uninstall`.
+
+    Raises :class:`SystemdError` naming systemctl's message, unless the message says the unit
+    is not there (it is then already as uninstalling wants it).
+    """
+    proc = subprocess.run(argv, capture_output=True, text=True, check=False, env=c_locale_env())
+    if proc.returncode == 0:
+        return
+    message = (proc.stderr or "").strip()
+    if _UNIT_UNKNOWN.search(message):
+        logger.debug("%s: %s", " ".join(argv), message)
+        return
+    raise SystemdError(f"{' '.join(argv)} failed with exit {proc.returncode}: {message}")
+
+
+def _run_uninstall_step(argv: list[str]) -> None:
+    """Run one ``systemctl`` step of :func:`uninstall`; a non-zero exit is logged, not raised."""
+    proc = subprocess.run(argv, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        logger.warning(
+            "systemctl uninstall step %r returned %d: %s",
+            " ".join(argv),
+            proc.returncode,
+            (proc.stderr or "").strip(),
+        )
