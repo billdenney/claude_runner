@@ -12,6 +12,7 @@ Not collected by pytest (no ``test_`` prefix).
 from __future__ import annotations
 
 import importlib
+import signal
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -40,7 +41,15 @@ def run(
         text=True,
         timeout=120,
         check=False,
+        preexec_fn=_default_sigint,
     )
+
+
+def _default_sigint() -> None:
+    """Start the script with SIGINT at its default. A suite launched as a background job
+    (``cmd &`` in a non-interactive shell) has SIGINT ignored, a state every child inherits and
+    a shell script cannot ``trap``: a test that interrupts a script would then see it carry on."""
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
 
 
 def run_helper(script: str, *args: str | Path) -> subprocess.CompletedProcess[str]:

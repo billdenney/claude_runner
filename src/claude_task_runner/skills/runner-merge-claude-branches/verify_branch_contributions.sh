@@ -53,7 +53,8 @@
 #      in the worktree (nothing to verify)
 #   1  some contributions missing (lists them; every failing check is
 #      reported in one block)
-#   2  the checks could not run: a bad argument, a --base, --branch or
+#   2  the checks could not run: a bad argument (a --file that is absolute,
+#      a directory or outside the repository included), a --base, --branch or
 #      --extra-ref that does not resolve, no worktree for --branch, no
 #      branch matching --pattern, an empty merge set, python3 missing, or a
 #      failed git command
@@ -140,6 +141,20 @@ done
 # names the branches itself.
 (( CANDIDATES > 0 )) || [[ -n "$MERGED_RECORD" ]] \
   || die "no branch matches --pattern '$PATTERN' and no --extra-ref was given; nothing to verify"
+
+# --file is read the way the delegated checks read it: a path they refuse (absolute, a directory,
+# one that climbs out of the repository) stops this check too, rather than passing as a file
+# the worktree lacks.
+FILE=$(python3 -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+import merge_set
+try:
+    print(merge_set.normalise_path(sys.argv[2]))
+except merge_set.GitError as err:
+    print(f"ERROR: (verifier) --file {sys.argv[2]!r}: {err}", file=sys.stderr)
+    sys.exit(2)
+' "$SCRIPT_DIR" "$FILE") || exit 2
 
 MERGED_FILE="$WT/$FILE"
 if [[ ! -f "$MERGED_FILE" ]]; then

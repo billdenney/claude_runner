@@ -222,6 +222,16 @@ class Index:
         for atom in [atom for atom in gone if atom[0] == "line"]:
             if any(block.holds(atom[1]) for block in blocks):
                 del gone[atom]
+        # A note a longer note holds is kept, as the union and the line check count it: a branch
+        # that adds to main's annotation of a model still says what main said.
+        for atom in [atom for atom in gone if atom[0] == "annotation"]:
+            if any(
+                other[0] == "annotation"
+                and other[1] == atom[1]
+                and register._within(atom[2], other[2])
+                for other in kept
+            ):
+                del gone[atom]
         return gone, not ids
 
     def cut_off(self, unit: Unit, line: str) -> str | None:
