@@ -49,6 +49,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
+from claude_task_runner import path_stat
 from claude_task_runner.config.paths import TaskPathError, expand_task_path
 from claude_task_runner.config.schema import WorktreeReclaimSettings
 from claude_task_runner.filelock import LockTimeout, flock_exclusive
@@ -988,7 +989,7 @@ def reclaim_worktrees(
 
     for entry in sorted(entries, key=lambda e: (e.task_id, str(e.working_dir))):
         try:
-            checked_out = (entry.working_dir / ".git").exists()
+            checked_out = path_stat.exists(entry.working_dir / ".git")
         except OSError as exc:
             # A directory the supervisor cannot search: not "nothing checked out", and not a
             # reason to abandon the pass over every other task.

@@ -46,6 +46,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from claude_task_runner import path_stat
 from claude_task_runner.backends.agy import guard as guard_module
 from claude_task_runner.backends.agy.guard import DENY_ON_ERROR, GuardConfig
 from claude_task_runner.backends.agy.settings import AgySettings
@@ -167,8 +168,8 @@ def _skill_files(settings: AgySettings) -> dict[str, bytes]:
     for name in settings.skills:
         skill = source / name
         try:
-            present = (skill / "SKILL.md").is_file()
-            members = sorted(p for p in skill.rglob("*") if p.is_file()) if present else []
+            present = path_stat.is_file(skill / "SKILL.md")
+            members = sorted(p for p in skill.rglob("*") if path_stat.is_file(p)) if present else []
         except OSError as exc:
             raise RootError(f"skill {name!r} cannot be read from {source}: {exc}") from exc
         if not present:
@@ -187,7 +188,7 @@ def git_guard_script(settings: AgySettings) -> Path:
     except TaskPathError as exc:
         raise RootError(str(exc)) from exc
     try:
-        is_file = script.is_file()
+        is_file = path_stat.is_file(script)
     except OSError as exc:
         raise RootError(f"[backends.agy].git_guard {script} cannot be read: {exc}") from exc
     if not is_file:

@@ -15,6 +15,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
+from claude_task_runner import path_stat
 from claude_task_runner.as_user import Runner, ask
 from claude_task_runner.backends.base import (
     API_VERSION,
@@ -145,10 +146,10 @@ def session_jsonl_exists(
         return found
     target = f"{session_id}.jsonl"
     try:
-        if not base.exists():
+        if not path_stat.exists(base):
             return False
         for project_dir in base.iterdir():
-            if project_dir.is_dir() and (project_dir / target).exists():
+            if path_stat.is_dir(project_dir) and path_stat.exists(project_dir / target):
                 return True
     except OSError as exc:
         raise SessionLookupError(f"cannot search {base} for session {session_id}: {exc}") from exc

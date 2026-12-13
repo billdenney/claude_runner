@@ -655,8 +655,9 @@ class TestVerifyWhileRootsAreRemoved:
         root = _build(settings, home)
         real_glob = Path.glob
 
-        def listing(self: Path, pattern: str) -> Any:
-            found = list(real_glob(self, pattern))
+        def listing(self: Path, pattern: str, **kwargs: Any) -> Any:
+            # 3.14's rglob calls glob with case_sensitive= and friends.
+            found = list(real_glob(self, pattern, **kwargs))
             if pattern.startswith("root-"):
                 found.append(self / "root-0000000000000000")  # pruned since it was listed
             return iter(found)

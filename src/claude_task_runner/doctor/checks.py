@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
+from claude_task_runner import path_stat
 from claude_task_runner.as_user import AsUserError, run_as_user
 from claude_task_runner.backends.routing import model_refusal
 from claude_task_runner.config.linux_user import current_username
@@ -226,8 +227,8 @@ def check_accounts(settings: Settings) -> CheckResult:
         path = expand_config_dir(acct.config_dir)
         creds = path / ".credentials.json"
         try:
-            exists = path.exists()
-            has_creds = exists and creds.exists()
+            exists = path_stat.exists(path)
+            has_creds = exists and path_stat.exists(creds)
         except OSError as exc:
             # An account home the supervisor may not enter (another user's, mode 0750):
             # a diagnostic that raised here would hide every other account's state.

@@ -6,6 +6,7 @@ ADR-0045 section 8.
 from __future__ import annotations
 
 import shutil
+import stat
 import subprocess
 import sys
 from collections.abc import Callable
@@ -376,8 +377,11 @@ class TestTheDoctorsIsolationCheck:
     ) -> None:
         _, ask = self._check(tmp_path, world, {})
         written = {path for flag, path in ask.asked if flag == "-w"}
+        # A sticky parent (``/tmp`` on most hosts) is left out: its entries cannot be
+        # renamed by another user. Which parents are sticky depends on where tmp_path is.
         for parent in world["state"].parents:
-            assert str(parent) in written, parent
+            sticky = bool(parent.stat().st_mode & stat.S_ISVTX)
+            assert (str(parent) in written) is not sticky, parent
         assert "/" in written
 
     def test_a_sticky_directory_above_it_is_not_one_the_user_can_rename_in(

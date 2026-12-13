@@ -24,7 +24,6 @@ warrants a y/N prompt by default.
 
 from __future__ import annotations
 
-import errno
 import os
 import shutil
 import stat
@@ -48,6 +47,7 @@ from claude_task_runner.cli._helpers import (
 from claude_task_runner.config.linux_user import needs_sudo
 from claude_task_runner.config.paths import ConfigDirError, effective_config_dir
 from claude_task_runner.config.schema import Settings
+from claude_task_runner.path_stat import stat_if_present
 
 app = typer.Typer(no_args_is_help=False, invoke_without_command=False, rich_markup_mode=None)
 
@@ -177,40 +177,19 @@ class SkillState(StrEnum):
     """Something without a ``SKILL.md``, such as a copy that stopped partway."""
 
 
-_ABSENT_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ELOOP})
-"""The errors that mean nothing is at a path: no entry, a file where a
-directory should be, or a symlink loop."""
-
-
-def _stat_if_present(path: Path, *, follow_symlinks: bool = True) -> os.stat_result | None:
-    """``path``'s stat, or None when nothing is there.
-
-    Any other error, such as a permission error, is raised: the path
-    could not be checked, which is not the same as absent. ``Path.exists()``
-    cannot tell the two apart: Python 3.11 to 3.13 raise the permission
-    error from it, and 3.14 returns False.
-    """
-    try:
-        return path.stat(follow_symlinks=follow_symlinks)
-    except OSError as exc:
-        if exc.errno in _ABSENT_ERRNOS:
-            return None
-        raise
-
-
 def skill_state(path: Path) -> SkillState:
     """Classify what is at ``path``, a skill's directory in a ``skills/`` directory.
 
     Raises OSError when ``path`` cannot be checked, for instance when a
     directory above it cannot be read.
     """
-    entry = _stat_if_present(path, follow_symlinks=False)
+    entry = stat_if_present(path, follow_symlinks=False)
     if entry is None:
         return SkillState.MISSING
     is_link = stat.S_ISLNK(entry.st_mode)
-    if is_link and _stat_if_present(path) is None:
+    if is_link and stat_if_present(path) is None:
         return SkillState.DANGLING
-    skill_md = _stat_if_present(path / "SKILL.md")
+    skill_md = stat_if_present(path / "SKILL.md")
     if skill_md is None or not stat.S_ISREG(skill_md.st_mode):
         return SkillState.INCOMPLETE
     return SkillState.SYMLINKED if is_link else SkillState.COPIED
