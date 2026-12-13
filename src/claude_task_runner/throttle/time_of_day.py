@@ -76,9 +76,7 @@ def which_band(
     start = night_start.hour * 60 + night_start.minute
     end = night_end.hour * 60 + night_end.minute
 
-    if start == end:
-        return "day"
-    if start < end:
+    if start <= end:  # start == end is the empty range: always day
         return "night" if start <= minute < end else "day"
     return "night" if (minute >= start or minute < end) else "day"
 
