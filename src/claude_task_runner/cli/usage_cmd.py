@@ -224,7 +224,10 @@ def to_json(ctx: typer.Context) -> None:
             claude_config_dir=config_dir,
         )
         reading = parser_mod.parse(raw, clock.now(), clock)
-    except (UsageCaptureSpawnError, UsageCaptureTimeout) as exc:
+    except UsageCaptureSpawnError as exc:
+        sys.stderr.write(f"capture error: {exc}\n")
+        raise typer.Exit(code=EXIT_SPAWN_ERROR) from exc
+    except UsageCaptureTimeout as exc:
         sys.stderr.write(f"capture error: {exc}\n")
         raise typer.Exit(code=EXIT_CAPTURE_TIMEOUT) from exc
     except UsageFormatDrift as exc:
@@ -482,7 +485,7 @@ def refresh(ctx: typer.Context) -> None:
 
 @app.command("parse-file")
 def parse_file(
-    path: Path = typer.Argument(..., exists=True, readable=True),
+    path: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
 ) -> None:
     """Parse a previously-saved .cap file and print the result.
 
