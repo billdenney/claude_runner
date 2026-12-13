@@ -35,14 +35,11 @@ keeps using ``ClaudeUsageSource`` / ``ApiUsageSource`` /
 
 from __future__ import annotations
 
-import logging
 from datetime import UTC, datetime
 from typing import Protocol
 
 from claude_task_runner.usage.models import UsageReading
 from claude_task_runner.usage.source import UsageSource
-
-logger = logging.getLogger(__name__)
 
 
 class MultiAccountSourceError(Exception):
