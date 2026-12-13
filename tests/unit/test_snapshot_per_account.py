@@ -57,7 +57,12 @@ def _run_snapshot(script: Path, queue: Path) -> str:
     stub_cli(bin_dir, stdout=EMPTY_LISTING)
     stub_journalctl(bin_dir)
     proc = run_script(script, bin_dir, "--queue", str(queue), cwd=queue.parent)
-    return proc.stdout + ("\n[stderr]\n" + proc.stderr if proc.stderr else "")
+    out = proc.stdout + ("\n[stderr]\n" + proc.stderr if proc.stderr else "")
+    # A report.py that dies part-way is noted in the output and not in the exit status of
+    # every scenario, so both are checked here, for every test of this file.
+    assert proc.returncode == 0, out
+    assert "report.py exited" not in out, out
+    return out
 
 
 def _v3_accounts_payload(
@@ -337,10 +342,12 @@ def test_missing_accounts_map_soft_fails(tmp_path: Path, snapshot_script: Path) 
     assert "**Per-account state**" in out
     # The exact prose isn't important; the marker phrase is.
     assert "no `accounts` map in supervisor.json" in out
-    # And earlier sections still rendered — proves the soft-fail
-    # didn't abort the script.
+    # The sections before it were printed, and so were the ones after it: the soft-fail did not
+    # stop the report (the later sections only exist if report.py went on past this one).
     assert "## Queue status" in out
     assert "supervisor.json" in out
+    assert out.index("**Per-account state**") < out.index("**Queue counts**")
+    assert "**Last idle report**" in out
 
 
 # ---------------------------------------------------------------------------
