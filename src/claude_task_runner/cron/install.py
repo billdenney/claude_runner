@@ -19,6 +19,8 @@ without TTY interaction.
 
 from __future__ import annotations
 
+import os
+import pwd
 import re
 import shutil
 import subprocess
@@ -26,6 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from claude_task_runner.clock import Clock
+from claude_task_runner.cron.command_env import c_locale_env
 
 BEGIN_MARKER = "# BEGIN claude_task_runner"
 END_MARKER = "# END claude_task_runner"
@@ -69,12 +72,35 @@ class InstallPlan:
     block_existed: bool
 
 
+def _is_no_crontab_message(stderr: str) -> bool:
+    """Whether ``stderr`` of ``crontab -l`` says the user has no crontab.
+
+    Vixie cron, cronie and BSD crontabs say ``no crontab for <user>``. busybox's
+    applet opens the user's file in the spool directory and so reports
+    ``crontab: can't open '<user>': No such file or directory`` (busybox 1.36.1,
+    ``miscutils/crontab.c`` calling ``bb_cat``); only that wording for the invoking
+    user counts, since the same message for another path would be a different failure.
+    """
+    text = stderr.strip()
+    if "no crontab" in text.lower():
+        return True
+    try:
+        user = pwd.getpwuid(os.getuid()).pw_name
+    except KeyError:
+        return False
+    return text == f"crontab: can't open '{user}': No such file or directory"
+
+
 def crontab_l(crontab_executable: str = "crontab") -> str:
     """Return the current crontab as text. Empty string if none.
 
     Differentiates "no crontab" (returns "") from a real failure
-    (raises). ``crontab -l`` exits non-zero on missing crontab on most
-    systems, with a recognizable stderr.
+    (raises). A missing crontab makes ``crontab -l`` exit 1 with a message that
+    :func:`_is_no_crontab_message` recognises, which is how it is told apart: an
+    exit 1 without it (a ``cron.deny`` refusal, a spool error) raises,
+    because treating it as empty would plan, and then write, a crontab that
+    drops every job the user has. The command runs with ``LC_ALL=C`` so the
+    message is in English.
     """
     if shutil.which(crontab_executable) is None:
         raise CrontabError(f"{crontab_executable!r} not found on PATH")
@@ -83,13 +109,36 @@ def crontab_l(crontab_executable: str = "crontab") -> str:
         capture_output=True,
         text=True,
         check=False,
+        env=c_locale_env(),
     )
     if proc.returncode == 0:
         return proc.stdout
-    stderr = (proc.stderr or "").lower()
-    if "no crontab" in stderr or proc.returncode == 1:
+    if proc.returncode == 1 and _is_no_crontab_message(proc.stderr or ""):
         return ""
     raise CrontabError(f"crontab -l failed with code {proc.returncode}: {proc.stderr.strip()}")
+
+
+_SAFE_IN_A_CRON_COMMAND = re.compile(r"[A-Za-z0-9_@+=:,./-]+")
+"""The characters a crontab command word may hold and keep its text: the rest of the line is
+a shell command, so whitespace splits it and quotes, ``$``, ``;``, ``&``, ``|`` and the like
+act, and cron itself reads ``%`` as a newline."""
+
+
+def require_plain_cron_path(path: Path | str) -> str:
+    """``path`` as text for a crontab line, or :class:`CrontabError`.
+
+    The line holds the path unquoted, so a path with a character outside
+    :data:`_SAFE_IN_A_CRON_COMMAND` would run another command or none.
+    """
+    text = str(path)
+    if (
+        bad := next((c for c in text if not _SAFE_IN_A_CRON_COMMAND.fullmatch(c)), None)
+    ) is not None:
+        raise CrontabError(
+            f"the watchdog script path {text!r} holds {bad!r}, which a crontab line cannot "
+            "carry unquoted; use a path of letters, digits and _ @ + = : , . / - only"
+        )
+    return text
 
 
 def build_block(watchdog_path: Path, schedule: str = "* * * * *") -> str:
@@ -97,9 +146,11 @@ def build_block(watchdog_path: Path, schedule: str = "* * * * *") -> str:
 
     Default schedule is every minute; operators can pass a less
     frequent cadence (``"*/5 * * * *"``) when systemd isn't available
-    and CPU is precious.
+    and CPU is precious. Raises :class:`CrontabError` for a path the line
+    cannot carry (see :func:`require_plain_cron_path`).
     """
-    return f"{BEGIN_MARKER}\n{schedule} {watchdog_path}\n{END_MARKER}\n"
+    command = require_plain_cron_path(watchdog_path)
+    return f"{BEGIN_MARKER}\n{schedule} {command}\n{END_MARKER}\n"
 
 
 def replace_block(existing: str, new_block: str) -> tuple[str, bool]:
@@ -170,8 +221,8 @@ def build_install_plan(
     crontab_executable: str = "crontab",
 ) -> InstallPlan:
     """Plan an install: read current crontab, compute new text, diff."""
+    new_block = build_block(watchdog_path, schedule)  # refuses a path the line cannot carry first
     existing = crontab_l(crontab_executable)
-    new_block = build_block(watchdog_path, schedule)
     new_text, block_existed = replace_block(existing, new_block)
     return InstallPlan(
         existing_text=existing,
