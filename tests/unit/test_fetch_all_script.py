@@ -93,6 +93,16 @@ def test_unknown_argument_exits_2_before_calling_the_cli(bin_dir: Path, tmp_path
     assert not log.exists()
 
 
+def test_queue_without_a_directory_exits_2_before_calling_the_cli(
+    bin_dir: Path, tmp_path: Path
+) -> None:
+    """``--queue`` as the last argument is a bad argument (2), not an unbound variable (1)."""
+    log = stub_cli(bin_dir, stdout=EMPTY_LISTING)
+    proc = _run(bin_dir, "--queue", cwd=tmp_path)
+    assert (proc.returncode, proc.stdout, proc.stderr) == (2, "", "--queue needs a directory\n")
+    assert not log.exists()
+
+
 @pytest.mark.parametrize("pass_queue", [True, False], ids=["--queue", "default-cwd"])
 def test_queue_reaches_sidecar_list(
     pass_queue: bool, bin_dir: Path, queue: Path, tmp_path: Path
