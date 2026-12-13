@@ -242,9 +242,5 @@ def write_pid_file(path: Path) -> None:
 
 def clear_pid_file(path: Path) -> None:
     """Remove a per-queue supervisor.pid file. Idempotent."""
-    try:
+    with contextlib.suppress(OSError):  # a missing file is the usual case; any other is left
         path.unlink()
-    except FileNotFoundError:
-        return
-    except OSError:
-        return

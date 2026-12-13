@@ -30,11 +30,6 @@ _STATUS_COLOR = {
     CheckStatus.WARN: "yellow",
     CheckStatus.FAIL: "red",
 }
-_STATUS_LABEL = {
-    CheckStatus.PASS: "PASS",
-    CheckStatus.WARN: "WARN",
-    CheckStatus.FAIL: "FAIL",
-}
 
 
 @app.callback(invoke_without_command=True)
@@ -109,11 +104,10 @@ def doctor(
         console.print(literal(styled("Queue:", "bold"), " ", queue_path, "\n"))
         for r in results:
             color = _STATUS_COLOR[r.status]
-            label = _STATUS_LABEL[r.status]
             console.print(
                 literal(
                     "  ",
-                    styled(label, f"bold {color}"),
+                    styled(r.status.name, f"bold {color}"),
                     " ",
                     styled(r.name, "bold"),
                     ": ",
@@ -124,6 +118,5 @@ def doctor(
                 for line in r.remediation.splitlines():
                     console.print(literal("      ", styled(line, "dim")))
 
-    failures = sum(1 for r in results if r.status is CheckStatus.FAIL)
-    if failures:
+    if any(r.status is CheckStatus.FAIL for r in results):
         raise typer.Exit(code=1)

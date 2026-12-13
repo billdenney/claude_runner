@@ -331,12 +331,8 @@ def _queue_config(
     or ``watchdog register --config`` recorded for the queue; then, as
     ``supervisor start`` finds it, ``<queue>/claude_runner.toml`` if it
     exists."""
-    if explicit is not None:
-        return explicit
-    recorded = registry.configs.get(queue_dir)
-    if recorded is not None:
-        return recorded
-    return resolve_per_queue_config(None, queue_dir)
+    recorded = explicit if explicit is not None else registry.configs.get(queue_dir)
+    return resolve_per_queue_config(recorded, queue_dir)
 
 
 def _decide_and_act(

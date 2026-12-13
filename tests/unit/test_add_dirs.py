@@ -18,6 +18,7 @@ aren't directories).
 
 from __future__ import annotations
 
+import itertools
 import logging
 from collections.abc import Iterator
 from pathlib import Path
@@ -460,6 +461,32 @@ class TestDetectPathsInPrompt:
         prompt = "/a/b /a/b /a/b"
         paths = _detect_paths_in_prompt(prompt)
         assert paths == [Path("/a/b")]
+
+    def test_keeps_the_order_first_seen_and_drops_repeats_after_punctuation_is_stripped(
+        self,
+    ) -> None:
+        """Twelve distinct paths in no sorted order, each repeated later, some with the trailing
+        punctuation that is stripped, so a repeat that differs only in that is the same path."""
+        names = [
+            "zeta",
+            "mu",
+            "alpha",
+            "kappa",
+            "omega",
+            "beta",
+            "xi",
+            "delta",
+            "pi",
+            "gamma",
+            "nu",
+            "eta",
+        ]
+        first = " ".join(f"/p/{n}" for n in names)
+        repeats = " ".join(
+            f"/p/{n}{punct}" for n, punct in zip(reversed(names), itertools.cycle(",.;:!?)"))
+        )
+        paths = _detect_paths_in_prompt(f"{first} then {repeats} and /p/{names[0]} again")
+        assert paths == [Path(f"/p/{n}") for n in names]
 
     def test_skips_intra_word_slashes(self) -> None:
         # A slash inside a word (e.g. "and/or") shouldn't match.

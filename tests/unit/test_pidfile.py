@@ -220,6 +220,15 @@ class TestPerQueuePidFile:
         clear_pid_file(path)  # No-op on missing file.
         clear_pid_file(path)
 
+    def test_clear_leaves_what_it_cannot_remove_and_does_not_raise(self, tmp_path: Path) -> None:
+        """A shutdown that clears the file must not die on one it cannot unlink (here a directory
+        stands in for a path the process may not remove)."""
+        path = tmp_path / "supervisor.pid"
+        path.mkdir()
+        (path / "kept").write_text("x")
+        clear_pid_file(path)
+        assert (path / "kept").read_text() == "x"
+
 
 FREE = GlobalLockProbe(held=False, pid=None)
 
