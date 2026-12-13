@@ -32,9 +32,11 @@ from claude_task_runner.queue.store import (
     todo_dir,
     write_state_atomic,
 )
+from claude_task_runner.runner.heartbeat import HeartbeatVerdict
+from claude_task_runner.supervisor import reconcile_silent as rs_mod
 from claude_task_runner.supervisor.daemon import start_daemon
 from claude_task_runner.supervisor.reconcile import ORPHAN_STOP_REASON
-from claude_task_runner.supervisor.reconcile_silent import SILENT_STOP_REASON
+from claude_task_runner.supervisor.reconcile_silent import SILENT_STOP_REASON, ReapResult
 from claude_task_runner.usage.models import UsageReading, WindowReading
 from claude_task_runner.usage.source import FakeUsageSource
 
@@ -125,3 +127,56 @@ def test_start_daemon_runs_silent_reaper_before_reconcile_orphans(
         kind == "silent_orphan_reaped" and payload.get("task_id") == "t-silent"
         for kind, payload in events
     )
+
+
+@pytest.mark.parametrize("stuck", [True, False], ids=["stuck-loop", "other-reap"])
+def test_a_stuck_sleep_loop_kill_at_startup_emits_its_event_like_one_in_a_tick(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stuck: bool
+) -> None:
+    """The per-tick pass emits ``STUCK_SLEEP_LOOP_EVENT`` for a stuck-loop kill, with the bash
+    argv that matched; the startup pass reaped the same way and said nothing of the cause."""
+    qd = _queue(tmp_path)
+    monkeypatch.setattr(
+        "claude_task_runner.supervisor.pidfile.global_lock_path", lambda: tmp_path / "lock"
+    )
+    result = ReapResult(
+        task_id="t-loop",
+        verdict=HeartbeatVerdict.KILL,
+        silence_s=1200.0,
+        pid=4242,
+        sigtermed=True,
+        stuck_loop_bash_pid=4243 if stuck else None,
+        stuck_loop_matched_argv="until ! pgrep -f x; do sleep 5; done" if stuck else None,
+    )
+    monkeypatch.setattr(rs_mod, "reconcile_silent_orphans", lambda *a, **kw: [result])
+    events: list[tuple[str, dict[str, object]]] = []
+
+    start_daemon(
+        queue_dir=qd,
+        settings=load_settings(None),
+        source=FakeUsageSource([_reading()]),
+        pending_count_fn=lambda: 0,
+        in_flight_count_fn=lambda: 0,
+        clock=FakeClock(datetime(2026, 6, 9, 12, 0, tzinfo=UTC)),
+        event_callback=lambda kind, payload: events.append((kind, payload)),
+        install_signal_handlers=False,
+        max_ticks=0,
+    )
+
+    assert [kind for kind, _ in events if kind == "silent_orphan_reaped"] == [
+        "silent_orphan_reaped"
+    ]
+    stuck_events = [payload for kind, payload in events if kind == rs_mod.STUCK_SLEEP_LOOP_EVENT]
+    if stuck:
+        assert stuck_events == [
+            {
+                "task_id": "t-loop",
+                "claude_pid": 4242,
+                "bash_pid": 4243,
+                "matched_argv": "until ! pgrep -f x; do sleep 5; done",
+                "heartbeat_staleness_s": 1200.0,
+                "sigtermed": True,
+            }
+        ]
+    else:
+        assert stuck_events == []
