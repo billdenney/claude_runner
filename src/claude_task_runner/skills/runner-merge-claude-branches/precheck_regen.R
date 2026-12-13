@@ -92,14 +92,13 @@ check_registers <- function(dups_check) {
 }
 
 check_models <- function(models, conventions_check) {
-  present <- models[file.exists(models)]
-  if (!length(present)) {
+  if (!length(models)) {
     cat("    (precheck) the merge added or changed no model file\n")
     return(0L)
   }
-  cat(sprintf("    (precheck) checking the conventions of %d model(s) the merge added or changed\n", length(present)))
+  cat(sprintf("    (precheck) checking the conventions of %d model(s) the merge added or changed\n", length(models)))
   errors <- 0L
-  for (path in present) {
+  for (path in models) {
     mod <- tryCatch(load_model(path), error = function(e) e)
     if (inherits(mod, "error")) {
       errors <- errors + 1L
@@ -144,8 +143,8 @@ main <- function(args) {
     return(2L)
   }
   models <- readLines(models_file, warn = FALSE)
-  models <- models[nzchar(models)]
   setwd(worktree)
+  models <- models[nzchar(models) & file.exists(models)]  # paths are relative to the worktree
   pkg <- read.dcf("DESCRIPTION", fields = "Package")[[1L]]
 
   if (!requireNamespace("pkgload", quietly = TRUE)) {
@@ -176,7 +175,7 @@ main <- function(args) {
       return(2L)
     }
   }
-  if (length(models[file.exists(models)]) && !requireNamespace("nlmixr2est", quietly = TRUE)) {
+  if (length(models) && !requireNamespace("nlmixr2est", quietly = TRUE)) {
     cat("ERROR: (precheck) the nlmixr2est package is not installed\n")
     return(2L)
   }
