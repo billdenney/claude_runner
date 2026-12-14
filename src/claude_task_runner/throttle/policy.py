@@ -7,7 +7,7 @@ that are ``None`` inherit the queue-wide value for that field; the
 queue-wide ``[dispatch_pct.*]`` block is required (all fields
 non-optional in the schema), so every resolved field is always present.
 
-Pure function. No I/O.
+Pure functions. No I/O.
 """
 
 from __future__ import annotations
@@ -15,6 +15,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import time
 from typing import TypeVar
+
+from pydantic import ValidationError
 
 from claude_task_runner.config.duration import parse_duration
 from claude_task_runner.config.schema import (
@@ -116,10 +118,64 @@ def resolve(
     )
 
 
+# The pair of keys each ``[dispatch_pct.*]`` band keeps in order (the first below the second):
+# what the queue-wide models in config.schema validate, and a per-account file can invert by
+# overriding only one of the two.
+ORDERED_PAIRS = {
+    "day": ("fivehr_slowdown_pct", "fivehr_stop_pct"),
+    "night": ("fivehr_slowdown_pct", "fivehr_stop_pct"),
+    "week": ("early_pct", "eow_pct"),
+}
+
+
+def merged_conflicts(
+    queue: Settings,
+    account_policy: AccountPolicy,
+    *,
+    account_source: str = "runner-account.toml",
+) -> list[str]:
+    """The ways ``account_policy`` merged into ``queue`` breaks an ordering the queue keeps.
+
+    The queue-wide ``[dispatch_pct.*]`` models require ``fivehr_slowdown_pct < fivehr_stop_pct``
+    and ``early_pct < eow_pct``; the per-account models are all-optional and check nothing, so
+    a file that overrides one end of a pair can invert it against the queue's other end
+    (``eow_pct = 55`` against the default ``early_pct = 60`` puts the weekly curve's end below
+    its start, and the account wakes at the weekly reset). The merge is built with the queue's own
+    model, so the rule is that model's; each message names both keys, their merged values and
+    where each came from. Empty when the merged policy is in order. Run it once, where the
+    account's file is loaded, not on every :func:`resolve`: a conflict there would fail the whole
+    dispatch tick for every account.
+    """
+    out: list[str] = []
+    for band, (low, high) in ORDERED_PAIRS.items():
+        queue_band = getattr(queue.dispatch_pct, band)
+        account_band = getattr(account_policy.dispatch_pct, band)
+        values: dict[str, int] = {}
+        origin: dict[str, str] = {}
+        for key in (low, high):
+            override = getattr(account_band, key)
+            values[key] = getattr(queue_band, key) if override is None else override
+            origin[key] = (
+                f"the queue's [dispatch_pct.{band}]"
+                if override is None
+                else f"the account's {account_source}"
+            )
+        try:
+            type(queue_band)(**{**queue_band.model_dump(), **values})
+        except ValidationError:
+            out.append(
+                f"[dispatch_pct.{band}] {low} ({values[low]}, from {origin[low]}) must be below "
+                f"{high} ({values[high]}, from {origin[high]})"
+            )
+    return out
+
+
 __all__ = [
+    "ORDERED_PAIRS",
     "ResolvedBand",
     "ResolvedNight",
     "ResolvedPolicy",
     "ResolvedWeek",
+    "merged_conflicts",
     "resolve",
 ]
