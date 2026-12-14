@@ -109,6 +109,7 @@ def test_the_argv_is_byte_for_byte_what_it_was(executable: str) -> None:
                     add_dirs=list(add_dirs),
                     model=task.model,
                     effort=task.effort,
+                    config_dir="/home/u/.claude_personal",
                 )
             )
             assert got == want
@@ -260,14 +261,34 @@ class TestSessionsAndStreams:
         assert got.skipped_lines == 1
 
     def test_prepare_initialises_the_account_for_the_working_dir(self, tmp_path: Path) -> None:
+        task = Task(id="t", title="t", prompt="p", working_dir=tmp_path)
+        plan = SpawnPlan(ResumeStrategy.FRESH, None, "p", [])
+
+        def request(
+            config_dir: str, task: Task = task, linux_user: str | None = None
+        ) -> SpawnRequest:
+            return SpawnRequest(
+                task=task,
+                plan=plan,
+                executable="claude",
+                add_dirs=[],
+                model=task.model,
+                effort=task.effort,
+                config_dir=config_dir,
+                linux_user=linux_user,
+            )
+
         with patch("claude_task_runner.claude_init.ensure_initialized") as ensure:
-            ClaudeBackend().prepare("", tmp_path, None)
-            ClaudeBackend().prepare("/some/dir", tmp_path, None)
-            ClaudeBackend().prepare("", tmp_path, "bob")
+            ClaudeBackend().prepare(request(""))
+            ClaudeBackend().prepare(request("/some/dir"))
+            ClaudeBackend().prepare(request("", linux_user="bob"))
+            # A task with no working dir is trusted where the supervisor runs.
+            ClaudeBackend().prepare(request("", Task(id="u", title="u", prompt="p")))
         assert [c.args for c in ensure.call_args_list] == [
             (None, tmp_path, None),
             ("/some/dir", tmp_path, None),
             (None, tmp_path, "bob"),
+            (None, Path.cwd(), None),
         ]
 
 

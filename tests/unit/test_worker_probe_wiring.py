@@ -247,6 +247,7 @@ def test_adoption_monitor_stops_at_another_process(
 
     settings = _settings()
     outcome = dispatcher_mod.adopt_worker(
+        linux_user=None,
         backend=ClaudeBackend(),
         task=Task(id="t-tail", title="t", prompt="p", working_dir=None),
         state=state,
@@ -258,7 +259,8 @@ def test_adoption_monitor_stops_at_another_process(
         settings_dispatch=settings.dispatch,
         settings_hooks=settings.hooks,
         sleep_fn=no_sleep,
-        linux_user=None,
+        claude_config_dir="",
+        backend_settings=None,
     )
 
     assert sleeps == []
@@ -287,6 +289,7 @@ def test_adoption_monitor_does_not_signal_a_pid_that_changed_hands(
     settings = _settings()
 
     outcome = dispatcher_mod.adopt_worker(
+        linux_user=None,
         backend=ClaudeBackend(),
         task=Task(id="t-cap", title="t", prompt="p", working_dir=None),
         state=state,
@@ -302,7 +305,8 @@ def test_adoption_monitor_does_not_signal_a_pid_that_changed_hands(
         settings_dispatch=settings.dispatch,
         settings_hooks=settings.hooks,
         sleep_fn=lambda _s: None,
-        linux_user=None,
+        claude_config_dir="",
+        backend_settings=None,
     )
 
     assert signalled == []

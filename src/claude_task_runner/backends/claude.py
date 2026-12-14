@@ -11,10 +11,11 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
+from claude_task_runner import path_stat
 from claude_task_runner.as_user import Runner, ask
 from claude_task_runner.backends.base import (
     API_VERSION,
@@ -45,7 +46,10 @@ from claude_task_runner.usage.api_source import ApiUsageSource
 from claude_task_runner.usage.source import ClaudeUsageSource
 
 if TYPE_CHECKING:
+    from pydantic import BaseModel
+
     from claude_task_runner.config.schema import AccountSettings, Settings
+    from claude_task_runner.queue.schema import Task
     from claude_task_runner.usage.source import UsageSource
 
 logger = logging.getLogger(__name__)
@@ -142,10 +146,10 @@ def session_jsonl_exists(
         return found
     target = f"{session_id}.jsonl"
     try:
-        if not base.exists():
+        if not path_stat.exists(base):
             return False
         for project_dir in base.iterdir():
-            if project_dir.is_dir() and (project_dir / target).exists():
+            if path_stat.is_dir(project_dir) and path_stat.exists(project_dir / target):
                 return True
     except OSError as exc:
         raise SessionLookupError(f"cannot search {base} for session {session_id}: {exc}") from exc
@@ -158,6 +162,8 @@ class ClaudeBackend:
     api_version: ClassVar[int] = API_VERSION
     name: ClassVar[str] = "claude"
     data_egress: ClassVar[str] = "anthropic"
+    requires_linux_user: ClassVar[bool] = False
+    settings_model: ClassVar[type[BaseModel] | None] = None
 
     def default_executable(self, settings: Settings) -> str:
         """``[claude].executable``."""
@@ -279,7 +285,7 @@ class ClaudeBackend:
         return parse_lines(lines, summary=summary)
 
     def usage_source(
-        self, settings: Settings, queue_path: Path, config_dir: str, linux_user: str | None
+        self, settings: Settings, queue_path: Path, account: AccountSettings
     ) -> UsageSource:
         """The account's source for ``[usage].source``: the ``/usage`` panel read
         through a TTY, the rate-limit headers of a probe request, or the API with
@@ -300,9 +306,11 @@ class ClaudeBackend:
         from claude_task_runner.usage.oauth_token_file import oauth_token_path
         from claude_task_runner.usage.source import ApiThenTtyUsageSource
 
+        config_dir = account.config_dir
+        linux_user = account.linux_user
         mode = settings.usage.source
         try:
-            long_lived = oauth_token_path(config_dir, linux_user).exists()
+            long_lived = path_stat.exists(oauth_token_path(config_dir, linux_user))
         except (ConfigDirError, OSError) as exc:
             # The user behind a ~user config_dir was removed after the settings
             # loaded, or the file cannot be checked: build the composite source,
@@ -370,20 +378,23 @@ class ClaudeBackend:
             return False
         return session_jsonl_exists(session_id, claude_projects_dir=projects, linux_user=linux_user)
 
-    def prepare(self, config_dir: str, working_dir: Path, linux_user: str | None) -> None:
-        """Pre-trust ``working_dir`` and mark onboarding complete in the account's
-        ``.claude.json`` (ADR-0019). Idempotent: it writes only when a flag changes.
+    def prepare(self, request: SpawnRequest) -> None:
+        """Pre-trust the task's working dir and mark onboarding complete in the
+        account's ``.claude.json`` (ADR-0019). Idempotent: it writes only when a
+        flag changes.
 
         ``--print`` mode doesn't paint the TUI trust prompt, but the trust state
         is still consulted; without this entry a fresh ``config_dir`` can bounce
-        the dispatch on first use. Raises ``TaskPathError`` when ``working_dir``
+        the dispatch on first use. Raises ``TaskPathError`` when the working dir
         cannot be expanded, and :class:`BackendUnavailable` when another user's file cannot
         be prepared as that user (:func:`claude_init.ensure_initialized`).
         """
         from claude_task_runner.claude_init import ClaudeInitError, ensure_initialized
 
+        task = request.task
+        trust_dir = task.working_dir if task.working_dir else Path.cwd()
         try:
-            ensure_initialized(config_dir or None, working_dir, linux_user)
+            ensure_initialized(request.config_dir or None, trust_dir, request.linux_user)
         except ClaudeInitError as exc:
             raise BackendUnavailable(str(exc)) from exc
 
@@ -401,6 +412,21 @@ class ClaudeBackend:
             )
             return Refusal(code, str(exc))
         return ModelResolution(model=model, effort=effort)
+
+    def check_task(self, task: Task) -> Refusal | None:
+        """``claude`` takes every field a task has."""
+        return None
+
+    def after_run(
+        self, config_dir: str, account: str | None, settings: Settings | None
+    ) -> str | None:
+        """Nothing of ``claude``'s guard is the runner's to check: its hook is in the
+        operator's own ``settings.json``."""
+        return None
+
+    def pools(self, table: Mapping[str, Any]) -> list[str]:
+        """``claude`` has one quota per account."""
+        return []
 
     def capabilities(self, config_dir: str, settings: Settings) -> Capabilities:
         """Everything: the skills load from the account's own ``<config_dir>/skills``

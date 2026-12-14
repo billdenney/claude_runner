@@ -25,6 +25,8 @@ from typing import TYPE_CHECKING, Any, ClassVar, Protocol, runtime_checkable
 from claude_task_runner.capabilities import Capability
 
 if TYPE_CHECKING:
+    from pydantic import BaseModel
+
     from claude_task_runner.config.schema import AccountSettings, Settings
     from claude_task_runner.queue.schema import Task
     from claude_task_runner.runner.session import SpawnPlan
@@ -62,6 +64,10 @@ class RefusalCode(StrEnum):
     """Several accounts refuse the task for different reasons; each is named in the
     detail."""
 
+    UNSUPPORTED_TASK_FIELD = "unsupported_task_field"
+    """The task sets a field that has no meaning for the backend. It is refused,
+    never ignored."""
+
 
 @dataclass(frozen=True)
 class Refusal:
@@ -84,6 +90,8 @@ class ModelResolution:
     effort: str
     """The effort the backend is started with. Equal to the task's unless the
     operator mapped it, in which case the dispatch log names both."""
+    pool: str | None = None
+    """The quota pool the run draws on, or ``None`` for a backend with one quota."""
 
 
 @dataclass(frozen=True)
@@ -111,6 +119,15 @@ class SpawnRequest:
     """The model the backend is started with: :attr:`ModelResolution.model`."""
     effort: str
     """The effort the backend is started with: :attr:`ModelResolution.effort`."""
+    config_dir: str
+    """The account's state root: its ``config_dir``."""
+    account: str | None = None
+    """The account's name, where a backend keeps per-account state."""
+    settings: Settings | None = None
+    """The merged settings, for a backend whose argv depends on them (its own
+    ``[backends.<name>]`` table, the model table). ``claude`` ignores it."""
+    linux_user: str | None = None
+    """The Linux user the worker runs as (``None``: the supervisor's own)."""
 
 
 @runtime_checkable
@@ -118,11 +135,21 @@ class Backend(Protocol):
     """One agent CLI the runner can drive."""
 
     api_version: ClassVar[int]
+    settings_model: ClassVar[type[BaseModel] | None]
+    """The model of this backend's ``[backends.<name>]`` table, validated when the
+    settings load; ``None`` for a backend with no table of its own (``claude`` keeps
+    its settings in the top-level ``[claude]``)."""
     name: ClassVar[str]
     """The name accounts use in ``[[accounts]].backend``."""
     data_egress: ClassVar[str]
     """Who receives the prompts and the files the worker reads, for the operator's
     ``account list``: ``"anthropic"``, ``"google"``."""
+    requires_linux_user: ClassVar[bool]
+    """Whether a worker must run as its own Linux user, through ``sudo -n -u``. A backend
+    whose guard is a hook the worker's own user runs (``agy``) is a request, not a
+    barrier, unless that user cannot write what the hook runs: an account of it
+    without a ``linux_user`` is a configuration error and is refused when the
+    settings load, and a dispatch without ``sudo`` is refused again."""
 
     def default_executable(self, settings: Settings) -> str:
         """The executable to start, from this backend's settings."""
@@ -147,11 +174,12 @@ class Backend(Protocol):
         ...
 
     def usage_source(
-        self, settings: Settings, queue_path: Path, config_dir: str, linux_user: str | None
+        self, settings: Settings, queue_path: Path, account: AccountSettings
     ) -> UsageSource:
         """The source of this account's quota readings (ADR-0045). ``queue_path``
-        is the queue directory, where a source may keep its captures; ``linux_user``
-        is the user the account's workers run as, whose state the source reads."""
+        is the queue directory, where a source may keep its captures. A backend
+        with several quota pools gives each pool its own account (``account.pool``),
+        and so its own source."""
         ...
 
     def policy_dir(self, account: AccountSettings, settings: Settings) -> str:
@@ -166,9 +194,9 @@ class Backend(Protocol):
         whose workers run as ``linux_user`` (``None``: the supervisor's own user)."""
         ...
 
-    def prepare(self, config_dir: str, working_dir: Path, linux_user: str | None) -> None:
-        """Per-run setup of the account (whose workers run as ``linux_user``) for a task in
-        ``working_dir``. Idempotent."""
+    def prepare(self, request: SpawnRequest) -> None:
+        """Per-run setup of the account for the task in ``request``, before
+        :meth:`build_argv`. Idempotent."""
         ...
 
     def resolve_model(
@@ -177,8 +205,30 @@ class Backend(Protocol):
         """How this backend serves ``model`` at ``effort``, or why it will not."""
         ...
 
+    def pools(self, table: Mapping[str, Any]) -> list[str]:
+        """The quota pools of this backend given its ``[backends.<name>]`` table: empty
+        for a backend with one quota, else one name per pool. An account that names a
+        pooled backend and no pool is expanded into one account per pool when the
+        settings load."""
+        ...
+
+    def check_task(self, task: Task) -> Refusal | None:
+        """Why this backend will not run ``task`` whatever the account: a field it
+        sets that has no meaning here (never silently ignored), or ``None``."""
+        ...
+
     def capabilities(self, config_dir: str, settings: Settings) -> Capabilities:
         """What this backend can give a worker on the account at ``config_dir`` now."""
+        ...
+
+    def after_run(
+        self, config_dir: str, account: str | None, settings: Settings | None
+    ) -> str | None:
+        """Why the account may not be trusted after a worker ran, or ``None``: the
+        backend's check that the guard the worker ran under is as it was built (for
+        ``agy``, that the worker did not change the hook root). The run is recorded as
+        failed with the reason and the account takes no more tasks until the operator
+        clears it."""
         ...
 
     def doctor_checks(self, settings: Settings) -> list[Callable[[], Any]]:
@@ -208,8 +258,13 @@ def check_backend(backend: object, *, source: str) -> Backend:
             "usage_source",
             "prepare",
             "resolve_model",
+            "check_task",
+            "pools",
             "capabilities",
+            "after_run",
             "doctor_checks",
+            "settings_model",
+            "requires_linux_user",
         )
         if not hasattr(backend, name)
     ]

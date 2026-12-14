@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import os
 import pwd
 import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from claude_task_runner.as_user import AsUserError, ask, run_as_user
+from claude_task_runner.as_user import AsUserError, ask, can, run_as_user
 from claude_task_runner.config.linux_user import SudoUnavailable, sudo_command
 
 
@@ -128,3 +130,17 @@ class TestAsking:
         rec = Recorder(_done("yes\n"))
         ask("bob", "SCRIPT", "a", "b", run=rec)
         assert rec.calls[0][0][4:] == ["sh", "-c", "SCRIPT", "sh", "a", "b"]
+
+    def test_a_sudo_that_refuses_is_not_the_answer_no(self) -> None:
+        refused = Recorder(_done("", 1, "sudo: a password is required"))
+        assert can("bob", "-r", "/x", run=refused) is None
+
+    def test_test_is_asked_through_the_same_script(self, tmp_path: Path) -> None:
+        def local(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(cmd[4:], capture_output=True, text=True, check=False)
+
+        (tmp_path / "here").write_text("x")
+        assert can("bob", "-f", str(tmp_path / "here"), run=local) is True
+        assert can("bob", "-f", str(tmp_path / "gone"), run=local) is False
+        assert can("bob", "-d", str(tmp_path), run=local) is True
+        assert can("bob", "-w", "/proc/version", run=local) is (os.geteuid() == 0)

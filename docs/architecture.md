@@ -400,7 +400,15 @@ Operators extend behavior without code changes:
   package; one other than `claude` must be switched on with `enabled = true` in its
   `[backends.<name>]` table. `account list` shows each account's backend, and the
   doctor's `backends` check says when the installed entry-point metadata is out of
-  date.
+  date. The built-in backends are `claude` and `agy` (the Google Antigravity CLI,
+  which serves Gemini and Claude models). An `agy` login has two quota pools, so its
+  `[[accounts]]` block is expanded when the settings load into one account per pool,
+  `<name>.<pool>`, each with its own throttle, caps and pause. A task's model decides
+  which pool it draws on, and `[dispatch].backend_order` says which backend is tried
+  first when more than one can serve a task. `agy` runs a worker under a hook root
+  the runner builds per account: a deny-by-default `PreToolUse` guard that hands each
+  shell command to the operator's `git-guard.sh`, and a copy of the skills (see the
+  runbook's "Adding an `agy` account").
 - **Worktree reclamation**: `[worktree_reclaim]` sets the branch template,
   parent branch, disposable untracked paths, the hook's lock file, and the
   opt-in periodic supervisor pass (ADR-0034).

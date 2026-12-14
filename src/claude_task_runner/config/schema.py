@@ -11,7 +11,7 @@ import re
 import zoneinfo
 from typing import Any, Final, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from claude_task_runner.config.duration import DurationParseError, parse_duration
 from claude_task_runner.config.linux_user import capture_refusal
@@ -768,6 +768,13 @@ class AccountSettings(_StrictModel):
     this account. ``None`` (the default) spawns as the supervisor's
     own user."""
 
+    pool: str | None = None
+    """The quota pool this account draws on, for a backend whose quota is shared by
+    model family (``agy``: ``gemini``, ``3p``). A declared ``agy`` account has none
+    and is expanded, when the settings load, into one account per pool, named
+    ``<name>.<pool>``, each with its own throttle state and caps (ADR-0045). ``None``
+    for a backend with one quota."""
+
     backend: str = "claude"
     """Which agent CLI serves this account: a name registered in the
     ``claude_task_runner.backends`` entry-point group (ADR-0045). A block with
@@ -1048,6 +1055,7 @@ class ResolvedAccount(_StrictModel):
     config_dir: str
     linux_user: str | None = None
     backend: str = "claude"
+    pool: str | None = None
     policy: AccountPolicy = Field(default_factory=AccountPolicy)
 
 
@@ -1118,6 +1126,14 @@ class DispatchSettings(_StrictModel):
     fails to load, like any non-finite setting.) The feature never
     wrongly resumes a session on the wrong account (it clears first,
     then dispatches fresh)."""
+
+    backend_order: list[str] = Field(default_factory=list)
+    """The order in which backends are tried for a task that more than one can serve
+    (ADR-0045): ``["claude", "agy"]`` dispatches to a native claude account while one
+    can take the task and to an ``agy`` account when they are throttled, paused, at
+    capacity or have no reading. A backend not listed ranks after those listed. Empty
+    (the default) ranks every account alike, so the least-utilised one wins, as before.
+    Within a backend the usual order applies."""
 
     refill_passes_per_tick: int = Field(default=5, ge=0)
     """How many extra dispatch passes the supervisor may run between two
@@ -1207,6 +1223,51 @@ class Settings(_StrictModel):
         ]
         return new
 
+    @model_validator(mode="before")
+    @classmethod
+    def _expand_pooled_accounts(cls, data: object) -> object:
+        """Make one account per quota pool of a pooled backend (ADR-0045).
+
+        ``agy`` keeps two pools per login, each with its own weekly and five-hour
+        limit, and a task's model decides which pool it draws on. The supervisor's
+        throttle, caps, pause and affinity are per account, so an ``[[accounts]]``
+        block that names such a backend and no ``pool`` stands for one account per
+        pool, named ``<name>.<pool>`` and sharing the block's ``config_dir`` and
+        ``linux_user``. A block that names a ``pool`` is kept as written.
+        """
+        if not isinstance(data, dict) or not isinstance(data.get("accounts"), list):
+            return data
+        # Local import: the registry reads entry-point metadata.
+        from claude_task_runner.backends.registry import BackendLoadError, load_backend
+
+        tables = data.get("backends") if isinstance(data.get("backends"), dict) else {}
+        expanded: list[object] = []
+        for acct in data["accounts"]:
+            # Only a block that field validation can then judge is touched: one with no
+            # name, or a name or a backend that is not text, is passed on unchanged, so
+            # the error says what is wrong with it instead of a made-up "None.3p" loading.
+            backend_name = acct.get("backend", "claude") if isinstance(acct, dict) else "claude"
+            pools: list[str] = []
+            if (
+                isinstance(acct, dict)
+                and isinstance(acct.get("name"), str)
+                and isinstance(backend_name, str)
+                and "pool" not in acct
+                and backend_name != "claude"
+            ):
+                try:
+                    table = tables.get(backend_name, {}) if isinstance(tables, dict) else {}
+                    pools = load_backend(backend_name).pools(table or {})
+                except (BackendLoadError, ValueError, TypeError):
+                    pools = []  # reported where the account's backend is validated
+            if not pools:
+                expanded.append(acct)
+                continue
+            expanded.extend(
+                {**acct, "name": f"{acct.get('name')}.{pool}", "pool": pool} for pool in pools
+            )
+        return {**data, "accounts": expanded}
+
     @model_validator(mode="after")
     def _validate_account_names_unique(self) -> Settings:
         names = [acct.name for acct in self.accounts]
@@ -1232,12 +1293,18 @@ class Settings(_StrictModel):
         """
         # Local import: the registry reads entry-point metadata, which a settings
         # model that never names a backend has no need to touch at import.
-        from claude_task_runner.backends.registry import backend_enabled, backend_names, clashes
+        from claude_task_runner.backends.registry import (
+            BackendLoadError,
+            backend_enabled,
+            backend_names,
+            clashes,
+            load_backend,
+        )
 
         known = backend_names()
         clashing = clashes()
         listed = ", ".join(known)
-        for table in self.backends:
+        for table, values in self.backends.items():
             if table not in known:
                 raise ValueError(
                     f"[backends.{table}] names no registered backend (is its package "
@@ -1245,6 +1312,18 @@ class Settings(_StrictModel):
                 )
             if table in clashing:
                 raise ValueError(f"[backends.{table}]: {clashing[table]}")
+            try:
+                model = load_backend(table).settings_model
+            except BackendLoadError:
+                # A backend that does not load is reported where it is loaded (supervisor
+                # start, the doctor, dispatch), naming its distribution; its table cannot
+                # be checked without it.
+                continue
+            if model is not None:
+                try:
+                    model.model_validate(values)
+                except ValidationError as exc:
+                    raise ValueError(f"[backends.{table}]: {exc}") from exc
         for acct in self.accounts:
             if acct.backend not in known:
                 raise ValueError(
@@ -1258,7 +1337,71 @@ class Settings(_StrictModel):
                     f"account {acct.name!r} uses backend {acct.backend!r}, which is off: "
                     f"set enabled = true in [backends.{acct.backend}]"
                 )
+            self._check_pool(acct, self.backends.get(acct.backend))
+            self._check_separate_user(acct)
         return self
+
+    @staticmethod
+    def _check_pool(acct: AccountSettings, table: object) -> None:
+        """An account's ``pool`` is one its backend has, and a backend with pools has no
+        account without one (a block is expanded into one per pool when the settings load).
+
+        A pool the backend does not have (``gemni``), and a ``pool`` on a backend with none, are
+        refused when the settings load, naming the pools the backend has: the pool test at
+        dispatch would otherwise refuse every task of such an account and run nothing.
+        """
+        from claude_task_runner.backends.registry import BackendLoadError, load_backend
+
+        try:
+            pools = load_backend(acct.backend).pools(table if isinstance(table, dict) else {})
+        except (BackendLoadError, ValueError):
+            return  # reported where the backend is loaded
+        written = acct.name.removesuffix(f".{acct.pool}") if acct.pool else acct.name
+        if acct.pool is not None and acct.pool not in pools:
+            has = ", ".join(pools) if pools else "none"
+            raise ValueError(
+                f"account {written!r}: pool {acct.pool!r} is not a pool of the "
+                f"{acct.backend!r} backend (its pools: {has})"
+            )
+        if acct.pool is None and pools:
+            raise ValueError(
+                f"account {acct.name!r} uses backend {acct.backend!r}, which keeps its quota "
+                f"per pool ({', '.join(pools)}): it needs a pool, or an [[accounts]] block "
+                "that names none, which stands for one account per pool"
+            )
+
+    @staticmethod
+    def _check_separate_user(acct: AccountSettings) -> None:
+        """A backend that needs its own Linux user is refused an account without one.
+
+        No same-user mode and no warning: its guard is a hook that the worker's own user
+        runs, which only holds when that user cannot write what the hook runs
+        (ADR-0045 section 8). The error names the account as the operator wrote it.
+        """
+        from claude_task_runner.backends.registry import BackendLoadError, load_backend
+
+        try:
+            backend = load_backend(acct.backend)
+        except BackendLoadError:
+            # Reported where the backend is loaded (supervisor start, the doctor,
+            # dispatch), which names its distribution; whether it needs a user of its
+            # own cannot be asked of a backend that does not load.
+            return
+        if not backend.requires_linux_user:
+            return
+        written = acct.name.removesuffix(f".{acct.pool}") if acct.pool else acct.name
+        if not acct.linux_user:
+            raise ValueError(
+                f"account {written!r} uses backend {acct.backend!r}, which runs its workers as "
+                "their own Linux user so that the guard on them holds: set linux_user. "
+                "See docs/runbook.md, 'Adding an agy account'."
+            )
+        if not acct.config_dir:
+            raise ValueError(
+                f"account {written!r} uses backend {acct.backend!r}: set config_dir to the home "
+                f"directory of {acct.linux_user!r}, where its login lives. "
+                "See docs/runbook.md, 'Adding an agy account'."
+            )
 
     @model_validator(mode="after")
     def _validate_the_capture_source_is_not_for_another_users_account(self) -> Settings:

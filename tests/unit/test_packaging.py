@@ -257,7 +257,8 @@ class TestWheel:
             "console_scripts": {"claude-task-runner": "claude_task_runner.cli:main"},
             # The built-in backends register as a plugin's would (ADR-0045).
             "claude_task_runner.backends": {
-                "claude": "claude_task_runner.backends.claude:ClaudeBackend"
+                "claude": "claude_task_runner.backends.claude:ClaudeBackend",
+                "agy": "claude_task_runner.backends.agy:AgyBackend",
             },
         }
 

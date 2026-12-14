@@ -68,12 +68,6 @@ VULTURE_ALLOWLIST: dict[tuple[str, str], str] = {
     ("cron/backoff.py", "next_check_at"): (
         "WatchdogDecision field; its docstring says `watchdog tick` does not read it"
     ),
-    ("capabilities.py", "SKILLS"): (
-        "Capability member, read by value (Task.needs_capabilities) and by iterating the registry"
-    ),
-    ("capabilities.py", "GIT_GUARD"): (
-        "Capability member, read by value (Task.needs_capabilities) and by iterating the registry"
-    ),
     ("cron/systemd_unit.py", "RELOADED_DIRECTIVES"): (
         "the directives START_DIRECTIVES leaves out; test_systemd_unit.py checks that "
         "every directive build_unit_text writes is in exactly one set"
@@ -189,7 +183,10 @@ class TestDeadCodeGate:
         assert console_script_modules(REPO_ROOT / "pyproject.toml") == [f"{PACKAGE}.cli"]
 
     def test_the_plugin_entry_points_are_the_built_in_backends(self) -> None:
-        assert plugin_entry_modules(REPO_ROOT / "pyproject.toml") == [f"{PACKAGE}.backends.claude"]
+        assert plugin_entry_modules(REPO_ROOT / "pyproject.toml") == [
+            f"{PACKAGE}.backends.agy",
+            f"{PACKAGE}.backends.claude",
+        ]
 
     def test_every_module_is_reachable_from_an_entry_point(self) -> None:
         pyproject = REPO_ROOT / "pyproject.toml"

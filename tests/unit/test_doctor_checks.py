@@ -2267,3 +2267,40 @@ def test_check_account_sudo_asks_for_kill_too_and_names_it_when_refused(
     assert "sudo -n -u bill-work kill failed (rc=1): sudo: a terminal is required" in (
         result.remediation
     )
+
+
+class TestAnIsolatedUsersAccountIsNotAskedForTheQueueGroup:
+    """An ``agy`` worker runs as a user kept apart from the operator and must not be given the
+    queue directory: the check that asks every ``linux_user`` to share it leaves it out, and
+    never tells the operator to put it in the queue's group or to ``chmod -R g+rwX`` the queue."""
+
+    @staticmethod
+    def _settings(base: Settings, *accounts: AccountSettings) -> Settings:
+        return base.model_copy(
+            update={"accounts": list(accounts), "backends": {"agy": {"enabled": True}}}
+        )
+
+    def test_an_agy_account_is_left_out_and_a_claude_account_of_the_same_user_is_not(
+        self, settings: Settings, queue_dir: Path
+    ) -> None:
+        agy = AccountSettings(
+            name="work.3p", backend="agy", pool="3p", config_dir="", linux_user="agy-worker"
+        )
+        claude = AccountSettings(name="shared", config_dir="", linux_user="agy-worker")
+        left_out = check_queue_perms_for_linux_users(self._settings(settings, agy), queue_dir)
+        assert left_out.status == CheckStatus.PASS
+        assert "skipped" in left_out.detail
+        assert "chmod -R g+rwX" not in left_out.remediation
+        asked = check_queue_perms_for_linux_users(self._settings(settings, agy, claude), queue_dir)
+        assert asked.status == CheckStatus.FAIL  # the claude account is still checked
+        assert "agy-worker" in asked.remediation
+
+    def test_the_queue_directory_is_never_offered_to_it(
+        self, settings: Settings, queue_dir: Path
+    ) -> None:
+        agy = AccountSettings(
+            name="work.3p", backend="agy", pool="3p", config_dir="", linux_user="agy-worker"
+        )
+        got = check_queue_perms_for_linux_users(self._settings(settings, agy), queue_dir)
+        assert "usermod" not in got.remediation
+        assert "g+rwX" not in got.remediation

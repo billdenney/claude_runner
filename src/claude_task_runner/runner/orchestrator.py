@@ -51,7 +51,7 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 from claude_task_runner.backends.base import Refusal
 from claude_task_runner.backends.registry import BackendLoadError
 from claude_task_runner.backends.routing import (
-    account_server,
+    account_filters,
     backend_of,
     capability_refusal,
     hold_reason,
@@ -633,7 +633,7 @@ def _route(
     (:func:`preview_selection`).
     """
     affined = _affined_account_for_task(queue_dir, task.id)
-    serves = account_server(task, settings)
+    serves, rank = account_filters(task, settings)
     choice = account_dispatch_mod.choose_account(
         task=task,
         accounts=accounts_by_name,
@@ -642,6 +642,7 @@ def _route(
         affined_account=affined,
         broken=broken,
         serves=serves,
+        rank=rank,
     )
     if choice.account is None and affined is not None:
         ttl = _affinity_ttl_s(settings)
@@ -656,6 +657,7 @@ def _route(
                 affined_account=None,
                 broken=broken,
                 serves=serves,
+                rank=rank,
             )
             if choice.account is not None and not read_only:
                 logger.info(
@@ -2106,6 +2108,7 @@ def preview_selection(
         )
         routes[task.id] = choice.account
         if choice.account is None and _affined_account_for_task(queue_dir, task.id):
+            serves, rank = account_filters(task, settings)
             free = account_dispatch_mod.choose_account(
                 task=task,
                 accounts=accounts_by_name,
@@ -2113,7 +2116,8 @@ def preview_selection(
                 in_flight=in_flight,
                 affined_account=None,
                 broken=broken,
-                serves=account_server(task, settings),
+                serves=serves,
+                rank=rank,
             )
             if free.account is not None:
                 affinity_held.append(task.id)
@@ -2293,6 +2297,7 @@ def _dispatch_one_safely(
             spawn_gate=spawn_gate,
             on_park=on_park,
             backend=backend,
+            backend_settings=settings,
             resolution=served,
         )
     except SessionLookupError as exc:

@@ -120,13 +120,16 @@ def choose_account(
     affined_account: str | None = None,
     broken: Mapping[str, str] | None = None,
     serves: Callable[[ResolvedAccount], Refusal | None] | None = None,
+    rank: Callable[[ResolvedAccount], int] | None = None,
 ) -> DispatchChoice:
     """Pick the account ``task`` should be dispatched through.
 
     ``serves`` (ADR-0045) says whether an account *may* take the task at all: it
     returns why not (a refusal, shown in the decline reason), or ``None``. An
     account that may not is never picked, whatever its state, and a pin or an
-    affinity that names one is declined with the reason.
+    affinity that names one is declined with the reason. ``rank`` orders the
+    accounts that may: a lower rank is tried first, and the usual order (lowest
+    five-hour utilisation, then weekly, then name) applies within a rank.
 
     Pure function: no I/O, no clock, deterministic per inputs.
 
@@ -280,7 +283,7 @@ def choose_account(
             )
         return DispatchChoice(account=pinned, reason=f"pinned to {pinned!r}")
 
-    candidates: list[tuple[tuple[tuple[int, int], int, str], str]] = []
+    candidates: list[tuple[tuple[int, tuple[int, int], int, str], str]] = []
     blocked_reasons = [f"{name}: takes no tasks until its error is fixed" for name in broken]
     for name, acct in accounts.items():
         if serves is not None and (why := serves(acct)) is not None:
@@ -302,6 +305,7 @@ def choose_account(
             )
             continue
         sort_key = (
+            rank(acct) if rank is not None else 0,
             _five_hour_rank(maybe_state.last_5h_util_pct),
             maybe_state.last_weekly_util_pct,
             name,

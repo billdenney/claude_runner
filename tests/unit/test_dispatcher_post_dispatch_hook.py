@@ -23,6 +23,9 @@ from claude_task_runner.runner.dispatcher import _run_post_dispatch_hook
 _HOOKS = load_settings(None).hooks
 
 
+_AS_CLAUDE = {"backend": "claude", "account": None, "linux_user": None}
+
+
 def _task(working_dir: Path | None = None) -> Task:
     return Task(id="040-hook", title="t", prompt="p", working_dir=working_dir)
 
@@ -65,7 +68,9 @@ def test_a_failing_hook_logs_and_never_raises(
     settings = _HOOKS.model_copy(update={"post_dispatch_command": command})
 
     with caplog.at_level(logging.WARNING, logger="claude_task_runner.runner.dispatcher"):
-        _run_post_dispatch_hook(settings, _task(working_dir), attempt=1, session_id="s")
+        _run_post_dispatch_hook(
+            settings, _task(working_dir), attempt=1, session_id="s", **_AS_CLAUDE
+        )
 
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 1, caplog.text
@@ -82,13 +87,13 @@ def test_a_hook_runs_with_the_attempt_env(tmp_path: Path) -> None:
         }
     )
 
-    _run_post_dispatch_hook(settings, _task(), attempt=3, session_id="sess-9")
+    _run_post_dispatch_hook(settings, _task(), attempt=3, session_id="sess-9", **_AS_CLAUDE)
 
     assert marker.read_text() == "040-hook 3 sess-9"
 
 
 def test_no_hook_configured_is_a_no_op(caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level(logging.WARNING, logger="claude_task_runner.runner.dispatcher"):
-        _run_post_dispatch_hook(_HOOKS, _task(), attempt=1, session_id=None)
+        _run_post_dispatch_hook(_HOOKS, _task(), attempt=1, session_id=None, **_AS_CLAUDE)
 
     assert caplog.records == []

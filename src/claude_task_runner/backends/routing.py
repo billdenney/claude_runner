@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Collection
 from typing import TYPE_CHECKING
 
-from claude_task_runner.backends.base import Backend, ModelResolution, Refusal, RefusalCode
+from claude_task_runner.backends.base import Backend, Refusal, RefusalCode
 from claude_task_runner.backends.registry import BackendLoadError, backend_enabled, load_backend
 
 if TYPE_CHECKING:
@@ -61,6 +61,15 @@ def linux_user_of(settings: Settings, account: str | None) -> str | None:
     return None
 
 
+def config_dir_of(settings: Settings, account: str | None) -> str:
+    """The ``config_dir`` of the account named ``account``; ``""`` for no account or one no
+    longer configured (what a backend reads as its default)."""
+    for declared in settings.accounts:
+        if declared.name == account:
+            return declared.config_dir
+    return ""
+
+
 def backend_of_state(state: TaskState) -> Backend:
     """The backend that started the worker ``state`` records.
 
@@ -80,6 +89,8 @@ def combine(refusals: list[tuple[str, Refusal]]) -> Refusal:
     details joined; several that differ get :attr:`RefusalCode.NO_ACCOUNT_SERVES`,
     so the code never claims more than the first of them said.
     """
+    if not refusals:
+        raise ValueError("combine() needs at least one refusal to combine")
     if len(refusals) == 1:
         return refusals[0][1]
     codes = {r.code for _, r in refusals}
@@ -93,6 +104,8 @@ def _pair_refusals(model: str, effort: str, settings: Settings) -> list[tuple[st
     A backend that cannot be used refuses with :attr:`RefusalCode.BACKEND_UNAVAILABLE`
     instead of raising.
     """
+    if not settings.accounts:
+        return [("", Refusal(RefusalCode.NO_ACCOUNT_SERVES, "no account is configured"))]
     refusals: list[tuple[str, Refusal]] = []
     for name in sorted({a.backend for a in settings.accounts}):
         try:
@@ -101,9 +114,24 @@ def _pair_refusals(model: str, effort: str, settings: Settings) -> list[tuple[st
             refusals.append((name, Refusal(RefusalCode.BACKEND_UNAVAILABLE, str(exc))))
             continue
         got = backend.resolve_model(model, effort, settings)
-        if isinstance(got, ModelResolution):
+        if isinstance(got, Refusal):
+            refusals.append((name, got))
+            continue
+        pools = sorted({a.pool or "" for a in settings.accounts if a.backend == name})
+        if (got.pool or "") in pools:
             return None
-        refusals.append((name, got))
+        # The backend serves the pair, but no account of it draws on the pool the model does:
+        # the selector would hold the task for that, so it is refused here, early, as well.
+        refusals.append(
+            (
+                name,
+                Refusal(
+                    RefusalCode.NO_ACCOUNT_SERVES,
+                    f"model {model!r} draws on quota pool {got.pool!r}, which no {name} account "
+                    f"draws on (its accounts' pools: {', '.join(repr(p) for p in pools)})",
+                ),
+            )
+        )
     return refusals
 
 
@@ -125,10 +153,14 @@ def capability_refusal(
 ) -> Refusal | None:
     """Why ``backend`` will not run ``task`` on the account at ``config_dir``, or ``None``.
 
-    A task names what it needs (``needs_capabilities``); a capability the
-    backend cannot give this account is a refusal that names it and says why.
-    The task is not run degraded.
+    A task field the backend has no meaning for (:meth:`Backend.check_task`) is a
+    refusal. A task names what it needs (``needs_capabilities``); a capability the
+    backend cannot give this account is a refusal that names it and says why. The
+    task is not run degraded.
     """
+    unsupported = backend.check_task(task)
+    if unsupported is not None:
+        return unsupported
     provided = backend.capabilities(config_dir, settings)
     missing = provided.missing(task.needs_capabilities)
     if not missing:
@@ -144,10 +176,11 @@ def capability_refusal(
 def account_refusal(task: Task, account: str, settings: Settings) -> Refusal | None:
     """Why the account named ``account`` may not take ``task``, or ``None``.
 
-    Its backend does not serve the task's (model, effort), or cannot give a
-    capability the task needs on this account (:func:`capability_refusal`). This is
-    the account-level half of routing: throttle state, caps and pauses say
-    whether an account *can* take a task now, this says whether it *may*.
+    Its backend does not serve the task's (model, effort), the model draws on another
+    quota pool than the account's, or the backend cannot give a capability the task
+    needs on this account (:func:`capability_refusal`). This is the account-level half
+    of routing (ADR-0045 §7): throttle state, caps and pauses say whether an account
+    *can* take a task now, this says whether it *may*.
     """
     try:
         backend = backend_of(settings, account)
@@ -156,8 +189,14 @@ def account_refusal(task: Task, account: str, settings: Settings) -> Refusal | N
     served = backend.resolve_model(task.model, task.effort, settings)
     if isinstance(served, Refusal):
         return served
-    config_dir = next(a.config_dir for a in settings.accounts if a.name == account)
-    return capability_refusal(backend, task, config_dir, settings)
+    declared = next(a for a in settings.accounts if a.name == account)
+    if served.pool != declared.pool:
+        return Refusal(
+            RefusalCode.MODEL_UNSUPPORTED,
+            f"model {task.model!r} draws on quota pool {served.pool!r}, "
+            f"this account's pool is {declared.pool!r}",
+        )
+    return capability_refusal(backend, task, declared.config_dir, settings)
 
 
 def hold_reason(
@@ -209,15 +248,29 @@ def hold_reason(
     return effort_levels_mod.NO_BACKEND_HOLD_PREFIX + combine(refusals).detail
 
 
-def account_server(
-    task: Task, settings: Settings
-) -> Callable[[ResolvedAccount], Refusal | None] | None:
-    """The ``serves`` argument of ``choose_account`` for ``task``.
+def backend_rank(settings: Settings, account: ResolvedAccount) -> int:
+    """Where ``account``'s backend stands in ``[dispatch].backend_order``: its index, or
+    after every listed backend. Every account ranks alike when the list is empty."""
+    order = settings.dispatch.backend_order
+    if not order:
+        return 0
+    return order.index(account.backend) if account.backend in order else len(order)
 
-    A queue whose accounts all use ``claude`` gets none: ``claude`` gives every
+
+def account_filters(
+    task: Task, settings: Settings
+) -> tuple[
+    Callable[[ResolvedAccount], Refusal | None] | None, Callable[[ResolvedAccount], int] | None
+]:
+    """The ``serves`` and ``rank`` arguments of ``choose_account`` for ``task``.
+
+    A queue whose accounts all use ``claude`` gets neither: ``claude`` gives every
     capability and the selector has already checked the pair, so its routing needs no
     filter.
     """
     if all(a.backend == "claude" for a in settings.accounts):
-        return None
-    return lambda account: account_refusal(task, account.name, settings)
+        return None, None
+    return (
+        lambda account: account_refusal(task, account.name, settings),
+        lambda account: backend_rank(settings, account),
+    )

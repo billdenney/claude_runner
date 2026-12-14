@@ -616,6 +616,193 @@ that status after its questions are answered, until it runs again.
 2. Walk through them; each click resolves one (no typing needed for the
    common case).
 
+## Adding an `agy` account (Google Antigravity CLI)
+
+`agy` serves Gemini models and Claude models through one login, and its prompts and
+the files its tools read **go to Google**. It is off until you switch it on, a task
+needs the operator's git guard before it will run there (ADR-0045), and **an `agy`
+account runs as a Linux user of its own**: the guard is a hook the worker's own user
+runs, and it only holds against a worker that tries to get past it when that user
+cannot write what the hook runs or read what you keep in your home. The runner
+refuses an `[[accounts]]` block for `agy` that has no `linux_user`, and it creates no
+user: the steps below are yours.
+
+**Steps** (the user is called `agy-worker` here; `me` is the user that runs the
+supervisor):
+
+1. **Create the user** with no password and a home only it can enter:
+   `sudo adduser --disabled-password --gecos "" agy-worker`, then
+   `sudo chmod 750 /home/agy-worker`. Check that it cannot read your home (`sudo -u
+   agy-worker ls /home/me` must fail) and that your own credentials are mode 600.
+2. **Let the supervisor act as it**, passwordless and only as it: a line in
+   `/etc/sudoers.d/agy-worker` such as `me ALL=(agy-worker) NOPASSWD: ALL`. The
+   doctor's `account_sudo` check runs `sudo -n -u agy-worker /bin/true`.
+3. **Install `agy` where that user can run it** (for example `/usr/local/bin/agy`) and
+   sign it in as that user, with its own home: `sudo -u agy-worker -H agy login`.
+   Use that absolute path as `[backends.agy].executable`. A bare name is resolved on the
+   supervisor's `PATH` and the absolute path is what the doctor, the usage poll and every
+   dispatch run, since `sudo` finds a bare name on its own `secure_path` (which may not
+   hold `/usr/local/bin`).
+4. **Give it its own git identity and push credentials**, never yours:
+   `sudo -u agy-worker -H git config --global user.name ...` and `user.email`, and a
+   deploy key of its own (`sudo -u agy-worker -H ssh-keygen -t ed25519`) added to each
+   repository with write access to the branches a task pushes. The worker's pushes are
+   made with that key.
+5. **Create the state directory** the hook roots go in, owned by you, readable by the
+   user, outside every home: `sudo install -d -o me -g me -m 755
+   /var/lib/claude_task_runner /var/lib/claude_task_runner/agy`. Nothing in it or above
+   it may be writable by `agy-worker` (the doctor checks).
+6. **Make the workspaces**: a task's `working_dir` must be a **clone** `agy-worker`
+   owns, on a path it can reach (for example `/srv/agy-work/<task id>`; `sudo install
+   -d -o agy-worker -g agy-worker -m 750 /srv/agy-work`, and add yourself to its group
+   to read results). It must not be a linked `git worktree` of your repository: a
+   worktree's objects, config and hooks are in your `.git`, so write access to it is
+   write access to your repository, and a hook planted there would run as you. The
+   runner refuses to start a worker in a workspace that is in a linked worktree (or a
+   subdirectory of one), is not a plain directory, or is not owned by the user, and says
+   so. It also refuses the user's own home, a directory that holds it, a place inside
+   the home's `.gemini` and the state directory (`/var/lib/claude_task_runner/agy`):
+   use a subdirectory, such as `~agy-worker/work/<task id>`.
+   The queue's directory is yours too: give the user only what the sidecar protocol
+   needs, for example `setfacl -m u:agy-worker:rwx <queue>/sidecar <queue>/reports`
+   (and `--x` on each directory above them, which lets it reach those paths without
+   listing the rest), and list your repositories in `[backends.agy].operator_repos`
+   so the doctor checks the user cannot write their `.git`.
+7. **Switch the backend on and declare the account** in the queue's `claude_runner.toml`.
+   The block stands for **two accounts**, `work-agy.3p` (the Claude and GPT models'
+   quota pool) and `work-agy.gemini` (the Gemini pool), each with its own throttle,
+   caps, pause and affinity, since the two pools have separate weekly and five-hour
+   limits:
+
+   ```toml
+   [backends.agy]
+   enabled = true
+   executable = "/usr/local/bin/agy"
+   git_guard = "~/src/claude-setup/bin/git-guard.sh"
+   state_dir = "/var/lib/claude_task_runner/agy"
+   operator_repos = ["~/src/my-repo"]
+
+   [[accounts]]
+   name = "work-agy"
+   backend = "agy"
+   config_dir = "/home/agy-worker"    # the user's home: its login lives there
+   linux_user = "agy-worker"
+   ```
+
+   **The account's throttle policy** (`runner-account.toml`: its `max_concurrency` and
+   `[dispatch_pct.*]` overrides) is read from `<state_dir>/work-agy/runner-account.toml`,
+   one file for the block's two pool accounts, in the directory you own, not from the
+   user's home: that home may be one the supervisor cannot enter, and the worker should not
+   be able to write the policy that throttles it. Without the directory or the file the
+   defaults apply (`max_concurrency` 1).
+
+8. **Change the queue's pre-dispatch hook** to make a clone, not a worktree, for an `agy`
+   task. The runner gives the hook the environment `TASK_ID`, `TASK_WORKING_DIR` (where
+   it expects the workspace), `TASK_BACKEND` (`claude` or `agy`), `TASK_ACCOUNT` and
+   `TASK_LINUX_USER` (empty for your own user). A sketch, to adapt, that borrows
+   objects from a mirror the user can read and never write, and pushes with the user's
+   credentials:
+
+   ```sh
+   # In the pre-dispatch hook, before the worktree logic:
+   if [ "${TASK_BACKEND:-claude}" = "agy" ]; then
+     as() { sudo -n -u "$TASK_LINUX_USER" "$@"; }
+     if [ ! -d "$TASK_WORKING_DIR/.git" ]; then
+       as git clone --reference-if-able /srv/agy-work/mirrors/repo.git \
+           git@github.com:org/repo.git "$TASK_WORKING_DIR"
+       as git -C "$TASK_WORKING_DIR" checkout -B "claude/$TASK_ID" origin/main
+     fi
+     exit 0
+   fi
+   ```
+
+   The mirror (`git clone --mirror`, updated by you) is world-readable and written only
+   by you. If the hook still makes a worktree, the dispatch is refused with the
+   reason above, so isolation never breaks silently.
+
+   **Any hook that runs git in that clone must run it as `TASK_LINUX_USER`**, never as
+   you: the clone's `.git/config` is the user's to write, and git runs the commands it
+   names (`core.fsmonitor`, hooks, an external diff), which would then run as you. The
+   post-dispatch hook gets `TASK_BACKEND`, `TASK_ACCOUNT` and `TASK_LINUX_USER` too, for
+   this. The runner's own git calls on the clone (the HEAD snapshot before the run, and
+   the checks after it for a new commit, uncommitted paths and unpushed commits) already
+   run as that user; when they cannot, the dispatch is deferred or the run is failed as
+   `workspace_git_failed`, with git's message, instead of the run being called complete.
+9. **Run the live tests as the user, and see the guard ones pass, before the account is
+   enabled on any queue.** They send fixed trivial prompts from an empty directory, and
+   nothing from a repository. With `agy` on the user's PATH:
+
+   ```sh
+   CTR_RUN_LIVE_TESTS=1 CTR_AGY_TEST_USER=agy-worker \
+     CTR_GIT_GUARD=~/src/claude-setup/bin/git-guard.sh \
+     pytest -m live tests/unit/test_agy_live.py -rs
+   ```
+
+   `agy` is then run as `agy-worker`, so what is tried is the guard under the isolation
+   the runner requires: a force-push is denied, a `hooks.json` in the workspace (of the
+   guard's name or another) does not replace the guard's, the worker cannot write its
+   root, and the user can read the root and not write it. Nothing about the guard may be
+   skipped for want of the user (`-rs` lists the skips; "the model did not attempt" is a
+   skip to run again, not a pass). Do the same after an `agy` update.
+10. Choose the order the backends are tried in, if you want one. With no
+   `backend_order`, the least-utilised account that may take a task wins:
+
+   ```toml
+   [dispatch]
+   backend_order = ["claude", "agy"]
+   ```
+
+   means a native `claude` account takes a task while one can, and an `agy` account
+   when they are throttled, paused, at capacity or unread.
+11. Run `claude-task-runner doctor`: it checks the binary (and that the user can run it),
+    that every model row is one `agy models` lists, that the guard passes its self-test
+    (one harmless command allowed, one forbidden command denied), and `agy_isolation`:
+    that `sudo -n -u agy-worker true` works, and then, as the user, that it can read the
+    hook roots and cannot write them or any directory above them up to `/`, the
+    interpreter, shell and `agy` binary the hook runs, or anything under the repositories
+    in `operator_repos` (which must not be empty), and cannot read your credentials. A
+    check that could not be made is a FAIL, not a warning. Then `account list` shows both
+    pool accounts and their backend.
+
+**What a task needs, and why one is refused.** `account list` and the dispatch log say
+why an account was not used for a task:
+
+| Reason | Meaning | What to do |
+|---|---|---|
+| `effort_unsupported` | `agy` serves the model at `low`, `medium` and `high` only (`claude-opus-5-5`, `claude-sonnet-5-5`), and `xhigh`/`max` is never replaced by another effort. | Give the task a served effort, or choose to map it: `[backends.agy.models.claude-opus-5-5.effort_map]` with `xhigh = "high"`. |
+| `model_unsupported` | No row names the model, or the model draws on the other quota pool. | Add a `[backends.agy.models.<name>]` row. |
+| `capability_missing` | The task needs `git_guard` or `skills` (the default is both) and the account cannot give it: no `git_guard` set, a guard that fails its self-test, or a skill missing from `skills_source`. | Fix what the reason names, or set `needs_capabilities: []` in a task that needs neither. |
+| `unsupported_task_field` | The task sets `allowed_tools`, which names Claude Code tools. | Remove it for `agy`; the task still runs on `claude`. |
+
+**Pinning.** `account: work-agy.3p` in a task pins it to that pool's account.
+
+**Limits.** A skill written for Claude Code may name Claude's tools. The backend
+delivers the skills and the hook; whether a skill behaves the same in another
+harness is for the skill's author. A script file a worker writes and runs is judged by
+its command line, not its contents (the same as under Claude Code).
+
+## A run failed with `guard_tampered`
+
+**Symptom:** a task's last run has `stop_reason: guard_tampered`, and `account list`
+shows its `agy` account paused.
+
+**Cause:** a hook root of the account (`<state_dir>/<account>/root-<digest>`, by default
+under `/var/lib/claude_task_runner/agy`) is read-only and named by a digest of its
+content, which includes the guard, the copy of `git-guard.sh`, the guard's configuration
+and the skills; its `hooks.json` is checked against the text a build writes. After the run it was not as built: a file was changed, added or
+removed. The worker ran its later tool calls under another guard, so the run is
+failed and the account is paused.
+
+**Steps:**
+1. Read the run's `error`: it says what differs.
+2. Find what the worker did (`logs/<task_id>/`), and decide whether the guard held
+   (the guard denies a write to its own root, so a change means something got
+   past it, which is a finding to report).
+3. Check that the `agy` user cannot write the root (`claude-task-runner doctor`,
+   `agy_isolation`): if it could, fix the ownership first. Then remove the changed
+   root (`chmod -R u+w`, then delete it) and
+   `claude-task-runner account resume <account>`. The next dispatch builds a fresh one.
+
 ## The doctor says `backends` is out of date
 
 **Symptom:** `claude-task-runner doctor` warns that the installed entry-point

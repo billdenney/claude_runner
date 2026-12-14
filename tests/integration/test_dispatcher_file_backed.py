@@ -299,6 +299,7 @@ def test_exited_worker_finalize_matches_owned_finalize(
     write_state_atomic(running, state_path_for(queue_dir, task.id))
 
     exited = finalize_exited_worker(
+        linux_user=None,
         backend=ClaudeBackend(),
         task=task,
         state=running,
@@ -306,6 +307,8 @@ def test_exited_worker_finalize_matches_owned_finalize(
         settings_dispatch=_SETTINGS.dispatch,
         settings_hooks=_SETTINGS.hooks,
         clock=RealClock(),
+        claude_config_dir="",
+        backend_settings=None,
     )
 
     assert exited is not None

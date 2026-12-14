@@ -20,11 +20,14 @@ from typing import Any
 
 import pytest
 
+from claude_task_runner.backends.base import SpawnRequest
 from claude_task_runner.backends.claude import ClaudeBackend
 from claude_task_runner.claude_init import ensure_initialized
 from claude_task_runner.config.paths import ConfigDirError, TaskPathError, existing_config_dir
+from claude_task_runner.queue.schema import Task
 from claude_task_runner.runner import dispatcher as dispatcher_mod
 from claude_task_runner.runner.dispatcher import DispatchError
+from claude_task_runner.runner.session import ResumeStrategy, SpawnPlan
 from claude_task_runner.usage.oauth_token_file import read_long_lived_token
 
 
@@ -68,7 +71,19 @@ def old_prepare(claude_config_dir: str, trust_dir: Path) -> None:
 
 
 def new_prepare(claude_config_dir: str, trust_dir: Path) -> None:
-    ClaudeBackend().prepare(claude_config_dir, trust_dir, None)
+    """The backend's preparation, asked as the dispatch asks it."""
+    task = Task(id="t", title="t", prompt="p", working_dir=trust_dir)
+    ClaudeBackend().prepare(
+        SpawnRequest(
+            task=task,
+            plan=SpawnPlan(ResumeStrategy.FRESH, None, "p", []),
+            executable="claude",
+            add_dirs=[],
+            model=task.model,
+            effort=task.effort,
+            config_dir=claude_config_dir,
+        )
+    )
 
 
 def _outcome(call: Any, *args: Any) -> tuple[str, Any]:

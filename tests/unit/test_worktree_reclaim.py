@@ -21,6 +21,7 @@ from typing import Any, get_args
 import pydantic
 import pytest
 
+from claude_task_runner import path_stat
 from claude_task_runner.config.schema import WorktreeReclaimSettings
 from claude_task_runner.queue.schema import Task, TaskStatus
 from claude_task_runner.queue.store import (
@@ -631,20 +632,20 @@ class TestWhatTheSupervisorCannotLookAt:
     @staticmethod
     @contextlib.contextmanager
     def _unsearchable(method: str, path: Path, *, after: int = 0) -> Iterator[None]:
-        """Within the block ``Path.<method>`` raises as an unsearchable directory does, for ``path``
-        only, from its ``after + 1``-th call on."""
-        real = getattr(Path, method)
+        """Within the block ``path_stat.<method>`` raises as an unsearchable directory does, for
+        ``path`` only, from its ``after + 1``-th call on."""
+        real = getattr(path_stat, method)
         calls = {"n": 0}
 
-        def patched(self: Path, *args: Any, **kwargs: Any) -> Any:
-            if self == path:
+        def patched(target: Path) -> bool:
+            if target == path:
                 calls["n"] += 1
                 if calls["n"] > after:
-                    raise PermissionError(13, "Permission denied", str(self))
-            return real(self, *args, **kwargs)
+                    raise PermissionError(13, "Permission denied", str(target))
+            return bool(real(target))
 
         with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(Path, method, patched)
+            patch.setattr(path_stat, method, patched)
             yield
 
     def test_the_screen_keeps_a_task_whose_dot_git_cannot_be_looked_at(self, world: World) -> None:

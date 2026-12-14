@@ -11,12 +11,14 @@ selector-gating tests.
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
+from claude_task_runner import path_stat
 from claude_task_runner.queue.schema import ReadinessRequirement, Task
 from claude_task_runner.queue.store import queue_runtime_dir
 from claude_task_runner.runner import readiness as readiness_mod
@@ -112,16 +114,16 @@ def test_file_missing_is_unmet(queue_dir: Path) -> None:
 def test_file_that_cannot_be_checked_is_unmet_not_an_error(
     queue_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A path under a directory without search permission raises PermissionError from
-    ``Path.exists()`` on Python 3.11 to 3.13; one task's path must not abort the pass."""
-    real_exists = Path.exists
+    """A path under a directory without search permission cannot be checked; one task's
+    path must not abort the pass."""
+    real_exists = path_stat.exists
 
-    def refuse(self: Path, **kwargs: object) -> bool:
-        if self.name == "locked.md":
-            raise PermissionError(13, "Permission denied", str(self))
-        return real_exists(self, **kwargs)  # type: ignore[arg-type]
+    def refuse(path: Path) -> bool:
+        if path.name == "locked.md":
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_exists(path)
 
-    monkeypatch.setattr(Path, "exists", refuse)
+    monkeypatch.setattr(path_stat, "exists", refuse)
     task = _task(
         requires=[ReadinessRequirement(kind="file", path="locked.md", note="needs the paper")]
     )
@@ -145,20 +147,37 @@ def test_file_that_cannot_be_checked_is_unmet_not_an_error(
     ]
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root searches a mode-000 directory")
+def test_a_file_under_a_directory_that_cannot_be_searched_is_unreadable_not_missing(
+    queue_dir: Path,
+) -> None:
+    """The real permission error, on every Python (3.14's ``Path.exists`` says False)."""
+    locked = queue_dir / "locked"
+    locked.mkdir()
+    (locked / "paper.md").write_text("x", encoding="utf-8")
+    task = _task(requires=[ReadinessRequirement(kind="file", path="locked/paper.md")])
+    locked.chmod(0)
+    try:
+        categories = [u.category for u in unmet_details(task, queue_dir)]
+    finally:
+        locked.chmod(0o755)
+    assert categories == ["unreadable_file"]
+
+
 class TestAnUnreadableFileIsLoggedOnce:
     """The selector checks every held task each tick: a file that stays unreadable must not
     fill the log."""
 
     @staticmethod
     def _refusing(monkeypatch: pytest.MonkeyPatch, *names: str) -> None:
-        real_exists = Path.exists
+        real_exists = path_stat.exists
 
-        def refuse(self: Path, **kwargs: object) -> bool:
-            if self.name in names:
-                raise PermissionError(13, "Permission denied", str(self))
-            return real_exists(self, **kwargs)  # type: ignore[arg-type]
+        def refuse(path: Path) -> bool:
+            if path.name in names:
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_exists(path)
 
-        monkeypatch.setattr(Path, "exists", refuse)
+        monkeypatch.setattr(path_stat, "exists", refuse)
 
     @staticmethod
     def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
@@ -227,15 +246,15 @@ def test_an_unreadable_file_is_not_grouped_with_a_missing_one(queue_dir: Path) -
             ReadinessRequirement(kind="file", path="locked.md"),
         ]
     )
-    real_exists = Path.exists
+    real_exists = path_stat.exists
 
-    def refuse(self: Path, **kwargs: object) -> bool:
-        if self.name == "locked.md":
-            raise PermissionError(13, "Permission denied", str(self))
-        return real_exists(self, **kwargs)  # type: ignore[arg-type]
+    def refuse(path: Path) -> bool:
+        if path.name == "locked.md":
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_exists(path)
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(Path, "exists", refuse)
+        patch.setattr(path_stat, "exists", refuse)
         categories = [u.category for u in unmet_details(task, queue_dir)]
     assert categories == ["missing_file", "unreadable_file"]
 

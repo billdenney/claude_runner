@@ -30,6 +30,8 @@ AS_USER_TIMEOUT_S = 15
 
 Runner = Callable[..., "subprocess.CompletedProcess[str]"]
 
+_TEST_SCRIPT = 'if test "$1" "$2"; then echo yes; else echo no; fi'
+
 
 class AsUserError(RuntimeError):
     """A command could not be run as the user: no ``sudo``, no such user, a timeout, or a
@@ -90,3 +92,8 @@ def ask(linux_user: str, script: str, *args: str, run: Runner | None = None) -> 
         )
         return None
     return {"yes": True, "no": False}.get((done.stdout or "").strip())
+
+
+def can(linux_user: str, flag: str, path: str, run: Runner | None = None) -> bool | None:
+    """Whether ``linux_user`` passes ``test <flag> <path>``; ``None`` when that cannot be asked."""
+    return ask(linux_user, _TEST_SCRIPT, flag, path, run=run)

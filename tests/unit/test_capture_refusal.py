@@ -25,7 +25,7 @@ from claude_task_runner.clock import FakeClock
 from claude_task_runner.config import linux_user as linux_user_mod
 from claude_task_runner.config.linux_user import capture_refusal
 from claude_task_runner.config.loader import ConfigError, load_defaults, load_settings
-from claude_task_runner.config.schema import Settings
+from claude_task_runner.config.schema import AccountSettings, Settings
 from claude_task_runner.doctor.checks import CheckStatus, check_usage_capture_accounts
 from claude_task_runner.usage import capture as capture_mod
 from claude_task_runner.usage.api_source import ApiUsageSource
@@ -113,6 +113,25 @@ class TestSettingsRefuseIt:
         assert load_settings(path).accounts[0].linux_user == OTHER
 
 
+class TestAnotherBackendIsNotAffected:
+    def test_an_agy_account_run_as_another_user_loads_under_the_default_source(
+        self, tmp_path: Path
+    ) -> None:
+        """``agy`` requires a ``linux_user`` and reads its usage through ``agy usage``, not
+        the TTY capture, so ``[usage].source`` says nothing about it."""
+        from .test_agy_isolation import _settings as agy_settings
+
+        got = agy_settings(tmp_path)
+        assert got.usage.source == "tty"
+        assert {a.backend for a in got.accounts} == {"agy"}
+        assert {a.linux_user for a in got.accounts} == {"agyuser"}
+
+    def test_the_doctor_check_leaves_it_out(self, tmp_path: Path) -> None:
+        from .test_agy_isolation import _settings as agy_settings
+
+        assert check_usage_capture_accounts(agy_settings(tmp_path)).status is CheckStatus.PASS
+
+
 class TestTheDoctorFailsIt:
     """For settings that did not come through validation."""
 
@@ -164,7 +183,11 @@ class TestSourcesAreNotBuilt:
             update={"usage": _settings("api").usage.model_copy(update={"source": source})}
         )
         with pytest.raises(ValueError, match=r"cannot be built for 'bob'"):
-            ClaudeBackend().usage_source(settings, tmp_path, "/home/bob", OTHER)
+            ClaudeBackend().usage_source(
+                settings,
+                tmp_path,
+                AccountSettings(name="a", config_dir="/home/bob", linux_user=OTHER),
+            )
 
     def test_the_api_mode_builds_the_api_source_for_that_user(self, tmp_path: Path) -> None:
         got = _build_usage_source(_settings("api"), tmp_path, lambda: None)

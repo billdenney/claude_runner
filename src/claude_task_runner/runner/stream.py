@@ -149,11 +149,11 @@ class StreamSummary:
     (unknown), and ``is_error`` by the ``subtype`` fallback."""
 
 
-def _count_unusable(summary: StreamSummary, where: str) -> None:
+def count_unusable(summary: StreamSummary, where: str) -> None:
     summary.unusable_values[where] = summary.unusable_values.get(where, 0) + 1
 
 
-def _skip_unusable_event(summary: StreamSummary, kind: str) -> None:
+def skip_unusable_event(summary: StreamSummary, kind: str) -> None:
     summary.skipped_lines += 1
     summary.unusable_event_types[kind] = summary.unusable_event_types.get(kind, 0) + 1
 
@@ -191,7 +191,7 @@ def _cost_usd(value: Any) -> float | None:
     return cost if math.isfinite(cost) and cost >= 0 else None
 
 
-def _coerce_token_usage(usage: Any, summary: StreamSummary, where: str) -> TokenUsage:
+def coerce_token_usage(usage: Any, summary: StreamSummary, where: str) -> TokenUsage:
     """Convert an event's ``usage`` object to :class:`TokenUsage`.
 
     A missing or ``null`` count is 0. A present count that is not usable
@@ -204,7 +204,7 @@ def _coerce_token_usage(usage: Any, summary: StreamSummary, where: str) -> Token
     if usage is None:
         return TokenUsage()
     if not isinstance(usage, dict):
-        _count_unusable(summary, f"{where}.usage")
+        count_unusable(summary, f"{where}.usage")
         return TokenUsage()
     counts: dict[str, int] = {}
     for name, keys in _TOKEN_FIELDS:
@@ -213,13 +213,13 @@ def _coerce_token_usage(usage: Any, summary: StreamSummary, where: str) -> Token
             continue
         count = _token_count(usage[key])
         if count is None:
-            _count_unusable(summary, f"{where}.usage.{key}")
+            count_unusable(summary, f"{where}.usage.{key}")
             continue
         counts[name] = count
     return TokenUsage(**counts)
 
 
-def _add_usage(a: TokenUsage, b: TokenUsage) -> TokenUsage:
+def add_usage(a: TokenUsage, b: TokenUsage) -> TokenUsage:
     return TokenUsage(
         input_tokens=a.input_tokens + b.input_tokens,
         output_tokens=a.output_tokens + b.output_tokens,
@@ -246,7 +246,7 @@ def _result_event(obj: dict[str, Any], summary: StreamSummary) -> ResultEvent:
         is_error = raw_is_error
     else:
         if raw_is_error is not None:
-            _count_unusable(summary, "result.is_error")
+            count_unusable(summary, "result.is_error")
         is_error = isinstance(subtype, str) and subtype.startswith("error")
 
     cost_key = "total_cost_usd" if obj.get("total_cost_usd") is not None else "cost_usd"
@@ -255,13 +255,13 @@ def _result_event(obj: dict[str, Any], summary: StreamSummary) -> ResultEvent:
     if raw_cost is not None:
         cost = _cost_usd(raw_cost)
         if cost is None:
-            _count_unusable(summary, f"result.{cost_key}")
+            count_unusable(summary, f"result.{cost_key}")
 
     return ResultEvent(
         stop_reason=stop_reason,
         is_error=is_error,
         cost_usd=cost,
-        final_usage=_coerce_token_usage(obj.get("usage"), summary, "result"),
+        final_usage=coerce_token_usage(obj.get("usage"), summary, "result"),
     )
 
 
@@ -329,7 +329,7 @@ def parse_lines(
                 continue
             session_id = obj.get("session_id")
             if not isinstance(session_id, str):
-                _skip_unusable_event(summary, "system/init")
+                skip_unusable_event(summary, "system/init")
                 continue
             summary.session_id = session_id
             yield SystemInitEvent(session_id=session_id)
@@ -338,10 +338,10 @@ def parse_lines(
         if evt_type == "assistant":
             message = obj.get("message")
             if not isinstance(message, dict):
-                _skip_unusable_event(summary, "assistant")
+                skip_unusable_event(summary, "assistant")
                 continue
-            delta = _coerce_token_usage(message.get("usage"), summary, "assistant")
-            summary.cumulative_usage = _add_usage(summary.cumulative_usage, delta)
+            delta = coerce_token_usage(message.get("usage"), summary, "assistant")
+            summary.cumulative_usage = add_usage(summary.cumulative_usage, delta)
             yield AssistantMessageEvent()
             continue
 

@@ -88,6 +88,7 @@ from claude_task_runner.config.schema import (
     DispatchSettings,
     FailureClassifierSettings,
     HookSettings,
+    Settings,
     TaskCapsSettings,
 )
 from claude_task_runner.file_mtime import file_mtime_utc
@@ -111,6 +112,7 @@ from claude_task_runner.runner import holds as holds_mod
 from claude_task_runner.runner import hooks as hooks_mod
 from claude_task_runner.runner import retry as retry_mod
 from claude_task_runner.runner import terminal_gate as terminal_gate_mod
+from claude_task_runner.runner.git_as import WorkspaceGitError, run_git
 from claude_task_runner.runner.session import (
     ResumeStrategy,
     SpawnPlan,
@@ -120,6 +122,7 @@ from claude_task_runner.runner.stream import (
     StreamSummary,
     parse_lines,
 )
+from claude_task_runner.supervisor import account_pause as account_pause_mod
 
 ParseLines = Callable[..., Iterator[Any]]
 """``Backend.parse_lines``: ``(lines, *, summary) -> events``."""
@@ -136,6 +139,11 @@ _HEARTBEAT_PERSIST_FAIL_ESCALATE_AFTER = 5
 
 class DispatchError(RuntimeError):
     """Dispatcher could not produce a usable RunRecord."""
+
+
+WORKSPACE_GIT_STOP_REASON = "workspace_git_failed"
+"""The ``stop_reason`` of a run whose workspace could not be inspected afterwards
+(:class:`WorkspaceGitError`)."""
 
 
 @dataclass(frozen=True)
@@ -1769,7 +1777,28 @@ def _terminate_supervisors_group_by_pid(
         raise TerminateFailed(f"adopted worker pid {pid} survived SIGKILL to its group")
 
 
-def _snapshot_pre_dispatch_sha(working_dir: Path | None) -> str | None:
+def _git_user(backend: Backend, linux_user: str | None) -> str | None:
+    """The user the supervisor's git calls on a task's workspace run as, or ``None``.
+
+    A backend whose worker owns its workspace (``requires_linux_user``) is judged as
+    that user (:func:`runner.git_as.run_git`); any other backend's workspace is the supervisor's own.
+    Raises :class:`DispatchError` for such a backend with no user, since the only
+    alternative is to run git on the worker's clone as the supervisor.
+    """
+    if not backend.requires_linux_user:
+        return None
+    if not linux_user:
+        raise DispatchError(
+            f"the {backend.name} backend runs its workers as their own Linux user, but "
+            "no linux_user is known for this account: git is not run on its workspace "
+            "as the supervisor"
+        )
+    return linux_user
+
+
+def _snapshot_pre_dispatch_sha(
+    working_dir: Path | None, *, git_user: str | None = None
+) -> str | None:
     """Return the current ``HEAD`` SHA inside ``working_dir``, or ``None``.
 
     Used by the output-evidence gate (ADR-0020) to compare commits
@@ -1777,18 +1806,31 @@ def _snapshot_pre_dispatch_sha(working_dir: Path | None) -> str | None:
     missing, subprocess error) are swallowed with a warning — the gate
     falls back to skipping the commit check rather than blocking
     dispatch.
+
+    With ``git_user`` (:func:`runner.git_as.run_git`) a failure is a :class:`WorkspaceGitError` and
+    dispatch is deferred: the one answer that is not an error is a repository with no
+    commit yet, which has no ``HEAD`` to compare against.
     """
     if working_dir is None:
         return None
-    try:
-        completed = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
-            cwd=str(working_dir),
-            capture_output=True,
-            text=True,
-            check=False,
+    if git_user is not None:
+        completed = run_git(
+            working_dir,
+            ["rev-parse", "--verify", "--quiet", "HEAD"],
             timeout=5,
+            git_user=git_user,
+            ok_codes=(0, 1),
         )
+        if completed.returncode == 1:
+            if completed.stderr.strip():
+                raise WorkspaceGitError(
+                    f"git rev-parse as {git_user!r} in {working_dir} exited 1: "
+                    f"{completed.stderr.strip()}"
+                )
+            return None  # no commit yet
+        return completed.stdout.strip() or None
+    try:
+        completed = run_git(working_dir, ["rev-parse", "HEAD"], timeout=5, git_user=None)
     except (OSError, subprocess.SubprocessError) as exc:
         logger.warning("pre-dispatch SHA snapshot failed for %s: %s", working_dir, exc)
         return None
@@ -1804,16 +1846,14 @@ def _snapshot_pre_dispatch_sha(working_dir: Path | None) -> str | None:
     return sha or None
 
 
-def _new_commit_since(working_dir: Path, pre_sha: str) -> bool:
+def _new_commit_since(working_dir: Path, pre_sha: str, *, git_user: str | None = None) -> bool:
     """True iff ``HEAD`` has moved past ``pre_sha`` since dispatch start."""
     try:
-        completed = subprocess.run(
-            ["git", "rev-list", "--count", f"{pre_sha}..HEAD"],
-            cwd=str(working_dir),
-            capture_output=True,
-            text=True,
-            check=False,
+        completed = run_git(
+            working_dir,
+            ["rev-list", "--count", f"{pre_sha}..HEAD"],
             timeout=5,
+            git_user=git_user,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         logger.warning("post-dispatch commit check failed for %s: %s", working_dir, exc)
@@ -1923,6 +1963,9 @@ def _run_post_dispatch_hook(
     *,
     attempt: int,
     session_id: str | None,
+    backend: str,
+    account: str | None,
+    linux_user: str | None,
 ) -> None:
     """Run the post-dispatch hook, best-effort: log a failure, never raise.
 
@@ -1937,6 +1980,9 @@ def _run_post_dispatch_hook(
             attempt=attempt,
             session_id=session_id,
             cwd=task.working_dir,
+            backend=backend,
+            account=account,
+            linux_user=linux_user,
         )
     except (hooks_mod.HookError, OSError, ValueError) as exc:
         logger.warning("post-dispatch hook for %s could not run: %s", task.id, exc)
@@ -2016,7 +2062,7 @@ class OutputEvidence:
         return "; ".join(misses)
 
 
-def _uncommitted_paths(working_dir: Path) -> list[str]:
+def _uncommitted_paths(working_dir: Path, *, git_user: str | None = None) -> list[str]:
     """Return uncommitted (modified/untracked, non-ignored) paths in the worktree.
 
     A clean-exit run that leaves work uncommitted is the failure mode ADR-0020's
@@ -2029,13 +2075,11 @@ def _uncommitted_paths(working_dir: Path) -> list[str]:
     (2026-07-30), every one of them marked ``completed``.
     """
     try:
-        completed = subprocess.run(
-            ["git", "status", "--porcelain", "--untracked-files=normal"],
-            cwd=str(working_dir),
-            capture_output=True,
-            text=True,
-            check=False,
+        completed = run_git(
+            working_dir,
+            ["status", "--porcelain", "--untracked-files=normal"],
             timeout=10,
+            git_user=git_user,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         logger.warning("post-dispatch dirty check failed for %s: %s", working_dir, exc)
@@ -2045,7 +2089,7 @@ def _uncommitted_paths(working_dir: Path) -> list[str]:
     return [ln[3:].strip() for ln in completed.stdout.splitlines() if ln.strip()]
 
 
-def _unpushed_commits(working_dir: Path) -> list[str]:
+def _unpushed_commits(working_dir: Path, *, git_user: str | None = None) -> list[str]:
     """Return one-line summaries of commits on HEAD that no remote ref contains.
 
     Uses ``git rev-list HEAD --not --remotes``, the canonical "not pushed
@@ -2059,13 +2103,11 @@ def _unpushed_commits(working_dir: Path) -> list[str]:
     every run in local-only queues.
     """
     try:
-        remotes = subprocess.run(
-            ["git", "for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes/"],
-            cwd=str(working_dir),
-            capture_output=True,
-            text=True,
-            check=False,
+        remotes = run_git(
+            working_dir,
+            ["for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes/"],
             timeout=10,
+            git_user=git_user,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         logger.warning("post-dispatch remote-ref probe failed for %s: %s", working_dir, exc)
@@ -2076,13 +2118,11 @@ def _unpushed_commits(working_dir: Path) -> list[str]:
         return []
 
     try:
-        completed = subprocess.run(
-            ["git", "rev-list", "--oneline", "HEAD", "--not", "--remotes"],
-            cwd=str(working_dir),
-            capture_output=True,
-            text=True,
-            check=False,
+        completed = run_git(
+            working_dir,
+            ["rev-list", "--oneline", "HEAD", "--not", "--remotes"],
             timeout=15,
+            git_user=git_user,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         logger.warning("post-dispatch unpushed check failed for %s: %s", working_dir, exc)
@@ -2097,6 +2137,7 @@ def _verify_output_evidence(
     task: Task,
     pre_sha: str | None,
     has_open_sidecar: bool,
+    git_user: str | None = None,
 ) -> OutputEvidence:
     """Check whether a clean-exit run left an observable artifact behind.
 
@@ -2112,7 +2153,7 @@ def _verify_output_evidence(
     working_dir = task.working_dir
     assert working_dir is not None  # caller ensures
 
-    has_commit = pre_sha is not None and _new_commit_since(working_dir, pre_sha)
+    has_commit = pre_sha is not None and _new_commit_since(working_dir, pre_sha, git_user=git_user)
 
     has_deliverable = False
     for rel in task.deliverable_paths:
@@ -2131,14 +2172,46 @@ def _verify_output_evidence(
             deliverable_rel.add(str(candidate.resolve().relative_to(working_dir.resolve())))
         except (ValueError, OSError):
             continue
-    leftover = tuple(pth for pth in _uncommitted_paths(working_dir) if pth not in deliverable_rel)
+    leftover = tuple(
+        pth
+        for pth in _uncommitted_paths(working_dir, git_user=git_user)
+        if pth not in deliverable_rel
+    )
 
     return OutputEvidence(
         has_commit=has_commit,
         has_sidecar=has_open_sidecar,
         has_deliverable=has_deliverable,
         uncommitted=leftover,
-        unpushed=tuple(_unpushed_commits(working_dir)),
+        unpushed=tuple(_unpushed_commits(working_dir, git_user=git_user)),
+    )
+
+
+def _after_run(
+    backend: Backend,
+    *,
+    config_dir: str,
+    account: str | None,
+    backend_settings: Settings | None,
+    run_record: RunRecord,
+    task_id: str,
+    queue_dir: Path,
+) -> RunRecord:
+    """``run_record``, failed as :data:`GUARD_TAMPERED_STOP_REASON` when the backend finds the
+    guard the worker ran under is not as it was built (ADR-0045 section 8), and the account
+    paused until the operator clears it. Every path that records a worker's run applies it:
+    an owned worker, one adopted after a restart, and one that finished in the gap."""
+    tampered = backend.after_run(config_dir, account, backend_settings)
+    if tampered is None:
+        return run_record
+    logger.error("task %s: account %s: %s", task_id, account, tampered)
+    if account is not None:
+        try:
+            account_pause_mod.set_paused(queue_dir, account, paused=True)
+        except OSError as exc:
+            logger.error("could not pause account %s after a guard change: %s", account, exc)
+    return run_record.model_copy(
+        update={"stop_reason": GUARD_TAMPERED_STOP_REASON, "error": tampered}
     )
 
 
@@ -2162,9 +2235,13 @@ def dispatch(
     spawn_gate: SpawnGate | None = None,
     on_park: Callable[[TaskState, str], None] | None = None,
     backend: Backend,
+    backend_settings: Settings | None = None,
     resolution: ModelResolution | None = None,
 ) -> DispatchOutcome:
     """Run one attempt for ``task`` and return the resulting state delta.
+
+    ``backend_settings`` is the merged settings, for a backend whose argv depends
+    on its own table or model rows; ``claude`` ignores it.
 
     ``backend`` is the agent CLI the account runs (ADR-0045). ``resolution`` is how that
     backend serves the task's (model, effort)
@@ -2280,6 +2357,9 @@ def dispatch(
         attempt=state.attempts + 1,
         session_id=state.session_id,
         cwd=pre_hook_cwd,
+        backend=backend.name,
+        account=account,
+        linux_user=linux_user,
     )
     # The hook's exit code says what it asks for (runner.hooks, ADR-0026 and
     # ADR-0042). A wait, an input hold and a review hold park the task
@@ -2329,9 +2409,9 @@ def dispatch(
     # only sidecar/deliverable evidence. The running state records it,
     # so a supervisor that adopts or finalizes this attempt after a
     # restart (ADR-0025) can apply the same gates.
-    pre_sha = _snapshot_pre_dispatch_sha(task.working_dir)
-
     try:
+        git_user = _git_user(backend, linux_user)
+        pre_sha = _snapshot_pre_dispatch_sha(task.working_dir, git_user=git_user)
         argv, resolved_add_dirs = _task_spawn(
             task,
             plan,
@@ -2341,6 +2421,8 @@ def dispatch(
             claude_config_dir=claude_config_dir,
             sudo_prefix=sudo_prefix,
             backend=backend,
+            account=account,
+            backend_settings=backend_settings,
             resolution=resolution,
             linux_user=linux_user,
         )
@@ -2738,6 +2820,20 @@ def dispatch(
     )
     run_record = _name_loop_error(run_record, stopped_for, summary)
 
+    # The backend's check that the guard the worker ran under is as it was built
+    # (ADR-0045 §8). A worker that changed it ran its later tool calls under another
+    # guard: the run fails with the reason and the account takes no more tasks until
+    # the operator clears the pause.
+    run_record = _after_run(
+        backend,
+        config_dir=claude_config_dir,
+        account=account,
+        backend_settings=backend_settings,
+        run_record=run_record,
+        task_id=task.id,
+        queue_dir=queue_dir,
+    )
+
     # Detect open sidecar once and thread it through finalization. The
     # output-evidence gate (ADR-0020) consults it when deciding whether
     # a clean exit really produced anything; the awaiting_sidecar
@@ -2756,6 +2852,7 @@ def dispatch(
         has_open_sidecar=has_open_sidecar,
         queue_dir=queue_dir,
         settings_dispatch=settings_dispatch,
+        git_user=git_user,
         clock=clock,
     )
 
@@ -2778,7 +2875,13 @@ def dispatch(
         )
 
     _run_post_dispatch_hook(
-        settings_hooks, task, attempt=run_record.attempt, session_id=attempt_session_id
+        settings_hooks,
+        task,
+        attempt=run_record.attempt,
+        session_id=attempt_session_id,
+        backend=backend.name,
+        account=account,
+        linux_user=linux_user,
     )
 
     return DispatchOutcome(
@@ -2803,6 +2906,8 @@ def adopt_worker(
     on_park: Callable[[TaskState, str], None] | None = None,
     backend: Backend,
     linux_user: str | None,
+    claude_config_dir: str,
+    backend_settings: Settings | None,
 ) -> DispatchOutcome:
     """Monitor a worker this supervisor did NOT spawn, to completion.
 
@@ -2889,6 +2994,10 @@ def adopt_worker(
             settings_failure_classifier=settings_failure_classifier,
             settings_dispatch=settings_dispatch,
             settings_hooks=settings_hooks,
+            backend=backend,
+            linux_user=linux_user,
+            claude_config_dir=claude_config_dir,
+            backend_settings=backend_settings,
             clock=clock,
         )
 
@@ -3019,6 +3128,10 @@ def adopt_worker(
         settings_failure_classifier=settings_failure_classifier,
         settings_dispatch=settings_dispatch,
         settings_hooks=settings_hooks,
+        backend=backend,
+        linux_user=linux_user,
+        claude_config_dir=claude_config_dir,
+        backend_settings=backend_settings,
         clock=clock,
         loop_error=stopped_for,
     )
@@ -3037,6 +3150,9 @@ def finalize_exited_worker(
     require_result: bool = True,
     cap_violation: caps_mod.CapViolation | None = None,
     backend: Backend,
+    linux_user: str | None,
+    claude_config_dir: str,
+    backend_settings: Settings | None,
 ) -> DispatchOutcome | None:
     """Record the run of a file-backed worker that exited with no supervisor watching.
 
@@ -3101,6 +3217,10 @@ def finalize_exited_worker(
         settings_failure_classifier=settings_failure_classifier,
         settings_dispatch=settings_dispatch,
         settings_hooks=settings_hooks,
+        backend=backend,
+        linux_user=linux_user,
+        claude_config_dir=claude_config_dir,
+        backend_settings=backend_settings,
         clock=clock,
     )
 
@@ -3198,6 +3318,10 @@ def _finalize_adopted(
     settings_failure_classifier: FailureClassifierSettings | None,
     settings_dispatch: DispatchSettings,
     settings_hooks: HookSettings,
+    backend: Backend,
+    linux_user: str | None,
+    claude_config_dir: str,
+    backend_settings: Settings | None,
     clock: Clock,
     loop_error: Exception | None = None,
 ) -> DispatchOutcome:
@@ -3252,6 +3376,15 @@ def _finalize_adopted(
         pid=prior.pid,
     )
     run_record = _name_loop_error(run_record, loop_error, summary)
+    run_record = _after_run(
+        backend,
+        config_dir=claude_config_dir,
+        account=account,
+        backend_settings=backend_settings,
+        run_record=run_record,
+        task_id=task.id,
+        queue_dir=queue_dir,
+    )
 
     has_open_sidecar = any(tid == task.id for tid, _seq, _path in list_open_sidecars(queue_dir))
 
@@ -3277,6 +3410,7 @@ def _finalize_adopted(
         has_open_sidecar=has_open_sidecar,
         queue_dir=queue_dir,
         settings_dispatch=settings_dispatch if commit_evidence_known else None,
+        git_user=_git_user(backend, linux_user),
         clock=clock,
     )
 
@@ -3304,7 +3438,13 @@ def _finalize_adopted(
     # its worker exits, even over a reaper's concurrent demotion, so this
     # runs it whether or not the guard stood down.
     _run_post_dispatch_hook(
-        settings_hooks, task, attempt=run_record.attempt, session_id=attempt_session_id
+        settings_hooks,
+        task,
+        attempt=run_record.attempt,
+        session_id=attempt_session_id,
+        backend=backend.name,
+        account=account,
+        linux_user=linux_user,
     )
 
     return DispatchOutcome(
@@ -3393,6 +3533,7 @@ def _finalize_state(
     has_open_sidecar: bool = False,
     queue_dir: Path | None = None,
     settings_dispatch: DispatchSettings | None = None,
+    git_user: str | None = None,
     clock: Clock | None = None,
 ) -> tuple[TaskState, RunRecord]:
     """Apply a RunRecord to a TaskState, returning the post-attempt state
@@ -3439,12 +3580,24 @@ def _finalize_state(
     # artifact. Skip when the task has no working_dir (research/analysis
     # tasks intentionally run without a worktree; existing behavior is
     # preserved in that case).
+    evidence: OutputEvidence | None = None
     if new_status == "completed" and task is not None and task.working_dir is not None:
-        evidence = _verify_output_evidence(
-            task=task,
-            pre_sha=pre_sha,
-            has_open_sidecar=has_open_sidecar,
-        )
+        try:
+            evidence = _verify_output_evidence(
+                task=task,
+                pre_sha=pre_sha,
+                has_open_sidecar=has_open_sidecar,
+                git_user=git_user,
+            )
+        except WorkspaceGitError as exc:
+            # The workspace could not be looked at, so the run cannot be called
+            # completed: it fails with the reason, which the circuit breaker counts.
+            logger.error("task %s: %s", task.id, exc)
+            new_status = "failed"
+            run = run.model_copy(
+                update={"stop_reason": WORKSPACE_GIT_STOP_REASON, "error": str(exc)}
+            )
+    if evidence is not None and task is not None:
         if not evidence.any:
             new_status = "failed"
             run = run.model_copy(
@@ -3646,6 +3799,14 @@ def _account_spawn(
     # one), so the dispatched subprocess reads the same credentials the
     # supervisor's quota read uses. Without them every dispatched task would hit
     # the default account, which may be at a different or depleted quota.
+    separate_user = bool(linux_user) and _resolve_self_user() != linux_user
+    if backend.requires_linux_user and not separate_user:
+        # The settings refuse such an account when they load; this is the backstop for
+        # one built another way, and for a linux_user that is the supervisor's own.
+        raise DispatchError(
+            f"the {backend.name} backend runs its workers as a separate Linux user "
+            f"(linux_user is {linux_user!r}, the supervisor's own or none)"
+        )
     try:
         additions = backend.account_env(config_dir)
     except BackendUnavailable as exc:
@@ -3664,7 +3825,7 @@ def _account_spawn(
     # sudo defaults strip the supervisor's environment from the target's session.
     prefix: list[str] = []
     stdin_text: str | None = None
-    if linux_user and _resolve_self_user() != linux_user:
+    if linux_user and separate_user:
         if (problem := sudo_problem(linux_user)) is not None:
             raise DispatchError(problem)
         # HOME is pinned to that user's home, not left to sudo's env_reset (a sudoers
@@ -3706,6 +3867,8 @@ def _task_spawn(
     sudo_prefix: list[str],
     backend: Backend,
     resolution: ModelResolution,
+    account: str | None = None,
+    backend_settings: Settings | None = None,
     linux_user: str | None = None,
 ) -> tuple[list[str], list[Path]]:
     """The worker's argv, behind ``sudo_prefix``, and its ``--add-dir``
@@ -3726,27 +3889,30 @@ def _task_spawn(
         queue_dir,
         auto_detect=auto_detect,
     )
-    argv = backend.build_argv(
-        SpawnRequest(
-            task=task,
-            plan=plan,
-            executable=claude_executable,
-            add_dirs=resolved_add_dirs,
-            model=resolution.model,
-            effort=resolution.effort,
-        )
+    request = SpawnRequest(
+        task=task,
+        plan=plan,
+        executable=claude_executable,
+        add_dirs=resolved_add_dirs,
+        model=resolution.model,
+        effort=resolution.effort,
+        config_dir=claude_config_dir,
+        account=account,
+        settings=backend_settings,
+        linux_user=linux_user,
     )
 
-    # The backend's per-run setup of the account for the task's working_dir
-    # (``claude``: pre-trust it and mark onboarding complete in the account's
-    # .claude.json, idempotently; see ADR-0019).
-    _trust_dir = task.working_dir if task.working_dir else Path.cwd()
+    # The backend's per-run setup of the account for the task (``claude``: pre-trust
+    # the working dir and mark onboarding complete in the account's .claude.json,
+    # idempotently; see ADR-0019), before the argv it may depend on.
     try:
-        backend.prepare(claude_config_dir, _trust_dir, linux_user)
-    except (TaskPathError, BackendUnavailable) as exc:
+        backend.prepare(request)
+    except TaskPathError as exc:
+        raise DispatchError(str(exc)) from exc
+    except BackendUnavailable as exc:
         raise DispatchError(str(exc)) from exc
 
-    return [*sudo_prefix, *argv], resolved_add_dirs
+    return [*sudo_prefix, *backend.build_argv(request)], resolved_add_dirs
 
 
 def _start_error(exc: Exception) -> str:
@@ -3759,6 +3925,10 @@ def _start_error(exc: Exception) -> str:
 _wall_clock_ns = time.time_ns
 """When a pre-dispatch hook starts, as file timestamps count time; tests
 replace it."""
+
+GUARD_TAMPERED_STOP_REASON = "guard_tampered"
+"""``stop_reason`` of a run whose backend found the guard it ran under changed
+(ADR-0045): the run is failed and the account is paused."""
 
 PRE_DISPATCH_DEFERRED_STOP_REASON = "pre_dispatch_deferred"
 """``stop_reason`` of a task the pre-dispatch hook asked to wait (exit 1)."""

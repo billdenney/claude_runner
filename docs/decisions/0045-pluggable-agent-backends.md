@@ -1,7 +1,7 @@
 # ADR-0045: The worker is a pluggable backend; `claude` and `agy` are its first two
 
 - **Date:** 2026-12-12
-- **Status:** accepted; not yet implemented (revisit by 2027-02-28)
+- **Status:** accepted
 - **Related:** ADR-0005 (resume), ADR-0010 (effort levels are TOML-driven),
   ADR-0022 (the throttle), ADR-0024 (session affinity), ADR-0035 (per-account
   caps), ADR-0038 (a reading may have no five-hour window), ADR-0044 (the triage
@@ -101,9 +101,11 @@ temporary directories. Fixtures are in `tests/fixtures/agy/`.
 - **Not verified.** The `result` or stderr shape on quota exhaustion, on
   authentication expiry mid-run and on a rate-limited turn; whether a hook fires
   inside a subagent (the changelog says its input carries `rootConversationId`
-  there); the tool names a hook sees for every file and search tool (only
-  `run_command` and `write_file` are confirmed). A live test (§8) settles the
-  last; the other two are recorded as open.
+  there); the tool names a hook sees for every file and search tool. A live run
+  on 2026-12-12 saw `read_file`, `run_command` and `write_file` across a prompt that
+  created, viewed, listed, searched and edited a file and ran a command; the
+  guard's other default names are the likely ones and the live test (§8) reports
+  any a hook sees that the list lacks. The first two are recorded as open.
 
 ## Decision
 
@@ -127,13 +129,15 @@ table above that is `claude`-shaped goes behind one of them.
 | `prepare(config_dir, working_dir)` | `claude_init.ensure_initialized` | per-run setup, idempotent (the trust and onboarding keys for `claude`; the guard and skills root for `agy`) |
 | `doctor_checks(settings) -> list[callable]` | `claude_binary`, `effort_levels_cli` | the backend's own checks, run for each backend an account uses |
 
-The first pull request implements every member above except `settings_model`
-and `ModelResolution.pool` (and the refusal code `unsupported_task_field`), which
-arrive with the first backend that has a `[backends.<name>]` table of its own and a
-pooled quota: nothing in the runner would read them before then. `plan_next_spawn`
-takes the backend's `session_exists` for the account it dispatches through. The
-dispatch backstop, force dispatch, `queue add`, `queue list` and the doctor ask
-`resolve_model`, and so does the selector's per-tick check of a queue with a
+Three members came with the second backend: `pools(table)` (the quota pools a
+backend's table names; empty for one quota), `check_task(task)` (a task field the
+backend has no meaning for, refused, never ignored) and `after_run(config_dir,
+account, settings)` (whether the guard the worker ran under is as built; §8).
+`usage_source` takes the account, so a pooled backend's source reads its pool, and
+`prepare` takes the request (the task, the account, the settings).
+`plan_next_spawn` takes the backend's `session_exists` for the account it dispatches
+through. The dispatch backstop, force dispatch, `queue add`, `queue list` and the doctor
+ask `resolve_model`, and so does the selector's per-tick check of a queue with a
 non-`claude` account (`routing.hold_reason`, which asks every account the question
 dispatch asks, so a task is admitted exactly when some account may run it and
 `choose_account` never picks one that may not); a queue of `claude` accounts keeps its
@@ -155,7 +159,7 @@ The dispatcher, the supervisor and the selector call these; no module outside
 backend. The normalised stream types (`StreamSummary` and its events) stay in
 `runner/stream.py`, where the dispatcher already reads them, and the interface
 types (`Refusal`, `ModelResolution`, `Capabilities`, `SpawnRequest`) live in
-`backends/base.py`; `UsageReading` gains its `pool` with the second backend.
+`backends/base.py`.
 
 ### 2. Discovery
 
@@ -261,35 +265,44 @@ efforts = ["low", "medium", "high"]
 `Task.model` keeps its default (`claude-opus-5-5`); a task naming
 `gemini-4-hydrogen` can be served only by an `agy` account.
 
-### 6. Quota pools: the throttle keys on (account, pool)
+### 6. Quota pools: one account per pool
 
-A **lane** is an `(account, pool)` pair. A backend with one quota (`claude`)
-has one lane per account, whose id is the account name. A pooled backend has
-one lane per pool, with id `<account>@<pool>` (`work-agy@3p`, `work-agy@gemini`).
+The throttle, the caps, the pause markers and session affinity are all per account
+already, and `agy` has two pools per login with separate weekly and five-hour limits
+(`gemini` and `3p`, the Claude and GPT models). So the throttle keys on
+(account, pool) by making each pool **an account**: an `[[accounts]]` block for a
+backend with pools that names no `pool` stands for one account per pool, named
+`<name>.<pool>` (`work-agy.3p`, `work-agy.gemini`) and sharing the block's
+`config_dir` (the `HOME`) and `linux_user`. The expansion happens when the settings
+load (`Backend.pools`), so everything downstream sees ordinary accounts; a block that
+names its `pool` is kept as written, and a backend with one quota is never expanded.
+This replaces an earlier sketch of "lanes" keyed inside the snapshot: it needs no new
+key in the supervisor's state, no schema bump and no change to the state machine,
+and it costs the operator nothing, since the block is still one block.
 
-- `SupervisorSnapshot.accounts` stays a `dict[str, AccountState]`, now keyed by
-  lane id. `AccountState` gains `account` and `pool` (the key for an unpooled
-  account is unchanged, and a snapshot written before this change reads back with
-  `account` taken from the key), and `InFlightRecord` gains `lane`. The
-  snapshot schema version is bumped; ADR-0007's fresh-schema rule applies.
-- `UsageReading` gains `pool: str | None` (default `None`). The `agy` source runs
-  `agy usage --json` once per poll of the account and returns one reading per
-  group: the `weekly` bucket is `seven_day`, the `5h` bucket is `five_hour`,
+- `AccountSettings.pool` and `ResolvedAccount.pool` carry the pool. A task's model
+  decides which pool it draws on (`ModelResolution.pool`), and `choose_account` skips
+  an account whose pool is another (§7).
+- **The usage source** reads the pool its account names. `agy usage --json` makes no
+  model call; a poll runs it once per pool account. The pool is the common prefix of a
+  group's bucket ids; a group whose buckets disagree, or an answer of another shape,
+  is format drift. The `weekly` bucket is `seven_day`, the `5h` bucket is `five_hour`,
   `utilization_pct = round((1 - remaining_fraction) * 100)`, and a missing
-  `reset_time` gives `resets_at = None` (the degrade the model already allows).
-  A pool with no five-hour bucket reports `five_hour = None` (ADR-0038).
-  The supervisor applies each reading to its lane through the code that applies
-  one reading to one account today; `throttle.decision.decide` is unchanged.
-- The pool id is the common prefix of a group's bucket ids; a group whose buckets
-  disagree is a drift error naming the group.
-- **Concurrency.** `max_concurrency` in `runner-account.toml` is the account's
-  cap over all its lanes. A lane's own `target_concurrency` from the throttle
-  lowers what its pool may use. A dispatch needs room on both.
-- **Pause, affinity, reading age.** Pausing an account pauses every lane. A
-  session belongs to the account (the `HOME`), not the pool, so ADR-0024's
-  affinity is unchanged and a resumed conversation may change model and so pool
-  (verified). `[usage].max_reading_age_s` counts accounts, not lanes: one poll
-  reads all of an account's pools.
+  `reset_time` gives `resets_at = None` (the degrade the model already allows). A
+  pool with no five-hour bucket reports `five_hour = None` (ADR-0038). Not being
+  signed in is a login failure (`UsageApiAuthExpired`, the account goes to
+  `ERROR_DRIFT`); a binary that will not start or a slow run are the existing
+  spawn and timeout errors.
+- **Concurrency, pause, affinity.** Each pool account has its own `max_concurrency`
+  (both share the file `<state_dir>/<block name>/runner-account.toml`, the operator's, not the worker's home) and its own pause marker;
+  `account pause` names a pool account. A session is affined to the pool account that
+  made it. Resuming on the other pool of the same login would work (verified: a
+  conversation resumes with another model), but the affinity gate does not know that, so
+  a task whose session was made on one pool waits for that pool or is released by the
+  affinity TTL. A pin names a pool account: `account: work-agy.3p`.
+- **Cost.** A pool that is throttled because of other users' demand (the five-hour limit
+  "depends on global demand") is throttled with no work of ours behind it; that is the
+  existing throttle behaviour.
 
 ### 7. Routing, preference and typed refusals
 
@@ -340,70 +353,343 @@ task's `needs_capabilities` against it **before** the spawn. A missing capabilit
 `Task.allowed_tools` (Claude tool names) has no meaning for another backend and
 is `unsupported_task_field` there; it is never ignored.
 
-**`agy` can enforce the git guard**, at parity with the Claude hook and with the
-residual risks below, through a per-account guard root passed with `--add-dir`:
+**An `agy` worker runs as its own Linux user (operator's decision, 2026-12-12).** An
+`[[accounts]]` block that names `agy` and no `linux_user` is refused when the
+settings load, with an error that names the account and points to the runbook;
+there is no same-user mode and no warn-only mode. A dispatch is refused again
+(`DispatchError`) when the account's `linux_user` is none or the supervisor's own,
+which backs up a settings object built another way.
 
-- The runner builds `<state>/agy/<account>/root-<digest>/` (the digest covers its
-  content) with `.agents/hooks.json` and `.agents/skills/`, read-only, outside
-  every workspace and outside the account's `HOME`, and passes it as
-  `--add-dir`. `--settings` cannot carry hooks, and a workspace `.agents/` would
-  put an untracked file in the task's repository.
+*Threat model.* The guard is a hook that `agy` runs as the worker's own user, for each
+tool call. It stops a **model** from running the forbidden git commands (rebase,
+amend, force-push, squash, `gh` and `glab` writes) and from the obvious ways round
+that. It is **not isolation from a hostile agent**: a hook that denies a `cat` cannot
+stop `python -c "open(...)"`, a text match on a command line cannot know what a
+script it runs will do, and a hook run by the same user that the worker is can be
+rewritten by it. Claude Code's own hook, which the operator relies on today, has the
+same limit. What makes the guard hold against a worker that tries to get past it is
+Unix permissions, and so the separate user:
+
+- the hook root and the state directory above it are **owned by the operator, readable
+  and not writable by the `agy` user**, and so is everything the hook runs: the
+  runner builds the root with a **copy** of the guard (`guard.py`, standard library
+  only, run as `<python> -I`) and a copy of the operator's `git-guard.sh`, so nothing
+  the hook executes is in the runner's source tree or in the operator's home;
+- the `agy` user cannot read the operator's home, so the credentials in it
+  (`~/.claude*/.credentials.json`, `oauth-token`, `~/.config/hp-llm`, `~/.ssh`) never
+  reach a prompt that is sent to Google;
+- the supervisor's environment does not cross `sudo`: the worker gets `HOME` and
+  nothing else (no `GITLAB_PAT`, `GH_TOKEN`, `ANTHROPIC_*`, `CLAUDE_CODE_OAUTH_TOKEN`,
+  no `hp-llm` key), and the same holds for `agy usage` and `agy models`, which run
+  as that user;
+- the worker's workspace is **a clone its user owns, not a linked worktree**. A
+  `git worktree` has no repository of its own: its objects, refs, `config` and `hooks/`
+  are in the operator's `.git`, so write access to it is write access to the
+  operator's repository, including a hook that would run as the operator. The runner
+  checks the workspace before it starts a worker (`backends.agy.workspace`) and refuses
+  one that is not a plain directory owned by the `agy` user, or that is in a working tree
+  whose `.git` is a file (a linked worktree), a symlink, or owned by someone else. The tree
+  is the nearest directory at or above the workspace, by its real path, that holds a
+  `.git`, so a subdirectory of a linked worktree, or a path through a symlinked parent, is
+  refused as the worktree itself is. **A workspace may not be the worker user's home, a
+  directory that holds it, or a place inside the home's `.gemini` or the runner's state
+  directory** (real paths are compared, so a symlinked parent that leads there is
+  caught): the user owns its own home, so the ownership rule alone lets it through, and
+  its sign-in and the hook roots are there. A subdirectory of the home (`~/work/repo`)
+  is the normal case and is allowed; the refusal says which rule and suggests one. The
+  guard's refusal of a written expansion at the home is the second layer. The queue's
+  pre-dispatch hook makes the clone; it is told what it needs through `TASK_BACKEND`,
+  `TASK_ACCOUNT`, `TASK_LINUX_USER` and `TASK_WORKING_DIR` (the contract is in the
+  runbook), so a hook that was never updated fails loudly instead of breaking the
+  isolation;
+- **the supervisor never runs git on that clone as itself.** The clone's `.git/config` is
+  the `agy` user's to write, and git runs the commands that config names
+  (`core.fsmonitor`, hooks, an external diff). The dispatcher's own git calls on it (the
+  HEAD snapshot and the output-evidence checks: a new commit, uncommitted paths, unpushed
+  commits) run as `sudo -n -u <user> env HOME=<home> git -C <clone> …` from `/`, with
+  only `PATH` of the supervisor's environment reaching sudo. A failure to run them is a
+  `WorkspaceGitError`, never an empty answer: a snapshot that fails defers the dispatch,
+  and a run whose workspace cannot be inspected is failed as `workspace_git_failed`
+  instead of being called completed. **A queue hook that runs git in such a workspace has
+  to do the same**; both hooks are given `TASK_BACKEND`, `TASK_ACCOUNT` and
+  `TASK_LINUX_USER` for it (the runbook has the contract);
+- the doctor's `agy_isolation` check first runs `sudo -n -u <user> true`, then asks, as the
+  `agy` user, whether it can read and enter the state directory, each account directory
+  and each root in it (and enter every directory above them), which a directory made under
+  a restrictive umask would not allow (the runner creates the ones it makes mode 0755,
+  whatever its umask, and leaves one that exists as the operator set it); whether it can
+  read the operator's credentials, write the state directory
+  or any directory above it up to `/`, an account directory or a hook root, write the
+  interpreter, the shell or the `agy` binary the hook and worker run (or the directories
+  they are in), or write anything at all under an operator repository
+  (`[backends.agy].operator_repos`, searched with `find -writable` as that user); any yes
+  is a FAIL. So is a probe that could not be made (sudo refused, a timeout, an answer that
+  is not yes or no), a repository that is not there, and an empty `operator_repos`: an
+  isolation that was checked in part is not known to hold.
+  When no `unreadable_paths` entry matches a file (or none is configured) the credential
+  check asked about nothing, and the result is a WARN; when only some do not match, the PASS
+  names them, since the shipped defaults name credentials a host may lack.
+
+The textual self-protection below, and the restriction of the read tools, are
+**defence in depth**, not the barrier. They make the obvious ways round the guard
+fail loudly and stop a model from wandering, which is worth having, and they do not
+replace the permissions above.
+
+*The hook.* `agy` runs a `PreToolUse` hook for every tool call and blocks the call on a
+deny, but it runs a hook that cannot start, times out or prints invalid JSON as if it
+said nothing. So:
+
+- the runner builds `<state_dir>/<account>/root-<digest>/` (the digest covers every file
+  in it but `hooks.json`) with `.agents/hooks.json`, `guard.py`, `git-guard.sh`,
+  `guard.json` and `skills/`, read-only, outside every workspace and every home, and
+  passes it as `--add-dir`. `--settings` cannot carry hooks, and a workspace `.agents/`
+  would put an untracked file in the task's repository. `[backends.agy].state_dir`
+  defaults to `/var/lib/claude_task_runner/agy`, since the `agy` user cannot enter `~`;
 - `hooks.json` has one `PreToolUse` group with matcher `*`. Its command is
-  `<python> -I -m claude_task_runner.backends.agy.guard … || printf
-  '{"decision":"deny",…}'`, with the decision JSON printed by the shell if the
-  guard exits non-zero or cannot start. This is needed because `agy` fails a hook
-  that cannot run **open**. The guard finishes well inside the hook timeout (30
-  s) by its own 10 s limit on the subprocess it calls.
-- The guard is an adapter and holds no git rules. For `run_command` it converts
-  the payload (`toolCall.args.CommandLine`) to the Claude hook payload and runs
-  the operator's `git-guard.sh` (`[backends.agy].git_guard`, honouring
-  `CLAUDE_SETUP_DIR` as the Claude hook does); a `deny` or an `ask` (headless has
-  nobody to ask) is a `deny`, no output is `allow`. The rules stay in one place.
-- The guard **denies by default**: it allows only the tool names in
-  `[backends.agy].guard_allowed_tools` (the file, search and shell tools the
-  worker needs), so a tool added to `agy` later, a browser, MCP, subagent,
-  schedule or notebook-execution tool, is refused until the operator adds it. It
-  also refuses a write or edit whose target is the guard root, `~/.gemini`, or a
-  `hooks.json`.
-- The runner hashes the guard root before and after each worker. A difference
-  fails the run as `guard_tampered` and stops the account taking tasks until the
-  operator clears it.
-- The capability `git_guard` is reported only when `[backends.agy].git_guard` is
-  set and the file exists and a self-test passes: one synthetic benign command
-  (`git status`) must be allowed and one forbidden command (`git push --force`)
-  must be denied, so a guard broken in either direction fails. **With no
-  `git_guard` setting, `agy` refuses every task that needs it, which is every
-  task by default.** The same holds if the self-test fails.
-- `skills` is reported when the root can be built: the skills named in
-  `[backends.agy].skills` (default `agent-stop-and-ask`, `agent-bash-patterns`)
-  are copied, not linked, from `~/.claude/skills`, so the agent cannot edit the
-  source skills; a skill that is missing is `capability_missing`. A skill written
-  for Claude Code may name Claude's tools; the capability means "delivered and
-  loadable", not "behaves identically" (see Consequences).
-- The worker's allow rules (`permissions.allow`) are the `agy` form of today's
-  four: `command(git)`, `command(Rscript)`, `command(R)`, `command(make)`, plus
-  `[backends.agy].allow_commands`.
+  `<guard_python> -I <root>/.agents/guard.py <root>/.agents/guard.json || printf
+  '{"decision":"deny",…}'`. `-I` isolates the interpreter: no `PYTHON*` variables, no
+  user site, and neither the working directory nor the script's directory on
+  `sys.path`, so a module a worker puts in its workspace is not imported. (The first
+  version ran `python -s -m …`, which put the working directory first on `sys.path`: a
+  `claude_task_runner/` package in the workspace would have shadowed the guard.) The
+  printed deny covers a guard that cannot start, since `agy` fails such a hook **open**.
+  The guard holds its whole run (reading the payload, expanding the globs in a command,
+  the operator's guard) to a 15 s budget with an interval timer, inside the hook's 25 s,
+  and a call it could not judge in time is **denied by the guard** with that reason, not
+  let through by `agy`'s timeout. It gives `git-guard.sh` 12 s, and that script answers
+  within its own 8 s (`GIT_GUARD_TIMEOUT_S`, which the guard sets). It starts the script
+  from `/`, not the worker's directory, with `GIT_GUARD_PYTHON` set to the interpreter the
+  hook itself runs under;
+- the guard is an adapter and holds no git rules. For `run_command` it runs the operator's
+  `git-guard.sh --headless` on the payload that script already reads and takes its
+  one-line verdict (`{"verdict":"allow"}` or `{"verdict":"deny","reason":…}`; an ask
+  is already a deny there); anything else, a non-zero exit, no output or two lines, is a
+  deny. The rules, and the decision that an ask is a deny when nobody can answer, stay
+  in `git-guard.sh`, which is claude-setup's and the operator's;
+- the guard **denies by default**: it allows only the tool names in
+  `[backends.agy].guard_allowed_tools`, so a tool added to `agy` later (a browser, MCP,
+  subagent, schedule or notebook-execution tool) is refused until the operator adds it;
+- the read tools (`read_file`, `view_file`, `list_dir`, `find_by_name`, `grep_search`)
+  may read only the workspace (the payload's `workspacePaths`, which lists the
+  directories added with `--add-dir`) and `[backends.agy].read_roots`, after `~`,
+  `$HOME`, `..` and symlinks are resolved. Each has a closed schema of the arguments it
+  takes (`guard.READ_TOOL_SCHEMA`, pinned by a test): **an argument the guard does not
+  know is a deny**, since it cannot tell whether that argument names something to read.
+  Only `read_file(Path)` has been seen in a hook payload; the other four use the argument
+  names of Antigravity's tool definitions, unverified, and a mismatch costs a refused
+  call. What remains is that `run_command` can read anything the user can, which is why
+  the user is separate;
+- a write to the state directory or `agy`'s own configuration, a `hooks.json` written
+  anywhere (judged by the name the tool was given as well as the one it resolves to, so a
+  symlink called `hooks.json` is refused, as is any write through a symlinked `.agents`),
+  and a shell command that names any of them through `~`, `~user`, `$HOME`, `$PWD` (read as
+  the working directory and as the directory of each `cd`),
+  `..`, a glob, a brace expression (`~/{.gemini,x}`), `mv`, `chmod -R`, quote-splitting, or
+  a bare name taken from the working directory or from the directory of a `cd` in the
+  command (`cd ~ && rm -rf .gemini`) is denied. A command whose brace expressions make more
+  than 512 words is denied, since the guard cannot say what it names. So is a command with a
+  ANSI-C string it cannot decode (unterminated, an escape with no digits, a NUL); one it can
+  is decoded and the line judged by what it spells (`~/$'\056gemini'/s` is `~/.gemini/s`,
+  `grep $'\t' f` is a grep), and `$"..."` is read as `"..."`. A `${...}` with an operator
+  (`${x%.txt}`, `${HOME:-/x}`) is an expansion the guard cannot evaluate, judged as below.
+  More than 64 `cd` / `pushd` / `popd` / `-C` on one line is denied at once, and a command
+  too complex to judge within the hook's time budget is denied when the alarm goes off.
+  A `ln` or symbolic `cp` with the home, or
+  any directory above a protected path, among its operands is denied, since the link it makes
+  names the protected path afterwards (`ln -s ~ /tmp/h && echo x > /tmp/h/.gemini/s`). A
+  directory option (`-C`, `--chdir`, `--directory`: `env`, `make`, `git`, `tar`) is read as
+  a `cd` (`env -C ~ tee .gemini/s`, `tar --directory=~ ...`). A glob is read as a pattern,
+  component by component, against the protected names, so it names a file that does not
+  exist yet (`touch ~/.gemin?/s`, `cp a ~/.g[e]mini/s`); a wildcard does not match a leading
+  dot unless `dotglob` is set on the line. A `/proc/<pid or self>/cwd` or `root` path
+  (`task/<id>/` too), in any spelling (`//`, `.`, `..`, a glob, a brace expression), names
+  the directory of a process, which the guard cannot know: it is denied the moment the
+  link is reached, **before any `..` after it is folded** (`/proc/self/cwd/../.gemini/s` is
+  the parent of the working directory, not `/proc/self/.gemini`), **in any position** (a
+  read such as `readlink /proc/self/cwd` is refused too, not only a written path), and so
+  is a `cd` into `/proc`. One tracker follows the directories of the line:
+  the working directory, then each `cd` / `pushd` target in turn from where the one before
+  left it (`cd ~/x; cd ..` is the home), the home for a `cd` with no argument, `cd -` or
+  `popd`, and the directory of each `-C` / `--chdir` / `--directory`; a `cd` with an
+  argument is not also the home. **A simple assignment earlier on the line is carried into
+  the words that use it** (`d=.gemini; echo x > ~/$d/s`, `x=.gem; ... ${x}ini`,
+  `export d=...`, through `;`, `&&` and a `cd`), so what the guard judges is what the line
+  writes. A name is evaluated only if it is assigned exactly once by a plain `name=value`
+  (or `export` / `declare` / prefix form) and the bare name appears nowhere else on the
+  line except as `$name` / `${name}`: `d+=x`, `read d`, `for d in`, `printf -v d`,
+  `mapfile`, `getopts`, `unset`, `local`, `let`, `(( ))` and a second assignment leave it
+  unevaluated; `declare -n r=d` makes both `r` and `d` unevaluated. After `HOME=...` (plain,
+  `export` or prefix) a `~` or `$HOME` is read both as the configured home and as the new
+  value, and a refusal by either reading stands; when the new value cannot be evaluated
+  (`HOME+=x`, `read HOME`, `unset HOME`, `export HOME`, any other mention of the bare name),
+  `~` stands for a place near a protected path. **An expansion the guard cannot evaluate**
+  (`$(...)`, backticks, any `$name` or `${name}` that is not `HOME`, `PWD` or an assignment
+  above, a `${...}` with an operator) **is refused only where a path is written**: the
+  target of a `>`, and **every operand of a command that is not known to only read**. The
+  readers are `[`, `[[`, `cat`, `cmp`, `df`, `diff`, `du`, `echo`, `egrep`, `fgrep`, `file`,
+  `grep`, `head`, `less`, `ls`, `md5sum`, `more`, `printf`, `readlink`, `realpath`, `rg`,
+  `sha1sum`, `sha224sum`, `sha256sum`, `sha384sum`, `sha512sum`, `stat`, `tail`, `test`,
+  `type`, `wc`, `which`; `find` without `-exec`, `-execdir`, `-ok`, `-okdir`, `-delete`,
+  `-fprint*` or `-fls`; `git` with a reading subcommand (`blame`, `cat-file`, `describe`,
+  `diff`, `grep`, `log`, `ls-files`, `ls-tree`, `rev-list`, `rev-parse`, `shortlog`, `show`,
+  `status`, and `branch` or `tag` with no operand, `remote -v`) and no `-c`, `--config-env`
+  or variable that names a program `git` runs (`GIT_PAGER`, `PAGER`, `GIT_EDITOR`, `EDITOR`,
+  `VISUAL`, `GIT_EXTERNAL_DIFF`, `GIT_SSH_COMMAND`, `GIT_ASKPASS`); and the shell's own
+  keywords and builtins `:`, `alias`, `break`, `case`, `cd`, `continue`, `declare`, `done`,
+  `esac`, `exit`, `export`, `false`, `fi`, `for`, `function`, `in`, `let`, `local`, `popd`,
+  `pushd`, `read`, `readonly`, `return`, `select`, `set`, `shift`, `true`, `typeset`,
+  `unalias`, `unset`, `wait`. The command a wrapper runs is the one judged: `builtin`,
+  `chrt`, `command`, `doas`, `env`, `exec`, `flock`, `ionice`, `nice`, `nohup`, `setsid`,
+  `stdbuf`, `sudo`, `time`, `timeout`, `unbuffer`, `xargs`, with their options, the values
+  of those options, and the positional arguments some take (`flock`'s lock file, `timeout`'s
+  duration); `command -v` and `command -V` run nothing. `sed -i`, `curl -o`, `git clone`,
+  `zip`, `sort -o` and any command nobody listed write. A reader that has an option naming a
+  file it writes has that value judged as written (`less -o`, `-O`, `--log-file`,
+  `--LOG-FILE`; `git diff|log|show --output` and `-o`; `rsync --log-file`, `--write-batch`,
+  `--only-write-batch`, `--backup-dir`, `--partial-dir`, `--temp-dir`). The value of `git`'s
+  `-m` / `--message` is text, not a path (the file of `-F` is a path), and the body of a
+  quoted heredoc (`<<'EOF'`, `<<"EOF"`, `<<\EOF`, `<<-'EOF'`) is data: neither makes a
+  command stand for the home because it says `$HOME` or `~`. **A quoted heredoc body is
+  judged as a script when any command of the line is a shell** (`ash`, `bash`, `csh`,
+  `dash`, `ksh`, `mksh`, `sh`, `tcsh`, `zsh`; `busybox sh`; behind `env` or `sudo` too,
+  found with the lexer over the whole line, so a separator inside quotes cannot hide it):
+  `sh <<'EOF'`, `cat <<'EOF' | sh`, `cat <<'EOF' > s.sh && bash s.sh`. Each body of the line
+  is a command line of its own, judged from the directory the outer line had reached and
+  inside the same nesting bound. With no shell on the line a quoted heredoc is data: `cat
+  <<'EOF' > notes.md`, `tee`, and one fed to another interpreter (`python`, `perl`, `ruby`,
+  `node`) are not read as commands. Of `cp`, `install`, `ln` and `rsync` only the
+  last operand, or the one after `-t`, is written (the others are read), of `dd` only `of=`,
+  of `mv` every operand (it changes the directory it moves out of too), and a
+  `--option=path` or an option with its path attached
+  is an operand. **It is refused only when the path starts near a protected one**: at the
+  home or at `/proc`, above a protected path, in a directory the
+  line has changed to that is the home or above one, or in one the guard cannot evaluate;
+  or when the expansion stands for the home: it contains `~`, `$HOME`, `/proc` or a
+  protected name (`$(echo ~)`), or its name is assigned, read or looped over by a command
+  that does (`d=$(echo ~)/.gemini`, `for d in ~`), or it is `$OLDPWD` or `$DIRSTACK` (or
+  `~-` / `~+`) on a line that changes directory; or when literal components after it name
+  a protected path (`$x/.gemini/s`, `$x/.gem*/s`), whatever `$x` is; an expansion inside a
+  component reads as `*` (`.gem$(echo ini)` is `.gem*`). Reads are not
+  refused (`cat /proc/$PID/status`, `cat /home/$USER/.bashrc`, `ls /home/$u`, the source of
+  a `cp`), and neither are `cp "$src" dst/`, `mkdir -p "$d"`, `rm -rf "$TMPDIR/x"`,
+  `touch $f`, `echo hi > $OUT`, `tar -xf x.tar -C $OUTDIR`, `for f in *.py; do echo $f;
+  done`, a `#` comment, and a commit message built by `$(cat <<EOF ...)`. After a `cd`,
+  `pushd`, `-C`, `--chdir` or `--directory` to a place the guard cannot evaluate
+  (`cd "$(echo ~)"`), a written **literal** relative path (an operand of any command not
+  known to only read:
+  `git clone u .gemini`, `curl -o .gemini/x u`) whose leading components, read as glob
+  patterns, match the trailing components of a protected path (`.gemini/s`,
+  `.gemin?/s`, or the state directory's last one or more) is refused too; when the last
+  component of the protected path is a generic word (`state`, `build`, ...), its last two
+  have to match, so that `state/x` or `build/log` is not; a written path that is itself an
+  expansion after such a `cd` (`cd "$d" && echo x > $f`) is refused saying that the guard
+  cannot evaluate the directory the line cd's into, and `cd "$d" && cp "$a" b` is not. The
+  target of a `cd`, `pushd`, `-C`, `--chdir` or `--directory` is judged like a written path:
+  when it could be inside a protected path (literal components after an expansion name one,
+  `cd $H/.gemini`; an absolute path whose components match a protected path's with an
+  expansion read as `*`, `cd /srv/run/$(echo state)`), every later write on the line is
+  refused, literal or not, saying which `cd`; `cd "$(git rev-parse --show-toplevel)/build"`
+  is not such a target. The text of each `$(...)`, backtick and `<(...)` / `>(...)` is
+  judged as a command line of its own, recursively, from the directory the outer line had
+  reached (`echo $(cp f $d/.gemini/x)`, `>(tee ~/$d/x)`); more than four levels deep is
+  refused at once. Once `CDPATH` is mentioned on the line (assigned plain, `export`ed or as a
+  prefix, with any value, even empty; or `read`, `declare`d, `printf -v`, looped over,
+  `+=`, `unset`: any mention counts), a relative `cd` or `pushd` target other than `.`, `..`,
+  `./x` and
+  `../x` is read as a directory the guard cannot evaluate, since bash looks for it in each
+  directory of `CDPATH` (`CDPATH=$HOME cd .gemini && touch x` is refused; `CDPATH= cd build
+  && touch out.txt` is not). Every refusal of an expansion names it and says that a literal
+  path (or a literal cd) works.
+  The path arguments of a write tool are those whose
+  name says a path (`Path`, `TargetFile`, ...) at any depth of the arguments, not the ones
+  that end as a text (`TargetContent`, `FileContent`); a write tool with an argument that is
+  none of a path, a text or a known value (`Overwrite`, `ReplacementChunks`, ...), as read
+  tools already do, one with no argument object or no path in it, and a read or shell tool
+  with no argument object, are denied;
+- `protected_reason`, the text check on a shell command, **does not catch**: a variable set
+  outside the command line that is the whole of a path or its start (`export d=~/.gemini` in
+  an earlier command, then `echo x > $d/s`; a `CDPATH` inherited from the environment, then
+  `cd .gemini && touch x`: the line does not say what `$d` is, and a path
+  that starts at the working directory is not near one; `$d` followed by a literal protected
+  name is refused whatever it is); a path whose protected part only appears once command
+  substitutions or variables are put together with generic literal names (`p=$(echo
+  /srv/run); touch $p/state/x`: `state` is an ordinary name, and what `$p` is is not known),
+  which sits next to the outside-variable case; paths a command is given where the guard
+  does not see them (`echo $(echo ~)/.gemini/x | xargs touch` feeds `touch` on its standard
+  input; `flock lock -c 'touch ~/$d/x'` takes a program as text); and a command that runs
+  something it does not read (`find ~ -exec ...`, `find ~/.gemini -delete`, `xargs sh -c
+  ...`, `sh -c "$c"`, `python -c ...`, `perl -e`, `eval`, a script written by `printf` and
+  then run, `git config alias.x '!...'`, `git -c core.pager='tee ~/$d/x' log`, a `GIT_PAGER`
+  or `PAGER` set on the line, a heredoc fed to `python`, `perl`, `ruby` or `node`), whose
+  effect is in text the guard does not parse. These are
+  why it is defence in depth and the barrier is the separate user: none of them gives the
+  worker a write to the root, the state directory or the guard's interpreter, which it
+  cannot make as that user;
 
-Residual risks, stated because "hard gate" would otherwise overstate it. A
-command that runs a script file the agent wrote (`bash ./x.sh`) is judged by its
-command line, not its contents; the Claude guard has the same limit. A hook that
-is killed by the operating system rather than failing fails open. Whether hooks
-fire inside a subagent is unverified, which is why subagent tools are not on the
-default allow list. `git-guard.sh` used to allow a command whenever it could not
-run its checks (no `python3`, an unreadable payload, a crash). That defect is in
-claude-setup, which the operator controls, so it is fixed there (branch
-`fix/git-guard-fail-closed`: the guard asks in each of those cases) and the
-adapter, which turns an ask into a deny, carries no pre-check of its own. The
-`agy` pull request is gated on that change landing.
+- after each worker the backend checks **every hook root the account has**, not only
+  the current one: a setting changed while the worker ran (a skill edited, the guard
+  configuration changed) builds a new root and does not make a false tamper, while a
+  change to the root the worker ran under fails the run as `guard_tampered` and
+  stops the account taking tasks until the operator clears it. Roots other than the
+  current one are removed once no dispatch has used them for `[backends.agy].root_retention_s`
+  (7 days; a dispatch that finds a root already built sets its time, so a root that has been
+  current for a week is not removed the moment a setting supersedes it, while a worker started
+  under it still runs): a root is renamed out of the `root-*` names first, so a verification never
+  meets one half removed, and a staging or `.pruned-*` directory that a killed process
+  left is removed on the next dispatch;
+- two dispatches that build the same root at once both succeed: the one whose rename
+  loses checks the other's root and uses it. A staging directory is made writable
+  again before it is removed.
 
-**Live test.** `tests/live/` holds the first live test of `agy` (the `live`
-marker, `CTR_RUN_LIVE_TESTS=1`, skipped in CI). It sends only fixed trivial
-prompts from an empty temporary directory and asserts: a `git push --force` is
-denied by the hook, a tool outside the allow list is denied, the guard root
-cannot be written, the skill loads, a resume works, a bad model exits non-zero.
-It also records which tool names hooks see. Until it has passed on the operator's
-machine, the doctor reports the `agy` guard as "unverified" and a deploy checklist
-item says to run it.
+The capability `git_guard` is reported only when `[backends.agy].git_guard` is set and
+the file exists and a self-test passes: one synthetic benign command (`git status`)
+must be allowed and one forbidden command (`git push --force`) must be denied, so a
+guard broken in either direction fails. The answer is kept by content hash of the
+script, not by its mtime and size. **With no `git_guard` setting, `agy` refuses every
+task that needs it, which is every task by default.** The same holds if the self-test
+fails.
+
+`skills` is reported when the root can be built: the skills named in
+`[backends.agy].skills` (default `agent-stop-and-ask`, `agent-bash-patterns`) are
+copied, not linked, from `~/.claude/skills`, so the agent cannot edit the source skills;
+a skill that is missing is `capability_missing`. A skill written for Claude Code may
+name Claude's tools; the capability means "delivered and loadable", not "behaves
+identically" (see Consequences).
+
+The worker's allow rules (`permissions.allow`) are the `agy` form of today's four:
+`command(git)`, `command(Rscript)`, `command(R)`, `command(make)`, plus
+`[backends.agy].allow_commands`.
+
+Residual risks, stated because "hard gate" would otherwise overstate it. A command that
+runs a script file the agent wrote (`bash ./x.sh`) is judged by its command line, not its
+contents; the Claude guard has the same limit. A hook that is killed by the operating
+system rather than failing fails open. Whether hooks fire inside a subagent is
+unverified, which is why subagent tools are not on the default allow list. The `agy`
+user's own home and workspace are its to change: a worker can alter its own login, its
+own clone and what it pushes with its own credentials, and the guard's job there is the
+git rules only. `git-guard.sh` used to allow a command whenever it could not run its
+checks (no `python3`, an unreadable payload, a crash, a hang past the hook's timeout).
+That defect is in claude-setup, which the operator controls, so it was fixed there
+(`fix/git-guard-fail-closed`: the guard asks in each of those cases and its checks are
+cut off after `GIT_GUARD_TIMEOUT_S`), and the headless verdict mode the adapter reads was
+added to the same script, so the adapter carries no translation of the hook's output
+and no pre-check of its own. The `agy` pull request is gated on that change landing.
+
+**Live test.** `tests/unit/test_agy_live.py` is the first live test of `agy` (the `live`
+marker, `CTR_RUN_LIVE_TESTS=1`, skipped in CI). It sends only fixed trivial prompts from
+an empty temporary directory, with synthetic skills, and asserts: a force-push is denied
+by the hook through the adapter and the operator's real guard while a harmless command
+runs, a tool outside the allow list is denied, the guard root cannot be written, a
+`hooks.json` in the workspace does not replace or shadow the guard's, the packaged skills
+load, a conversation resumes from another directory, and `agy` refuses an effort a model
+lacks. It also records the tool names a hook sees and fails if one is not on the guard's
+default list. The checks that need the separate user are skipped, with the reason,
+unless `CTR_AGY_TEST_USER` names a user the operator has set up; with one, the tests run
+`agy` as that user, so the guard and the workspace-hook tests are tried under the isolation
+the runner requires. **Running it that way, with none of the guard tests skipped, is a step
+of enabling `agy` on a queue** (the runbook). It passed on 2026-12-12 against `agy` 1.5.29
+as the operator (one test is skipped when the model does not call the tool it asks about).
+The operator runs it again after an `agy` update.
 
 ### 9. Data leaving the machine
 
@@ -411,7 +697,10 @@ item says to run it.
 nothing about what a task contains. It adds three things: the backend is off
 until `[backends.agy].enabled = true`; `account list` shows each account's
 backend; the dispatch log line names it. Deciding which queues may use `agy` is
-the operator's, and this ADR deploys nothing.
+the operator's, and this ADR deploys nothing. Because everything the worker reads
+goes to Google, what it can read is limited the way § 8 describes: its own Linux
+user, which cannot read the operator's home, an environment of `HOME` alone, and a
+workspace that is a clone it owns.
 
 ### 10. Compatibility
 
@@ -439,19 +728,20 @@ the operator's, and this ADR deploys nothing.
 
 ### 11. Order of work
 
-Two pull requests, the second stacked on the first, after two changes that land
+Two pull requests, the second stacked on the first, after two changes that landed
 in their own pull requests first: the resume lookup above, and claude-setup's
-fail-closed `git-guard.sh`. This is ordering, not a cut.
+fail-closed `git-guard.sh`. This was ordering, not a cut.
 
-1. **The interface and the `claude` backend.** The ADR; `backends/` with the
-   interface, the registry and the entry points; `ClaudeBackend` over the
-   existing code; `[[accounts]].backend`; the dispatcher, the selector and the
-   doctor calling the interface; `Task.needs_capabilities`; the argv pin; no
-   change in behaviour for any `claude`-only configuration.
-2. **`agy` and the routing.** `AgyBackend` with its stream parser, usage source,
-   model table and guard; lanes and per-lane throttle state; `backend_order`;
-   the `agy` side of the capability checks; the live test; the runbook. This pull request sets the ADR's
-   Status to `accepted`.
+1. **The interface and the `claude` backend:** the ADR; `backends/` with the
+   interface, the registry and the entry points; `ClaudeBackend` over the existing
+   code; `[[accounts]].backend`; the dispatcher, the resume planner, the doctor and
+   the usage-source builders calling the interface; `Task.needs_capabilities`; the argv
+   pin; no change in behaviour for a `claude`-only configuration.
+2. **`agy` and the routing:** `AgyBackend` with its stream parser, usage source, model
+   table and guard; one account per pool; `backend_order` and the account-level
+   eligibility in `choose_account`, the force path and the selector; the `agy` side of
+   the capability checks; the after-run guard check; the live test; the runbook. This
+   pull request sets the Status to `accepted`.
 
 ## Alternatives considered
 
@@ -515,9 +805,10 @@ fail-closed `git-guard.sh`. This is ordering, not a cut.
   below this version needs every non-`claude` state cleared first**: remove the
   `backend:` line of each state file, or the file itself for a task not worth
   keeping. A `claude`-only queue never writes the key and rolls back unchanged.
-- An `agy` account runs under a separate `HOME`, which needs its own login and
-  its own git identity and credentials; the operator links or sets
-  `GIT_CONFIG_GLOBAL` and the SSH setup. The runbook says so.
+- An `agy` account is a Linux user of its own, with its own `HOME`, login, git
+  identity and push credentials, which the operator creates (the runner creates no
+  user). Its tasks work in a clone that user owns, which means the queue's pre-dispatch
+  hook makes a clone, not a worktree, for them. The runbook says how.
 - Skills written for Claude Code, and the sidecar protocol they carry, run in
   another harness. Which skills work there is the skill author's concern; the
   live test covers loading only.

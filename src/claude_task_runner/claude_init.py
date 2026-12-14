@@ -32,6 +32,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+from claude_task_runner import path_stat
 from claude_task_runner.as_user import AsUserError, Runner, run_as_user
 from claude_task_runner.config.linux_user import needs_sudo
 from claude_task_runner.config.paths import effective_config_dir, expand_task_path
@@ -179,10 +180,10 @@ def ensure_initialized(
     if needs_sudo(linux_user):
         return _ensure_initialized_as_user(str(linux_user), config_file, trust_dir, run)
     try:
-        if not config_file.is_file():
+        if not path_stat.is_file(config_file):
             return False
     except OSError as exc:
-        # A parent that denies access: is_file raises rather than say False.
+        # A parent that denies access.
         logger.debug("ensure_initialized: cannot check %s: %s", config_file, exc)
         return False
 

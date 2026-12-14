@@ -56,7 +56,7 @@ from typing import TYPE_CHECKING
 from claude_task_runner.backends.base import Refusal
 from claude_task_runner.backends.registry import BackendLoadError
 from claude_task_runner.backends.routing import (
-    account_server,
+    account_filters,
     backend_of,
     capability_refusal,
     model_refusal,
@@ -349,15 +349,16 @@ def _pick_account(
 
     With ``settings`` and a queue that has an account on a backend other than
     ``claude`` (ADR-0045), an account that may not take the task (its backend does
-    not serve the model or effort, or cannot give a capability the task needs) is
-    never picked, and an affinity or a pin that names one is declined with the
-    reason; the unbound choice takes the first account that may. Force bypasses
-    throttling and pauses, not eligibility: a request for a task that the first
-    free account's backend would refuse goes to one that serves it.
+    not serve the model or effort, the model draws on another pool, a capability the
+    task needs is missing) is never picked, and an affinity or a pin that names one
+    is declined with the reason; the unbound choice takes the first account that may,
+    in ``[dispatch].backend_order``. Force bypasses throttling and pauses, not
+    eligibility: a request for a task that the first free account's backend would
+    refuse goes to one that serves it.
     """
     by_name = {acct.name: acct for acct in resolution.accounts}
     broken = {b.name: b for b in resolution.broken}
-    serves = account_server(task, settings) if settings is not None else None
+    serves, rank = account_filters(task, settings) if settings is not None else (None, None)
     if serves is not None:
         # The account the request is bound to: the session's host account, whose session
         # only it can resume, else the task's pin. A pin is ignored while an affinity holds
@@ -401,6 +402,8 @@ def _pick_account(
                 "no account can take this task: "
                 + "; ".join(f"{name}: {why}" for name, why in reasons.items()),
             )
+        if rank is not None:
+            candidates.sort(key=rank)
     for acct in candidates:
         if account_in_flight_count(acct.name, in_flight) < acct.policy.concurrency.max_concurrency:
             return _AccountPick(acct)
@@ -790,6 +793,7 @@ def dispatch_synchronously(
         linux_user=picked.linux_user,
         account=picked.name,
         backend=backend,
+        backend_settings=settings,
         resolution=served,
     )
     return outcome.new_state

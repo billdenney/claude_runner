@@ -17,8 +17,11 @@ from pathlib import Path
 
 import pytest
 
+from claude_task_runner.backends.claude import ClaudeBackend
 from claude_task_runner.claude_init import ensure_initialized
+from claude_task_runner.config.loader import load_defaults
 from claude_task_runner.config.paths import ConfigDirError, existing_config_dir
+from claude_task_runner.config.schema import AccountSettings, Settings
 from claude_task_runner.usage.api_source import CredentialsNotFound, _read_oauth_token
 from claude_task_runner.usage.capture import _build_spawn_env
 from claude_task_runner.usage.drift import UsageCaptureSpawnError
@@ -95,5 +98,26 @@ def test_whoami_reads_no_credentials(config_dir: Path, caplog: pytest.LogCapture
     ]
 
 
-def test_claude_init_leaves_it_alone(config_dir: Path, tmp_path: Path) -> None:
-    assert ensure_initialized(str(config_dir), tmp_path) is False
+def test_claude_init_leaves_it_alone(
+    config_dir: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """It says it could not check, not that the file is absent, on every Python."""
+    config_file = config_dir / ".claude.json"
+    with caplog.at_level(logging.DEBUG, logger="claude_task_runner.claude_init"):
+        assert ensure_initialized(str(config_dir), tmp_path) is False
+    assert [r.getMessage() for r in caplog.records] == [
+        f"ensure_initialized: cannot check {config_file}: {DENIED}: '{config_file}'"
+    ]
+
+
+def test_the_usage_source_warns_it_cannot_look_for_a_long_lived_token(
+    config_dir: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A token that cannot be looked for is not reported as absent without a word."""
+    token = config_dir / "oauth-token"
+    account = AccountSettings.model_construct(name="acct", config_dir=str(config_dir))
+    with caplog.at_level(logging.WARNING, logger="claude_task_runner.backends.claude"):
+        ClaudeBackend().usage_source(Settings.model_validate(load_defaults()), tmp_path, account)
+    assert [r.getMessage() for r in caplog.records if r.name.endswith("backends.claude")] == [
+        f"cannot check {config_dir} for a long-lived token: {DENIED}: '{token}'"
+    ]

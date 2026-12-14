@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
+from claude_task_runner import path_stat
 from claude_task_runner.as_user import AsUserError, run_as_user
 from claude_task_runner.backends.routing import model_refusal
 from claude_task_runner.config.linux_user import current_username
@@ -31,7 +32,7 @@ from claude_task_runner.config.loader import (
     resolve_accounts,
 )
 from claude_task_runner.config.paths import ConfigDirError, expand_config_dir
-from claude_task_runner.config.schema import Settings
+from claude_task_runner.config.schema import AccountSettings, Settings
 from claude_task_runner.cron import registry as registry_mod
 from claude_task_runner.cron import systemd_unit as systemd_mod
 from claude_task_runner.queue.store import (
@@ -226,8 +227,8 @@ def check_accounts(settings: Settings) -> CheckResult:
         path = expand_config_dir(acct.config_dir)
         creds = path / ".credentials.json"
         try:
-            exists = path.exists()
-            has_creds = exists and creds.exists()
+            exists = path_stat.exists(path)
+            has_creds = exists and path_stat.exists(creds)
         except OSError as exc:
             # An account home the supervisor may not enter (another user's, mode 0750):
             # a diagnostic that raised here would hide every other account's state.
@@ -579,6 +580,20 @@ def check_account_sudo(settings: Settings) -> CheckResult:
     )
 
 
+def _runs_in_isolation(settings: Settings, acct: AccountSettings) -> bool:
+    """Whether ``acct``'s backend runs its workers as a user kept apart from the operator
+    (``requires_linux_user``, ADR-0045 section 8), which must *not* be given the queue
+    directory: it gets only the access the runbook names (ACLs on the sidecar and report
+    directories), and its own ``agy_isolation`` check judges the rest."""
+    from claude_task_runner.backends.registry import BackendLoadError
+    from claude_task_runner.backends.routing import backend_of
+
+    try:
+        return bool(backend_of(settings, acct.name).requires_linux_user)
+    except BackendLoadError:
+        return False
+
+
 def check_queue_perms_for_linux_users(settings: Settings, queue_dir: Path) -> CheckResult:
     """Queue dir is reachable by every configured ``linux_user``.
 
@@ -590,18 +605,24 @@ def check_queue_perms_for_linux_users(settings: Settings, queue_dir: Path) -> Ch
     and that the dir is group-writable. The setgid bit is checked so
     new files inherit the group.
 
-    Returns PASS (skipped) when no account uses ``linux_user``. The
+    Accounts of a backend that runs its workers as a user kept apart from the operator
+    (``agy``) are left out, and never told to join the queue's group or to ``chmod -R g+rwX``
+    the queue directory: that would give the worker write access to everything under it,
+    the queue's ``claude_runner.toml`` included. Returns PASS (skipped) when no other account
+    uses ``linux_user``. The
     check is informational rather than authoritative — final perms
     enforcement lives at the kernel level when files are written. The
     suggested fix command always names absolute paths so the operator
     can copy/paste.
     """
-    targets = sorted({a.linux_user for a in settings.accounts if a.linux_user})
+    shared = [a for a in settings.accounts if a.linux_user and not _runs_in_isolation(settings, a)]
+    targets = sorted({a.linux_user for a in shared if a.linux_user})
     if not targets:
         return CheckResult(
             name="queue_perms_multi_user",
             status=CheckStatus.PASS,
-            detail="no accounts use linux_user (perms check skipped)",
+            detail="no account shares the queue directory with another Linux user "
+            "(perms check skipped)",
         )
 
     if not queue_dir.exists():

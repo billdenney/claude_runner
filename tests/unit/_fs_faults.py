@@ -15,6 +15,11 @@ from pathlib import Path
 
 import pytest
 
+NOT_ROOT = pytest.mark.skipif(
+    os.geteuid() == 0, reason="root is not denied by file modes: access(2) says writable"
+)
+"""For a test that relies on a mode keeping the test's own user out."""
+
 
 def _denied(path: Path) -> PermissionError:
     return PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
