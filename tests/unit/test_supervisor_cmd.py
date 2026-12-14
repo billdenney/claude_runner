@@ -17,20 +17,22 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 from unittest.mock import MagicMock, patch
 
 import pytest
 from typer.testing import CliRunner, Result
 
 from claude_task_runner.cli.supervisor_cmd import (
+    IN_FLIGHT_STATUSES,
     _captures_dir,
     _count_in_flight,
+    _count_in_flight_by_status,
     _count_pending,
     app,
 )
 from claude_task_runner.config.loader import CONFIG_ERROR_EXIT_STATUS, ConfigError, load_settings
-from claude_task_runner.queue.schema import Task, TaskState
+from claude_task_runner.queue.schema import Task, TaskState, TaskStatus
 from claude_task_runner.queue.store import (
     queue_runtime_dir,
     state_path_for,
@@ -194,6 +196,28 @@ def test_count_in_flight_counts_running_and_awaiting_sidecar(queue_dir: Path) ->
     _seed_state(queue_dir, "failed1", "failed")
     # Exactly the three "in-flight-like" statuses count.
     assert _count_in_flight(queue_dir) == 3
+
+
+def test_count_in_flight_by_status_lists_every_status_and_counts_each(queue_dir: Path) -> None:
+    for task_id, status in [
+        ("a1", "awaiting_sidecar"),
+        ("a2", "awaiting_sidecar"),
+        ("h1", "possibly_hung"),
+        ("d1", "completed"),
+    ]:
+        _make_task(queue_dir, task_id)
+        _seed_state(queue_dir, task_id, status)
+    # "running" has none and is still listed, in the fixed order.
+    assert list(_count_in_flight_by_status(queue_dir).items()) == [
+        ("running", 0),
+        ("awaiting_sidecar", 2),
+        ("possibly_hung", 1),
+    ]
+
+
+def test_in_flight_statuses_are_task_statuses() -> None:
+    assert set(IN_FLIGHT_STATUSES) <= set(get_args(TaskStatus))
+    assert len(set(IN_FLIGHT_STATUSES)) == len(IN_FLIGHT_STATUSES)
 
 
 def test_count_in_flight_skips_unparseable_state(queue_dir: Path, monkeypatch) -> None:
@@ -453,7 +477,8 @@ def test_status_with_snapshot_human_readable(runner: CliRunner, queue_dir: Path)
     assert "42%" in result.stdout
     lines = result.stdout.splitlines()
     assert "Pending:          2" in lines  # both task files are in todo/
-    assert "In-flight:        1" in lines  # only the one with a running state
+    # only the one with a running state, each status named
+    assert "In-flight:        1 (1 running, 0 awaiting_sidecar, 0 possibly_hung)" in lines
 
 
 def test_status_json_counts_a_populated_queue(runner: CliRunner, queue_dir: Path) -> None:
@@ -468,6 +493,11 @@ def test_status_json_counts_a_populated_queue(runner: CliRunner, queue_dir: Path
     assert result.exit_code == 0
     payload = _json.loads(result.stdout)
     assert (payload["pending"], payload["in_flight"]) == (2, 1)
+    assert payload["in_flight_by_status"] == {
+        "running": 1,
+        "awaiting_sidecar": 0,
+        "possibly_hung": 0,
+    }
 
 
 def test_status_json_output(runner: CliRunner, queue_dir: Path) -> None:
@@ -481,6 +511,11 @@ def test_status_json_output(runner: CliRunner, queue_dir: Path) -> None:
     assert payload["supervisor_alive"] is False
     assert payload["pending"] == 0
     assert payload["in_flight"] == 0
+    assert payload["in_flight_by_status"] == {
+        "running": 0,
+        "awaiting_sidecar": 0,
+        "possibly_hung": 0,
+    }
     assert payload["snapshot"]["state"] == "idle"
 
 
