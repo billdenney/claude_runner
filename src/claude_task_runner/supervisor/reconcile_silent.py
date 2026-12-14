@@ -83,11 +83,13 @@ attribution would be lost.
 
 The per-tick wrapper re-reads the state YAML immediately before the
 write and skips the demotion if ``status`` is no longer ``"running"``
-— the dispatcher's finalize wins. The window between this re-read
-and the ``os.replace`` is small but non-zero; the trade-off is
-explicit in the docstring of :func:`_demote_if_still_running`. The
-startup pass does not need the guard because no dispatch threads run
-before the daemon completes its bootstrap sequence.
+— the dispatcher's finalize wins. The re-read and the write run under
+the state file's lock (:func:`queue.store.state_write_lock`), which the
+dispatcher holds for its own re-read and write, so neither can land
+between the other's (:func:`_demote_if_still_running` says what a pass
+that cannot have the lock does). The startup pass does not need the
+guard because no dispatch threads run before the daemon completes its
+bootstrap sequence.
 
 Heartbeat baseline correction
 -----------------------------
@@ -282,7 +284,12 @@ re-read the state to check"):
 * ``"lock_failed"`` — the per-tick pass could not take the state file's
   lock (another writer held it past
   :data:`queue.store.STATE_LOCK_WAIT_S`, or the lock file could not be
-  opened); logged at ERROR, and the next pass looks again.
+  opened); logged at ERROR, and the next pass looks again. On a kill
+  path the worker has already been signalled: the lock is not held
+  across the kill, which can take seconds and would make the dispatch's
+  own record of the run wait past the lock's limit. The task then stays
+  ``running``, and the dispatch thread that owns the worker records its
+  end as a failure by signal (ADR-0025).
 * ``"write_failed"`` — the recheck (if any) passed but
   ``write_state_atomic`` raised. Logged at ERROR.
 

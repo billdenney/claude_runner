@@ -14,6 +14,7 @@ sequence of persist calls.
 from __future__ import annotations
 
 import itertools
+import threading
 import time
 from datetime import UTC, datetime
 
@@ -294,26 +295,62 @@ def test_after_the_worker_exits_the_ticks_last_the_record_limit(
     ]
 
 
-def test_a_tick_that_hangs_holds_the_final_write_up_for_one_interval_at_most(
+class _HungTickLock:
+    """The monitor's lock as a tick stuck in its persist holds it: never
+    granted. It records the timeout each acquire asks for; an acquire with
+    no timeout, or a ``with``, blocks until the test lets it go."""
+
+    def __init__(self) -> None:
+        self.timeouts: list[float] = []
+        self.released = threading.Event()
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        self.timeouts.append(timeout)
+        if timeout < 0:
+            self.released.wait()
+        return False
+
+    def release(self) -> None:
+        raise AssertionError("released a lock that was never acquired")
+
+    def locked(self) -> bool:
+        return True
+
+    def __enter__(self) -> bool:
+        self.released.wait()
+        return False
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+
+def test_a_tick_that_hangs_holds_the_final_write_up_for_one_interval_and_a_second(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A persist that never returns would otherwise leave the run
-    unrecorded: past one interval and a second the record is written
-    without it, with a WARNING."""
+    unrecorded: the final write asks for the lock for exactly one interval
+    and a second, as ``stop`` waits for the thread, then writes without it,
+    with a WARNING."""
     monitor = _DispatcherAliveMonitor(
-        persist_fn=lambda _when: None, clock=RealClock(), interval_s=0.01, task_id="t-hang"
+        persist_fn=lambda _when: None, clock=RealClock(), interval_s=0.25, task_id="t-hang"
     )
-    monitor._write_lock.acquire()  # a tick stuck in its persist
+    hung = _HungTickLock()
+    monitor._write_lock = hung  # type: ignore[assignment]
+    got: list[str] = []
+    final = threading.Thread(
+        target=lambda: got.append(monitor.record_final(lambda: "recorded")), daemon=True
+    )
     try:
-        started = time.monotonic()
         with caplog.at_level("WARNING", logger="claude_task_runner.runner.dispatcher"):
-            assert monitor.record_final(lambda: "recorded") == "recorded"
-        waited = time.monotonic() - started
+            final.start()
+            final.join(10.0)
+        assert not final.is_alive(), "the final write waited on the hung tick without limit"
     finally:
-        monitor._write_lock.release()
-    assert 1.0 <= waited < 5.0
+        hung.released.set()
+    assert got == ["recorded"]
+    assert hung.timeouts == [1.25]
+    assert monitor._stop_event.is_set()
     assert [r.getMessage() for r in caplog.records] == [
         "task t-hang: a dispatcher-alive write has not finished after 1s; "
         "recording the run without waiting for it"
     ]
-    assert monitor._tick() is False

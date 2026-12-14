@@ -41,9 +41,14 @@ log dated in the future kept its task HEALTHY the same way.
    > parked the task `silent_steady_state`. The dispatch then stood down
    > for the park (ADR-0025's recheck guard), and the finished run was never
    > recorded. The monitor now ticks until the dispatch's terminal write, on
-   > the owned and the adopted path, and that write holds the tick's lock,
-   > so no tick lands after it and writes `running` back
-   > (`_DispatcherAliveMonitor.record_final`). A dispatch that is recording
+   > the owned and the adopted path. That write first stops the ticks and
+   > waits for one already writing, one interval and a second at most
+   > (`_DispatcherAliveMonitor.record_final`); each tick rechecks `running`
+   > under the state file's lock before it writes (ADR-0025), so a tick
+   > that finishes after the record stands down instead of writing
+   > `running` back. Only a tick that hangs inside its own write, past
+   > both that wait and the lock's 5 s, could still land after the record,
+   > which is then written without the lock and with an ERROR. A dispatch that is recording
    > its run is a supervisor thread that is alive, so the reaper leaves the
    > task alone. The tick after the worker's exit is bounded: a dispatch
    > that has not recorded the run `RECORD_TICK_LIMIT_S` (30 minutes) after

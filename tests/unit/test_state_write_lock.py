@@ -12,17 +12,22 @@ rules choose. A broken lock lets the second write go through at once.
 
 from __future__ import annotations
 
+import functools
 import logging
 import threading
+from collections.abc import Callable
 from contextlib import AbstractContextManager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from claude_task_runner.clock import FakeClock
+from claude_task_runner.config.schema import TaskCapsSettings
 from claude_task_runner.filelock import flock_exclusive
 from claude_task_runner.queue import store
-from claude_task_runner.queue.schema import TaskState
+from claude_task_runner.queue.schema import Task, TaskState
 from claude_task_runner.queue.store import (
     iter_state_files,
     list_state_files,
@@ -30,12 +35,22 @@ from claude_task_runner.queue.store import (
     queue_runtime_dir,
     state_lock_path,
     state_path_for,
+    task_path_for,
+    todo_dir,
     write_state_atomic,
+    write_task_atomic,
 )
 from claude_task_runner.runner import dispatcher as dispatcher_mod
-from claude_task_runner.runner.dispatcher import _write_running, _write_unless_finalized
+from claude_task_runner.runner.dispatcher import (
+    WorkerProbe,
+    _write_running,
+    _write_unless_finalized,
+)
 from claude_task_runner.supervisor import reconcile_silent
-from claude_task_runner.supervisor.reconcile_silent import _demote_if_still_running
+from claude_task_runner.supervisor.reconcile_silent import (
+    _demote_if_still_running,
+    reap_silent_orphans_tick,
+)
 
 _PID = 4242
 _AT = datetime(2026, 12, 14, 12, 0, tzinfo=UTC)
@@ -262,3 +277,125 @@ def test_a_lock_file_is_never_listed_as_a_state_file(state_path: Path) -> None:
     assert state_lock_path(state_path).exists()
     assert list(list_state_files(queue_dir)) == [state_path]
     assert list(iter_state_files(queue_dir)) == [state_path]
+
+
+def _reaper_queue(tmp_path: Path, task_id: str, **fields: Any) -> tuple[Path, TaskState]:
+    queue_dir = tmp_path / "rq"
+    queue_dir.mkdir()
+    queue_runtime_dir(queue_dir)
+    todo_dir(queue_dir)
+    write_task_atomic(
+        Task(id=task_id, title=task_id, prompt="p"), task_path_for(queue_dir, task_id)
+    )
+    state = TaskState(task_id=task_id, status="running", attempts=1, pid=_PID, **fields)
+    write_state_atomic(state, state_path_for(queue_dir, task_id))
+    return queue_dir, state
+
+
+def _reaper_caps(*, kill: float = 0.0) -> TaskCapsSettings:
+    return TaskCapsSettings(
+        max_tokens_per_task=0,
+        max_duration_s_per_task=0,
+        heartbeat_silence_alert_s=300,
+        heartbeat_silence_kill_s=kill,
+        stuck_sleep_loop_kill_threshold_s=600,
+        bash_poll_antipattern_kill=True,
+    )
+
+
+def _kills(pids: list[int]) -> Callable[[int], bool]:
+    def terminate(pid: int) -> bool:
+        pids.append(pid)
+        return True
+
+    return terminate
+
+
+@pytest.mark.usefixtures("short_wait")
+def test_a_kill_whose_record_cannot_have_the_lock_reports_nothing(tmp_path: Path) -> None:
+    """The worker is signalled before the lock is taken; without the lock
+    the pass records nothing and reports no reap, the task stays running,
+    and the dispatch that owns the worker records its end."""
+    queue_dir, state = _reaper_queue(
+        tmp_path,
+        "t-kill-lock",
+        last_started_at=_AT - timedelta(seconds=3600),
+        last_heartbeat_at=_AT - timedelta(seconds=1000),
+    )
+    killed: list[int] = []
+    path = state_path_for(queue_dir, "t-kill-lock")
+
+    with _held_elsewhere(path):
+        results = reap_silent_orphans_tick(
+            queue_dir,
+            {"t-kill-lock"},
+            settings=_reaper_caps(kill=900),
+            clock=FakeClock(_AT),
+            fs_mtime_fn=lambda _p, _n: None,
+            terminate_fn=_kills(killed),
+            worker_probe_fn=lambda _s: WorkerProbe.ALIVE,
+        )
+
+    assert killed == [_PID]
+    assert results == []
+    assert load_state(path) == state
+
+
+@pytest.mark.usefixtures("short_wait")
+def test_a_stuck_loop_kill_whose_record_cannot_have_the_lock_reports_nothing(
+    tmp_path: Path,
+) -> None:
+    queue_dir, state = _reaper_queue(
+        tmp_path,
+        "t-loop-lock",
+        last_started_at=_AT - timedelta(seconds=3600),
+        last_heartbeat_at=_AT - timedelta(seconds=1000),
+        dispatcher_alive_at=_AT - timedelta(seconds=10),
+    )
+    killed: list[int] = []
+    path = state_path_for(queue_dir, "t-loop-lock")
+
+    with _held_elsewhere(path):
+        results = reap_silent_orphans_tick(
+            queue_dir,
+            {"t-loop-lock"},
+            settings=_reaper_caps(),
+            clock=FakeClock(_AT),
+            stuck_loop_detect_fn=lambda _pid: (99999, "bash -c while true; do sleep 5; done"),
+            terminate_fn=_kills(killed),
+            worker_probe_fn=lambda _s: WorkerProbe.ALIVE,
+        )
+
+    assert killed == [_PID]
+    assert results == []
+    assert load_state(path) == state
+
+
+@pytest.mark.usefixtures("short_wait")
+def test_a_silent_park_that_cannot_have_the_lock_waits_for_the_next_pass(
+    tmp_path: Path,
+) -> None:
+    queue_dir, state = _reaper_queue(
+        tmp_path,
+        "t-park-lock",
+        last_started_at=_AT - timedelta(seconds=3600),
+        last_heartbeat_at=_AT - timedelta(seconds=1000),
+    )
+    path = state_path_for(queue_dir, "t-park-lock")
+    reap = functools.partial(
+        reap_silent_orphans_tick,
+        queue_dir,
+        {"t-park-lock"},
+        settings=_reaper_caps(),
+        clock=FakeClock(_AT),
+        fs_mtime_fn=lambda _p, _n: None,
+        terminate_fn=_kills([]),
+        worker_probe_fn=lambda _s: WorkerProbe.DEAD,
+    )
+
+    with _held_elsewhere(path):
+        assert reap() == []
+    assert load_state(path) == state
+
+    assert [r.task_id for r in reap()] == ["t-park-lock"]
+    assert load_state(path).stop_reason == "silent_steady_state"

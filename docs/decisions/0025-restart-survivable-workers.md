@@ -165,8 +165,28 @@ work.
   > the lock, a record of the run is written anyway with an ERROR, a
   > running-state write is skipped with a WARNING, the per-tick reaper
   > skips the task until its next pass (`lock_failed`, ERROR), and the
-  > startup reaper writes with an ERROR. The CLI's state writers do not
-  > take the lock yet.
+  > startup reaper writes with an ERROR.
+  >
+  > The other writers of a state file do not take the lock yet, and can
+  > still land between another's read and write:
+  > `runner.orchestrator` (`_clear_session_for_fresh_dispatch`,
+  > `_park_deferred`, `_unpark`, `_write_hold_refresh`,
+  > `_release_input_hold`, and `_park_live_worker`, which can race the
+  > per-tick reaper on a live worker), `supervisor.reconcile`
+  > (`reconcile_orphans`, `_park_unadopted`),
+  > `supervisor.reconcile_corrupt.quarantine_corrupt_state_files`,
+  > `runner.dispatcher.dispatch`'s start-of-run and pid writes,
+  > `_record_deferral` and `_record_pre_dispatch_failure`, and the CLI's
+  > `queue restart-fresh` and `queue release-hold`.
+  >
+  > A per-tick kill (`heartbeat_silence_kill_s`, or a stuck sleep loop)
+  > signals the worker before it takes the lock to record the kill: held
+  > across the kill, up to 7 s, the lock would make the dispatch's own
+  > record of the killed worker wait past its 5 s and write unlocked. When
+  > that record of the kill cannot have the lock (`lock_failed`), the task
+  > stays `running` for the pass, and the dispatch thread that owns the
+  > worker records the run as it ends, as a failure by signal rather than
+  > under the reaper's stop reason; the reaper's ERROR names the kill.
 - **Kill-switch:** `[supervisor].adopt_workers = false` restores the
   pipe-backed, drain-on-stop, demote-on-restart behaviour for a
   conservative rollout.
