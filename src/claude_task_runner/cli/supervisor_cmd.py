@@ -69,9 +69,15 @@ def _count_pending(queue_dir: Path) -> int:
     return sum(1 for _ in list_pending_tasks(queue_dir))
 
 
-def _count_in_flight(queue_dir: Path) -> int:
-    """Count TaskState YAMLs whose status is `running` or `awaiting_sidecar`."""
-    n = 0
+IN_FLIGHT_STATUSES = ("running", "awaiting_sidecar", "possibly_hung")
+"""The task statuses counted as in flight: a worker runs, the task stopped to ask the
+operator a question (answered or not, until it is next dispatched), or a worker went
+silent and the task waits for the operator to resume or reset it."""
+
+
+def _count_in_flight_by_status(queue_dir: Path) -> dict[str, int]:
+    """How many TaskState YAMLs have each of :data:`IN_FLIGHT_STATUSES`, every one listed."""
+    counts = dict.fromkeys(IN_FLIGHT_STATUSES, 0)
     for path in list_state_files(queue_dir):
         try:
             state = load_state(path)
@@ -81,9 +87,21 @@ def _count_in_flight(queue_dir: Path) -> int:
             # so a silently-unparseable state file leaves a trace.
             logger.warning("skipping unparseable state file %s: %s", path, exc)
             continue
-        if state.status in ("running", "awaiting_sidecar", "possibly_hung"):
-            n += 1
-    return n
+        if state.status in counts:
+            counts[state.status] += 1
+    return counts
+
+
+def _count_in_flight(queue_dir: Path) -> int:
+    """How many TaskState YAMLs have one of :data:`IN_FLIGHT_STATUSES`."""
+    return sum(_count_in_flight_by_status(queue_dir).values())
+
+
+def _in_flight_text(by_status: dict[str, int]) -> str:
+    """``128 (0 running, 124 awaiting_sidecar, 4 possibly_hung)``: the status names are
+    the ones ``queue states --status`` takes."""
+    parts = ", ".join(f"{n} {status}" for status, n in by_status.items())
+    return f"{sum(by_status.values())} ({parts})"
 
 
 def _account_usage_source(settings: Any, queue_path: Path, account: Any) -> UsageSource:
@@ -566,13 +584,15 @@ def status(
         for b in resolution.broken
     ]
 
+    in_flight = _count_in_flight_by_status(queue_path)
     payload: dict[str, object] = {
         "queue_dir": str(queue_path),
         "supervisor_alive": alive,
         "supervisor_pid": pid,
         "snapshot": snapshot.model_dump(mode="json") if snapshot else None,
         "pending": _count_pending(queue_path),
-        "in_flight": _count_in_flight(queue_path),
+        "in_flight": sum(in_flight.values()),
+        "in_flight_by_status": in_flight,
         "queue_ceiling": queue_ceiling_json(ceiling, settings),
         "account_errors": account_errors,
     }
@@ -628,7 +648,7 @@ def status(
                 literal(styled("Last drift:", "red"), "       ", snapshot.last_drift_message)
             )
     console.print(literal(styled("Pending:", "bold"), "          ", payload["pending"]))
-    console.print(literal(styled("In-flight:", "bold"), "        ", payload["in_flight"]))
+    console.print(literal(styled("In-flight:", "bold"), "        ", _in_flight_text(in_flight)))
     console.print(
         literal(styled("Queue ceiling:", "bold"), "    ", queue_ceiling_text(ceiling, settings)),
         soft_wrap=True,
