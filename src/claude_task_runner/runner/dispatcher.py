@@ -92,6 +92,7 @@ from claude_task_runner.config.schema import (
     TaskCapsSettings,
 )
 from claude_task_runner.file_mtime import file_mtime_utc
+from claude_task_runner.filelock import LockTimeout
 from claude_task_runner.once import first_time
 from claude_task_runner.queue.schema import (
     RunRecord,
@@ -103,6 +104,7 @@ from claude_task_runner.queue.sidecar import list_open_sidecars
 from claude_task_runner.queue.store import (
     load_state,
     state_path_for,
+    state_write_lock,
     write_state_atomic,
 )
 from claude_task_runner.runner import add_dirs as add_dirs_mod
@@ -3416,7 +3418,38 @@ def _write_unless_finalized(
     never turns a park back into a run (:func:`_write_running`). A
     stand-down is logged once per attempt and status, since the
     running-state writes repeat.
+
+    The recheck and the write run under the state file's lock
+    (:func:`queue.store.state_write_lock`), which the reaper takes for its
+    own recheck and write, so neither lands between the other's. When the
+    lock cannot be had, a running-state write is skipped with a WARNING
+    (the next tick writes again), and a record of the run is written
+    without it, with an ERROR, rather than lost.
     """
+    with contextlib.ExitStack() as held:
+        try:
+            held.enter_context(state_write_lock(state_path))
+        except (LockTimeout, OSError) as exc:
+            if worker_pid is None:
+                logger.warning(
+                    "task %s: could not lock its state (%s); skipping this write",
+                    state.task_id,
+                    exc,
+                )
+                return state, False
+            logger.error(
+                "task %s: could not lock its state (%s); recording the run without the lock",
+                state.task_id,
+                exc,
+            )
+        return _recheck_and_write(state, state_path, worker_pid=worker_pid)
+
+
+def _recheck_and_write(
+    state: TaskState, state_path: Path, *, worker_pid: int | None
+) -> tuple[TaskState, bool]:
+    """:func:`_write_unless_finalized`'s recheck and write, with or without
+    the lock."""
     try:
         current = load_state(state_path)
     except Exception as exc:

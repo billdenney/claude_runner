@@ -152,6 +152,21 @@ work.
   > as well, so a late record never replaces a later attempt's run. Running-
   > state writes still never replace a park. The reaper's other records
   > (a kill, `failed`) stand as before.
+  >
+  > The recheck and the write of each side now run under the state file's
+  > lock (`queue.store.state_write_lock`: an exclusive `flock` on
+  > `state/<id>.yaml.lock`, waited for 5 s at most), in
+  > `_write_unless_finalized` and in the reaper's
+  > `_demote_if_still_running`. Before, a record that landed between the
+  > reaper's recheck and its write was overwritten by the park, and a park
+  > that landed between a monitor tick's recheck and its write was
+  > overwritten by `running`. `flock` belongs to the open file, so the
+  > supervisor's threads exclude each other as two processes do. Without
+  > the lock, a record of the run is written anyway with an ERROR, a
+  > running-state write is skipped with a WARNING, the per-tick reaper
+  > skips the task until its next pass (`lock_failed`, ERROR), and the
+  > startup reaper writes with an ERROR. The CLI's state writers do not
+  > take the lock yet.
 - **Kill-switch:** `[supervisor].adopt_workers = false` restores the
   pipe-backed, drain-on-stop, demote-on-restart behaviour for a
   conservative rollout.

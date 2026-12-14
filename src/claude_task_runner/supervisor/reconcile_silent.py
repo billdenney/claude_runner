@@ -180,6 +180,7 @@ healthy.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import logging
 import os
@@ -196,12 +197,14 @@ from claude_task_runner import process_signals
 from claude_task_runner.clock import Clock, TimestampOutOfRange, utc_from_timestamp
 from claude_task_runner.config.schema import TaskCapsSettings
 from claude_task_runner.file_mtime import file_mtime_utc
+from claude_task_runner.filelock import LockTimeout
 from claude_task_runner.once import first_time
 from claude_task_runner.queue.schema import TaskState
 from claude_task_runner.queue.store import (
     list_state_files,
     load_state,
     load_task,
+    state_write_lock,
     task_path_for,
     write_state_atomic,
 )
@@ -256,7 +259,9 @@ Operators / doctor surfaces subscribe to this to correlate kills with
 the matched bash argv."""
 
 
-DemoteOutcome = Literal["demoted", "toctou_skipped", "recheck_failed", "write_failed"]
+DemoteOutcome = Literal[
+    "demoted", "toctou_skipped", "recheck_failed", "lock_failed", "write_failed"
+]
 """Outcome of an attempted state-YAML write by :func:`_demote_if_still_running`.
 
 Callers branch on this deliberately rather than collapsing every
@@ -274,6 +279,10 @@ re-read the state to check"):
   not a benign race — the FS-refresh path logs it differently so a
   recurring corruption doesn't masquerade as a steady stream of
   dispatcher finalizes.
+* ``"lock_failed"`` — the per-tick pass could not take the state file's
+  lock (another writer held it past
+  :data:`queue.store.STATE_LOCK_WAIT_S`, or the lock file could not be
+  opened); logged at ERROR, and the next pass looks again.
 * ``"write_failed"`` — the recheck (if any) passed but
   ``write_state_atomic`` raised. Logged at ERROR.
 
@@ -1322,8 +1331,9 @@ def _classify_and_act(
     )
     if outcome != "demoted":
         # "toctou_skipped" (dispatcher finalized first), "recheck_failed"
-        # (corrupt state — we conservatively don't clobber), or
-        # "write_failed" (already logged at ERROR). None of these wrote
+        # (corrupt state — we conservatively don't clobber), "lock_failed"
+        # (the next pass looks again) or "write_failed" (both already
+        # logged at ERROR). None of these wrote
         # the demotion, so produce no ReapResult.
         return None
 
@@ -1454,9 +1464,9 @@ def _maybe_refresh_from_filesystem(
                 settings.zombie_verify_fs_activity_window_s,
             )
         else:
-            # "toctou_skipped" (dispatcher finalized first) or
-            # "write_failed" (already logged at ERROR). Either way the
-            # refresh is moot; treat as HEALTHY.
+            # "toctou_skipped" (dispatcher finalized first), or
+            # "lock_failed" / "write_failed" (already logged at ERROR).
+            # Either way the refresh is moot; treat as HEALTHY.
             logger.debug(
                 "silent-orphan reaper: %s: FS-refresh write skipped (%s); treating as HEALTHY",
                 state.task_id,
@@ -1485,50 +1495,65 @@ def _demote_if_still_running(
     When ``require_recheck`` is True (per-tick path), re-load the state
     and only write if ``status == "running"`` — the dispatcher may
     have finalized between our verdict computation and this write.
-    The recheck window is small but non-zero; an atomically-locked
-    write would close it entirely but at the cost of a queue-wide
-    lock primitive the rest of the runner doesn't need. The recheck
-    is the cheapest defensible mitigation.
+    The recheck and the write run under the state file's lock
+    (:func:`queue.store.state_write_lock`), which the dispatcher takes
+    for its own recheck and write, so a record of the run cannot land
+    between them and be overwritten by the park. Without the lock the
+    pass writes nothing (``"lock_failed"``).
 
     When ``require_recheck`` is False (startup path), no concurrent
     dispatcher exists, so we write unconditionally — matching the
-    pre-existing reconcile_silent_orphans semantics.
+    pre-existing reconcile_silent_orphans semantics. The lock is taken
+    all the same, and a write that cannot have it goes ahead with an
+    ERROR: the startup pass runs once.
 
     Returns a :data:`DemoteOutcome` so callers can branch deliberately
     instead of collapsing a benign TOCTOU race, a corrupt-state recheck
     fault, and a failed write into one ambiguous ``False`` (the
     pre-audit shape). ``"demoted"`` is the only outcome that wrote.
     """
-    if require_recheck:
+    with contextlib.ExitStack() as held:
         try:
-            current = load_state(state_path)
+            held.enter_context(state_write_lock(state_path))
+        except (LockTimeout, OSError) as exc:
+            logger.error(
+                "silent-orphan reaper: could not lock the state of %s (%s); %s",
+                demoted.task_id,
+                exc,
+                "skipping this pass" if require_recheck else "writing without the lock",
+            )
+            if require_recheck:
+                return "lock_failed"
+        if require_recheck:
+            try:
+                current = load_state(state_path)
+            except Exception as exc:
+                logger.warning(
+                    "silent-orphan reaper: recheck-load of %s failed: %s; skipping demotion",
+                    state_path,
+                    exc,
+                )
+                return "recheck_failed"
+            if current.status != "running":
+                logger.info(
+                    "silent-orphan reaper: %s status changed to %s between "
+                    "verdict and write; skipping demotion",
+                    demoted.task_id,
+                    current.status,
+                )
+                return "toctou_skipped"
+
+        try:
+            write_state_atomic(demoted, state_path)
         except Exception as exc:
-            logger.warning(
-                "silent-orphan reaper: recheck-load of %s failed: %s; skipping demotion",
+            logger.error(
+                "silent-orphan reaper: failed to update state for %s at %s: %s",
+                demoted.task_id,
                 state_path,
                 exc,
             )
-            return "recheck_failed"
-        if current.status != "running":
-            logger.info(
-                "silent-orphan reaper: %s status changed to %s between "
-                "verdict and write; skipping demotion",
-                demoted.task_id,
-                current.status,
-            )
-            return "toctou_skipped"
-
-    try:
-        write_state_atomic(demoted, state_path)
-    except Exception as exc:
-        logger.error(
-            "silent-orphan reaper: failed to update state for %s at %s: %s",
-            demoted.task_id,
-            state_path,
-            exc,
-        )
-        return "write_failed"
-    return "demoted"
+            return "write_failed"
+        return "demoted"
 
 
 def _maybe_kill_stuck_sleep_loop(
@@ -1628,8 +1653,8 @@ def _maybe_kill_stuck_sleep_loop(
         require_recheck=recheck_running_before_write,
     )
     if outcome != "demoted":
-        # toctou_skipped / recheck_failed / write_failed — log already
-        # emitted by the helper or above. No ReapResult to emit.
+        # toctou_skipped / recheck_failed / lock_failed / write_failed —
+        # log already emitted by the helper or above. No ReapResult to emit.
         return None
 
     (logger.warning if survived else logger.info)(

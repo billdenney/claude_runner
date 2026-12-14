@@ -21,6 +21,7 @@ pure-Python ``SafeLoader``.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import logging
 import os
@@ -35,6 +36,7 @@ from yaml.composer import ComposerError
 from yaml.nodes import Node
 from yaml.resolver import BaseResolver
 
+from claude_task_runner.filelock import flock_exclusive
 from claude_task_runner.once import first_time
 from claude_task_runner.queue.schema import (
     CURRENT_SCHEMA_VERSION,
@@ -462,6 +464,33 @@ def list_state_files(queue_dir: Path) -> Iterator[Path]:
 def state_path_for(queue_dir: Path, task_id: str) -> Path:
     """Conventional path for a given task's state YAML."""
     return state_dir(queue_dir) / f"{task_id}.yaml"
+
+
+STATE_LOCK_WAIT_S = 5.0
+"""How long a writer waits for another's hold on a state file's lock
+(:func:`state_write_lock`). A holder keeps it for one read and one write."""
+
+
+def state_lock_path(state_path: Path) -> Path:
+    """``<id>.yaml.lock`` beside the state file ``state_path``. The listers
+    glob ``*.yaml``, so they never take it for a state file."""
+    return state_path.with_name(state_path.name + ".lock")
+
+
+def state_write_lock(state_path: Path) -> contextlib.AbstractContextManager[None]:
+    """Hold the lock of the state file ``state_path`` for a read and the
+    write that depends on it, so no other writer's write lands between them.
+
+    An exclusive ``flock`` on :func:`state_lock_path`, waited for
+    :data:`STATE_LOCK_WAIT_S` at most (:func:`filelock.flock_exclusive`,
+    which raises :class:`filelock.LockTimeout` past it, and ``OSError`` when
+    the lock file cannot be opened). ``flock`` belongs to the open file, so
+    two threads of one process exclude each other as two processes do. The
+    supervisor's writers that decide from what is on record take it: the
+    dispatch's (``runner.dispatcher._write_unless_finalized``) and the
+    silent-orphan reaper's (``supervisor.reconcile_silent``).
+    """
+    return flock_exclusive(state_lock_path(state_path), STATE_LOCK_WAIT_S)
 
 
 def task_path_for(queue_dir: Path, task_id: str) -> Path:
