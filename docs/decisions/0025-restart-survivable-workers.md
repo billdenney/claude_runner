@@ -138,6 +138,20 @@ work.
   > park also replace a park of their own worker. Otherwise the reaper's
   > record stands, and the post-dispatch hook still runs. A run the reaper
   > recorded has no RunRecord of its own, as on the adopted path.
+
+  > **Amended (2026-12-14):** an attempt's record also replaces a silent
+  > park of that same attempt (`silent_steady_state` or `silent_on_restart`,
+  > `runner.dispatcher.is_silent_park_of`): one with the same attempt number
+  > and start. Such a park records no outcome: it says only that the reaper
+  > saw no sign of life and found no worker, which a worker that exited
+  > while its dispatch was still recording matches. The record says how the
+  > worker ended (completed, failed, awaiting_sidecar), and the operator no
+  > longer edits the state by hand to restore it. Anything written since the
+  > park still wins over the late record: an operator's edit, another park,
+  > or a later attempt. The `running` case now requires the same attempt
+  > as well, so a late record never replaces a later attempt's run. Running-
+  > state writes still never replace a park. The reaper's other records
+  > (a kill, `failed`) stand as before.
 - **Kill-switch:** `[supervisor].adopt_workers = false` restores the
   pipe-backed, drain-on-stop, demote-on-restart behaviour for a
   conservative rollout.

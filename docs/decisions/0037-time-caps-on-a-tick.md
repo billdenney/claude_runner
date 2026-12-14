@@ -48,7 +48,8 @@ log dated in the future kept its task HEALTHY the same way.
    > task alone. The tick after the worker's exit is bounded: a dispatch
    > that has not recorded the run `RECORD_TICK_LIMIT_S` (30 minutes) after
    > the exit stops ticking with a WARNING, and the reaper parks the task as
-   > before, so a dispatch that hangs there is still flagged. Recording
+   > before, so a dispatch that hangs there is still flagged. A record that
+   > comes after that park replaces it (ADR-0025, amended the same day). Recording
    > takes under a second; the 5 and 9 minutes were a host out of swap with
    > a load of about 100 on 32 CPUs, and each ended when another task's
    > worker exited and freed memory.

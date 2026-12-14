@@ -829,6 +829,47 @@ slot of the account it runs on, and once it exits its run is recorded
 from its log (``supervisor.adoption.ParkedWorkerTracker``)."""
 
 
+SILENT_STOP_REASON = "silent_on_restart"
+"""``stop_reason`` written on tasks demoted to ``possibly_hung`` by
+the startup reaper. Operators can grep journals (and the
+``queue states --json`` output) for this string to find restart-
+orphaned tasks that need human inspection."""
+
+STEADY_SILENT_STOP_REASON = "silent_steady_state"
+"""``stop_reason`` written on tasks the per-tick reaper demotes to
+``possibly_hung`` while the supervisor is live. Distinct from
+:data:`SILENT_STOP_REASON` so the operator can tell at a glance
+whether the orphan came from a supervisor restart (the original
+PR #55 case) or from a silent-but-alive subprocess inside a live
+supervisor (the 2026-06-12 ``frompeople-680-yu_2017`` case). Both
+demote to ``possibly_hung``; only the audit trail differs."""
+
+_SILENT_PARK_STOP_REASONS = frozenset({SILENT_STOP_REASON, STEADY_SILENT_STOP_REASON})
+
+
+def _same_attempt(current: TaskState, attempt: TaskState) -> bool:
+    """Whether ``current`` is of the attempt ``attempt`` is: the same attempt
+    number and start."""
+    return (
+        current.attempts == attempt.attempts and current.last_started_at == attempt.last_started_at
+    )
+
+
+def is_silent_park_of(current: TaskState, attempt: TaskState) -> bool:
+    """Whether ``current`` is a reaper's silent park (``silent_on_restart``
+    or ``silent_steady_state``) of the attempt ``attempt`` records: the
+    same attempt number and start. Such a park says only that the reaper
+    saw no sign of life and no worker; the attempt's own record of how
+    its worker ended replaces it (ADR-0025). Anything written since, a
+    later attempt or an operator's edit, no longer matches."""
+    return (
+        current.status == "possibly_hung"
+        and current.stop_reason in _SILENT_PARK_STOP_REASONS
+        and current.last_started_at is not None
+        and _same_attempt(current, attempt)
+    )
+
+
 def park_live_worker(state: TaskState, *, why: str) -> TaskState:
     """``state`` parked ``possibly_hung`` because its worker, ``state.pid``,
     still runs. ``why`` completes "worker pid=N is still running ...".
@@ -3350,11 +3391,14 @@ def _write_unless_finalized(
 
     The ADR-0025 recheck guard: a per-tick reaper can move the task off
     ``running`` between a verdict and this write, and its record wins.
-    The write goes ahead while the task is still ``running`` or parked on
-    this same worker (:func:`is_parked_live_worker`, ``worker_pid``), and
-    when the recheck cannot load the file. With ``worker_pid`` None it goes
-    ahead only while the task is ``running``, so a write of the running
-    state never turns a park back into a run (:func:`_write_running`). A
+    The write goes ahead while the task is still ``running`` in this same
+    attempt (a later attempt's run is not this write's), parked on
+    this same worker (:func:`is_parked_live_worker`, ``worker_pid``) or
+    parked silent for this same attempt (:func:`is_silent_park_of`), and
+    when the recheck cannot load the file. ``worker_pid`` is given by the
+    writes of an attempt's record only: with it None the write goes ahead
+    only while the task is ``running``, so a write of the running state
+    never turns a park back into a run (:func:`_write_running`). A
     stand-down is logged once per attempt and status, since the
     running-state writes repeat.
     """
@@ -3369,9 +3413,21 @@ def _write_unless_finalized(
         )
         write_state_atomic(state, state_path)
         return state, True
-    if current.status == "running" or (
-        worker_pid is not None and is_parked_live_worker(current) and current.pid == worker_pid
+    if (current.status == "running" and _same_attempt(current, state)) or (
+        worker_pid is not None
+        and (
+            (is_parked_live_worker(current) and current.pid == worker_pid)
+            or is_silent_park_of(current, state)
+        )
     ):
+        if current.status != "running":
+            logger.info(
+                "task %s: recording attempt %d over its %s park (%s)",
+                state.task_id,
+                state.attempts,
+                current.stop_reason,
+                state.status,
+            )
         write_state_atomic(state, state_path)
         return state, True
     if first_time("write_unless_finalized", state.task_id, state.attempts, current.status):

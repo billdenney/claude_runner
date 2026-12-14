@@ -12,7 +12,9 @@ step between the worker's exit and the record, with the clock moved past
 ``heartbeat_silence_alert_s`` and a monitor tick wherever the real monitor
 thread would still be ticking. The monitor here has no thread: the test
 calls its tick, so nothing depends on timing. Each exit outcome is checked
-for the owned path and the adopted one.
+for the owned path and the adopted one, on time and past
+``RECORD_TICK_LIMIT_S``: then the tick has stopped, the reaper parks the
+task, and the late record replaces that park of its attempt (ADR-0025).
 """
 
 from __future__ import annotations
@@ -157,13 +159,35 @@ def _open_sidecar(queue_dir: Path, task_id: str) -> None:
 
 
 def _assert_recorded(
-    backend: _ReapAfterExit, queue_dir: Path, task: Task, got: TaskState, status: str
+    backend: _ReapAfterExit,
+    queue_dir: Path,
+    task: Task,
+    got: TaskState,
+    status: str,
+    caplog: pytest.LogCaptureFixture,
+    *,
+    late: bool,
 ) -> None:
-    assert backend.ticked == [True], "the monitor had stopped before the run was recorded"
-    assert backend.reaped == []
+    """The run is on record with ``status``. On time, the monitor ticked
+    and the reaper left the task alone. ``late``, past RECORD_TICK_LIMIT_S,
+    the tick had stopped with a WARNING and the reaper parked the task
+    silent, and the record then replaced that park of its attempt."""
+    if late:
+        assert backend.ticked == [False]
+        assert backend.reaped is not None
+        assert [r.task_id for r in backend.reaped] == [task.id]
+        messages = [r.getMessage() for r in caplog.records]
+        assert any("its run is still not recorded after 1800s" in m for m in messages)
+        assert (
+            f"task {task.id}: recording attempt 1 over its silent_steady_state park ({status})"
+            in messages
+        )
+    else:
+        assert backend.ticked == [True], "the monitor had stopped before the run was recorded"
+        assert backend.reaped == []
     assert got.status == status
     on_disk = load_state(state_path_for(queue_dir, task.id))
-    assert on_disk.status == status
+    assert on_disk == got
     assert on_disk.stop_reason != "silent_steady_state"
     assert len(on_disk.runs) == 1
     # The monitor's last tick is not written after the record.
@@ -171,35 +195,33 @@ def _assert_recorded(
     assert load_state(state_path_for(queue_dir, task.id)) == on_disk
 
 
-_OUTCOMES = [
-    pytest.param({}, False, "completed", id="completed"),
-    pytest.param({"SHIM_FAIL_FAST": "boom"}, False, "failed", id="failed"),
-    pytest.param({}, True, "awaiting_sidecar", id="awaiting_sidecar"),
+_TIMING = [
+    pytest.param(False, id="on_time"),
+    pytest.param(True, id="past_the_tick_limit"),
 ]
 
 
-def _dispatch(queue_dir: Path, task: Task, backend: _ReapAfterExit) -> TaskState:
-    return dispatch(
-        task=task,
-        state=TaskState(task_id=task.id),
-        plan=SpawnPlan(ResumeStrategy.FRESH, None, task.prompt, []),
-        queue_dir=queue_dir,
-        clock=backend.clock,
-        settings_caps=_CAPS,
-        settings_hooks=_HOOKS,
-        claude_executable=str(SHIM),
-        account="acct",
-        backend=backend,
-    ).new_state
+def _post_exit_s(late: bool) -> float:
+    return RECORD_TICK_LIMIT_S + 1 if late else _POST_EXIT_S
 
 
-@pytest.mark.parametrize(("env", "sidecar", "status"), _OUTCOMES)
+@pytest.mark.parametrize("late", _TIMING)
+@pytest.mark.parametrize(
+    ("env", "sidecar", "status"),
+    [
+        pytest.param({}, False, "completed", id="completed"),
+        pytest.param({"SHIM_FAIL_FAST": "boom"}, False, "failed", id="failed"),
+        pytest.param({}, True, "awaiting_sidecar", id="awaiting_sidecar"),
+    ],
+)
 def test_an_owned_dispatch_records_the_run_its_worker_finished(
     queue_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     env: dict[str, str],
     sidecar: bool,
     status: str,
+    late: bool,
 ) -> None:
     for key, value in env.items():
         monkeypatch.setenv(key, value)
@@ -207,34 +229,23 @@ def test_an_owned_dispatch_records_the_run_its_worker_finished(
     if sidecar:
         _open_sidecar(queue_dir, task.id)
     clock = _clock()
-    backend = _ReapAfterExit(queue_dir, clock, task.id)
+    backend = _ReapAfterExit(queue_dir, clock, task.id, post_exit_s=_post_exit_s(late))
 
-    got = _dispatch(queue_dir, task, backend)
+    with caplog.at_level("INFO", logger="claude_task_runner.runner.dispatcher"):
+        got = dispatch(
+            task=task,
+            state=TaskState(task_id=task.id),
+            plan=SpawnPlan(ResumeStrategy.FRESH, None, task.prompt, []),
+            queue_dir=queue_dir,
+            clock=clock,
+            settings_caps=_CAPS,
+            settings_hooks=_HOOKS,
+            claude_executable=str(SHIM),
+            account="acct",
+            backend=backend,
+        ).new_state
 
-    _assert_recorded(backend, queue_dir, task, got, status)
-
-
-def test_a_dispatch_that_does_not_record_its_run_in_time_is_parked(
-    queue_dir: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """The tick that keeps a recording dispatch alive is bounded: past
-    RECORD_TICK_LIMIT_S after the worker's exit it stops, the reaper parks
-    the task as silent, and the late record stands down for the park."""
-    task = Task(id="t-hung", title="t", prompt="p", model="claude-opus-5-5")
-    clock = _clock()
-    backend = _ReapAfterExit(queue_dir, clock, task.id, post_exit_s=RECORD_TICK_LIMIT_S + 1)
-
-    with caplog.at_level("WARNING", logger="claude_task_runner.runner.dispatcher"):
-        got = _dispatch(queue_dir, task, backend)
-
-    assert backend.ticked == [False]
-    assert backend.reaped is not None and [r.task_id for r in backend.reaped] == [task.id]
-    assert got.status == "possibly_hung"
-    assert got.stop_reason == "silent_steady_state"
-    assert load_state(state_path_for(queue_dir, task.id)) == got
-    assert any(
-        "its run is still not recorded after 1800s" in r.getMessage() for r in caplog.records
-    )
+    _assert_recorded(backend, queue_dir, task, got, status, caplog, late=late)
 
 
 def _adopted_log(queue_dir: Path, task_id: str, *, result: bool) -> Path:
@@ -251,6 +262,7 @@ def _adopted_log(queue_dir: Path, task_id: str, *, result: bool) -> Path:
     return log
 
 
+@pytest.mark.parametrize("late", _TIMING)
 @pytest.mark.parametrize(
     ("result", "sidecar", "status"),
     [
@@ -262,9 +274,11 @@ def _adopted_log(queue_dir: Path, task_id: str, *, result: bool) -> Path:
 def test_an_adoption_records_the_run_its_worker_finished(
     queue_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     result: bool,
     sidecar: bool,
     status: str,
+    late: bool,
 ) -> None:
     task = Task(id="t-adopted", title="t", prompt="p", working_dir=None)
     if sidecar:
@@ -282,21 +296,22 @@ def test_an_adoption_records_the_run_its_worker_finished(
     write_state_atomic(state, state_path_for(queue_dir, task.id))
     # The worker has exited: the tailer drains the log once and stops.
     monkeypatch.setattr(dispatcher_mod, "_pid_alive", lambda _pid: False)
-    backend = _ReapAfterExit(queue_dir, clock, task.id)
+    backend = _ReapAfterExit(queue_dir, clock, task.id, post_exit_s=_post_exit_s(late))
 
-    outcome = adopt_worker(
-        task=task,
-        state=state,
-        queue_dir=queue_dir,
-        clock=clock,
-        settings_caps=_CAPS,
-        settings_dispatch=_SETTINGS.dispatch,
-        settings_hooks=_SETTINGS.hooks,
-        sleep_fn=lambda _s: None,
-        backend=backend,
-        linux_user=None,
-        claude_config_dir="",
-        backend_settings=None,
-    )
+    with caplog.at_level("INFO", logger="claude_task_runner.runner.dispatcher"):
+        outcome = adopt_worker(
+            task=task,
+            state=state,
+            queue_dir=queue_dir,
+            clock=clock,
+            settings_caps=_CAPS,
+            settings_dispatch=_SETTINGS.dispatch,
+            settings_hooks=_SETTINGS.hooks,
+            sleep_fn=lambda _s: None,
+            backend=backend,
+            linux_user=None,
+            claude_config_dir="",
+            backend_settings=None,
+        )
 
-    _assert_recorded(backend, queue_dir, task, outcome.new_state, status)
+    _assert_recorded(backend, queue_dir, task, outcome.new_state, status, caplog, late=late)

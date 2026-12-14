@@ -501,13 +501,20 @@ status.
    the concurrent writer's record wins`, and the stream log ends with a
    `result` event. The run was not recorded. Read the result and the task's
    branch: if the work is done and pushed, set `status: completed`, and
-   otherwise `failed`, as above. A current runner keeps the monitor ticking
-   until the run is recorded, so its reaper does not park such a task,
-   unless the run is still not recorded 30 minutes after the worker's exit:
-   the supervisor then logs `task <id>: its worker exited at ... and its run
-   is still not recorded after 1800s` and the reaper parks the task. That
-   dispatch is stuck; repair the task as above, and look at the host's load
-   and swap (`sar -q`, `sar -S`), which caused the slow records seen so far.
+   otherwise `failed`, as above.
+
+   A current runner needs no such edit. The monitor ticks until the run is
+   recorded, so the reaper does not park a task whose dispatch is still
+   recording it; and if the record comes after a silent park of its own
+   attempt, it replaces the park (`task <id>: recording attempt N over its
+   silent_steady_state park (<status>)`). Only a park whose dispatch never
+   records the run stays. If the run is still not recorded 30 minutes after
+   the worker's exit, the supervisor logs `task <id>: its worker exited at
+   ... and its run is still not recorded after 1800s` and the reaper parks
+   the task. That dispatch is stuck: if the park is still there once the
+   supervisor has been restarted, repair the task as above. Look at the
+   host's load and swap (`sar -q`, `sar -S`), which caused the slow records
+   seen so far.
 
 ## A task's state file was quarantined at startup
 

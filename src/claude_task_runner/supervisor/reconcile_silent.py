@@ -206,7 +206,12 @@ from claude_task_runner.queue.store import (
     write_state_atomic,
 )
 from claude_task_runner.runner import dispatcher as dispatcher_mod
-from claude_task_runner.runner.dispatcher import WorkerProbe, park_live_worker
+from claude_task_runner.runner.dispatcher import (
+    SILENT_STOP_REASON,
+    STEADY_SILENT_STOP_REASON,
+    WorkerProbe,
+    park_live_worker,
+)
 from claude_task_runner.runner.heartbeat import (
     HeartbeatVerdict,
     evaluate,
@@ -214,24 +219,10 @@ from claude_task_runner.runner.heartbeat import (
 
 logger = logging.getLogger(__name__)
 
-SILENT_STOP_REASON = "silent_on_restart"
-"""``stop_reason`` written on tasks demoted to ``possibly_hung`` by
-the startup reaper. Operators can grep journals (and the
-``queue states --json`` output) for this string to find restart-
-orphaned tasks that need human inspection."""
-
 KILL_STOP_REASON = "killed_by_silent_reaper"
 """``stop_reason`` written on tasks demoted to ``failed`` after either
 reaper pass exceeded ``heartbeat_silence_kill_s``."""
 
-STEADY_SILENT_STOP_REASON = "silent_steady_state"
-"""``stop_reason`` written on tasks the per-tick reaper demotes to
-``possibly_hung`` while the supervisor is live. Distinct from
-:data:`SILENT_STOP_REASON` so the operator can tell at a glance
-whether the orphan came from a supervisor restart (the original
-PR #55 case) or from a silent-but-alive subprocess inside a live
-supervisor (the 2026-06-12 ``frompeople-680-yu_2017`` case). Both
-demote to ``possibly_hung``; only the audit trail differs."""
 
 STUCK_SLEEP_LOOP_STOP_REASON = "killed_stuck_sleep_loop"
 """``stop_reason`` written on tasks killed because a live descendant of
