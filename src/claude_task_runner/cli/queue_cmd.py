@@ -61,6 +61,7 @@ from claude_task_runner.queue.store import (
     state_file_path,
     state_path_for,
     task_path_for,
+    try_state_write_lock,
     write_state_atomic,
     write_task_atomic,
 )
@@ -1234,7 +1235,10 @@ def restart_fresh(
     Exits non-zero if the task has no state YAML, the YAML cannot be
     parsed, or the task is ``running`` or ``possibly_hung``: its worker
     may still be alive, and it writes its own state, session included,
-    when it finishes, which would undo the change. Idempotent: a task
+    when it finishes, which would undo the change. Exits 2 as well, changing
+    nothing, when another writer holds the task's state lock
+    (:func:`queue.store.state_write_lock`), under which the state is read
+    and written. Idempotent: a task
     without a session_id is left unchanged (the command reports
     ``noop=True`` so scripts can branch).
     """
@@ -1248,57 +1252,65 @@ def restart_fresh(
         else:
             console.print(literal(msg, style="bold red"))
         raise typer.Exit(code=2)
-    try:
-        state = load_state(state_path)
-    except (QueueIOError, QueueSchemaError) as exc:
-        msg = f"cannot parse state YAML {state_path}: {exc}"
-        if json:
-            print(_json.dumps({"ok": False, "error": msg}))
-        else:
-            console.print(literal(msg, style="bold red"))
-        raise typer.Exit(code=2) from exc
+    with try_state_write_lock(state_path) as lock_exc:
+        if lock_exc is not None:
+            msg = _lock_refused(task_id, lock_exc)
+            if json:
+                print(_json.dumps({"ok": False, "error": msg}))
+            else:
+                console.print(literal(msg, style="bold red"))
+            raise typer.Exit(code=2)
+        try:
+            state = load_state(state_path)
+        except (QueueIOError, QueueSchemaError) as exc:
+            msg = f"cannot parse state YAML {state_path}: {exc}"
+            if json:
+                print(_json.dumps({"ok": False, "error": msg}))
+            else:
+                console.print(literal(msg, style="bold red"))
+            raise typer.Exit(code=2) from exc
 
-    if state.status not in _RESTART_FRESH_ALLOWED:
-        msg = (
-            f"task {task_id!r} is {state.status}: its worker may still be running and "
-            "would write its session back when it finishes. Wait for it to finish "
-            "(`supervisor drain` waits for running tasks) or SIGTERM its pid, then "
-            "re-run restart-fresh."
-        )
-        if json:
-            print(_json.dumps({"ok": False, "error": msg}))
-        else:
-            console.print(literal(msg, style="bold red"))
-        raise typer.Exit(code=2)
+        if state.status not in _RESTART_FRESH_ALLOWED:
+            msg = (
+                f"task {task_id!r} is {state.status}: its worker may still be running and "
+                "would write its session back when it finishes. Wait for it to finish "
+                "(`supervisor drain` waits for running tasks) or SIGTERM its pid, then "
+                "re-run restart-fresh."
+            )
+            if json:
+                print(_json.dumps({"ok": False, "error": msg}))
+            else:
+                console.print(literal(msg, style="bold red"))
+            raise typer.Exit(code=2)
 
-    if state.session_id is None and state.session_account is None:
-        if json:
-            print(
-                _json.dumps(
-                    {
-                        "ok": True,
-                        "noop": True,
-                        "task_id": task_id,
-                        "reason": "no session to clear",
-                    }
+        if state.session_id is None and state.session_account is None:
+            if json:
+                print(
+                    _json.dumps(
+                        {
+                            "ok": True,
+                            "noop": True,
+                            "task_id": task_id,
+                            "reason": "no session to clear",
+                        }
+                    )
                 )
-            )
-        else:
-            console.print(
-                literal(f"task {task_id} has no active session; nothing to clear.", style="dim")
-            )
-        return
+            else:
+                console.print(
+                    literal(f"task {task_id} has no active session; nothing to clear.", style="dim")
+                )
+            return
 
-    prior_session = state.session_id
-    prior_account = state.session_account
-    new_state = state.model_copy(
-        update={
-            "session_id": None,
-            "session_account": None,
-            "resume_attempts": 0,
-        }
-    )
-    write_state_atomic(new_state, state_path)
+        prior_session = state.session_id
+        prior_account = state.session_account
+        new_state = state.model_copy(
+            update={
+                "session_id": None,
+                "session_account": None,
+                "resume_attempts": 0,
+            }
+        )
+        write_state_atomic(new_state, state_path)
     if json:
         print(
             _json.dumps(
@@ -1321,13 +1333,23 @@ def restart_fresh(
         )
 
 
-def _release_error(msg: str, *, json: bool, console: Console) -> typer.Exit:
+def _lock_refused(task_id: str, exc: Exception) -> str:
+    """The error of a command that could not lock ``task_id``'s state
+    (:func:`queue.store.state_write_lock`), with the lock's own message."""
+    return (
+        f"cannot lock the state of task {task_id!r}: {exc}. Another writer (the "
+        "supervisor, or another queue command) holds it; nothing was changed. Run "
+        "the command again."
+    )
+
+
+def _release_error(msg: str, *, json: bool, console: Console, code: int = 1) -> typer.Exit:
     """Print ``msg`` as ``queue release``'s error and return the exit to raise."""
     if json:
         print(_json.dumps({"ok": False, "error": msg}))
     else:
         console.print(literal(msg, style="bold red"), soft_wrap=True)
-    return typer.Exit(code=1)
+    return typer.Exit(code=code)
 
 
 @app.command("release")
@@ -1355,7 +1377,8 @@ def release(
       0  released
       1  the task has no state, its state does not load, or it is not on a
          hold the hook asked for (its status and reason are printed)
-      2  --queue is not an existing directory
+      2  --queue is not an existing directory, or another writer holds the
+         task's state lock (nothing changed; run it again)
     """
     console = Console()
     qd = require_queue_option(queue_dir, console, json=json)
@@ -1366,23 +1389,28 @@ def release(
             json=json,
             console=console,
         )
-    try:
-        state = load_state(path)
-    except (QueueIOError, QueueSchemaError) as exc:
-        raise _release_error(
-            f"cannot read the state of task {task_id!r}: {exc}", json=json, console=console
-        ) from exc
-    if not holds_mod.is_held(state):
-        raise _release_error(
-            f"task {task_id!r} is not on a hold the pre-dispatch hook asked for "
-            f"(status {state.status}, reason: {state.deferred_reason or 'none'}); "
-            "nothing released",
-            json=json,
-            console=console,
-        )
-    assert state.hold is not None
-    kind = state.hold.kind
-    write_state_atomic(holds_mod.released(state), path)
+    with try_state_write_lock(path) as lock_exc:
+        if lock_exc is not None:
+            raise _release_error(
+                _lock_refused(task_id, lock_exc), json=json, console=console, code=2
+            )
+        try:
+            state = load_state(path)
+        except (QueueIOError, QueueSchemaError) as exc:
+            raise _release_error(
+                f"cannot read the state of task {task_id!r}: {exc}", json=json, console=console
+            ) from exc
+        if not holds_mod.is_held(state):
+            raise _release_error(
+                f"task {task_id!r} is not on a hold the pre-dispatch hook asked for "
+                f"(status {state.status}, reason: {state.deferred_reason or 'none'}); "
+                "nothing released",
+                json=json,
+                console=console,
+            )
+        assert state.hold is not None
+        kind = state.hold.kind
+        write_state_atomic(holds_mod.released(state), path)
     if json:
         print(_json.dumps({"ok": True, "task_id": task_id, "released": kind}))
     else:
