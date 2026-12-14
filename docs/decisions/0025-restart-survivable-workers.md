@@ -177,7 +177,7 @@ work.
   > `supervisor.reconcile_corrupt.quarantine_corrupt_state_files`,
   > `runner.dispatcher.dispatch`'s start-of-run and pid writes,
   > `_record_deferral` and `_record_pre_dispatch_failure`, and the CLI's
-  > `queue restart-fresh` and `queue release-hold`.
+  > `queue restart-fresh` and `queue release`.
   >
   > A per-tick kill (`heartbeat_silence_kill_s`, or a stuck sleep loop)
   > signals the worker before it takes the lock to record the kill: held
