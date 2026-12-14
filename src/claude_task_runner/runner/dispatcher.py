@@ -451,6 +451,14 @@ def _read_stderr_tail(path: Path, *, max_bytes: int = _STDERR_TAIL_BYTES) -> str
 
 _T = TypeVar("_T")
 
+RECORD_TICK_LIMIT_S = 1800.0
+"""How long after its worker exits a dispatch's monitor keeps ticking while
+the dispatch has not recorded the run. Recording takes under a second; on a
+host short of memory and CPU it took 5 and 9 minutes. Past this, the monitor
+stops and logs a WARNING, so a dispatch that hangs before its record is
+parked by the reaper like any silent task rather than holding the task
+``running`` for good."""
+
 
 class _DispatcherAliveMonitor:
     """Background thread that ticks ``dispatcher_alive_at`` on a fixed cadence.
@@ -468,7 +476,9 @@ class _DispatcherAliveMonitor:
     (:meth:`record_final`), not only while the worker runs: after the
     worker exits, its thread still reads the log and checks the worktree,
     and a reaper that saw no tick then would park a task whose dispatch is
-    about to record it (ADR-0037).
+    about to record it (ADR-0037). Once told the worker has exited
+    (:meth:`worker_exited`), it ticks for :data:`RECORD_TICK_LIMIT_S` at
+    most.
 
     The thread is a daemon so a supervisor crash doesn't leak it; on
     a normal dispatch return the ``stop()`` call joins with a short
@@ -493,6 +503,7 @@ class _DispatcherAliveMonitor:
         # Held across each tick's write and the final write, so no tick
         # lands between the final write and the stop.
         self._write_lock = threading.Lock()
+        self._worker_exited_at: datetime | None = None
         self._thread = threading.Thread(
             target=self._run,
             name=f"dispatcher-alive-monitor:{task_id}",
@@ -529,6 +540,13 @@ class _DispatcherAliveMonitor:
         # dispatch finalization.
         self._thread.join(timeout=self._interval_s + 1.0)
 
+    def worker_exited(self) -> None:
+        """Start the :data:`RECORD_TICK_LIMIT_S` the monitor ticks for while
+        the dispatch records the run of a worker that has exited."""
+        with self._write_lock:
+            if self._worker_exited_at is None:
+                self._worker_exited_at = self._clock.now()
+
     def record_final(self, write: Callable[[], _T]) -> _T:
         """Run ``write``, the dispatch's write of its record of the run, with
         no tick after it, then stop; return what ``write`` returns.
@@ -546,12 +564,27 @@ class _DispatcherAliveMonitor:
             self.stop()
 
     def _tick(self) -> bool:
-        """Write one tick unless the monitor is stopping; whether it wrote."""
+        """Write one tick unless the monitor is stopping, or the run of a
+        worker that exited :data:`RECORD_TICK_LIMIT_S` ago is still not
+        recorded; whether it wrote."""
         with self._write_lock:
             if self._stop_event.is_set():
                 return False
+            now = self._clock.now()
+            exited_at = self._worker_exited_at
+            if exited_at is not None and (now - exited_at).total_seconds() > RECORD_TICK_LIMIT_S:
+                self._stop_event.set()
+                logger.warning(
+                    "task %s: its worker exited at %s and its run is still not recorded "
+                    "after %.0fs; the dispatcher-alive tick stops, so the silent-orphan "
+                    "reaper can park the task",
+                    self._task_id,
+                    exited_at.isoformat(),
+                    RECORD_TICK_LIMIT_S,
+                )
+                return False
             try:
-                self._persist_fn(self._clock.now())
+                self._persist_fn(now)
             except Exception as exc:
                 logger.warning(
                     "task %s: dispatcher_alive persist failed (%s); continuing",
@@ -2775,6 +2808,11 @@ def dispatch(
             if after is _AfterLoopError.STOPPED:
                 stopped_for = loop_error
 
+        # The worker has exited, or is being drained after a stop: the tick
+        # goes on while the run is recorded, for RECORD_TICK_LIMIT_S at most.
+        if alive_monitor is not None:
+            alive_monitor.worker_exited()
+
         # Drain remaining output and stderr. If the process won't finish
         # within the grace period, SIGKILL its whole group (so any forked
         # children die too) and drain again. `_signal_group` logs rather
@@ -3156,6 +3194,10 @@ def adopt_worker(
                 ) from loop_error
             if after is _AfterLoopError.STOPPED:
                 stopped_for = loop_error
+
+        # The worker is gone: the tick goes on while the run is recorded, for
+        # RECORD_TICK_LIMIT_S at most.
+        alive_monitor.worker_exited()
 
         # The tailer exits once the pid is gone; re-read the full log so the
         # summary reflects the worker's final flush (the live tailer may stop

@@ -19,8 +19,8 @@ from datetime import UTC, datetime
 
 import pytest
 
-from claude_task_runner.clock import RealClock
-from claude_task_runner.runner.dispatcher import _DispatcherAliveMonitor
+from claude_task_runner.clock import FakeClock, RealClock
+from claude_task_runner.runner.dispatcher import RECORD_TICK_LIMIT_S, _DispatcherAliveMonitor
 
 
 def test_initial_write_happens_on_start() -> None:
@@ -264,3 +264,31 @@ def test_the_thread_ends_at_the_final_write() -> None:
     monitor.start()
     monitor.record_final(lambda: None)
     assert not monitor._thread.is_alive()
+
+
+def test_after_the_worker_exits_the_ticks_last_the_record_limit(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A dispatch that never records its run stops looking alive
+    RECORD_TICK_LIMIT_S after its worker's exit, with a WARNING."""
+    clock = FakeClock(datetime(2026, 12, 14, 12, 0, tzinfo=UTC))
+    persists: list[datetime] = []
+    monitor = _DispatcherAliveMonitor(
+        persist_fn=persists.append, clock=clock, interval_s=60.0, task_id="t-limit"
+    )
+    clock.advance(3600)
+    assert monitor._tick() is True  # no limit while the worker runs
+    monitor.worker_exited()
+    clock.advance(RECORD_TICK_LIMIT_S)
+    monitor.worker_exited()  # the first exit is the one counted from
+    assert monitor._tick() is True
+    clock.advance(1)
+    with caplog.at_level("WARNING", logger="claude_task_runner.runner.dispatcher"):
+        assert monitor._tick() is False
+    assert monitor._tick() is False
+    assert len(persists) == 2
+    assert [r.getMessage() for r in caplog.records] == [
+        "task t-limit: its worker exited at 2026-12-14T13:00:00+00:00 and its run is still "
+        "not recorded after 1800s; the dispatcher-alive tick stops, so the silent-orphan "
+        "reaper can park the task"
+    ]

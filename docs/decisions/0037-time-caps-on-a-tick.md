@@ -45,7 +45,13 @@ log dated in the future kept its task HEALTHY the same way.
    > so no tick lands after it and writes `running` back
    > (`_DispatcherAliveMonitor.record_final`). A dispatch that is recording
    > its run is a supervisor thread that is alive, so the reaper leaves the
-   > task alone.
+   > task alone. The tick after the worker's exit is bounded: a dispatch
+   > that has not recorded the run `RECORD_TICK_LIMIT_S` (30 minutes) after
+   > the exit stops ticking with a WARNING, and the reaper parks the task as
+   > before, so a dispatch that hangs there is still flagged. Recording
+   > takes under a second; the 5 and 9 minutes were a host out of swap with
+   > a load of about 100 on 32 CPUs, and each ended when another task's
+   > worker exited and freed memory.
 2. The caps only the clock can trip are checked on a tick. The dispatch
    loop's line sources yield a tick (`None`) after `_CAP_TICK_S` (10 s)
    with no line: the file tailer counts its polls, and on the pipe path a

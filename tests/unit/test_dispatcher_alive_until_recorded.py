@@ -37,7 +37,12 @@ from claude_task_runner.queue.store import (
     write_state_atomic,
 )
 from claude_task_runner.runner import dispatcher as dispatcher_mod
-from claude_task_runner.runner.dispatcher import WorkerProbe, adopt_worker, dispatch
+from claude_task_runner.runner.dispatcher import (
+    RECORD_TICK_LIMIT_S,
+    WorkerProbe,
+    adopt_worker,
+    dispatch,
+)
 from claude_task_runner.runner.session import ResumeStrategy, SpawnPlan
 from claude_task_runner.supervisor.reconcile_silent import ReapResult, reap_silent_orphans_tick
 
@@ -84,16 +89,19 @@ class _ReapAfterExit(RecordingBackend):
 
     monitors: ClassVar[list[_ThreadlessMonitor]] = []
 
-    def __init__(self, queue_dir: Path, clock: FakeClock, task_id: str) -> None:
+    def __init__(
+        self, queue_dir: Path, clock: FakeClock, task_id: str, *, post_exit_s: float = _POST_EXIT_S
+    ) -> None:
         super().__init__()
         self.queue_dir = queue_dir
         self.clock = clock
         self.task_id = task_id
+        self.post_exit_s = post_exit_s
         self.ticked: list[bool] = []
         self.reaped: list[ReapResult] | None = None
 
     def after_run(self, config_dir: str, account: str | None, settings: Any) -> str | None:
-        self.clock.advance(_POST_EXIT_S)
+        self.clock.advance(self.post_exit_s)
         self.ticked = [m.tick() for m in self.monitors]
         self.reaped = reap_silent_orphans_tick(
             self.queue_dir,
@@ -170,6 +178,21 @@ _OUTCOMES = [
 ]
 
 
+def _dispatch(queue_dir: Path, task: Task, backend: _ReapAfterExit) -> TaskState:
+    return dispatch(
+        task=task,
+        state=TaskState(task_id=task.id),
+        plan=SpawnPlan(ResumeStrategy.FRESH, None, task.prompt, []),
+        queue_dir=queue_dir,
+        clock=backend.clock,
+        settings_caps=_CAPS,
+        settings_hooks=_HOOKS,
+        claude_executable=str(SHIM),
+        account="acct",
+        backend=backend,
+    ).new_state
+
+
 @pytest.mark.parametrize(("env", "sidecar", "status"), _OUTCOMES)
 def test_an_owned_dispatch_records_the_run_its_worker_finished(
     queue_dir: Path,
@@ -186,20 +209,32 @@ def test_an_owned_dispatch_records_the_run_its_worker_finished(
     clock = _clock()
     backend = _ReapAfterExit(queue_dir, clock, task.id)
 
-    outcome = dispatch(
-        task=task,
-        state=TaskState(task_id=task.id),
-        plan=SpawnPlan(ResumeStrategy.FRESH, None, task.prompt, []),
-        queue_dir=queue_dir,
-        clock=clock,
-        settings_caps=_CAPS,
-        settings_hooks=_HOOKS,
-        claude_executable=str(SHIM),
-        account="acct",
-        backend=backend,
-    )
+    got = _dispatch(queue_dir, task, backend)
 
-    _assert_recorded(backend, queue_dir, task, outcome.new_state, status)
+    _assert_recorded(backend, queue_dir, task, got, status)
+
+
+def test_a_dispatch_that_does_not_record_its_run_in_time_is_parked(
+    queue_dir: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The tick that keeps a recording dispatch alive is bounded: past
+    RECORD_TICK_LIMIT_S after the worker's exit it stops, the reaper parks
+    the task as silent, and the late record stands down for the park."""
+    task = Task(id="t-hung", title="t", prompt="p", model="claude-opus-5-5")
+    clock = _clock()
+    backend = _ReapAfterExit(queue_dir, clock, task.id, post_exit_s=RECORD_TICK_LIMIT_S + 1)
+
+    with caplog.at_level("WARNING", logger="claude_task_runner.runner.dispatcher"):
+        got = _dispatch(queue_dir, task, backend)
+
+    assert backend.ticked == [False]
+    assert backend.reaped is not None and [r.task_id for r in backend.reaped] == [task.id]
+    assert got.status == "possibly_hung"
+    assert got.stop_reason == "silent_steady_state"
+    assert load_state(state_path_for(queue_dir, task.id)) == got
+    assert any(
+        "its run is still not recorded after 1800s" in r.getMessage() for r in caplog.records
+    )
 
 
 def _adopted_log(queue_dir: Path, task_id: str, *, result: bool) -> Path:

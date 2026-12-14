@@ -502,7 +502,12 @@ status.
    `result` event. The run was not recorded. Read the result and the task's
    branch: if the work is done and pushed, set `status: completed`, and
    otherwise `failed`, as above. A current runner keeps the monitor ticking
-   until the run is recorded, so its reaper does not park such a task.
+   until the run is recorded, so its reaper does not park such a task,
+   unless the run is still not recorded 30 minutes after the worker's exit:
+   the supervisor then logs `task <id>: its worker exited at ... and its run
+   is still not recorded after 1800s` and the reaper parks the task. That
+   dispatch is stuck; repair the task as above, and look at the host's load
+   and swap (`sar -q`, `sar -S`), which caused the slow records seen so far.
 
 ## A task's state file was quarantined at startup
 
