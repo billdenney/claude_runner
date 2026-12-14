@@ -62,7 +62,9 @@ introduces a new on-disk file MUST update this document in the same PR.
    heartbeat does not count `tool_progress`, so it stands still through a
    long tool call; the silent-orphan reaper and startup adoption also count
    the monitor's `dispatcher_alive_at` and the worker's writes to its stream
-   log (`supervisor.reconcile_silent.liveness_verdict`). The loader
+   log (`supervisor.reconcile_silent.liveness_verdict`). The monitor ticks
+   until the dispatch has recorded the run, after the worker's exit too
+   (ADR-0037). The loader
    rejects an alert window under two monitor ticks
    (`dispatcher_alive_write_interval_s`), and a kill threshold under two
    heartbeat writes (`heartbeat_persist_interval_s`): the reaper measures

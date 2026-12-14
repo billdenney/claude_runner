@@ -492,6 +492,18 @@ status.
    `<queue>/.claude_task_runner/state/<id>.yaml`, with the supervisor
    stopped) and the supervisor resumes its session.
 
+   A runner older than 2026-12-14 also left this park on a task whose
+   worker had finished, when its dispatch took longer than
+   `heartbeat_silence_alert_s` to record the run after the worker exited:
+   the monitor thread stopped ticking at the exit. The journal then shows
+   `reaped silent orphan task <id>: verdict=silent ... sigtermed=False`
+   followed by `task <id>: status changed to possibly_hung; standing down so
+   the concurrent writer's record wins`, and the stream log ends with a
+   `result` event. The run was not recorded. Read the result and the task's
+   branch: if the work is done and pushed, set `status: completed`, and
+   otherwise `failed`, as above. A current runner keeps the monitor ticking
+   until the run is recorded, so its reaper does not park such a task.
+
 ## A task's state file was quarantined at startup
 
 **Symptom:** the supervisor's log says

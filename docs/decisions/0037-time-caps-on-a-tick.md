@@ -32,6 +32,20 @@ log dated in the future kept its task HEALTHY the same way.
    agent whose supervisor thread is alive is not marked `possibly_hung`:
    long tool calls, an R check or a large build, are silent for tens of
    minutes.
+
+   > **Amended (2026-12-14):** the monitor thread stopped when the dispatch
+   > loop ended, at the worker's exit, though the dispatch thread went on
+   > to read the log, check the worktree and run the backend's post-run
+   > check before it recorded the run. On a live queue that took 5 and 9
+   > minutes, and the reaper, seeing no sign of life and the worker gone,
+   > parked the task `silent_steady_state`. The dispatch then stood down
+   > for the park (ADR-0025's recheck guard), and the finished run was never
+   > recorded. The monitor now ticks until the dispatch's terminal write, on
+   > the owned and the adopted path, and that write holds the tick's lock,
+   > so no tick lands after it and writes `running` back
+   > (`_DispatcherAliveMonitor.record_final`). A dispatch that is recording
+   > its run is a supervisor thread that is alive, so the reaper leaves the
+   > task alone.
 2. The caps only the clock can trip are checked on a tick. The dispatch
    loop's line sources yield a tick (`None`) after `_CAP_TICK_S` (10 s)
    with no line: the file tailer counts its polls, and on the pipe path a

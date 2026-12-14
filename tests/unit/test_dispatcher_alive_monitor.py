@@ -215,3 +215,52 @@ def test_clock_is_consulted_per_write() -> None:
     deltas = [(later - earlier).total_seconds() for earlier, later in itertools.pairwise(persists)]
     # All deltas are positive integers (1s each).
     assert all(d >= 1.0 for d in deltas)
+
+
+def _unstarted(persists: list[datetime]) -> _DispatcherAliveMonitor:
+    """A monitor whose thread is never started: the test runs its ticks."""
+    return _DispatcherAliveMonitor(
+        persist_fn=persists.append, clock=RealClock(), interval_s=60.0, task_id="t-final"
+    )
+
+
+def test_the_final_write_runs_with_no_tick_during_or_after_it() -> None:
+    """A tick that read the state before the final write and wrote after it
+    would put the task back to ``running``: ticks wait for the write, and
+    none follows it."""
+    persists: list[datetime] = []
+    monitor = _unstarted(persists)
+    assert monitor._tick() is True
+    held: list[bool] = []
+
+    def write() -> str:
+        held.append(monitor._write_lock.locked())
+        return "recorded"
+
+    assert monitor.record_final(write) == "recorded"
+    assert held == [True]
+    assert monitor._tick() is False
+    assert len(persists) == 1
+
+
+def test_a_final_write_that_raises_still_stops_the_ticks() -> None:
+    persists: list[datetime] = []
+    monitor = _unstarted(persists)
+
+    def write() -> None:
+        raise OSError("disk full")
+
+    with pytest.raises(OSError, match="disk full"):
+        monitor.record_final(write)
+    assert monitor._tick() is False
+    assert not monitor._write_lock.locked()
+    assert persists == []
+
+
+def test_the_thread_ends_at_the_final_write() -> None:
+    monitor = _DispatcherAliveMonitor(
+        persist_fn=lambda _when: None, clock=RealClock(), interval_s=60.0, task_id="t-ends"
+    )
+    monitor.start()
+    monitor.record_final(lambda: None)
+    assert not monitor._thread.is_alive()
