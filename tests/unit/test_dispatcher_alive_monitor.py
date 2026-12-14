@@ -292,3 +292,28 @@ def test_after_the_worker_exits_the_ticks_last_the_record_limit(
         "not recorded after 1800s; the dispatcher-alive tick stops, so the silent-orphan "
         "reaper can park the task"
     ]
+
+
+def test_a_tick_that_hangs_holds_the_final_write_up_for_one_interval_at_most(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A persist that never returns would otherwise leave the run
+    unrecorded: past one interval and a second the record is written
+    without it, with a WARNING."""
+    monitor = _DispatcherAliveMonitor(
+        persist_fn=lambda _when: None, clock=RealClock(), interval_s=0.01, task_id="t-hang"
+    )
+    monitor._write_lock.acquire()  # a tick stuck in its persist
+    try:
+        started = time.monotonic()
+        with caplog.at_level("WARNING", logger="claude_task_runner.runner.dispatcher"):
+            assert monitor.record_final(lambda: "recorded") == "recorded"
+        waited = time.monotonic() - started
+    finally:
+        monitor._write_lock.release()
+    assert 1.0 <= waited < 5.0
+    assert [r.getMessage() for r in caplog.records] == [
+        "task t-hang: a dispatcher-alive write has not finished after 1s; "
+        "recording the run without waiting for it"
+    ]
+    assert monitor._tick() is False

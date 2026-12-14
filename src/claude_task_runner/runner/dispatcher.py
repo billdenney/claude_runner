@@ -453,11 +453,11 @@ _T = TypeVar("_T")
 
 RECORD_TICK_LIMIT_S = 1800.0
 """How long after its worker exits a dispatch's monitor keeps ticking while
-the dispatch has not recorded the run. Recording takes under a second; on a
-host short of memory and CPU it took 5 and 9 minutes. Past this, the monitor
-stops and logs a WARNING, so a dispatch that hangs before its record is
-parked by the reaper like any silent task rather than holding the task
-``running`` for good."""
+the dispatch has not recorded the run. Recording takes under a second, but a
+host short of memory and CPU can stretch it to minutes, so the limit is far
+above that. Past it, the monitor stops and logs a WARNING, so a dispatch that
+hangs before its record is parked by the reaper like any silent task rather
+than holding the task ``running`` for good."""
 
 
 class _DispatcherAliveMonitor:
@@ -535,17 +535,17 @@ class _DispatcherAliveMonitor:
         self._stop_event.set()
         if not self._thread.is_alive():
             return
-        # join() in case the test/supervisor doesn't care to wait, but
-        # cap the wait at one interval so a stuck persist doesn't block
-        # dispatch finalization.
+        # The wait is capped at one interval, so a persist that hangs does
+        # not block the dispatch (record_final caps its wait the same way).
         self._thread.join(timeout=self._interval_s + 1.0)
 
     def worker_exited(self) -> None:
         """Start the :data:`RECORD_TICK_LIMIT_S` the monitor ticks for while
-        the dispatch records the run of a worker that has exited."""
-        with self._write_lock:
-            if self._worker_exited_at is None:
-                self._worker_exited_at = self._clock.now()
+        the dispatch records the run of a worker that has exited. It takes no
+        lock, so a tick whose persist hangs does not hold it up; a tick reads
+        the field once."""
+        if self._worker_exited_at is None:
+            self._worker_exited_at = self._clock.now()
 
     def record_final(self, write: Callable[[], _T]) -> _T:
         """Run ``write``, the dispatch's write of its record of the run, with
@@ -555,12 +555,27 @@ class _DispatcherAliveMonitor:
         so one that read before the final write and wrote after it would put
         the task back to ``running``. Here no tick runs during ``write``, and
         none after it.
+
+        A tick already writing is waited for one interval and a second at
+        most, as :meth:`stop` waits: past that its persist is taken to hang,
+        a WARNING says so, and ``write`` runs without it rather than leave the
+        run unrecorded.
         """
+        self._stop_event.set()  # no tick starts from here
+        wait_s = self._interval_s + 1.0
+        acquired = self._write_lock.acquire(timeout=wait_s)
         try:
-            with self._write_lock:
-                self._stop_event.set()
-                return write()
+            if not acquired:
+                logger.warning(
+                    "task %s: a dispatcher-alive write has not finished after %.0fs; "
+                    "recording the run without waiting for it",
+                    self._task_id,
+                    wait_s,
+                )
+            return write()
         finally:
+            if acquired:
+                self._write_lock.release()
             self.stop()
 
     def _tick(self) -> bool:
