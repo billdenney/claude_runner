@@ -14,13 +14,14 @@ sequence of persist calls.
 from __future__ import annotations
 
 import itertools
+import threading
 import time
 from datetime import UTC, datetime
 
 import pytest
 
-from claude_task_runner.clock import RealClock
-from claude_task_runner.runner.dispatcher import _DispatcherAliveMonitor
+from claude_task_runner.clock import FakeClock, RealClock
+from claude_task_runner.runner.dispatcher import RECORD_TICK_LIMIT_S, _DispatcherAliveMonitor
 
 
 def test_initial_write_happens_on_start() -> None:
@@ -215,3 +216,141 @@ def test_clock_is_consulted_per_write() -> None:
     deltas = [(later - earlier).total_seconds() for earlier, later in itertools.pairwise(persists)]
     # All deltas are positive integers (1s each).
     assert all(d >= 1.0 for d in deltas)
+
+
+def _unstarted(persists: list[datetime]) -> _DispatcherAliveMonitor:
+    """A monitor whose thread is never started: the test runs its ticks."""
+    return _DispatcherAliveMonitor(
+        persist_fn=persists.append, clock=RealClock(), interval_s=60.0, task_id="t-final"
+    )
+
+
+def test_the_final_write_runs_with_no_tick_during_or_after_it() -> None:
+    """A tick that read the state before the final write and wrote after it
+    would put the task back to ``running``: ticks wait for the write, and
+    none follows it."""
+    persists: list[datetime] = []
+    monitor = _unstarted(persists)
+    assert monitor._tick() is True
+    held: list[bool] = []
+
+    def write() -> str:
+        held.append(monitor._write_lock.locked())
+        return "recorded"
+
+    assert monitor.record_final(write) == "recorded"
+    assert held == [True]
+    assert monitor._tick() is False
+    assert len(persists) == 1
+
+
+def test_a_final_write_that_raises_still_stops_the_ticks() -> None:
+    persists: list[datetime] = []
+    monitor = _unstarted(persists)
+
+    def write() -> None:
+        raise OSError("disk full")
+
+    with pytest.raises(OSError, match="disk full"):
+        monitor.record_final(write)
+    assert monitor._tick() is False
+    assert not monitor._write_lock.locked()
+    assert persists == []
+
+
+def test_the_thread_ends_at_the_final_write() -> None:
+    monitor = _DispatcherAliveMonitor(
+        persist_fn=lambda _when: None, clock=RealClock(), interval_s=60.0, task_id="t-ends"
+    )
+    monitor.start()
+    monitor.record_final(lambda: None)
+    assert not monitor._thread.is_alive()
+
+
+def test_after_the_worker_exits_the_ticks_last_the_record_limit(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A dispatch that never records its run stops looking alive
+    RECORD_TICK_LIMIT_S after its worker's exit, with a WARNING."""
+    clock = FakeClock(datetime(2026, 12, 14, 12, 0, tzinfo=UTC))
+    persists: list[datetime] = []
+    monitor = _DispatcherAliveMonitor(
+        persist_fn=persists.append, clock=clock, interval_s=60.0, task_id="t-limit"
+    )
+    clock.advance(3600)
+    assert monitor._tick() is True  # no limit while the worker runs
+    monitor.worker_exited()
+    clock.advance(RECORD_TICK_LIMIT_S)
+    monitor.worker_exited()  # the first exit is the one counted from
+    assert monitor._tick() is True
+    clock.advance(1)
+    with caplog.at_level("WARNING", logger="claude_task_runner.runner.dispatcher"):
+        assert monitor._tick() is False
+    assert monitor._tick() is False
+    assert len(persists) == 2
+    assert [r.getMessage() for r in caplog.records] == [
+        "task t-limit: its worker exited at 2026-12-14T13:00:00+00:00 and its run is still "
+        "not recorded after 1800s; the dispatcher-alive tick stops, so the silent-orphan "
+        "reaper can park the task"
+    ]
+
+
+class _HungTickLock:
+    """The monitor's lock as a tick stuck in its persist holds it: never
+    granted. It records the timeout each acquire asks for; an acquire with
+    no timeout, or a ``with``, blocks until the test lets it go."""
+
+    def __init__(self) -> None:
+        self.timeouts: list[float] = []
+        self.released = threading.Event()
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        self.timeouts.append(timeout)
+        if timeout < 0:
+            self.released.wait()
+        return False
+
+    def release(self) -> None:
+        raise AssertionError("released a lock that was never acquired")
+
+    def locked(self) -> bool:
+        return True
+
+    def __enter__(self) -> bool:
+        self.released.wait()
+        return False
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+
+def test_a_tick_that_hangs_holds_the_final_write_up_for_one_interval_and_a_second(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A persist that never returns would otherwise leave the run
+    unrecorded: the final write asks for the lock for exactly one interval
+    and a second, as ``stop`` waits for the thread, then writes without it,
+    with a WARNING."""
+    monitor = _DispatcherAliveMonitor(
+        persist_fn=lambda _when: None, clock=RealClock(), interval_s=0.25, task_id="t-hang"
+    )
+    hung = _HungTickLock()
+    monitor._write_lock = hung  # type: ignore[assignment]
+    got: list[str] = []
+    final = threading.Thread(
+        target=lambda: got.append(monitor.record_final(lambda: "recorded")), daemon=True
+    )
+    try:
+        with caplog.at_level("WARNING", logger="claude_task_runner.runner.dispatcher"):
+            final.start()
+            final.join(10.0)
+        assert not final.is_alive(), "the final write waited on the hung tick without limit"
+    finally:
+        hung.released.set()
+    assert got == ["recorded"]
+    assert hung.timeouts == [1.25]
+    assert monitor._stop_event.is_set()
+    assert [r.getMessage() for r in caplog.records] == [
+        "task t-hang: a dispatcher-alive write has not finished after 1s; "
+        "recording the run without waiting for it"
+    ]

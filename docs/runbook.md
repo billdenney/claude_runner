@@ -492,6 +492,30 @@ status.
    `<queue>/.claude_task_runner/state/<id>.yaml`, with the supervisor
    stopped) and the supervisor resumes its session.
 
+   A runner older than 2026-12-14 also left this park on a task whose
+   worker had finished, when its dispatch took longer than
+   `heartbeat_silence_alert_s` to record the run after the worker exited:
+   the monitor thread stopped ticking at the exit. The journal then shows
+   `reaped silent orphan task <id>: verdict=silent ... sigtermed=False`
+   followed by `task <id>: status changed to possibly_hung; standing down so
+   the concurrent writer's record wins`, and the stream log ends with a
+   `result` event. The run was not recorded. Read the result and the task's
+   branch: if the work is done and pushed, set `status: completed`, and
+   otherwise `failed`, as above.
+
+   A current runner needs no such edit. The monitor ticks until the run is
+   recorded, so the reaper does not park a task whose dispatch is still
+   recording it; and if the record comes after a silent park of its own
+   attempt, it replaces the park (`task <id>: recording attempt N over its
+   silent_steady_state park (<status>)`). Only a park whose dispatch never
+   records the run stays. If the run is still not recorded 30 minutes after
+   the worker's exit, the supervisor logs `task <id>: its worker exited at
+   ... and its run is still not recorded after 1800s` and the reaper parks
+   the task. That dispatch is stuck: if the park is still there once the
+   supervisor has been restarted, repair the task as above. Look at the
+   host's load and swap (`sar -q`, `sar -S`), which caused the slow records
+   seen so far.
+
 ## A task's state file was quarantined at startup
 
 **Symptom:** the supervisor's log says

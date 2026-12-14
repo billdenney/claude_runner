@@ -138,6 +138,55 @@ work.
   > park also replace a park of their own worker. Otherwise the reaper's
   > record stands, and the post-dispatch hook still runs. A run the reaper
   > recorded has no RunRecord of its own, as on the adopted path.
+
+  > **Amended (2026-12-14):** an attempt's record also replaces a silent
+  > park of that same attempt (`silent_steady_state` or `silent_on_restart`,
+  > `runner.dispatcher.is_silent_park_of`): one with the same attempt number
+  > and start. Such a park records no outcome: it says only that the reaper
+  > saw no sign of life and found no worker, which a worker that exited
+  > while its dispatch was still recording matches. The record says how the
+  > worker ended (completed, failed, awaiting_sidecar), and the operator no
+  > longer edits the state by hand to restore it. Anything written since the
+  > park still wins over the late record: an operator's edit, another park,
+  > or a later attempt. The `running` case now requires the same attempt
+  > as well, so a late record never replaces a later attempt's run. Running-
+  > state writes still never replace a park. The reaper's other records
+  > (a kill, `failed`) stand as before.
+  >
+  > The recheck and the write of each side now run under the state file's
+  > lock (`queue.store.state_write_lock`: an exclusive `flock` on
+  > `state/<id>.yaml.lock`, waited for 5 s at most), in
+  > `_write_unless_finalized` and in the reaper's
+  > `_demote_if_still_running`. Before, a record that landed between the
+  > reaper's recheck and its write was overwritten by the park, and a park
+  > that landed between a monitor tick's recheck and its write was
+  > overwritten by `running`. `flock` belongs to the open file, so the
+  > supervisor's threads exclude each other as two processes do. Without
+  > the lock, a record of the run is written anyway with an ERROR, a
+  > running-state write is skipped with a WARNING, the per-tick reaper
+  > skips the task until its next pass (`lock_failed`, ERROR), and the
+  > startup reaper writes with an ERROR.
+  >
+  > The other writers of a state file do not take the lock yet, and can
+  > still land between another's read and write:
+  > `runner.orchestrator` (`_clear_session_for_fresh_dispatch`,
+  > `_park_deferred`, `_unpark`, `_write_hold_refresh`,
+  > `_release_input_hold`, and `_park_live_worker`, which can race the
+  > per-tick reaper on a live worker), `supervisor.reconcile`
+  > (`reconcile_orphans`, `_park_unadopted`),
+  > `supervisor.reconcile_corrupt.quarantine_corrupt_state_files`,
+  > `runner.dispatcher.dispatch`'s start-of-run and pid writes,
+  > `_record_deferral` and `_record_pre_dispatch_failure`, and the CLI's
+  > `queue restart-fresh` and `queue release`.
+  >
+  > A per-tick kill (`heartbeat_silence_kill_s`, or a stuck sleep loop)
+  > signals the worker before it takes the lock to record the kill: held
+  > across the kill, up to 7 s, the lock would make the dispatch's own
+  > record of the killed worker wait past its 5 s and write unlocked. When
+  > that record of the kill cannot have the lock (`lock_failed`), the task
+  > stays `running` for the pass, and the dispatch thread that owns the
+  > worker records the run as it ends, as a failure by signal rather than
+  > under the reaper's stop reason; the reaper's ERROR names the kill.
 - **Kill-switch:** `[supervisor].adopt_workers = false` restores the
   pipe-backed, drain-on-stop, demote-on-restart behaviour for a
   conservative rollout.

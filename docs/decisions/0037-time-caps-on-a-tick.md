@@ -32,6 +32,32 @@ log dated in the future kept its task HEALTHY the same way.
    agent whose supervisor thread is alive is not marked `possibly_hung`:
    long tool calls, an R check or a large build, are silent for tens of
    minutes.
+
+   > **Amended (2026-12-14):** the monitor thread stopped when the dispatch
+   > loop ended, at the worker's exit, though the dispatch thread went on
+   > to read the log, check the worktree and run the backend's post-run
+   > check before it recorded the run. On a live queue that took 5 and 9
+   > minutes, and the reaper, seeing no sign of life and the worker gone,
+   > parked the task `silent_steady_state`. The dispatch then stood down
+   > for the park (ADR-0025's recheck guard), and the finished run was never
+   > recorded. The monitor now ticks until the dispatch's terminal write, on
+   > the owned and the adopted path. That write first stops the ticks and
+   > waits for one already writing, one interval and a second at most
+   > (`_DispatcherAliveMonitor.record_final`); each tick rechecks `running`
+   > under the state file's lock before it writes (ADR-0025), so a tick
+   > that finishes after the record stands down instead of writing
+   > `running` back. Only a tick that hangs inside its own write, past
+   > both that wait and the lock's 5 s, could still land after the record,
+   > which is then written without the lock and with an ERROR. A dispatch that is recording
+   > its run is a supervisor thread that is alive, so the reaper leaves the
+   > task alone. The tick after the worker's exit is bounded: a dispatch
+   > that has not recorded the run `RECORD_TICK_LIMIT_S` (30 minutes) after
+   > the exit stops ticking with a WARNING, and the reaper parks the task as
+   > before, so a dispatch that hangs there is still flagged. A record that
+   > comes after that park replaces it (ADR-0025, amended the same day). Recording
+   > takes under a second; the 5 and 9 minutes were a host out of swap with
+   > a load of about 100 on 32 CPUs, and each ended when another task's
+   > worker exited and freed memory.
 2. The caps only the clock can trip are checked on a tick. The dispatch
    loop's line sources yield a tick (`None`) after `_CAP_TICK_S` (10 s)
    with no line: the file tailer counts its polls, and on the pipe path a

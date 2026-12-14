@@ -64,7 +64,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, TypeVar
 
 from claude_task_runner import process_signals
 from claude_task_runner.backends.base import (
@@ -92,6 +92,7 @@ from claude_task_runner.config.schema import (
     TaskCapsSettings,
 )
 from claude_task_runner.file_mtime import file_mtime_utc
+from claude_task_runner.filelock import LockTimeout
 from claude_task_runner.once import first_time
 from claude_task_runner.queue.schema import (
     RunRecord,
@@ -103,6 +104,7 @@ from claude_task_runner.queue.sidecar import list_open_sidecars
 from claude_task_runner.queue.store import (
     load_state,
     state_path_for,
+    state_write_lock,
     write_state_atomic,
 )
 from claude_task_runner.runner import add_dirs as add_dirs_mod
@@ -449,6 +451,17 @@ def _read_stderr_tail(path: Path, *, max_bytes: int = _STDERR_TAIL_BYTES) -> str
         return ""
 
 
+_T = TypeVar("_T")
+
+RECORD_TICK_LIMIT_S = 1800.0
+"""How long after its worker exits a dispatch's monitor keeps ticking while
+the dispatch has not recorded the run. Recording takes under a second, but a
+host short of memory and CPU can stretch it to minutes, so the limit is far
+above that. Past it, the monitor stops and logs a WARNING, so a dispatch that
+hangs before its record is parked by the reaper like any silent task rather
+than holding the task ``running`` for good."""
+
+
 class _DispatcherAliveMonitor:
     """Background thread that ticks ``dispatcher_alive_at`` on a fixed cadence.
 
@@ -460,6 +473,14 @@ class _DispatcherAliveMonitor:
     supervisor's per-tick reaper can tell "agent quiet but dispatcher
     alive" (HEALTHY) from "dispatcher and agent both silent" (suspect
     zombie, fall through to filesystem verification).
+
+    It ticks until the dispatch has written its record of the run
+    (:meth:`record_final`), not only while the worker runs: after the
+    worker exits, its thread still reads the log and checks the worktree,
+    and a reaper that saw no tick then would park a task whose dispatch is
+    about to record it (ADR-0037). Once told the worker has exited
+    (:meth:`worker_exited`), it ticks for :data:`RECORD_TICK_LIMIT_S` at
+    most.
 
     The thread is a daemon so a supervisor crash doesn't leak it; on
     a normal dispatch return the ``stop()`` call joins with a short
@@ -481,6 +502,10 @@ class _DispatcherAliveMonitor:
         self._interval_s = interval_s
         self._task_id = task_id
         self._stop_event = threading.Event()
+        # Held across each tick's write and the final write, so no tick
+        # lands between the final write and the stop.
+        self._write_lock = threading.Lock()
+        self._worker_exited_at: datetime | None = None
         self._thread = threading.Thread(
             target=self._run,
             name=f"dispatcher-alive-monitor:{task_id}",
@@ -512,21 +537,82 @@ class _DispatcherAliveMonitor:
         self._stop_event.set()
         if not self._thread.is_alive():
             return
-        # join() in case the test/supervisor doesn't care to wait, but
-        # cap the wait at one interval so a stuck persist doesn't block
-        # dispatch finalization.
+        # The wait is capped at one interval, so a persist that hangs does
+        # not block the dispatch (record_final caps its wait the same way).
         self._thread.join(timeout=self._interval_s + 1.0)
 
-    def _run(self) -> None:
-        while not self._stop_event.wait(self._interval_s):
+    def worker_exited(self) -> None:
+        """Start the :data:`RECORD_TICK_LIMIT_S` the monitor ticks for while
+        the dispatch records the run of a worker that has exited. It takes no
+        lock, so a tick whose persist hangs does not hold it up; a tick reads
+        the field once."""
+        if self._worker_exited_at is None:
+            self._worker_exited_at = self._clock.now()
+
+    def record_final(self, write: Callable[[], _T]) -> _T:
+        """Run ``write``, the dispatch's write of its record of the run, with
+        no tick after it, then stop; return what ``write`` returns.
+
+        A tick reads the state and writes it back while it says ``running``,
+        so one that read before the final write and wrote after it would put
+        the task back to ``running``. Here no tick runs during ``write``, and
+        none after it.
+
+        A tick already writing is waited for one interval and a second at
+        most, as :meth:`stop` waits: past that its persist is taken to hang,
+        a WARNING says so, and ``write`` runs without it rather than leave the
+        run unrecorded.
+        """
+        self._stop_event.set()  # no tick starts from here
+        wait_s = self._interval_s + 1.0
+        acquired = self._write_lock.acquire(timeout=wait_s)
+        try:
+            if not acquired:
+                logger.warning(
+                    "task %s: a dispatcher-alive write has not finished after %.0fs; "
+                    "recording the run without waiting for it",
+                    self._task_id,
+                    wait_s,
+                )
+            return write()
+        finally:
+            if acquired:
+                self._write_lock.release()
+            self.stop()
+
+    def _tick(self) -> bool:
+        """Write one tick unless the monitor is stopping, or the run of a
+        worker that exited :data:`RECORD_TICK_LIMIT_S` ago is still not
+        recorded; whether it wrote."""
+        with self._write_lock:
+            if self._stop_event.is_set():
+                return False
+            now = self._clock.now()
+            exited_at = self._worker_exited_at
+            if exited_at is not None and (now - exited_at).total_seconds() > RECORD_TICK_LIMIT_S:
+                self._stop_event.set()
+                logger.warning(
+                    "task %s: its worker exited at %s and its run is still not recorded "
+                    "after %.0fs; the dispatcher-alive tick stops, so the silent-orphan "
+                    "reaper can park the task",
+                    self._task_id,
+                    exited_at.isoformat(),
+                    RECORD_TICK_LIMIT_S,
+                )
+                return False
             try:
-                self._persist_fn(self._clock.now())
+                self._persist_fn(now)
             except Exception as exc:
                 logger.warning(
                     "task %s: dispatcher_alive persist failed (%s); continuing",
                     self._task_id,
                     exc,
                 )
+            return True
+
+    def _run(self) -> None:
+        while not self._stop_event.wait(self._interval_s) and self._tick():
+            pass
 
 
 def _pid_alive(pid: int) -> bool:
@@ -758,6 +844,47 @@ was about to be dispatched again. ``possibly_hung`` is never dispatched,
 so the task gets no second worker. Each tick, the parked worker holds a
 slot of the account it runs on, and once it exits its run is recorded
 from its log (``supervisor.adoption.ParkedWorkerTracker``)."""
+
+
+SILENT_STOP_REASON = "silent_on_restart"
+"""``stop_reason`` written on tasks demoted to ``possibly_hung`` by
+the startup reaper. Operators can grep journals (and the
+``queue states --json`` output) for this string to find restart-
+orphaned tasks that need human inspection."""
+
+STEADY_SILENT_STOP_REASON = "silent_steady_state"
+"""``stop_reason`` written on tasks the per-tick reaper demotes to
+``possibly_hung`` while the supervisor is live. Distinct from
+:data:`SILENT_STOP_REASON` so the operator can tell at a glance
+whether the orphan came from a supervisor restart (the original
+PR #55 case) or from a silent-but-alive subprocess inside a live
+supervisor (the 2026-06-12 ``frompeople-680-yu_2017`` case). Both
+demote to ``possibly_hung``; only the audit trail differs."""
+
+_SILENT_PARK_STOP_REASONS = frozenset({SILENT_STOP_REASON, STEADY_SILENT_STOP_REASON})
+
+
+def _same_attempt(current: TaskState, attempt: TaskState) -> bool:
+    """Whether ``current`` is of the attempt ``attempt`` is: the same attempt
+    number and start."""
+    return (
+        current.attempts == attempt.attempts and current.last_started_at == attempt.last_started_at
+    )
+
+
+def is_silent_park_of(current: TaskState, attempt: TaskState) -> bool:
+    """Whether ``current`` is a reaper's silent park (``silent_on_restart``
+    or ``silent_steady_state``) of the attempt ``attempt`` records: the
+    same attempt number and start. Such a park says only that the reaper
+    saw no sign of life and no worker; the attempt's own record of how
+    its worker ended replaces it (ADR-0025). Anything written since, a
+    later attempt or an operator's edit, no longer matches."""
+    return (
+        current.status == "possibly_hung"
+        and current.stop_reason in _SILENT_PARK_STOP_REASONS
+        and current.last_started_at is not None
+        and _same_attempt(current, attempt)
+    )
 
 
 def park_live_worker(state: TaskState, *, why: str) -> TaskState:
@@ -2691,204 +2818,221 @@ def dispatch(
     cap_kill = _CapKill()
     loop_error: Exception | None = None
     try:
-        if alive_monitor is not None:
-            alive_monitor.start()
-        _dispatch_loop(
-            lines=lines,
-            terminate=_terminate_owned,
-            settings_caps=settings_caps,
-            clock=clock,
-            task=task,
-            started_at=started_at,
-            heartbeat_persist_fn=heartbeat_persist_fn,
-            summary=summary,
-            cap_kill=cap_kill,
-            session_persist_fn=session_persist_fn,
-            parse=backend.parse_lines,
-        )
-    except Exception as exc:
-        # Escaping here would leave the worker running unsupervised and its
-        # task "running" with no run recorded. Stop the worker and record
-        # the attempt below, or park a worker that cannot be stopped.
-        loop_error = exc
-    finally:
-        if alive_monitor is not None:
-            alive_monitor.stop()
-    cap_violation = cap_kill.violation
-
-    # The loop's exception, when the stop after it ended the worker mid-run.
-    stopped_for: Exception | None = None
-    if loop_error is not None:
-        after = _stop_after_loop_error(
-            task.id,
-            process.pid,
-            loop_error,
-            stop=_terminate_owned,
-            gone=lambda: process.poll() is not None,
-        )
-        if after is _AfterLoopError.RUNNING:
-            outcome = "is not parked: this dispatch keeps no state"
-            if persist_state:
-                outcome = _park_unstopped_worker(
-                    new_state, state_path_for(queue_dir, task.id), process.pid, on_park
-                )
-            raise _unstopped_after_loop_error(
-                task.id, process.pid, loop_error, outcome=outcome
-            ) from loop_error
-        if after is _AfterLoopError.STOPPED:
-            stopped_for = loop_error
-
-    # Drain remaining output and stderr. If the process won't finish
-    # within the grace period, SIGKILL its whole group (so any forked
-    # children die too) and drain again. `_signal_group` logs rather
-    # than swallowing an OSError, so a kill that races the process
-    # exiting is still surfaced.
-    if use_files:
-        # File-backed: there are no pipes to ``communicate`` over. Wait
-        # for the worker (it writes its own log files), SIGKILL the
-        # group on timeout. The tailer has already drained the stdout
-        # file up to the worker's exit; any final bytes are re-read from
-        # the file below. The stderr tail comes from the stderr file.
-        assert stdout_log_path is not None
-        assert stderr_log_path is not None
         try:
-            process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            _signal_group(process, signal.SIGKILL)
+            if alive_monitor is not None:
+                alive_monitor.start()
+            _dispatch_loop(
+                lines=lines,
+                terminate=_terminate_owned,
+                settings_caps=settings_caps,
+                clock=clock,
+                task=task,
+                started_at=started_at,
+                heartbeat_persist_fn=heartbeat_persist_fn,
+                summary=summary,
+                cap_kill=cap_kill,
+                session_persist_fn=session_persist_fn,
+                parse=backend.parse_lines,
+            )
+        except Exception as exc:
+            # Escaping here would leave the worker running unsupervised and its
+            # task "running" with no run recorded. Stop the worker and record
+            # the attempt below, or park a worker that cannot be stopped.
+            loop_error = exc
+        cap_violation = cap_kill.violation
+
+        # The loop's exception, when the stop after it ended the worker mid-run.
+        stopped_for: Exception | None = None
+        if loop_error is not None:
+            after = _stop_after_loop_error(
+                task.id,
+                process.pid,
+                loop_error,
+                stop=_terminate_owned,
+                gone=lambda: process.poll() is not None,
+            )
+            if after is _AfterLoopError.RUNNING:
+                # No tick may write the running state back over the park.
+                if alive_monitor is not None:
+                    alive_monitor.stop()
+                outcome = "is not parked: this dispatch keeps no state"
+                if persist_state:
+                    outcome = _park_unstopped_worker(
+                        new_state, state_path_for(queue_dir, task.id), process.pid, on_park
+                    )
+                raise _unstopped_after_loop_error(
+                    task.id, process.pid, loop_error, outcome=outcome
+                ) from loop_error
+            if after is _AfterLoopError.STOPPED:
+                stopped_for = loop_error
+
+        # The worker has exited, or is being drained after a stop: the tick
+        # goes on while the run is recorded, for RECORD_TICK_LIMIT_S at most.
+        if alive_monitor is not None:
+            alive_monitor.worker_exited()
+
+        # Drain remaining output and stderr. If the process won't finish
+        # within the grace period, SIGKILL its whole group (so any forked
+        # children die too) and drain again. `_signal_group` logs rather
+        # than swallowing an OSError, so a kill that races the process
+        # exiting is still surfaced.
+        if use_files:
+            # File-backed: there are no pipes to ``communicate`` over. Wait
+            # for the worker (it writes its own log files), SIGKILL the
+            # group on timeout. The tailer has already drained the stdout
+            # file up to the worker's exit; any final bytes are re-read from
+            # the file below. The stderr tail comes from the stderr file.
+            assert stdout_log_path is not None
+            assert stderr_log_path is not None
             try:
                 process.wait(timeout=10)
             except subprocess.TimeoutExpired:
-                logger.error(
-                    "task %s: worker pid=%s did not exit after SIGKILL; finalizing anyway",
-                    task.id,
-                    process.pid,
-                )
-        # Re-read the complete stdout log into a FRESH summary so the
-        # result reflects every event the worker wrote — the live tailer
-        # stops the instant the worker exits and can miss the very last
-        # flush. Reparsing the whole file into a new ``StreamSummary``
-        # (rather than appending to the loop's) keeps cumulative usage
-        # counted exactly once.
-        summary = _reparse_stdout_file(stdout_log_path, backend.parse_lines)
-        stderr_tail = _read_stderr_tail(stderr_log_path)
-    else:
-        if loop_error is None and process.returncode is None:
-            try:
-                stdout_remainder, stderr = process.communicate(timeout=10)
-            except subprocess.TimeoutExpired:
                 _signal_group(process, signal.SIGKILL)
-                stdout_remainder, stderr = process.communicate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    logger.error(
+                        "task %s: worker pid=%s did not exit after SIGKILL; finalizing anyway",
+                        task.id,
+                        process.pid,
+                    )
+            # Re-read the complete stdout log into a FRESH summary so the
+            # result reflects every event the worker wrote — the live tailer
+            # stops the instant the worker exits and can miss the very last
+            # flush. Reparsing the whole file into a new ``StreamSummary``
+            # (rather than appending to the loop's) keeps cumulative usage
+            # counted exactly once.
+            summary = _reparse_stdout_file(stdout_log_path, backend.parse_lines)
+            stderr_tail = _read_stderr_tail(stderr_log_path)
         else:
-            # A loop error's stop, or a cap kill's wait, has reaped the
-            # worker: communicate()'s timeout path would signal nothing by its
-            # pid and then wait on a process still holding a pipe for as long
-            # as it runs.
-            stdout_remainder, stderr = _drain_pipes(process, task_id=task.id, timeout_s=10)
-        # The pipe reader's own read-ahead: lines it read and the loop never took.
-        assert pipe_lines is not None
-        stdout_remainder = pipe_lines.unread() + (stdout_remainder or "")
+            if loop_error is None and process.returncode is None:
+                try:
+                    stdout_remainder, stderr = process.communicate(timeout=10)
+                except subprocess.TimeoutExpired:
+                    _signal_group(process, signal.SIGKILL)
+                    stdout_remainder, stderr = process.communicate()
+            else:
+                # A loop error's stop, or a cap kill's wait, has reaped the
+                # worker: communicate()'s timeout path would signal nothing by its
+                # pid and then wait on a process still holding a pipe for as long
+                # as it runs.
+                stdout_remainder, stderr = _drain_pipes(process, task_id=task.id, timeout_s=10)
+            # The pipe reader's own read-ahead: lines it read and the loop never took.
+            assert pipe_lines is not None
+            stdout_remainder = pipe_lines.unread() + (stdout_remainder or "")
 
-        # Re-parse any remainder lines. parse_lines updates `summary`
-        # (cumulative usage, session id, final result) as a side effect;
-        # we iterate purely to drive that aggregation. Per-event handling
-        # (heartbeat persist, cap/silence checks) is intentionally NOT
-        # repeated here — the subprocess has already exited, so there is
-        # nothing left to kill and the heartbeat is about to be
-        # overwritten by `_finalize_state`. Remainder parsing is
-        # stats-only.
-        if stdout_remainder:
-            # Split at newlines only: splitlines() also splits at U+2028 and
-            # the other line separators a JSON string may hold unescaped.
-            for _ in backend.parse_lines(stdout_remainder.split("\n"), summary=summary):
-                pass
-        stderr_tail = (stderr or "")[-500:] if stderr else ""
+            # Re-parse any remainder lines. parse_lines updates `summary`
+            # (cumulative usage, session id, final result) as a side effect;
+            # we iterate purely to drive that aggregation. Per-event handling
+            # (heartbeat persist, cap/silence checks) is intentionally NOT
+            # repeated here — the subprocess has already exited, so there is
+            # nothing left to kill and the heartbeat is about to be
+            # overwritten by `_finalize_state`. Remainder parsing is
+            # stats-only.
+            if stdout_remainder:
+                # Split at newlines only: splitlines() also splits at U+2028 and
+                # the other line separators a JSON string may hold unescaped.
+                for _ in backend.parse_lines(stdout_remainder.split("\n"), summary=summary):
+                    pass
+            stderr_tail = (stderr or "")[-500:] if stderr else ""
 
-    finished_at = clock.now()
+        finished_at = clock.now()
 
-    run_record = _build_run_record(
-        task_id=task.id,
-        attempt=new_state.attempts,
-        started_at=started_at,
-        finished_at=finished_at,
-        plan=plan,
-        summary=summary,
-        cap_violation=cap_violation,
-        process_exit_code=process.returncode if process.returncode is not None else -1,
-        stderr_tail=stderr_tail,
-        account=account,
-        pid=process.pid,
-    )
-    run_record = _name_loop_error(run_record, stopped_for, summary)
+        run_record = _build_run_record(
+            task_id=task.id,
+            attempt=new_state.attempts,
+            started_at=started_at,
+            finished_at=finished_at,
+            plan=plan,
+            summary=summary,
+            cap_violation=cap_violation,
+            process_exit_code=process.returncode if process.returncode is not None else -1,
+            stderr_tail=stderr_tail,
+            account=account,
+            pid=process.pid,
+        )
+        run_record = _name_loop_error(run_record, stopped_for, summary)
 
-    # The backend's check that the guard the worker ran under is as it was built
-    # (ADR-0045 §8). A worker that changed it ran its later tool calls under another
-    # guard: the run fails with the reason and the account takes no more tasks until
-    # the operator clears the pause.
-    run_record = _after_run(
-        backend,
-        config_dir=claude_config_dir,
-        account=account,
-        backend_settings=backend_settings,
-        run_record=run_record,
-        task_id=task.id,
-        queue_dir=queue_dir,
-    )
+        # The backend's check that the guard the worker ran under is as it was built
+        # (ADR-0045 §8). A worker that changed it ran its later tool calls under another
+        # guard: the run fails with the reason and the account takes no more tasks until
+        # the operator clears the pause.
+        run_record = _after_run(
+            backend,
+            config_dir=claude_config_dir,
+            account=account,
+            backend_settings=backend_settings,
+            run_record=run_record,
+            task_id=task.id,
+            queue_dir=queue_dir,
+        )
 
-    # Detect open sidecar once and thread it through finalization. The
-    # output-evidence gate (ADR-0020) consults it when deciding whether
-    # a clean exit really produced anything; the awaiting_sidecar
-    # override below uses the same answer.
-    has_open_sidecar = any(tid == task.id for tid, _seq, _path in list_open_sidecars(queue_dir))
+        # Detect open sidecar once and thread it through finalization. The
+        # output-evidence gate (ADR-0020) consults it when deciding whether
+        # a clean exit really produced anything; the awaiting_sidecar
+        # override below uses the same answer.
+        has_open_sidecar = any(tid == task.id for tid, _seq, _path in list_open_sidecars(queue_dir))
 
-    final_state, run_record = _finalize_state(
-        prior=new_state,
-        plan=plan,
-        task=task,
-        run=run_record,
-        summary=summary,
-        cap_violation=cap_violation,
-        settings_failure_classifier=settings_failure_classifier,
-        pre_sha=pre_sha,
-        has_open_sidecar=has_open_sidecar,
-        queue_dir=queue_dir,
-        settings_dispatch=settings_dispatch,
-        git_user=git_user,
-        clock=clock,
-    )
-
-    if has_open_sidecar:
-        final_state = _apply_open_sidecar(
-            final_state,
+        final_state, run_record = _finalize_state(
+            prior=new_state,
+            plan=plan,
             task=task,
-            pre_sha=pre_sha,
+            run=run_record,
+            summary=summary,
+            cap_violation=cap_violation,
             settings_failure_classifier=settings_failure_classifier,
+            pre_sha=pre_sha,
+            has_open_sidecar=has_open_sidecar,
+            queue_dir=queue_dir,
+            settings_dispatch=settings_dispatch,
+            git_user=git_user,
+            clock=clock,
         )
 
-    # The hook gets this attempt's session whoever records the attempt.
-    attempt_session_id = final_state.session_id
-    if persist_state:
-        # A reaper may have recorded the attempt while the worker ran (a
-        # stuck sleep loop it killed, say). Its record wins, as on the
-        # adopted path, but a park of this worker gives way to its run.
-        final_state, _wrote = _write_unless_finalized(
-            final_state, state_path_for(queue_dir, task.id), worker_pid=process.pid
+        if has_open_sidecar:
+            final_state = _apply_open_sidecar(
+                final_state,
+                task=task,
+                pre_sha=pre_sha,
+                settings_failure_classifier=settings_failure_classifier,
+            )
+
+        # The hook gets this attempt's session whoever records the attempt.
+        attempt_session_id = final_state.session_id
+        if alive_monitor is not None:
+            # A reaper may have recorded the attempt while the worker ran (a
+            # stuck sleep loop it killed, say). Its record wins, as on the
+            # adopted path, but a park of this worker gives way to its run.
+            # The monitor ticks until this write (``record_final``), so a
+            # reaper does not take the time spent since the worker exited for
+            # silence. It is there exactly when ``persist_state`` is.
+            recorded = final_state
+            final_state, _wrote = alive_monitor.record_final(
+                lambda: _write_unless_finalized(
+                    recorded, state_path_for(queue_dir, task.id), worker_pid=process.pid
+                )
+            )
+
+        _run_post_dispatch_hook(
+            settings_hooks,
+            task,
+            attempt=run_record.attempt,
+            session_id=attempt_session_id,
+            backend=backend.name,
+            account=account,
+            linux_user=linux_user,
         )
 
-    _run_post_dispatch_hook(
-        settings_hooks,
-        task,
-        attempt=run_record.attempt,
-        session_id=attempt_session_id,
-        backend=backend.name,
-        account=account,
-        linux_user=linux_user,
-    )
-
-    return DispatchOutcome(
-        run_record=run_record,
-        new_state=final_state,
-        summary=summary,
-    )
+        return DispatchOutcome(
+            run_record=run_record,
+            new_state=final_state,
+            summary=summary,
+        )
+    finally:
+        # Every way out of the dispatch stops the ticks; after a
+        # ``record_final`` or a stop above, this does nothing.
+        if alive_monitor is not None:
+            alive_monitor.stop()
 
 
 def adopt_worker(
@@ -3055,86 +3199,96 @@ def adopt_worker(
     cap_kill = _CapKill()
     loop_error: Exception | None = None
     try:
-        alive_monitor.start()
-        # The log so far is the worker's past: no heartbeat, and the silence
-        # the kill measures runs from its last write, not from this restart.
-        backlog, backlog_end = _log_backlog(log_path)
-        _dispatch_loop(
-            lines=tail_lines(
-                log_path,
-                alive=_alive,
-                sleep_fn=sleep_fn,
-                tick_s=_CAP_TICK_S,
-                start_offset=backlog_end,
-            ),
-            terminate=_terminate_adopted,
-            settings_caps=settings_caps,
-            clock=clock,
-            task=task,
-            started_at=started_at,
-            heartbeat_persist_fn=_persist_heartbeat,
-            cap_kill=cap_kill,
-            session_persist_fn=_persist_session,
-            parse=backend.parse_lines,
-            backlog=backlog,
-            backlog_written_at=_last_log_write_at(
-                log_path,
+        try:
+            alive_monitor.start()
+            # The log so far is the worker's past: no heartbeat, and the silence
+            # the kill measures runs from its last write, not from this restart.
+            backlog, backlog_end = _log_backlog(log_path)
+            _dispatch_loop(
+                lines=tail_lines(
+                    log_path,
+                    alive=_alive,
+                    sleep_fn=sleep_fn,
+                    tick_s=_CAP_TICK_S,
+                    start_offset=backlog_end,
+                ),
+                terminate=_terminate_adopted,
+                settings_caps=settings_caps,
+                clock=clock,
+                task=task,
                 started_at=started_at,
-                now=clock.now(),
-                consequence="counting its silence from now",
-            ),
+                heartbeat_persist_fn=_persist_heartbeat,
+                cap_kill=cap_kill,
+                session_persist_fn=_persist_session,
+                parse=backend.parse_lines,
+                backlog=backlog,
+                backlog_written_at=_last_log_write_at(
+                    log_path,
+                    started_at=started_at,
+                    now=clock.now(),
+                    consequence="counting its silence from now",
+                ),
+            )
+        except Exception as exc:
+            # As in dispatch(): escaping here would leave the worker unwatched
+            # and its task "running" until the next restart. The stop goes
+            # through the identity-checked kill, so a pid now held by another
+            # process is never signalled.
+            loop_error = exc
+        cap_violation = cap_kill.violation
+
+        # The loop's exception, when the stop after it ended the worker mid-run.
+        stopped_for: Exception | None = None
+        if loop_error is not None:
+            after = _stop_after_loop_error(
+                task.id, pid, loop_error, stop=_terminate_adopted, gone=lambda: not _alive()
+            )
+            if after is _AfterLoopError.RUNNING:
+                # No tick may write the running state back over the park.
+                alive_monitor.stop()
+                outcome = _park_unstopped_worker(new_state, state_path, pid, on_park)
+                raise _unstopped_after_loop_error(
+                    task.id, pid, loop_error, outcome=outcome
+                ) from loop_error
+            if after is _AfterLoopError.STOPPED:
+                stopped_for = loop_error
+
+        # The worker is gone: the tick goes on while the run is recorded, for
+        # RECORD_TICK_LIMIT_S at most.
+        alive_monitor.worker_exited()
+
+        # The tailer exits once the pid is gone; re-read the full log so the
+        # summary reflects the worker's final flush (the live tailer may stop
+        # one read short of the terminal result event).
+        summary = _reparse_stdout_file(log_path, backend.parse_lines)
+        stderr_tail = _read_stderr_tail(_stderr_path_for_stdout_log(log_path))
+        finished_at = clock.now()
+
+        return _finalize_adopted(
+            task=task,
+            prior=new_state,
+            summary=summary,
+            cap_violation=cap_violation,
+            started_at=started_at,
+            finished_at=finished_at,
+            stderr_tail=stderr_tail,
+            account=account,
+            queue_dir=queue_dir,
+            settings_failure_classifier=settings_failure_classifier,
+            settings_dispatch=settings_dispatch,
+            settings_hooks=settings_hooks,
+            backend=backend,
+            linux_user=linux_user,
+            claude_config_dir=claude_config_dir,
+            backend_settings=backend_settings,
+            clock=clock,
+            loop_error=stopped_for,
+            alive_monitor=alive_monitor,
         )
-    except Exception as exc:
-        # As in dispatch(): escaping here would leave the worker unwatched
-        # and its task "running" until the next restart. The stop goes
-        # through the identity-checked kill, so a pid now held by another
-        # process is never signalled.
-        loop_error = exc
     finally:
+        # Every way out stops the ticks; after the final write's
+        # ``record_final`` or the stop above, this does nothing.
         alive_monitor.stop()
-    cap_violation = cap_kill.violation
-
-    # The loop's exception, when the stop after it ended the worker mid-run.
-    stopped_for: Exception | None = None
-    if loop_error is not None:
-        after = _stop_after_loop_error(
-            task.id, pid, loop_error, stop=_terminate_adopted, gone=lambda: not _alive()
-        )
-        if after is _AfterLoopError.RUNNING:
-            outcome = _park_unstopped_worker(new_state, state_path, pid, on_park)
-            raise _unstopped_after_loop_error(
-                task.id, pid, loop_error, outcome=outcome
-            ) from loop_error
-        if after is _AfterLoopError.STOPPED:
-            stopped_for = loop_error
-
-    # The tailer exits once the pid is gone; re-read the full log so the
-    # summary reflects the worker's final flush (the live tailer may stop
-    # one read short of the terminal result event).
-    summary = _reparse_stdout_file(log_path, backend.parse_lines)
-    stderr_tail = _read_stderr_tail(_stderr_path_for_stdout_log(log_path))
-    finished_at = clock.now()
-
-    return _finalize_adopted(
-        task=task,
-        prior=new_state,
-        summary=summary,
-        cap_violation=cap_violation,
-        started_at=started_at,
-        finished_at=finished_at,
-        stderr_tail=stderr_tail,
-        account=account,
-        queue_dir=queue_dir,
-        settings_failure_classifier=settings_failure_classifier,
-        settings_dispatch=settings_dispatch,
-        settings_hooks=settings_hooks,
-        backend=backend,
-        linux_user=linux_user,
-        claude_config_dir=claude_config_dir,
-        backend_settings=backend_settings,
-        clock=clock,
-        loop_error=stopped_for,
-    )
 
 
 def finalize_exited_worker(
@@ -3254,14 +3408,48 @@ def _write_unless_finalized(
 
     The ADR-0025 recheck guard: a per-tick reaper can move the task off
     ``running`` between a verdict and this write, and its record wins.
-    The write goes ahead while the task is still ``running`` or parked on
-    this same worker (:func:`is_parked_live_worker`, ``worker_pid``), and
-    when the recheck cannot load the file. With ``worker_pid`` None it goes
-    ahead only while the task is ``running``, so a write of the running
-    state never turns a park back into a run (:func:`_write_running`). A
+    The write goes ahead while the task is still ``running`` in this same
+    attempt (a later attempt's run is not this write's), parked on
+    this same worker (:func:`is_parked_live_worker`, ``worker_pid``) or
+    parked silent for this same attempt (:func:`is_silent_park_of`), and
+    when the recheck cannot load the file. ``worker_pid`` is given by the
+    writes of an attempt's record only: with it None the write goes ahead
+    only while the task is ``running``, so a write of the running state
+    never turns a park back into a run (:func:`_write_running`). A
     stand-down is logged once per attempt and status, since the
     running-state writes repeat.
+
+    The recheck and the write run under the state file's lock
+    (:func:`queue.store.state_write_lock`), which the reaper takes for its
+    own recheck and write, so neither lands between the other's. When the
+    lock cannot be had, a running-state write is skipped with a WARNING
+    (the next tick writes again), and a record of the run is written
+    without it, with an ERROR, rather than lost.
     """
+    with contextlib.ExitStack() as held:
+        try:
+            held.enter_context(state_write_lock(state_path))
+        except (LockTimeout, OSError) as exc:
+            if worker_pid is None:
+                logger.warning(
+                    "task %s: could not lock its state (%s); skipping this write",
+                    state.task_id,
+                    exc,
+                )
+                return state, False
+            logger.error(
+                "task %s: could not lock its state (%s); recording the run without the lock",
+                state.task_id,
+                exc,
+            )
+        return _recheck_and_write(state, state_path, worker_pid=worker_pid)
+
+
+def _recheck_and_write(
+    state: TaskState, state_path: Path, *, worker_pid: int | None
+) -> tuple[TaskState, bool]:
+    """:func:`_write_unless_finalized`'s recheck and write, with or without
+    the lock."""
     try:
         current = load_state(state_path)
     except Exception as exc:
@@ -3273,9 +3461,21 @@ def _write_unless_finalized(
         )
         write_state_atomic(state, state_path)
         return state, True
-    if current.status == "running" or (
-        worker_pid is not None and is_parked_live_worker(current) and current.pid == worker_pid
+    if (current.status == "running" and _same_attempt(current, state)) or (
+        worker_pid is not None
+        and (
+            (is_parked_live_worker(current) and current.pid == worker_pid)
+            or is_silent_park_of(current, state)
+        )
     ):
+        if current.status != "running":
+            logger.info(
+                "task %s: recording attempt %d over its %s park (%s)",
+                state.task_id,
+                state.attempts,
+                current.stop_reason,
+                state.status,
+            )
         write_state_atomic(state, state_path)
         return state, True
     if first_time("write_unless_finalized", state.task_id, state.attempts, current.status):
@@ -3324,6 +3524,7 @@ def _finalize_adopted(
     backend_settings: Settings | None,
     clock: Clock,
     loop_error: Exception | None = None,
+    alive_monitor: _DispatcherAliveMonitor | None = None,
 ) -> DispatchOutcome:
     """Build the RunRecord + persist terminal state for an adopted worker.
 
@@ -3340,6 +3541,10 @@ def _finalize_adopted(
     non-zero ``process_exit_code`` so ``_build_run_record`` records a
     ``process_exit_nonzero`` failure — the correct outcome for a worker
     that vanished mid-run (crash, OOM-kill, or a kill we issued).
+
+    ``alive_monitor`` is the adoption's tick, which stops at the terminal
+    write (:meth:`_DispatcherAliveMonitor.record_final`); ``None`` for an
+    exited worker, which has none.
 
     The terminal write uses the same recheck guard as the silent-orphan
     reaper: if the on-disk status is no longer ``"running"`` a concurrent
@@ -3430,8 +3635,16 @@ def _finalize_adopted(
     # or reap). The hook gets this attempt's session whoever records it.
     attempt_session_id = final_state.session_id
 
-    final_state, _wrote = _write_unless_finalized(
-        final_state, state_path_for(queue_dir, task.id), worker_pid=prior.pid
+    recorded = final_state
+
+    def _write_final() -> tuple[TaskState, bool]:
+        return _write_unless_finalized(
+            recorded, state_path_for(queue_dir, task.id), worker_pid=prior.pid
+        )
+
+    # An adoption's monitor ticks until this write, as on the owned path.
+    final_state, _wrote = (
+        alive_monitor.record_final(_write_final) if alive_monitor is not None else _write_final()
     )
 
     # The worker has exited either way. The owned path runs the hook once

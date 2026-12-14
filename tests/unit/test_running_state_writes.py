@@ -150,3 +150,119 @@ def test_a_state_file_that_cannot_be_read_is_written_over(
     [message] = _stand_downs(caplog)
     assert message.startswith(f"task t-writes-unreadable: recheck-load of {path} failed (")
     assert message.endswith("); persisting anyway")
+
+
+def _silent_park(state: TaskState, stop_reason: str) -> TaskState:
+    """A reaper's park of ``state``'s attempt with no worker on record."""
+    return state.model_copy(
+        update={
+            "status": "possibly_hung",
+            "stop_reason": stop_reason,
+            "error": f"{stop_reason}: no sign of life; its worker pid={_PID} is gone",
+            "pid": None,
+            "log_path": None,
+        }
+    )
+
+
+def _record(state: TaskState, status: str) -> TaskState:
+    """The attempt's own record of how its worker ended."""
+    return state.model_copy(
+        update={"status": status, "stop_reason": "end_turn", "pid": None, "log_path": None}
+    )
+
+
+_SILENT_REASONS = pytest.mark.parametrize(
+    "stop_reason", ["silent_steady_state", "silent_on_restart"]
+)
+
+
+@_SILENT_REASONS
+@pytest.mark.parametrize("status", ["completed", "failed", "awaiting_sidecar"])
+def test_an_attempts_record_replaces_a_silent_park_of_that_attempt(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, stop_reason: str, status: str
+) -> None:
+    """A silent park says only that the reaper saw no sign of life and no
+    worker; the attempt's own record of its exit replaces it (ADR-0025)."""
+    path = tmp_path / "state.yaml"
+    state = _running("t-silent")
+    write_state_atomic(_silent_park(state, stop_reason), path)
+    final = _record(state, status)
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        assert _write_unless_finalized(final, path, worker_pid=_PID) == (final, True)
+
+    assert load_state(path) == final
+    assert _stand_downs(caplog) == [
+        f"task t-silent: recording attempt 1 over its {stop_reason} park ({status})"
+    ]
+
+
+@_SILENT_REASONS
+def test_a_running_state_write_does_not_replace_a_silent_park(
+    tmp_path: Path, stop_reason: str
+) -> None:
+    """Only a record of the attempt may replace the park, never the running
+    copy, which would put the task back to ``running``."""
+    path = tmp_path / "state.yaml"
+    state = _running("t-silent-running")
+    parked = _silent_park(state, stop_reason)
+    write_state_atomic(parked, path)
+
+    assert _write_running(state, path, {"dispatcher_alive_at": _AT}) == state
+    assert load_state(path) == parked
+
+
+def _later_attempt(parked: TaskState) -> TaskState:
+    return parked.model_copy(update={"attempts": 2})
+
+
+def _restarted(parked: TaskState) -> TaskState:
+    return parked.model_copy(update={"last_started_at": _AT.replace(hour=13)})
+
+
+def _operator_failed(parked: TaskState) -> TaskState:
+    return parked.model_copy(update={"status": "failed"})
+
+
+def _re_dispatched(parked: TaskState) -> TaskState:
+    return parked.model_copy(
+        update={
+            "status": "running",
+            "attempts": 2,
+            "last_started_at": _AT.replace(hour=13),
+            "pid": _PID + 1,
+            "stop_reason": None,
+            "error": None,
+        }
+    )
+
+
+def _other_park(parked: TaskState) -> TaskState:
+    return parked.model_copy(update={"stop_reason": "worker_still_running", "pid": _PID + 1})
+
+
+@_SILENT_REASONS
+@pytest.mark.parametrize(
+    "newer",
+    [_later_attempt, _restarted, _operator_failed, _re_dispatched, _other_park],
+    ids=["later_attempt", "other_start", "operator_edit", "re_dispatched", "other_park"],
+)
+def test_a_newer_writer_wins_over_a_late_record(
+    tmp_path: Path,
+    stop_reason: str,
+    newer: Callable[[TaskState], TaskState],
+) -> None:
+    """Once anything has written since the silent park of this attempt, a
+    later attempt, another start, an operator's edit, a new dispatch or
+    another park, the late record stands down."""
+    path = tmp_path / "state.yaml"
+    state = _running("t-newer")
+    on_record = newer(_silent_park(state, stop_reason))
+    write_state_atomic(on_record, path)
+
+    assert _write_unless_finalized(_record(state, "completed"), path, worker_pid=_PID) == (
+        on_record,
+        False,
+    )
+    assert load_state(path) == on_record
