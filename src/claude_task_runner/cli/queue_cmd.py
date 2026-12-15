@@ -41,6 +41,7 @@ from rich.console import Console
 from claude_task_runner.backends.routing import model_refusal
 from claude_task_runner.cli._helpers import (
     CWD_DEFAULT_LABEL,
+    cli_console,
     literal,
     load_settings_or_exit,
     require_queue_option,
@@ -208,7 +209,7 @@ def list_tasks(
         planned_dispatch_order,
     )
 
-    console = Console()
+    console = cli_console()
     out: list[dict[str, object]] = []
     qd = require_queue_option(queue_dir, console, json=json)
     settings = load_settings_or_exit(
@@ -385,7 +386,7 @@ def list_states(
     why it is parked (``deferred_reason``) and, when set, when the
     supervisor tries it again (``next_eligible_at``).
     """
-    console = Console()
+    console = cli_console()
     qd = require_queue_option(queue_dir, console, json=json)
     filter_set = set(status_filter)
     out: list[dict[str, object]] = []
@@ -528,7 +529,7 @@ def holds(
       2  --queue is not an existing directory
      78  the queue TOML's content is wrong ("ok": false)
     """
-    console = Console()
+    console = cli_console()
     qd = require_queue_option(queue_dir, console, json=json)
     settings = load_settings_or_exit(resolve_per_queue_config(config, qd), console, json=json)
     state_path = persist_mod.supervisor_state_file(qd, settings.supervisor.state_file)
@@ -822,7 +823,7 @@ def show_task(
     For a ``deferred`` task, the output without ``--json`` also prints
     ``deferred_reason`` and, when set, ``next_eligible_at``.
     """
-    console = Console()
+    console = cli_console()
     qd = require_queue_option(queue_dir, console, json=json)
     task_path = task_path_for(qd, task_id)
     state_path = state_path_for(qd, task_id)
@@ -959,7 +960,7 @@ def add_task(
 
     Skills (``/runner-add-task``) drive this with operator answers.
     """
-    console = Console()
+    console = cli_console()
     qd = require_queue_option(queue_dir, console)
     settings = load_settings_or_exit(resolve_per_queue_config(config, qd), console)
 
@@ -1102,7 +1103,7 @@ def backfill_working_dir(
     short-circuited at runtime, costing dispatch attempts. Backfilling
     upfront catches the omission once. See ADR-0023.
     """
-    console = Console()
+    console = cli_console()
     qd = require_queue_option(queue_dir, console, json=json)
     settings = load_settings_or_exit(resolve_per_queue_config(config, qd), console, json=json)
 
@@ -1238,7 +1239,7 @@ def restart_fresh(
     without a session_id is left unchanged (the command reports
     ``noop=True`` so scripts can branch).
     """
-    console = Console()
+    console = cli_console()
     qd = require_queue_option(queue_dir, console, json=json)
     state_path = state_path_for(qd, task_id)
     if not state_path.exists():
@@ -1357,7 +1358,7 @@ def release(
          hold the hook asked for (its status and reason are printed)
       2  --queue is not an existing directory
     """
-    console = Console()
+    console = cli_console()
     qd = require_queue_option(queue_dir, console, json=json)
     path = state_file_path(qd, task_id)
     if not path.exists():
@@ -1472,7 +1473,7 @@ def force_dispatch(
     fails and the worker cannot be stopped: the task is then parked
     ``possibly_hung`` with that worker on record.
     """
-    console = Console()
+    console = cli_console()
     qd = require_queue_option(queue_dir, console, json=json)
     settings = load_settings_or_exit(resolve_per_queue_config(config, qd), console, json=json)
     queue_runtime_dir(qd)

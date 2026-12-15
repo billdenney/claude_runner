@@ -22,10 +22,15 @@ from typing import cast
 
 import typer
 from pydantic import ValidationError
-from rich.console import Console
 from rich.text import Text
 
-from claude_task_runner.cli._helpers import CWD_DEFAULT_LABEL, literal, require_queue_option, styled
+from claude_task_runner.cli._helpers import (
+    CWD_DEFAULT_LABEL,
+    cli_console,
+    literal,
+    require_queue_option,
+    styled,
+)
 from claude_task_runner.queue.schema import (
     SidecarAnswer,
     SidecarResponse,
@@ -76,7 +81,7 @@ def list_sidecars(
     JSON output is the contract the ``/runner-answer-sidecar`` skill
     relies on; humans get a one-line-per-sidecar summary.
     """
-    qd = require_queue_option(queue_dir, Console(stderr=True), json=json)
+    qd = require_queue_option(queue_dir, cli_console(stderr=True), json=json)
     items: list[dict[str, object]] = []
     for item in open_sidecars(qd):
         row: dict[str, object] = {
@@ -138,7 +143,7 @@ def list_sidecars(
         )
         return
 
-    console = Console()
+    console = cli_console()
     if not items:
         console.print("[dim]No open sidecars.[/]")
         return
@@ -191,7 +196,7 @@ def show_sidecar(
     """Print the full content of one sidecar request."""
     from claude_task_runner.queue.sidecar import request_path
 
-    qd = require_queue_option(queue_dir, Console(stderr=True), json=json)
+    qd = require_queue_option(queue_dir, cli_console(stderr=True), json=json)
     path = request_path(qd, task_id, sequence)
     if not path.exists():
         sys.stderr.write(f"sidecar not found: {path}\n")
@@ -207,7 +212,7 @@ def show_sidecar(
         print(_json.dumps(payload, default=str, indent=2))
         return
 
-    console = Console()
+    console = cli_console()
     console.print(
         literal(
             styled("task:", "bold"), f" {req.task_id}  ", styled("seq:", "bold"), f" {req.sequence}"
@@ -276,7 +281,7 @@ def answer_sidecar(
     str | list[str]}`` objects). The ``/runner-answer-sidecar`` skill
     builds this list from operator clicks and invokes us.
     """
-    qd = require_queue_option(queue_dir, Console(stderr=True))
+    qd = require_queue_option(queue_dir, cli_console(stderr=True))
     if (answers_json is None) == (answers_file is None):
         sys.stderr.write("supply exactly one of --answers / --answers-file\n")
         raise typer.Exit(code=2)
