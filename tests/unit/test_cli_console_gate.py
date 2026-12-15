@@ -6,8 +6,12 @@ not a terminal, splitting a path or task id over two lines (see
 source for a call of ``rich.console.Console`` under any imported name,
 or through the module (``rich.console.Console(...)``,
 ``console_module.Console(...)``), and allows it only inside
-``cli_console``. The tests at the bottom show it fails on each way a site
-can be reintroduced.
+``cli_console``. It also fails on a subclass of ``Console``, a name
+assigned ``Console``, ``from rich.console import *``, and a call of
+Rich's ``get_console``, each of which builds or hands out a console that
+wraps. The tests at the bottom show it fails on each way a site can be
+reintroduced. It reads one module at a time and does not follow values
+across modules or through containers.
 """
 
 from __future__ import annotations
@@ -35,9 +39,24 @@ def _console_names(tree: ast.Module) -> tuple[set[str], set[str]]:
             for a in node.names:
                 if a.name == "rich.console" and a.asname:
                     modules.add(a.asname)
+                elif a.name == "rich" and a.asname:
+                    modules.add(f"{a.asname}.console")
                 elif a.name in {"rich", "rich.console"}:
                     modules.add("rich.console")
     return classes, modules
+
+
+def _is_console_ref(node: ast.expr, classes: set[str], modules: set[str]) -> bool:
+    name = _dotted(node)
+    if name is None:
+        return False
+    head, _, last = name.rpartition(".")
+    return (not head and name in classes) or (last == "Console" and head in modules)
+
+
+def _is_get_console(node: ast.expr) -> bool:
+    name = _dotted(node)
+    return name is not None and name.rpartition(".")[2] == "get_console"
 
 
 def _dotted(node: ast.expr) -> str | None:
@@ -50,7 +69,7 @@ def _dotted(node: ast.expr) -> str | None:
 
 
 def console_calls(source: str, *, allow_factory: bool) -> list[int]:
-    """Line numbers of ``Console(...)`` calls in ``source``, outside ``cli_console``."""
+    """Lines in ``source`` that build or hand out a ``Console``, outside ``cli_console``."""
     tree = ast.parse(source)
     classes, modules = _console_names(tree)
     allowed: set[int] = set()
@@ -60,13 +79,23 @@ def console_calls(source: str, *, allow_factory: bool) -> list[int]:
                 allowed |= {id(n) for n in ast.walk(node)}
     found = []
     for node in ast.walk(tree):
-        if not isinstance(node, ast.Call) or id(node) in allowed:
+        if id(node) in allowed:
             continue
-        name = _dotted(node.func)
-        if name is None:
-            continue
-        head, _, last = name.rpartition(".")
-        if (not head and name in classes) or (last == "Console" and head in modules):
+        if (
+            (
+                isinstance(node, ast.Call)
+                and (_is_console_ref(node.func, classes, modules) or _is_get_console(node.func))
+            )
+            or (
+                isinstance(node, ast.ClassDef)
+                and any(_is_console_ref(b, classes, modules) for b in node.bases)
+            )
+            or (isinstance(node, ast.Assign) and _is_console_ref(node.value, classes, modules))
+        ) or (
+            isinstance(node, ast.ImportFrom)
+            and node.module == "rich.console"
+            and any(a.name == "*" for a in node.names)
+        ):
             found.append(node.lineno)
     return sorted(found)
 
@@ -99,6 +128,12 @@ def test_cli_console_itself_builds_one() -> None:
         "from rich import console\nc = console.Console()\n",
         "from rich import console as m\nc = m.Console()\n",
         "from rich.console import Console\ndef cli_console():\n    pass\nc = Console()\n",
+        "import rich as r\nc = r.console.Console()\n",
+        "from rich.console import Console\nclass Loud(Console):\n    pass\n",
+        "from rich.console import Console\nC = Console\n",
+        "from rich.console import *\n",
+        "import rich\nc = rich.get_console()\n",
+        "from rich import get_console\nc = get_console()\n",
     ],
 )
 def test_the_gate_finds_each_way_of_building_a_console(source: str) -> None:
@@ -108,3 +143,11 @@ def test_the_gate_finds_each_way_of_building_a_console(source: str) -> None:
 def test_the_gate_ignores_a_console_used_only_as_a_type() -> None:
     source = "from rich.console import Console\ndef f(c: Console) -> Console:\n    return c\n"
     assert console_calls(source, allow_factory=False) == []
+
+
+def test_cli_console_prints_lines_whole_on_either_stream() -> None:
+    from claude_task_runner.cli._helpers import cli_console
+
+    out, err = cli_console(), cli_console(stderr=True)
+    assert (out.soft_wrap, out.stderr) == (True, False)
+    assert (err.soft_wrap, err.stderr) == (True, True)
