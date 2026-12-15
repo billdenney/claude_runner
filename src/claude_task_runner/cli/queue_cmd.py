@@ -1235,12 +1235,14 @@ def restart_fresh(
     Exits non-zero if the task has no state YAML, the YAML cannot be
     parsed, or the task is ``running`` or ``possibly_hung``: its worker
     may still be alive, and it writes its own state, session included,
-    when it finishes, which would undo the change. Exits 2 as well, changing
-    nothing, when another writer holds the task's state lock
-    (:func:`queue.store.state_write_lock`), under which the state is read
-    and written. Idempotent: a task
-    without a session_id is left unchanged (the command reports
-    ``noop=True`` so scripts can branch).
+    when it finishes, which would undo the change.
+
+    The state is read and written under its lock
+    (:func:`queue.store.state_write_lock`). When another writer holds it,
+    the command exits 2 and changes nothing.
+
+    Idempotent: a task without a session_id is left unchanged (the
+    command reports ``noop=True`` so scripts can branch).
     """
     console = Console()
     qd = require_queue_option(queue_dir, console, json=json)

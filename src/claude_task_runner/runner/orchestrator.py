@@ -1108,7 +1108,13 @@ def _clear_session_for_fresh_dispatch(queue_dir: Path, task_id: str) -> bool:
                 }
             )
             write_state_atomic(new_state, sp)
-        except Exception:
+        except Exception as write_exc:
+            logger.warning(
+                "task %s: could not clear its expired session (%s); it stays on its "
+                "session's account",
+                task_id,
+                write_exc,
+            )
             return False
     return True
 
@@ -1270,13 +1276,15 @@ def _unpark(
     are left exactly as they are — self-healing must never quietly undo a
     human's decision to hold a task.
 
-    Returns the state the rest of the selector should see: the un-parked
-    one (even when the write fails or the lock cannot be had, since
-    un-parking is bookkeeping and the task is admitted either way), or
-    ``state`` itself when there was nothing to clear. Written only while
-    the state on disk is still ``state`` (:func:`_write_if_unchanged`);
-    when another writer changed it meanwhile, its state stands and is
-    returned (the un-parked one when the file is gone or does not load).
+    Written only while the state on disk is still ``state``
+    (:func:`_write_if_unchanged`). Returns the state on disk, which the
+    rest of the selector sees and a later gate's park is checked against:
+    the un-parked one when it was written; ``state`` when there was nothing
+    to clear, or the lock could not be had or the write failed (the task is
+    admitted either way, as un-parking is bookkeeping, and the next tick
+    un-parks it); and when another writer changed it meanwhile, that
+    writer's state, which stands (``None`` when the file is gone or does
+    not load).
     """
     if state is None or state.status != "deferred" or not owns(state.deferred_reason):
         return state
@@ -1287,12 +1295,10 @@ def _unpark(
         outcome, current = _write_if_unchanged(queue_dir, task_id, state, new_state, "its un-park")
     except Exception as exc:
         logger.warning("could not un-park task %s: %s", task_id, exc)
-        return new_state
-    if outcome == "changed":
-        return current if current is not None else new_state
+        return state
     if outcome == "written":
         logger.info("task %s: un-parked, its hold has cleared: %s", task_id, state.deferred_reason)
-    return new_state
+    return current
 
 
 def _servable_by(

@@ -219,7 +219,8 @@ def quarantine_corrupt_state_files(
     when what it holds cannot be dealt with:** the look for its worker failed (it may be
     running), a worker was found and its state could not be written (the task would read
     as pending with that worker running), the copy failed, the file could not be removed, or
-    its lock (:func:`queue.store.state_write_lock`) could not be had. A file found unparseable is
+    its lock (:func:`queue.store.state_write_lock`) could not be had or it could not be read
+    under it. A file found unparseable is
     read again under that lock, and dealt with under it, so a state another writer put in its
     place meanwhile is left alone.
     Each is logged at ERROR, and one stuck file does not stop the sweep. A file that stays
@@ -261,8 +262,21 @@ def quarantine_corrupt_state_files(
             try:
                 load_state(sp)
                 continue  # another writer replaced it since it was read
-            except QueueIOError:
-                continue  # gone since it was read
+            except QueueIOError as exc:
+                if isinstance(exc.__cause__, FileNotFoundError):
+                    continue  # gone since it was read
+                # Found unparseable, then unreadable under the lock (permissions, I/O):
+                # what it holds cannot be looked at, so it stays for the next scan.
+                stuck.add(str(sp))
+                _log_stuck(
+                    sp,
+                    "read",
+                    exc.__cause__ if isinstance(exc.__cause__, OSError) else exc,
+                    f"corrupt-state quarantine: could not read {sp} again ({exc}); the file is "
+                    "kept and looked at again on the next scan",
+                    when,
+                )
+                continue
             except Exception as exc:
                 corruption = exc
 
