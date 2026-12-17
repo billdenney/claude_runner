@@ -324,14 +324,67 @@ def test_a_push_before_the_result_is_refused(clock: FakeClock) -> None:
     assert exc.value.code is ErrorCode.REFUSED
 
 
-def test_a_second_result_is_refused(clock: FakeClock) -> None:
+def test_a_second_different_result_is_refused(clock: FakeClock) -> None:
     table = _table(clock)
     _hello(table)
     token = _granted(table)
     table.result("picasso", ResultRequest(task_id="t1", token=token, exit_code=0))
     with pytest.raises(LeaseError) as exc:
-        table.result("picasso", ResultRequest(task_id="t1", token=token, exit_code=0))
+        table.result("picasso", ResultRequest(task_id="t1", token=token, exit_code=1))
     assert exc.value.code is ErrorCode.REFUSED
+
+
+def test_a_repeated_result_and_push_are_answered_as_before(clock: FakeClock) -> None:
+    """The agent resends a request whose answer it lost; once the first is recorded,
+    the same request with the same token is acknowledged and changes nothing, so a push
+    that succeeded is never taken for a stale lease."""
+    table = _table(clock)
+    _hello(table)
+    token = _granted(table)
+    _drain(table)
+    result = ResultRequest(task_id="t1", token=token, exit_code=0, events=["last"])
+    table.result("picasso", result)
+    table.result("picasso", result)
+    assert _drain(table) == [EventKind.LINES, EventKind.RESULT], "the repeat queues nothing"
+    push = PushRequest(task_id="t1", token=token, status="pushed", commit="f00")
+    table.push("picasso", push)
+    table.push("picasso", push)
+    table.result("picasso", result)
+    assert _drain(table) == [EventKind.PUSH]
+    assert table.phase("t1") is Phase.DONE
+    with pytest.raises(LeaseError) as exc:
+        table.push("picasso", push.model_copy(update={"status": "failed"}))
+    assert exc.value.code is ErrorCode.STALE_LEASE, "a different report is no repeat"
+    with pytest.raises(LeaseError) as exc:
+        table.push("picasso", push.model_copy(update={"token": "not-it"}))
+    assert exc.value.code is ErrorCode.STALE_LEASE
+    with pytest.raises(LeaseError) as exc:
+        table.push("other", push)
+    assert exc.value.code is ErrorCode.STALE_LEASE
+
+
+def test_a_result_survives_a_supervisor_restart(clock: FakeClock, tmp_path: Path) -> None:
+    """The record keeps the result: a restarted supervisor replays it to the new
+    follower, and the agent's resend of it is acknowledged."""
+    (tmp_path / "state").mkdir()
+    table = _table(clock, queue_dir=tmp_path)
+    _hello(table)
+    token = _granted(table)
+    result = ResultRequest(
+        task_id="t1", token=token, exit_code=3, stopped_by="deadline", stderr_tail="boom"
+    )
+    table.result("picasso", result)
+
+    reloaded = _table(clock, queue_dir=tmp_path)
+    assert reloaded.load() == ["t1"]
+    assert reloaded.phase("t1") is Phase.RESULTED
+    event = reloaded.next_event("t1", 0)
+    assert event is not None and event.kind is EventKind.RESULT
+    assert event.result == result.model_copy(update={"events": []})
+    _hello(reloaded)
+    reloaded.result("picasso", result)
+    reloaded.push("picasso", PushRequest(task_id="t1", token=token, status="nothing"))
+    assert _drain(reloaded) == [EventKind.PUSH]
 
 
 def _restart(table: LeaseTable, token: str, request_id: str = "req-0001") -> str:
@@ -532,6 +585,9 @@ def test_each_renewal_is_recorded_for_a_restart(clock: FakeClock, tmp_path: Path
     token = _granted(table)
     clock.advance(800)
     assert _renew(table, token) is RenewStatus.OK
+    granted_at = json.loads(lease_path(tmp_path, "t1").read_text())["renewed_at"]
+    assert granted_at == "2026-12-17T00:00:00+00:00", "the renewal waits for flush()"
+    table.flush()
     clock.advance(800)
 
     reloaded = _table(clock, queue_dir=tmp_path)
@@ -725,12 +781,72 @@ def test_an_agent_is_granted_only_the_accounts_it_said_hello_with(clock: FakeClo
 def test_an_agent_is_granted_no_more_leases_than_its_slots(clock: FakeClock) -> None:
     table = _table(clock)
     table.hello("picasso", HelloRequest(agent="picasso", accounts=["agy1.3p"], slots=1))
-    _granted(table)
+    token = _granted(table)
     table.offer(_offer("t2"))
-    with pytest.raises(LeaseError, match="holds 1 lease") as exc:
-        table.take("picasso", 0)
-    assert exc.value.code is ErrorCode.REFUSED
+    assert table.take("picasso", 0) is None
     assert table.phase("t2") is Phase.OFFERED
+    table.release("picasso", ReleaseRequest(task_id="t1", token=token, reason="terminate_failed"))
+    assert table.take("picasso", 0) is None, "a worker it could not stop fills its slot"
+    table.release("picasso", ReleaseRequest(task_id="t1", token=token, reason="worker_gone"))
+    grant = table.take("picasso", 0)
+    assert grant is not None and grant.task_id == "t2"
+
+
+def test_hello_lists_the_workers_an_agent_could_not_stop(clock: FakeClock) -> None:
+    """An agent that lost its journal learns the token to report the worker gone with;
+    the lease needs no settling, so the agent still takes work for its other slots."""
+    table = _table(clock)
+    _hello(table)
+    token = _granted(table)
+    table.release("picasso", ReleaseRequest(task_id="t1", token=token, reason="terminate_failed"))
+    reply = table.hello("picasso", HelloRequest(agent="picasso", accounts=["agy1.3p"], slots=2))
+    assert reply.leases == []
+    assert [(g.task_id, g.token) for g in reply.unstoppable] == [("t1", token)]
+    table.offer(_offer("t2"))
+    assert table.take("picasso", 0) is not None
+    table.release("picasso", ReleaseRequest(task_id="t1", token=token, reason="worker_gone"))
+    assert table.phase("t1") is Phase.RELEASED
+    assert (
+        table.hello(
+            "picasso", HelloRequest(agent="picasso", accounts=["agy1.3p"], slots=2)
+        ).unstoppable
+        == []
+    )
+
+
+def test_close_wakes_a_waiting_take() -> None:
+    table = _table(RealClock())
+    _hello(table)
+    got: list[object] = []
+    taker = threading.Thread(target=lambda: got.append(table.take("picasso", 30)))
+    taker.start()
+    time.sleep(0.1)
+    started = time.monotonic()
+    table.close()
+    taker.join(5)
+    assert got == [None]
+    assert time.monotonic() - started < 2
+    table.offer(_offer())
+    assert table.take("picasso", 0) is None, "nothing is granted once closed"
+
+
+def test_tokens_are_compared_in_constant_time(
+    clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    table = _table(clock)
+    _hello(table)
+    token = _granted(table)
+    seen: list[tuple[bytes, bytes]] = []
+    real = leases_mod.hmac.compare_digest
+
+    def compare(a: bytes, b: bytes) -> bool:
+        seen.append((a, b))
+        return real(a, b)
+
+    monkeypatch.setattr(leases_mod.hmac, "compare_digest", compare)
+    assert _renew(table, "wrong") is RenewStatus.STALE_LEASE
+    assert _renew(table, token) is RenewStatus.OK
+    assert seen == [(token.encode(), b"wrong"), (token.encode(), token.encode())]
 
 
 # -- renewals ------------------------------------------------------------------------
@@ -985,3 +1101,104 @@ def test_an_older_record_never_overwrites_a_newer_one(clock: FakeClock, tmp_path
     stale = leases_mod._Pending("t1", 1, {"phase": "held"})
     table._write(stale)
     assert json.loads(lease_path(tmp_path, "t1").read_text())["phase"] == "resulted"
+
+
+def _hooked_writes(
+    monkeypatch: pytest.MonkeyPatch, hook: Callable[[dict[str, object]], None]
+) -> None:
+    """Run ``hook`` on each lease record as it is written, with the table's lock
+    released; the hook may raise to fail the write."""
+    real = leases_mod.write_json_atomic
+
+    def write(path: Path, payload: dict[str, object]) -> None:
+        hook(payload)
+        real(path, payload)
+
+    monkeypatch.setattr(leases_mod, "write_json_atomic", write)
+
+
+def test_a_stop_asked_for_during_a_failed_write_stands(
+    clock: FakeClock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "state").mkdir()
+    table = _table(clock, queue_dir=tmp_path)
+    _hello(table)
+    token = _granted(table)
+
+    def hook(_payload: dict[str, object]) -> None:
+        table.request_stop("t1", RenewStatus.STOP, "cap")
+        raise OSError(28, "No space left on device")
+
+    _hooked_writes(monkeypatch, hook)
+    with pytest.raises(LeaseWriteError):
+        _restart(table, token)
+    monkeypatch.undo()
+    assert _renew(table, token) is RenewStatus.STOP
+
+
+def test_a_repeated_restart_waits_until_its_token_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A retry of a restart whose write is in flight waits for it: when that write
+    fails, the retry is not handed the token that was undone."""
+    (tmp_path / "state").mkdir()
+    table = _table(RealClock(), queue_dir=tmp_path)
+    _hello(table)
+    token = _granted(table)
+    undone: list[object] = []
+    replies: list[str] = []
+    retry_done = threading.Event()
+
+    def retry() -> None:
+        replies.append(_restart(table, token))
+        retry_done.set()
+
+    def hook(payload: dict[str, object]) -> None:
+        if undone or payload["restarts"] != 1:
+            return
+        undone.append(payload["token"])
+        threading.Thread(target=retry).start()
+        assert not retry_done.wait(0.3), "the retry did not wait for the write"
+        raise OSError(28, "No space left on device")
+
+    _hooked_writes(monkeypatch, hook)
+    with pytest.raises(LeaseWriteError):
+        _restart(table, token)
+    assert retry_done.wait(5)
+    assert replies and replies[0] != undone[0]
+    assert json.loads(lease_path(tmp_path, "t1").read_text())["token"] == replies[0]
+
+
+def test_a_write_that_raises_something_else_leaves_the_table_usable(
+    clock: FakeClock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "state").mkdir()
+    table = _table(clock, queue_dir=tmp_path)
+    _hello(table)
+    table.offer(_offer())
+
+    def hook(_payload: dict[str, object]) -> None:
+        raise KeyError("a bug")
+
+    _hooked_writes(monkeypatch, hook)
+    with pytest.raises(KeyError, match="a bug"):
+        table.take("picasso", 0)
+    monkeypatch.undo()
+    assert table.phase("t1") is Phase.HELD
+    table.offer(_offer("t2"))
+    assert table.take("picasso", 0) is not None
+
+
+def test_a_record_of_another_task_loads_nothing(clock: FakeClock, tmp_path: Path) -> None:
+    (tmp_path / "state").mkdir()
+    table = _table(clock, queue_dir=tmp_path)
+    _hello(table)
+    _granted(table, "a1")
+    _granted(table, "b1")
+    lease_path(tmp_path, "b1").write_text(
+        lease_path(tmp_path, "b1").read_text().replace('"b1"', '"c1"')
+    )
+    reloaded = _table(clock, queue_dir=tmp_path)
+    with pytest.raises(LeaseFileError, match="is for task c1"):
+        reloaded.load()
+    assert reloaded.held() == []

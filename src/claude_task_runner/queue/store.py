@@ -451,19 +451,26 @@ def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
     parent = path.parent
     if not parent.exists():
         raise QueueIOError(f"parent dir does not exist: {parent}")
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        dir=parent,
-        delete=False,
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-    ) as tmp:
-        json.dump(payload, tmp, indent=2, sort_keys=False, default=str)
-        tmp.flush()
-        os.fsync(tmp.fileno())
-        tmp_path = Path(tmp.name)
-    os.replace(tmp_path, path)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=parent,
+            delete=False,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            json.dump(payload, tmp, indent=2, sort_keys=False, default=str)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        # A write that fails leaves no temp file behind in the directory.
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
     dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(dir_fd)

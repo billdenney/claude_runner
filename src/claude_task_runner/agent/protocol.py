@@ -128,6 +128,9 @@ class HelloReply(_Message):
     kill_margin_s: float
     lease_poll_s: float
     leases: list[Grant]
+    unstoppable: list[Grant] = Field(default_factory=list)
+    """The leases of workers the agent could not stop. They need no settling: the agent
+    reports each gone (``release`` with ``worker_gone``) once its unit is."""
 
 
 class LeaseRequest(_Message):

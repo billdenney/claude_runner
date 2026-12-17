@@ -11,6 +11,10 @@ does not match an ``[[agents]]`` digest gets ``401`` and ``{"error":
 about the routes. Then the route (``POST /v1/<name>``), the body (JSON of at most
 :data:`agent.protocol.MAX_BODY_BYTES`, parsed by the protocol's strict models), and
 the lease table decide the answer. Keys are never logged.
+
+At most :data:`MAX_HANDLERS` connections are served at once; a connection past that is
+closed unanswered, with a WARNING, and the agent's client retries it. The renewals a
+request leaves to write are written after its reply (:meth:`LeaseTable.flush`).
 """
 
 from __future__ import annotations
@@ -55,6 +59,10 @@ HANDSHAKE_TIMEOUT_S = 15.0
 
 READ_TIMEOUT_S = 30.0
 """How long a client has to send a request on an open connection."""
+
+MAX_HANDLERS = 64
+"""The most connections served at once. Each agent holds one long poll per free slot
+and a request or two besides."""
 
 
 RouteWork = Callable[[str, Any], BaseModel]
@@ -117,7 +125,7 @@ class AgentApiServer:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(self._settings.cert_file, self._settings.key_file)
-        handler = _make_handler(self._authenticate, self._routes)
+        handler = _make_handler(self._authenticate, self._routes, self._table.flush)
         bind = (self._settings.listen, self._settings.port if port is None else port)
         server = _Server(bind, handler, bind_and_activate=False)
         server.daemon_threads = True
@@ -140,8 +148,10 @@ class AgentApiServer:
         logger.info("agent API listening on %s:%d", *self.address)
 
     def stop(self) -> None:
+        """Stop serving. The long polls waiting for work end at once, with no grant."""
         if self._server is None:
             return
+        self._table.close()
         self._server.shutdown()
         self._server.server_close()
         if self._thread is not None:
@@ -161,6 +171,33 @@ class AgentApiServer:
 
 
 class _Server(ThreadingHTTPServer):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._handlers = threading.BoundedSemaphore(MAX_HANDLERS)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        """Serve the connection on a thread of its own, unless :data:`MAX_HANDLERS` are
+        busy: then close it."""
+        if not self._handlers.acquire(blocking=False):
+            logger.warning(
+                "agent API: %d connections are being served; closed the one from %s",
+                MAX_HANDLERS,
+                client_address,
+            )
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._handlers.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._handlers.release()
+
     def handle_error(self, request: Any, client_address: Any) -> None:
         """A client that fails the handshake or drops the connection is logged in a
         line (:meth:`Handler.setup` names it), not with socketserver's traceback; any
@@ -175,6 +212,7 @@ class _Server(ThreadingHTTPServer):
 def _make_handler(
     authenticate: Callable[[str | None], str | None],
     routes: dict[str, tuple[type[BaseModel], RouteWork]],
+    after_reply: Callable[[], None],
 ) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -221,6 +259,8 @@ def _make_handler(
             if (
                 length is None
                 or not (length.isascii() and length.isdecimal())
+                # int() refuses a string of over 4300 digits; none so long is a size.
+                or len(length) > len(str(MAX_BODY_BYTES))
                 or int(length) > MAX_BODY_BYTES
             ):
                 self._error(
@@ -247,6 +287,8 @@ def _make_handler(
                 self._error(ErrorCode.INTERNAL, "internal error")
                 return
             self._send(200, reply)
+            self.wfile.flush()
+            after_reply()
 
         def _not_post(self) -> None:
             if authenticate(self.headers.get("Authorization")) is None:
