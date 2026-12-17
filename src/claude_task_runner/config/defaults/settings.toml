@@ -317,6 +317,12 @@ format = "text"
 #       Tasks already in `todo/` aren't retroactively updated; use
 #       `claude-task-runner queue backfill-working-dir --queue <dir>`
 #       to fill `working_dir: null` entries idempotently.
+#
+# Model tiers and data rules (ADR-0046, ADR-0047 section 4): [queue].model_as_tier,
+# default_tier and default_data_rule name the [model_tiers.<name>] and
+# [data_rules.<name>] tables of a queue's claude_runner.toml. None is set here,
+# and with no data rule a task may go to anthropic only. See docs/runbook.md,
+# "Model tiers and data rules".
 # ---------------------------------------------------------------------------
 [queue]
 working_dir_template = ""
