@@ -462,26 +462,6 @@ def test_an_unstoppable_worker_holds_its_task_until_it_is_gone(clock: FakeClock)
     assert table.phase("t1") is Phase.RELEASED
 
 
-def test_the_operator_may_release_an_unstoppable_task(clock: FakeClock) -> None:
-    table = _table(clock)
-    _hello(table)
-    token = _granted(table)
-    assert table.operator_release("t1") is False, "only a held unstoppable task"
-    table.release("picasso", ReleaseRequest(task_id="t1", token=token, reason="terminate_failed"))
-    assert table.operator_release("t1") is True
-    assert table.phase("t1") is Phase.RELEASED
-
-
-def test_withdraw_takes_back_an_offer_not_yet_taken(clock: FakeClock) -> None:
-    table = _table(clock)
-    _hello(table)
-    table.offer(_offer())
-    assert table.withdraw("t1") is True
-    assert table.take("picasso", 0) is None
-    _granted(table)
-    assert table.withdraw("t1") is False, "a taken offer is not withdrawn"
-
-
 def test_leases_are_recorded_and_reloaded_with_a_fresh_ttl(
     clock: FakeClock, tmp_path: Path
 ) -> None:

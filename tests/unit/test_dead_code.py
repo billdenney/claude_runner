@@ -49,7 +49,12 @@ so without this the gate would pass only while some classmethod uses ``cls``."""
 VULTURE_EXCLUDE = ["*/claude_task_runner/skills/*"]
 """The skills' helper scripts are standalone commands, not package code."""
 
-UNREACHABLE_ALLOWLIST: dict[str, str] = {}
+UNREACHABLE_ALLOWLIST: dict[str, str] = {
+    "claude_task_runner.agent.client": "the worker agent's stack (ADR-0048) wires it in a later part",
+    "claude_task_runner.agent.protocol": "the worker agent's stack (ADR-0048) wires it in a later part",
+    "claude_task_runner.supervisor.agent_api": "the worker agent's stack (ADR-0048) wires it in a later part",
+    "claude_task_runner.supervisor.leases": "the worker agent's stack (ADR-0048) wires it in a later part",
+}
 """Modules allowed outside every entry point's import closure, with why."""
 
 VULTURE_ALLOWLIST: dict[tuple[str, str], str] = {
@@ -72,7 +77,56 @@ VULTURE_ALLOWLIST: dict[tuple[str, str], str] = {
         "the directives START_DIRECTIVES leaves out; test_systemd_unit.py checks that "
         "every directive build_unit_text writes is in exactly one set"
     ),
+    ("agent/protocol.py", "protocol"): (
+        "the protocol version field of hello and its reply: sent on the wire, and a "
+        "message with another version fails to parse"
+    ),
+    ("supervisor/agent_api.py", "allow_reuse_address"): "http.server reads it on bind",
+    ("supervisor/agent_api.py", "daemon_threads"): "ThreadingHTTPServer reads it per request",
+    ("supervisor/agent_api.py", "protocol_version"): "BaseHTTPRequestHandler reads it",
+    ("supervisor/agent_api.py", "close_connection"): "BaseHTTPRequestHandler reads it",
+    ("supervisor/agent_api.py", "do_GET"): "BaseHTTPRequestHandler dispatches GET to it",
+    ("supervisor/agent_api.py", "do_POST"): "BaseHTTPRequestHandler dispatches POST to it",
+    ("supervisor/agent_api.py", "log_message"): "overrides BaseHTTPRequestHandler's logging",
+    ("supervisor/agent_api.py", "version_string"): "overrides the Server header's value",
     # --- Dead; each names what removes it or decides its fate --------------
+    (
+        "agent/client.py",
+        "AgentClient",
+    ): "the worker agent's stack (ADR-0048) wires it in a later part",
+    (
+        "agent/keys.py",
+        "read_key_file",
+    ): "the worker agent's stack (ADR-0048) wires it in a later part",
+    ("agent/protocol.py", "commit"): "the worker agent's stack (ADR-0048) wires it in a later part",
+    (
+        "agent/protocol.py",
+        "free_slots",
+    ): "the worker agent's stack (ADR-0048) wires it in a later part",
+    (
+        "agent/protocol.py",
+        "stopped_by",
+    ): "the worker agent's stack (ADR-0048) wires it in a later part",
+    (
+        "supervisor/agent_api.py",
+        "start_agent_api",
+    ): "the worker agent's stack (ADR-0048) wires it in a later part",
+    (
+        "supervisor/leases.py",
+        "forget",
+    ): "the worker agent's stack (ADR-0048) wires it in a later part",
+    (
+        "supervisor/leases.py",
+        "next_event",
+    ): "the worker agent's stack (ADR-0048) wires it in a later part",
+    (
+        "supervisor/leases.py",
+        "request_stop",
+    ): "the worker agent's stack (ADR-0048) wires it in a later part",
+    (
+        "supervisor/leases.py",
+        "wait_taken",
+    ): "the worker agent's stack (ADR-0048) wires it in a later part",
 }
 """vulture findings that may stay, keyed by (path under the package, name)."""
 
