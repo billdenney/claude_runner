@@ -91,7 +91,8 @@ A working minimum:
 
 [hooks]
 # Pre-dispatch: create the worktree (or any other per-task setup).
-# Env vars exposed: $TASK_ID, $TASK_WORKING_DIR, $TASK_MODEL, $ATTEMPT, $SESSION_ID.
+# Env vars exposed: $TASK_ID, $TASK_WORKING_DIR, $TASK_SOURCE_WORKING_DIR, $TASK_MODEL,
+# $ATTEMPT, $SESSION_ID.
 # Leave blank if your tasks don't need a worktree.
 pre_dispatch_command  = ""
 pre_dispatch_timeout_s = 120

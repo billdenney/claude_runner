@@ -130,6 +130,14 @@ So a `strong` task goes to Opus on a native account while one is available, then
 to Opus through `agy`, then to Neon, then Carbon. Reordering rows is how the
 operator trades quality against throughput.
 
+A tier may set `order = "utilisation"` in place of the default `order = "rows"`.
+Step 2 is then dropped: inside a `backend_order` group every eligible account is
+ranked by step 3 alone, so the least-used account takes the task, whichever row it
+serves. Eligibility does not change, and each account still serves the first row
+it can. This suits a tier whose rows the operator holds to be of equal quality,
+where spreading the work over the quota pools matters more than a preference
+among them.
+
 ### 4. A resumed session stays on the model that started it
 
 A session is one conversation with one model. The task state records the backend,
@@ -188,6 +196,7 @@ the runner needs the endpoint, its provider (`on-premises`, ADR-0047 §4) and a 
 
 1. `[model_tiers.*]`, `Task.tier`, `Task.pin_model`, `[queue].model_as_tier`,
    `[queue].default_tier`, the row order, the session's model in the task state,
-   and the run record's fields, together with ADR-0047 §4's data rules.
+   and the run record's fields, together with ADR-0047 §4's data rules. Then a
+   tier's `order = "utilisation"` (§3).
 2. The `openai` backend for on-premises endpoints.
 3. A calibration command over run records, once ADR-0047's scorers exist.

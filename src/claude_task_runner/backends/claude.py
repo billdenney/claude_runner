@@ -428,6 +428,10 @@ class ClaudeBackend:
         """``claude`` has one quota per account."""
         return []
 
+    def workspace(self, task: Task, settings: Settings) -> Path | None:
+        """``claude`` runs in the task's own ``working_dir``."""
+        return None
+
     def capabilities(self, config_dir: str, settings: Settings) -> Capabilities:
         """Everything: the skills load from the account's own ``<config_dir>/skills``
         (``install-skills`` puts them there, the doctor checks) and the operator's

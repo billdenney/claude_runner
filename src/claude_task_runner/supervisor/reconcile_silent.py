@@ -1406,7 +1406,7 @@ def _maybe_refresh_from_filesystem(
         )
         return False
 
-    working_dir = task.working_dir
+    working_dir = state.in_its_workspace(task).working_dir
     if working_dir is None:
         # Research/analysis tasks intentionally run without a worktree
         # (mirror of the dispatcher's output-evidence gate). There's

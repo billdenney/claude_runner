@@ -502,7 +502,13 @@ class ModelTier(_StrictModel):
     rows: list[ModelTierRow] = Field(min_length=1)
     """In the operator's order of preference: within a ``[dispatch].backend_order``
     group, the earliest row an account can take now serves the task, and the
-    accounts of one row are ordered by utilisation, as without tiers."""
+    accounts of one row are ordered by utilisation, as without tiers. With
+    :attr:`order` ``"utilisation"`` the order of the rows does not rank accounts."""
+    order: Literal["rows", "utilisation"] = "rows"
+    """How the accounts that may serve the tier are ranked within a
+    ``[dispatch].backend_order`` group: ``"rows"`` by the row each serves, then by
+    utilisation; ``"utilisation"`` by utilisation alone, the least used first, across
+    the rows (ADR-0046 section 3). An account serves the first row it can either way."""
 
 
 class DataRule(_StrictModel):
@@ -1193,6 +1199,14 @@ class DispatchSettings(_StrictModel):
     a dispatch was turned back since the last pass, so a queue whose every
     candidate is turned back stops after this many. ``0`` waits for the
     next tick."""
+
+    force_dispatch_max_refiles: int = Field(default=3, ge=0)
+    """How many times in a row a forced dispatch's request is filed again
+    after its start was refused because the task's state changed under it
+    (ADR-0025): a pre-dispatch hook that writes its own task's state refuses
+    every start. Past this many the request is dropped with an ERROR, and the
+    operator forces it again once the cause is fixed. ``0`` never files it
+    again."""
 
 
 AGENT_KEY_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")

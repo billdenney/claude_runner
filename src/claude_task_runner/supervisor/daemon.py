@@ -60,6 +60,7 @@ from claude_task_runner.config.schema import (
     Settings,
     WorktreeReclaimSettings,
 )
+from claude_task_runner.queue import store as store_mod
 from claude_task_runner.runner import force_dispatch as fd_mod
 from claude_task_runner.runner import orchestrator as orch_mod
 from claude_task_runner.runner.account_dispatch import QueueCeiling
@@ -1368,6 +1369,15 @@ def start_daemon(
                         sorted(cr.task_id for cr in corrupt_results),
                     )
 
+            # A state lock file outlives a state file removed by hand, or a lock
+            # taken for a task with no state; nothing else removes it.
+            orphan_locks = store_mod.remove_orphan_state_locks(queue_dir)
+            if orphan_locks:
+                logger.info(
+                    "removed %d lock file(s) of state files that are gone: %s",
+                    len(orphan_locks),
+                    [lock.name for lock in orphan_locks],
+                )
             # The lease API (ADR-0048) starts before the recovery passes: it
             # reloads the leases on record, and the tasks agents still run on
             # them are followed, not reaped or demoted. ``snapshot`` is read at

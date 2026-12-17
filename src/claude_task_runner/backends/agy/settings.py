@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import re
 import shutil
+from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from claude_task_runner.config.paths import expand_task_path
+from claude_task_runner.config.paths import expand_task_path, render_task_template
 
 SKILL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 """A skill is one directory of the skills source, and ``agy`` loads one directory per skill
@@ -126,6 +127,26 @@ class AgySettings(_Strict):
     owned by the operator, outside every home, and readable but not writable by the
     ``agy`` user: the hook roots must be something the worker cannot change, so the
     default is not under ``~``, which the worker's user cannot enter."""
+    workspace_template: str = ""
+    """Where an ``agy`` worker runs each task, ``{task_id}`` substituted (for example
+    ``/srv/agy-work/{task_id}``), in place of the task's ``working_dir``: the hooks get
+    it as ``TASK_WORKING_DIR``, and the pre-dispatch hook makes the clone there. A
+    task's own ``working_dir`` is normally a worktree of the operator's repository,
+    which an ``agy`` worker may not run in. Empty: the task's ``working_dir``."""
+
+    @field_validator("workspace_template")
+    @classmethod
+    def _workspace_template_renders(cls, value: str) -> str:
+        """A template with another placeholder, or one that does not name an absolute
+        path, is refused when the settings load, not at its first dispatch."""
+        try:
+            rendered = workspace_for(value, "t")
+        except ValueError as exc:
+            raise ValueError(f"workspace_template: {exc}") from exc
+        if rendered is not None and not rendered.is_absolute():
+            raise ValueError(f"workspace_template: {value!r} is not an absolute path")
+        return value
+
     guard_python: str = "/usr/bin/python3"
     """The interpreter the hook runs the guard with, as the ``agy`` user: a system
     one, since that user cannot run the operator's own."""
@@ -207,6 +228,17 @@ class AgySettings(_Strict):
     def model_table(self) -> dict[str, AgyModelRow]:
         """The models a task may name: the defaults, then this table's rows."""
         return {**DEFAULT_MODELS, **self.models}
+
+
+def workspace_for(template: str, task_id: str) -> Path | None:
+    """``[backends.agy].workspace_template`` ``template`` for the task ``task_id``, with
+    a leading ``~`` expanded; ``None`` for an empty template. Raises
+    :class:`~claude_task_runner.config.paths.TaskTemplateError` or
+    :class:`~claude_task_runner.config.paths.TaskPathError` (both ``ValueError``)."""
+    rendered = render_task_template(template, task_id, "[backends.agy].workspace_template")
+    if rendered is None:
+        return None
+    return expand_task_path(rendered, "[backends.agy].workspace_template")
 
 
 def agy_settings(table: Any) -> AgySettings:

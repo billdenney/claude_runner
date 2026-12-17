@@ -29,7 +29,12 @@ from claude_task_runner.config.schema import (
     TaskCapsSettings,
 )
 from claude_task_runner.queue.schema import InputFingerprint, Task, TaskState
-from claude_task_runner.queue.store import load_state, queue_runtime_dir, state_path_for
+from claude_task_runner.queue.store import (
+    load_state,
+    queue_runtime_dir,
+    state_path_for,
+    write_state_atomic,
+)
 from claude_task_runner.runner import dispatcher as dispatcher_mod
 from claude_task_runner.runner.dispatcher import DispatchOutcome
 from claude_task_runner.runner.holds import CTIME_SLACK_NS, InputChange, input_change
@@ -222,6 +227,9 @@ def _plan() -> SpawnPlan:
 def _dispatch(
     queue_dir: Path, hook: str, state: TaskState | None = None, *, clock: Clock | None = None
 ) -> DispatchOutcome:
+    if state is not None:
+        # A dispatch is handed the state on disk, and starts only while it is still there.
+        write_state_atomic(state, state_path_for(queue_dir, state.task_id))
     return dispatcher_mod.dispatch(
         backend=ClaudeBackend(),
         task=_task(),

@@ -67,7 +67,7 @@ from claude_task_runner.runner.dispatcher import (
     _RunningWrites,
     _stderr_path_for_stdout_log,
     _UnstartableContext,
-    _write_dispatch_state,
+    _write_start_state,
 )
 from claude_task_runner.runner.session import SpawnPlan
 from claude_task_runner.runner.stream import StreamSummary
@@ -184,6 +184,9 @@ class _Attempt:
     stdout_log: Path
     account: str
     linux_user: str
+    source_working_dir: Path | None
+    """The task's own ``working_dir``, when ``task`` carries its backend's workspace in
+    its place (the post-dispatch hook's ``TASK_SOURCE_WORKING_DIR``)."""
 
 
 def dispatch_by_lease(
@@ -271,15 +274,25 @@ def dispatch_by_lease(
     )
     if isinstance(prepared, DispatchOutcome):
         return prepared
+    # The agent runs the worker where the dispatch puts it: the backend's workspace for
+    # the task (``[backends.agy].workspace_template``), else its working_dir.
+    task = prepared.task
 
     started_at = clock.now()
     running = _running_state(
-        state, started_at=started_at, pre_sha=prepared.pre_sha, backend=backend, ask=ask
+        state,
+        started_at=started_at,
+        pre_sha=prepared.pre_sha,
+        backend=backend,
+        ask=ask,
+        workspace=prepared.workspace,
     )
     stdout_log, _stderr_log = _attempt_log_paths(queue_dir, task.id, running.attempts)
     running = running.model_copy(update={"log_path": str(stdout_log)})
     state_path = state_path_for(queue_dir, task.id)
-    _write_dispatch_state(running, state_path, "its start")
+    # Refused (StartRefused, nothing written or offered) when another writer changed the
+    # state after the dispatch read it.
+    _write_start_state(state, running, state_path)
 
     writes = _RunningWrites(running, state_path, account=account)
     alive_monitor = _DispatcherAliveMonitor(
@@ -305,11 +318,13 @@ def dispatch_by_lease(
             table.offer(offer)
         except (LeaseBusy, LeaseError) as exc:
             alive_monitor.stop()
-            return _defer_unstartable(prepared.unstartable, str(exc))
+            return _defer_unstartable(prepared.unstartable, str(exc), on_disk=writes.state)
         if not table.wait_taken(task.id):
             alive_monitor.stop()
             return _defer_unstartable(
-                prepared.unstartable, f"no agent took the attempt on account {account}"
+                prepared.unstartable,
+                f"no agent took the attempt on account {account}",
+                on_disk=writes.state,
             )
         logger.info(
             "[dispatch] task_id=%s model=%s effort=%s attempt=%d on a lease of account %s",
@@ -329,6 +344,7 @@ def dispatch_by_lease(
             stdout_log=stdout_log,
             account=account,
             linux_user=linux_user,
+            source_working_dir=prepared.source_working_dir,
         )
         return _follow(
             table=table,
@@ -407,7 +423,8 @@ def follow_lease(
     stdout_log = Path(state.log_path)
     backlog, _end = _log_backlog(stdout_log)
     attempt = _Attempt(
-        task=task,
+        # Its worker runs where its attempt was started (TaskState.workspace).
+        task=state.in_its_workspace(task),
         plan=_ADOPT_PLAN,
         state=state,
         started_at=state.last_started_at,
@@ -416,6 +433,7 @@ def follow_lease(
         stdout_log=stdout_log,
         account=account,
         linux_user=linux_user,
+        source_working_dir=task.working_dir,
     )
     writes = _RunningWrites(state, state_path_for(queue_dir, task.id), account=account)
     alive_monitor = _DispatcherAliveMonitor(
@@ -603,6 +621,7 @@ def _follow_attempt(
         alive_monitor=alive_monitor,
         pushed=pushed,
         lease_end=lease_end,
+        source_working_dir=attempt.source_working_dir,
     )
     return outcome
 
