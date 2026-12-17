@@ -748,14 +748,17 @@ def _dispatch(queue_dir: Path, state: TaskState) -> TaskState:
 
 
 def test_every_write_of_a_dispatch_is_made_under_the_lock(
-    queue_dir: Path, sp: Path, monkeypatch: pytest.MonkeyPatch
+    queue_dir: Path, sp: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Six for this run: its start, its worker's pid, the alive monitor's
     first tick, the two running-state writes the stream's session and
     heartbeat bring, and its record."""
     seen = _spy(monkeypatch, dispatcher_mod, sp, "write_state_atomic", "load_state")
-    got = _dispatch(queue_dir, TaskState(task_id=_T))
+    with caplog.at_level(logging.WARNING, logger="claude_task_runner.runner.dispatcher"):
+        got = _dispatch(queue_dir, TaskState(task_id=_T))
     assert got.status == "completed"
+    # The pid write is checked against the start it follows: nothing changed in between.
+    assert _messages(caplog, logging.ERROR) == []
     assert seen[0] == ("load_state", True)  # the start's recheck
     assert [s for s in seen if s[0] == "write_state_atomic"] == [("write_state_atomic", True)] * 6
     assert load_state(sp) == got
