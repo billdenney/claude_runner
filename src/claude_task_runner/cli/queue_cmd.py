@@ -54,6 +54,7 @@ from claude_task_runner.cli._helpers import (
     styled,
 )
 from claude_task_runner.clock import RealClock
+from claude_task_runner.config.paths import TaskTemplateError, render_task_template
 from claude_task_runner.config.schema import Settings
 from claude_task_runner.queue.schema import DEFAULT_MODEL, Task, TaskHold, TaskState
 from claude_task_runner.queue.store import (
@@ -87,43 +88,6 @@ app = typer.Typer(no_args_is_help=True, rich_markup_mode=None)
 _ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 """Allowed task-ID characters. Restrictive so the id can be safely used
 as a filename without shell-escaping concerns."""
-
-
-class WorkingDirTemplateError(ValueError):
-    """A ``[queue].working_dir_template`` substitution failed.
-
-    Raised when the template references a placeholder other than
-    ``{task_id}`` — e.g. a typo like ``{taskid}``, or a stray
-    ``{queue_dir}`` left over from a future extension. Surfacing the
-    error at template-application time (not at config load) keeps the
-    schema permissive while still failing fast when an operator runs
-    ``queue add``.
-    """
-
-
-def _apply_working_dir_template(template: str, task_id: str) -> Path | None:
-    """Substitute ``{task_id}`` in ``template`` and return a :class:`Path`.
-
-    Empty / whitespace-only template → ``None`` (caller should treat as
-    "no template configured" and leave ``working_dir`` null). Unknown
-    placeholders raise :class:`WorkingDirTemplateError`.
-    """
-    stripped = template.strip()
-    if not stripped:
-        return None
-    try:
-        rendered = stripped.format(task_id=task_id)
-    except KeyError as exc:
-        # str.format raises KeyError on the missing placeholder name.
-        raise WorkingDirTemplateError(
-            f"[queue].working_dir_template={template!r} references unknown "
-            f"placeholder {exc.args[0]!r}; only {{task_id}} is supported"
-        ) from exc
-    except (IndexError, ValueError) as exc:
-        raise WorkingDirTemplateError(
-            f"[queue].working_dir_template={template!r} is not a valid format string: {exc}"
-        ) from exc
-    return Path(rendered)
 
 
 def _safe_load_state(path: Path) -> dict[str, object] | None:
@@ -1089,10 +1053,10 @@ def add_task(
         resolved_working_dir = working_dir
     else:
         try:
-            resolved_working_dir = _apply_working_dir_template(
-                settings.queue.working_dir_template, task_id
+            resolved_working_dir = render_task_template(
+                settings.queue.working_dir_template, task_id, "[queue].working_dir_template"
             )
-        except WorkingDirTemplateError as exc:
+        except TaskTemplateError as exc:
             console.print(literal(exc, style="bold red"))
             raise typer.Exit(code=2) from exc
 
@@ -1208,8 +1172,8 @@ def backfill_working_dir(
             )
             continue
         try:
-            new_dir = _apply_working_dir_template(template, task.id)
-        except WorkingDirTemplateError as exc:
+            new_dir = render_task_template(template, task.id, "[queue].working_dir_template")
+        except TaskTemplateError as exc:
             errors.append({"id": task.id, "path": str(path), "error": str(exc)})
             continue
         if new_dir is None:
