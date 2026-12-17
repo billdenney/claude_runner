@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import json
 import logging
 import os
 import tempfile
@@ -410,6 +411,27 @@ def write_state_atomic(state: TaskState, path: Path) -> None:
         suffix=".tmp",
     ) as tmp:
         yaml.safe_dump(payload, tmp, sort_keys=False, default_flow_style=False)
+        tmp.flush()
+        os.fsync(tmp.fileno())
+        tmp_path = Path(tmp.name)
+    os.replace(tmp_path, path)
+
+
+def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    """Write ``payload`` as JSON via tempfile + ``os.replace``, as
+    :func:`write_state_atomic` writes YAML. ``path``'s parent must exist."""
+    parent = path.parent
+    if not parent.exists():
+        raise QueueIOError(f"parent dir does not exist: {parent}")
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        dir=parent,
+        delete=False,
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    ) as tmp:
+        json.dump(payload, tmp, indent=2, sort_keys=False, default=str)
         tmp.flush()
         os.fsync(tmp.fileno())
         tmp_path = Path(tmp.name)
