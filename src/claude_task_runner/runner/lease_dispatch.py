@@ -34,7 +34,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, TYPE_CHECKING, Any
 
 from claude_task_runner.agent.protocol import PushRequest, RenewStatus, ResultRequest
 from claude_task_runner.backends.base import Backend, ModelResolution
@@ -52,6 +52,7 @@ from claude_task_runner.runner import dispatcher as dispatcher_mod
 from claude_task_runner.runner.dispatcher import (
     _ADOPT_PLAN,
     DispatchOutcome,
+    _ask,
     _attempt_log_paths,
     _CapKill,
     _defer_unstartable,
@@ -79,6 +80,9 @@ from claude_task_runner.supervisor.leases import (
     Offer,
     Phase,
 )
+
+if TYPE_CHECKING:
+    from claude_task_runner.backends.routing import Serving
 
 logger = logging.getLogger(__name__)
 
@@ -201,8 +205,13 @@ def dispatch_by_lease(
     backend: Backend,
     backend_settings: Settings | None,
     resolution: ModelResolution | None = None,
+    asked: Serving | None = None,
 ) -> DispatchOutcome:
     """Run one attempt of ``task`` on the lease of the agent that serves ``account``.
+
+    ``asked`` and ``resolution`` are as :func:`runner.dispatcher.dispatch` takes them:
+    the attempt asks for the tier's row, else the task's own model, and its running
+    state, run record and session record what it asked for.
 
     Writes the running state with the attempt's stdout log and no pid, offers the
     attempt, and follows its lease to the end (see the module docstring). The task is
@@ -217,7 +226,6 @@ def dispatch_by_lease(
     not recorded, and one reloaded is dropped). The reapers then recover it as an attempt
     whose worker never started, and that attempt counts.
     """
-    resolution = resolution if resolution is not None else ModelResolution(task.model, task.effort)
     early = (
         f"account {account} has no linux_user: an agent runs its workers as that user"
         if not linux_user
@@ -240,6 +248,7 @@ def dispatch_by_lease(
             early,
         )
     assert linux_user is not None and task.working_dir is not None
+    ask = _ask(task, asked, resolution, backend)
     prepared = _prepare_attempt(
         task=task,
         state=state,
@@ -256,15 +265,16 @@ def dispatch_by_lease(
         persist_state=True,
         backend=backend,
         backend_settings=backend_settings,
-        resolution=resolution,
+        resolution=ask.resolution,
         for_agent=True,
+        model=ask.model,
     )
     if isinstance(prepared, DispatchOutcome):
         return prepared
 
     started_at = clock.now()
     running = _running_state(
-        state, started_at=started_at, pre_sha=prepared.pre_sha, backend=backend
+        state, started_at=started_at, pre_sha=prepared.pre_sha, backend=backend, ask=ask
     )
     stdout_log, _stderr_log = _attempt_log_paths(queue_dir, task.id, running.attempts)
     running = running.model_copy(update={"log_path": str(stdout_log)})
@@ -304,8 +314,8 @@ def dispatch_by_lease(
         logger.info(
             "[dispatch] task_id=%s model=%s effort=%s attempt=%d on a lease of account %s",
             task.id,
-            task.model,
-            task.effort,
+            ask.model,
+            ask.effort,
             running.attempts,
             account,
         )

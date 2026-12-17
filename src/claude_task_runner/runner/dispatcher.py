@@ -64,7 +64,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
-from typing import IO, Any, TypeVar
+from typing import IO, TYPE_CHECKING, Any, TypeVar
 
 from claude_task_runner import process_signals
 from claude_task_runner.backends.base import (
@@ -94,6 +94,7 @@ from claude_task_runner.config.schema import (
 from claude_task_runner.file_mtime import file_mtime_utc
 from claude_task_runner.once import first_time
 from claude_task_runner.queue.schema import (
+    DEFAULT_MODEL,
     RunRecord,
     Task,
     TaskState,
@@ -124,6 +125,9 @@ from claude_task_runner.runner.stream import (
     parse_lines,
 )
 from claude_task_runner.supervisor import account_pause as account_pause_mod
+
+if TYPE_CHECKING:
+    from claude_task_runner.backends.routing import Serving
 
 ParseLines = Callable[..., Iterator[Any]]
 """``Backend.parse_lines``: ``(lines, *, summary) -> events``."""
@@ -2097,6 +2101,7 @@ def _run_post_dispatch_hook(
     backend: str,
     account: str | None,
     linux_user: str | None,
+    model: str | None,
 ) -> None:
     """Run the post-dispatch hook, best-effort: log a failure, never raise.
 
@@ -2114,6 +2119,7 @@ def _run_post_dispatch_hook(
             backend=backend,
             account=account,
             linux_user=linux_user,
+            model=model,
         )
     except (hooks_mod.HookError, OSError, ValueError) as exc:
         logger.warning("post-dispatch hook for %s could not run: %s", task.id, exc)
@@ -2385,6 +2391,7 @@ def _prepare_attempt(
     backend_settings: Settings | None,
     resolution: ModelResolution,
     for_agent: bool,
+    model: str,
 ) -> _Prepared | DispatchOutcome:
     """Everything before a worker starts: the account's checks, the pre-dispatch hook
     and its verdict, the HEAD snapshot and the worker's command line.
@@ -2392,22 +2399,13 @@ def _prepare_attempt(
     Returns the outcome to record instead when the attempt does not start (the hook
     turned it back or failed, or the worker cannot be started). ``for_agent`` builds the
     command line an agent runs as the account's user itself (ADR-0048): no ``sudo``
-    prefix, and only an environment that may be shown (:func:`_agent_env`).
+    prefix, and only an environment that may be shown (:func:`_agent_env`). ``model``
+    is the model the attempt asks for (:func:`_ask`), which the hook is told.
     """
     # A worker that cannot be started parks the task (_defer_unstartable):
     # the checks run before the ``running`` write below, and a process that
     # fails to start after it replaces that write, so no task is left
     # ``running`` with no worker.
-    if (resolution.model, resolution.effort) != (task.model, task.effort):
-        logger.info(
-            "task %s: the %s backend serves model %r at effort %r as model %r at effort %r",
-            task.id,
-            backend.name,
-            task.model,
-            task.effort,
-            resolution.model,
-            resolution.effort,
-        )
     unstartable = _UnstartableContext(
         task=task,
         state=state,
@@ -2454,6 +2452,7 @@ def _prepare_attempt(
         backend=backend.name,
         account=account,
         linux_user=linux_user,
+        model=model,
     )
     # The hook's exit code says what it asks for (runner.hooks, ADR-0026 and
     # ADR-0042). A wait, an input hold and a review hold park the task
@@ -2626,6 +2625,8 @@ def _finish_attempt(
         git_user=git_user,
         clock=clock,
         pushed=pushed,
+        # Every attempt recorded here started a worker, its own or an agent's.
+        started=True,
     )
 
     if has_open_sidecar:
@@ -2660,6 +2661,8 @@ def _finish_attempt(
         backend=backend.name,
         account=account,
         linux_user=linux_user,
+        # What the attempt asked for, which its running state holds.
+        model=new_state.model,
     )
 
     return DispatchOutcome(
@@ -2669,11 +2672,56 @@ def _finish_attempt(
     )
 
 
+@dataclass(frozen=True)
+class _Ask:
+    """What an attempt asks its backend for (ADR-0046): the tier, if any, and the model
+    and effort, and how the backend serves them (``resolution``)."""
+
+    tier: str | None
+    model: str
+    effort: str
+    resolution: ModelResolution
+
+
+def _ask(
+    task: Task, asked: Serving | None, resolution: ModelResolution | None, backend: Backend
+) -> _Ask:
+    """The attempt's ask: what ``asked`` (the row that serves the task's tier) asks for,
+    else the task's own model (or the default) and effort. ``resolution`` defaults to the
+    ask itself. Both differences, a tier served by a model and a backend serving a model
+    as another, are logged."""
+    if asked is not None:
+        tier, model, effort = asked.tier, asked.ask.model, asked.ask.effort
+    else:
+        tier, model, effort = None, task.model or DEFAULT_MODEL, task.effort
+    resolution = resolution if resolution is not None else ModelResolution(model, effort)
+    if tier is not None:
+        logger.info(
+            "task %s: tier %r is served by model %r at effort %r on the %s backend",
+            task.id,
+            tier,
+            model,
+            effort,
+            backend.name,
+        )
+    if (resolution.model, resolution.effort) != (model, effort):
+        logger.info(
+            "task %s: the %s backend serves model %r at effort %r as model %r at effort %r",
+            task.id,
+            backend.name,
+            model,
+            effort,
+            resolution.model,
+            resolution.effort,
+        )
+    return _Ask(tier, model, effort, resolution)
+
+
 def _running_state(
-    state: TaskState, *, started_at: datetime, pre_sha: str | None, backend: Backend
+    state: TaskState, *, started_at: datetime, pre_sha: str | None, backend: Backend, ask: _Ask
 ) -> TaskState:
     """``state`` as an attempt starting at ``started_at`` writes it: ``running``, one
-    more attempt, and no worker or log on record yet."""
+    more attempt, what it asks for, and no worker or log on record yet."""
     return state.model_copy(
         update={
             "status": "running",
@@ -2683,6 +2731,11 @@ def _running_state(
             # What reads this worker's stream if the supervisor restarts. Only a
             # backend other than claude is written (``queue.schema.TaskState.backend``).
             "backend": None if backend.name == "claude" else backend.name,
+            # What the attempt asked the backend for, copied into its run record and,
+            # when it makes a session, into the session's (ADR-0046 section 4).
+            "tier": ask.tier,
+            "model": ask.model,
+            "effort": ask.effort,
             # A state demoted at a restart keeps its old worker's pid and
             # log. Until this attempt's own are recorded, the state must not
             # point at that worker.
@@ -2723,11 +2776,16 @@ def dispatch(
     backend: Backend,
     backend_settings: Settings | None = None,
     resolution: ModelResolution | None = None,
+    asked: Serving | None = None,
 ) -> DispatchOutcome:
     """Run one attempt for ``task`` and return the resulting state delta.
 
     ``backend_settings`` is the merged settings, for a backend whose argv depends
     on its own table or model rows; ``claude`` ignores it.
+
+    ``asked`` is what the account serves of the task's request (ADR-0046): the tier and
+    the row's model and effort, recorded on the state and the run. ``None``: the task's
+    own model (or :data:`queue.schema.DEFAULT_MODEL`) and effort.
 
     ``backend`` is the agent CLI the account runs (ADR-0045). ``resolution`` is how that
     backend serves the task's (model, effort)
@@ -2789,7 +2847,8 @@ def dispatch(
     after its loop failed, with its ``why``, so the supervisor reports it as
     it reports its other parks.
     """
-    resolution = resolution if resolution is not None else ModelResolution(task.model, task.effort)
+    ask = _ask(task, asked, resolution, backend)
+    resolution = ask.resolution
     prepared = _prepare_attempt(
         task=task,
         state=state,
@@ -2808,6 +2867,7 @@ def dispatch(
         backend_settings=backend_settings,
         resolution=resolution,
         for_agent=False,
+        model=ask.model,
     )
     if isinstance(prepared, DispatchOutcome):
         return prepared
@@ -2816,15 +2876,17 @@ def dispatch(
     unstartable = prepared.unstartable
 
     started_at = clock.now()
-    new_state = _running_state(state, started_at=started_at, pre_sha=pre_sha, backend=backend)
+    new_state = _running_state(
+        state, started_at=started_at, pre_sha=pre_sha, backend=backend, ask=ask
+    )
     if persist_state:
         _write_dispatch_state(new_state, state_path_for(queue_dir, task.id), "its start")
 
     logger.info(
         "[dispatch] task_id=%s model=%s effort=%s attempt=%d add_dirs=%s",
         task.id,
-        task.model,
-        task.effort,
+        ask.model,
+        ask.effort,
         new_state.attempts,
         _truncate_paths_for_log(resolved_add_dirs),
     )
@@ -3558,12 +3620,13 @@ class _RunningWrites:
         with self._lock:
             if session_id == self.state.session_id:
                 return  # a resumed session, already on record
-            # A new session is hosted on the account it runs on (ADR-0024), as
+            # A new session is hosted on the account it runs on (ADR-0024), and
+            # keeps the backend, model and effort that made it (ADR-0046), as
             # _finalize_state records it at the end.
             self.state = _write_running(
                 self.state,
                 self._state_path,
-                {"session_id": session_id, "session_account": self._account},
+                _new_session_fields(self.state, session_id, self._account),
             )
 
 
@@ -3846,6 +3909,7 @@ def _finalize_adopted(
         backend=backend.name,
         account=account,
         linux_user=linux_user,
+        model=prior.model,
     )
 
     return DispatchOutcome(
@@ -3901,6 +3965,21 @@ synthesised ``killed_by_cap`` / ``process_exit_nonzero`` /
 (ADR-0020 evidence gate) / ``dispatch_loop_error``."""
 
 
+def _new_session_fields(
+    running: TaskState, session_id: str, account: str | None
+) -> dict[str, object]:
+    """The state fields that record a new session ``session_id`` made by the worker
+    ``running`` records, on ``account``: its host account (ADR-0024) and the backend,
+    model and effort that made it (ADR-0046 section 4)."""
+    return {
+        "session_id": session_id,
+        "session_account": account,
+        "session_backend": running.backend or "claude",
+        "session_model": running.model,
+        "session_effort": running.effort,
+    }
+
+
 def _count_trailing_failures(runs: list[RunRecord]) -> int:
     """Count consecutive failure RunRecords at the tail of ``runs``.
 
@@ -3937,9 +4016,13 @@ def _finalize_state(
     git_user: str | None = None,
     clock: Clock | None = None,
     pushed: str | None = None,
+    started: bool | None = None,
 ) -> tuple[TaskState, RunRecord]:
     """Apply a RunRecord to a TaskState, returning the post-attempt state
     and the (possibly amended) RunRecord.
+
+    ``started`` says whether the attempt started a worker; ``None`` takes it from the
+    run's pid. A worker an agent ran on a lease has no pid, so its finalize says so.
 
     When ``settings_failure_classifier`` is supplied AND consecutive
     failures (including this one) reach the configured
@@ -4080,6 +4163,20 @@ def _finalize_state(
                 clock=clock,
             )
 
+    # The run record of an attempt that started a worker names what it asked for
+    # (ADR-0046 section 4), which the ``running`` write put on the state. A pre-dispatch
+    # hook failure started none, and ``prior`` then holds an earlier attempt's.
+    if started is None:
+        started = run.pid is not None
+    if run.model is None and started and prior.model is not None:
+        run = run.model_copy(
+            update={
+                "tier": prior.tier,
+                "backend": prior.backend or "claude",
+                "model": prior.model,
+                "effort": prior.effort,
+            }
+        )
     new_runs = [*prior.runs, run]
 
     # Trip the circuit breaker on consecutive failures so we don't
@@ -4111,17 +4208,35 @@ def _finalize_state(
     # (cold start that failed before SystemInitEvent), session_account
     # stays None — there's no session to be affined to.
     if new_session_id is None:
-        new_session_account: str | None = None
+        session_fields: dict[str, object] = dict.fromkeys(TaskState.SESSION_FIELDS)
     elif summary.session_id and summary.session_id != prior.session_id:
-        new_session_account = run.account
+        session_fields = _new_session_fields(prior, new_session_id, run.account)
+        del session_fields["session_id"]
     else:
-        new_session_account = prior.session_account or run.account
+        session_fields = {
+            "session_account": prior.session_account or run.account,
+            "session_backend": prior.session_backend,
+            "session_model": prior.session_model,
+            "session_effort": prior.session_effort,
+        }
+        if (
+            prior.session_model is None
+            and summary.session_id is not None
+            and summary.session_id == prior.session_id
+        ):
+            # The worker resumed a session made before the runner recorded what made
+            # it; the run that resumed it ran on the same model, so record that.
+            session_fields.update(
+                session_backend=prior.backend or "claude",
+                session_model=prior.model,
+                session_effort=prior.effort,
+            )
 
     new_state = prior.model_copy(
         update={
             "status": new_status,
             "session_id": new_session_id,
-            "session_account": new_session_account,
+            **session_fields,
             "resume_attempts": new_resume_attempts,
             "last_finished_at": run.finished_at,
             "last_heartbeat_at": run.finished_at,

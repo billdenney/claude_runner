@@ -68,6 +68,7 @@ from claude_task_runner.supervisor.states import (
     SupervisorState,
 )
 
+from ._routing_settings import ROUTING
 from ._worker_probe_stubs import fake_proc
 
 _NOW = datetime(2026, 10, 16, 14, 0, tzinfo=UTC)
@@ -118,6 +119,7 @@ def _settings() -> Any:
         agent_of=lambda _account: None,
         session=SimpleNamespace(),
         effort_levels=load_defaults()["effort_levels"],
+        **ROUTING,
         hooks=SimpleNamespace(),
         failure_classifier=None,
         backends={},

@@ -37,6 +37,7 @@ from claude_task_runner.runner.holds import input_hold, released, review_hold
 from claude_task_runner.runner.orchestrator import _dispatch_one_safely, _eligible_candidates
 
 from ._mixed_queue import add_task, forbid_selector_writes
+from ._routing_settings import ROUTING
 
 NOW = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
 EFFORT_LEVELS = load_defaults()["effort_levels"]
@@ -305,6 +306,7 @@ def test_a_task_with_no_state_is_not_held(queue_dir: Path) -> None:
 def _settings() -> Any:
     return SimpleNamespace(
         effort_levels=EFFORT_LEVELS,
+        **ROUTING,
         session=SimpleNamespace(max_resume_attempts=0),
         task_caps=SimpleNamespace(),
         agent_of=lambda _account: None,

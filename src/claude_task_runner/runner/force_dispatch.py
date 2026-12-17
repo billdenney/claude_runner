@@ -56,10 +56,12 @@ from typing import TYPE_CHECKING
 from claude_task_runner.backends.base import Refusal
 from claude_task_runner.backends.registry import BackendLoadError
 from claude_task_runner.backends.routing import (
+    SessionRun,
     account_filters,
     backend_of,
-    capability_refusal,
-    model_refusal,
+    backend_serving,
+    is_effort_refusal,
+    request_refusal,
 )
 from claude_task_runner.config.loader import AccountResolution, resolve_accounts
 from claude_task_runner.queue.schema import Task, TaskState
@@ -332,6 +334,7 @@ def _pick_account(
     resolution: AccountResolution,
     in_flight: Sequence[InFlightRecord] = (),
     settings: Settings | None = None,
+    session: SessionRun | None = None,
 ) -> _AccountPick:
     """Session affinity, then ``task.account`` pinning, then a free account.
 
@@ -359,7 +362,9 @@ def _pick_account(
     """
     by_name = {acct.name: acct for acct in resolution.accounts}
     broken = {b.name: b for b in resolution.broken}
-    serves, rank = account_filters(task, settings) if settings is not None else (None, None)
+    serves, rank = (
+        account_filters(task, settings, session=session) if settings is not None else (None, None)
+    )
     if serves is not None:
         # The account the request is bound to: the session's host account, whose session
         # only it can resume, else the task's pin. A pin is ignored while an affinity holds
@@ -531,13 +536,13 @@ def tick_consume(
         # the request like the readiness branch below; the selector parks the
         # task as `deferred` with the same message, and un-parks it once the
         # task or [effort_levels] is fixed.
-        refusal = model_refusal(task.model, task.effort, settings)
+        refusal = request_refusal(task, settings)
         if refusal is not None:
             logger.warning(
-                "force-dispatch %s: invalid effort (%s); dropping request — "
+                "force-dispatch %s: %s; dropping request — "
                 "force overrides the throttle, not the task's configuration",
                 task.id,
-                refusal.detail,
+                f"invalid effort ({refusal.detail})" if is_effort_refusal(refusal) else refusal,
             )
             consume_request(queue_dir, task.id)
             continue
@@ -599,7 +604,9 @@ def tick_consume(
         #   does not load, say) takes none, forced or not (ADR-0035): a
         #   request bound to one waits.
         affined = state.session_host_account() if state is not None else None
-        pick = _pick_account(task, affined, resolution, in_flight, settings)
+        pick = _pick_account(
+            task, affined, resolution, in_flight, settings, session=SessionRun.of(state)
+        )
         if pick.account is None:
             if pick.drop:
                 logger.warning("force-dispatch %s: %s; dropping request", task.id, pick.reason)
@@ -732,9 +739,11 @@ def dispatch_synchronously(
 
     # ADR-0010, same reasoning as tick_consume: force overrides the throttle,
     # not a (model, effort) pair no account's backend serves.
-    refusal = model_refusal(task.model, task.effort, settings)
+    refusal = request_refusal(task, settings)
     if refusal is not None:
-        raise ForceDispatchError(f"task {task.id} has an invalid effort: {refusal.detail}")
+        if is_effort_refusal(refusal):
+            raise ForceDispatchError(f"task {task.id} has an invalid effort: {refusal.detail}")
+        raise ForceDispatchError(f"task {task.id}: {refusal}")
 
     # ADR-0030, same reasoning as tick_consume: force overrides the throttle,
     # not a missing input. Raising (rather than dispatching into a guaranteed
@@ -750,8 +759,13 @@ def dispatch_synchronously(
     # both are set. A session opened on account X is invisible to
     # claude running with account Y's CLAUDE_CONFIG_DIR, so this is
     # a correctness gate, not a policy choice.
+    session = SessionRun.of(state)
     pick = _pick_account(
-        task, state.session_host_account(), resolve_accounts(settings), settings=settings
+        task,
+        state.session_host_account(),
+        resolve_accounts(settings),
+        settings=settings,
+        session=session,
     )
     if pick.account is None:
         raise ForceDispatchError(f"task {task.id}: {pick.reason}")
@@ -765,12 +779,16 @@ def dispatch_synchronously(
         # The caller's executable is ``[claude].executable`` (or a test's shim);
         # another backend is started from its own settings.
         claude_executable = backend.default_executable(settings)
-    served = backend.resolve_model(task.model, task.effort, settings)
+    served = backend_serving(
+        task,
+        backend,
+        settings,
+        pool=picked.pool,
+        config_dir=picked.config_dir,
+        session=session if session is not None and session.account == picked.name else None,
+    )
     if isinstance(served, Refusal):
         raise ForceDispatchError(f"task {task.id}: {served}")
-    missing = capability_refusal(backend, task, picked.config_dir, settings)
-    if missing is not None:
-        raise ForceDispatchError(f"task {task.id}: {missing}")
 
     try:
         plan = plan_next_spawn(
@@ -801,6 +819,7 @@ def dispatch_synchronously(
         account=picked.name,
         backend=backend,
         backend_settings=settings,
-        resolution=served,
+        resolution=served.resolution,
+        asked=served,
     )
     return outcome.new_state

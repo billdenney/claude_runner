@@ -68,6 +68,18 @@ class RefusalCode(StrEnum):
     """The task sets a field that has no meaning for the backend. It is refused,
     never ignored."""
 
+    TIER_UNDEFINED = "tier_undefined"
+    """The task asks for a tier (its own, ``[queue].model_as_tier``'s or
+    ``[queue].default_tier``) that no ``[model_tiers.<name>]`` defines (ADR-0046)."""
+
+    TIER_UNSERVED = "tier_unserved"
+    """The task's tier is defined, but no row of it names a backend of a configured
+    account that serves the row's (model, effort) on the row's quota pool."""
+
+    DATA_RULE_REFUSED = "data_rule_refused"
+    """A data rule that governs the task does not allow the account's provider
+    (ADR-0047 section 4)."""
+
 
 @dataclass(frozen=True)
 class Refusal:
@@ -142,8 +154,9 @@ class Backend(Protocol):
     name: ClassVar[str]
     """The name accounts use in ``[[accounts]].backend``."""
     data_egress: ClassVar[str]
-    """Who receives the prompts and the files the worker reads, for the operator's
-    ``account list``: ``"anthropic"``, ``"google"``."""
+    """The backend's provider: who receives the prompts and the files the worker
+    reads, whatever model it serves (``"anthropic"``, ``"google"``). Data rules allow
+    or refuse an account by it (ADR-0047 section 4), and ``account list`` shows it."""
     requires_linux_user: ClassVar[bool]
     """Whether a worker must run as its own Linux user, through ``sudo -n -u``. A backend
     whose guard is a hook the worker's own user runs (``agy``) is a request, not a

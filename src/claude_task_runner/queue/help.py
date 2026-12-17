@@ -140,6 +140,9 @@ _EXAMPLES: dict[str, Any] = {
         "must come from the source on disk."
     ),
     "working_dir": "/abs/path/to/worktree",
+    "model": "claude-opus-5-5",
+    "tier": "strong",
+    "data_rules": ["licensed-pdf"],
     "allowed_tools": ["Read", "Edit", "Write", "Bash", "Grep", "Glob", "WebFetch"],
     "account": "personal",
     "max_tokens_override": 2000000,

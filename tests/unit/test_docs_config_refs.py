@@ -99,7 +99,9 @@ _SPAN_REF = re.compile(r"^\[\[?([a-z_][\w.<>]*?)(?:\.\*)?\]?\](?:\.([a-z_][\w.<>
 `[dispatch_pct.<band>]`."""
 
 _FENCE = re.compile(r"^```+\s*([a-zA-Z0-9_-]*)\s*$")
-_TOML_TABLE = re.compile(r"^\[\[?([a-z_][\w.<>]*)\]?\]$")
+_TOML_TABLE = re.compile(r"^\[\[?([a-z_][\w.<>-]*)\]?\]$")
+"""A TOML table header. A segment may hold ``-``: operator-chosen keys such as
+model ids (``[backends.agy.models.claude-opus-5-5]``) and rule names do."""
 _TOML_KEY = re.compile(r"^([a-z_][\w]*)\s*=")
 
 AGENT_FILE_MARKER = "# agent.toml"
@@ -122,6 +124,10 @@ def _matches(annotation: Any, segments: tuple[str, ...]) -> bool:
         return True
     head, rest = segments[0], segments[1:]
     if _PLACEHOLDER.match(head):
+        return True
+    if annotation is Any:
+        # A free-form value (a backend's own table, ``backends: dict[str, Any]``):
+        # the settings model does not say what is under it.
         return True
 
     origin = get_origin(annotation)
@@ -188,6 +194,12 @@ def _iter_doc_refs(text: str) -> list[tuple[int, str]]:
             if table_match is not None:
                 toml_table = table_match.group(1)
                 refs[(lineno, prefix + toml_table)] = None
+                continue
+            if stripped.startswith("["):
+                # A header the pattern cannot read (a quoted key, as in a
+                # pyproject.toml snippet) starts a table whose keys are not
+                # credited to the table before it.
+                toml_table = ""
                 continue
             key = _TOML_KEY.match(stripped)
             if key is not None and toml_table:
@@ -265,6 +277,11 @@ class TestSchemaWalker:
         # effort_levels is dict[str, list[str]]: the model name is the key.
         assert _is_known("effort_levels.claude-opus-5-5")
 
+    def test_a_segment_under_a_free_form_table_is_known(self) -> None:
+        # backends is dict[str, Any]: a backend reads its own table.
+        assert _is_known("backends.agy.models.claude-opus-5-5.effort_map")
+        assert not _is_known("model_tiers.strong.nope")
+
     def test_placeholder_segment_terminates(self) -> None:
         # dispatch_pct is a model, not a dict: only the placeholder rule
         # lets "<band>" through.
@@ -314,6 +331,18 @@ class TestDocRefExtraction:
         ]
         block = "```toml\n[plans.<tier>]\nweekly_tokens = 1\n```"
         assert _iter_doc_refs(block) == [(2, "plans.<tier>"), (3, "plans.<tier>.weekly_tokens")]
+
+    def test_extracts_a_table_with_a_hyphenated_name(self) -> None:
+        text = "```toml\n[queue]\n[data_rules.licensed-pdf]\nproviders = []\n```\n"
+        assert _iter_doc_refs(text) == [
+            (2, "queue"),
+            (3, "data_rules.licensed-pdf"),
+            (4, "data_rules.licensed-pdf.providers"),
+        ]
+
+    def test_an_unreadable_header_credits_its_keys_to_no_table(self) -> None:
+        text = '```toml\n[queue]\n[project.entry-points."x.y"]\nrecording = "m:B"\n```\n'
+        assert _iter_doc_refs(text) == [(2, "queue")]
 
     def test_extracts_an_array_of_tables(self) -> None:
         assert _iter_doc_refs("one `[[accounts]]` block per login") == [(1, "accounts")]

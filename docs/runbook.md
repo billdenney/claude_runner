@@ -778,6 +778,9 @@ supervisor):
 
    means a native `claude` account takes a task while one can, and an `agy` account
    when they are throttled, paused, at capacity or unread.
+   A task's prompt goes to `agy` (provider `google`) only when a data rule allows it:
+   with no `[queue].default_data_rule` a task may go to `anthropic` only. See "Model
+   tiers and data rules" below.
 11. Run `claude-task-runner doctor`: it checks the binary (and that the user can run it),
     that every model row is one `agy models` lists, that the guard passes its self-test
     (one harmless command allowed, one forbidden command denied), and `agy_isolation`:
@@ -797,6 +800,7 @@ why an account was not used for a task:
 | `model_unsupported` | No row names the model, or the model draws on the other quota pool. | Add a `[backends.agy.models.<name>]` row. |
 | `capability_missing` | The task needs `git_guard` or `skills` (the default is both) and the account cannot give it: no `git_guard` set, a guard that fails its self-test, or a skill missing from `skills_source`. | Fix what the reason names, or set `needs_capabilities: []` in a task that needs neither. |
 | `unsupported_task_field` | The task sets `allowed_tools`, which names Claude Code tools. | Remove it for `agy`; the task still runs on `claude`. |
+| `data_rule_refused` | A data rule on the task (or the queue's default) does not allow the account's provider, or no rule is set and the provider is not `anthropic`. | Name a rule that allows it, or leave the task where it may go. |
 
 **Pinning.** `account: work-agy.3p` in a task pins it to that pool's account.
 
@@ -965,6 +969,85 @@ without the API, and the reapers leave that task alone.
 list-units 'ctr-worker-<id>-*'` as the worker's user, as above) and stop it if it does.
 Then stop the supervisor, move the file out of the `leases` directory, and start the
 supervisor again.
+
+## Model tiers and data rules
+
+A task can ask for a level of model instead of one model, so that any model of that
+level on any backend may serve it (ADR-0046). A data rule says which providers may see a
+task's prompt (ADR-0047 section 4). The runner ships no tiers and no rules: both are the
+queue's `claude_runner.toml`.
+
+```toml
+[model_tiers.strong]
+rows = [{ backend = "claude", model = "claude-opus-5-5" },
+        { backend = "agy",    model = "claude-opus-5-5" },
+        { backend = "agy",    model = "gemini-4-neon" }]
+
+[model_tiers.standard]
+rows = [{ backend = "claude", model = "claude-sonnet-5-5" },
+        { backend = "agy",    model = "gemini-4-hydrogen", effort = { high = "xhigh" } }]
+
+[data_rules.licensed-pdf]
+providers = ["anthropic", "google"]
+
+[queue]
+model_as_tier = { "claude-opus-5-5" = "strong", "claude-sonnet-5-5" = "standard" }
+default_data_rule = "licensed-pdf"
+```
+
+**Which row serves.** Accounts are grouped by `[dispatch].backend_order`; within a
+group the earliest row with an account that can take the task now wins, and among the
+accounts of one row the least utilised. So the `strong` task above runs Opus on a native
+account while one can, then Opus through `agy`, then Neon. Reorder the rows to trade
+quality against throughput. A row's `effort` table maps the task's effort (`high` runs
+Hydrogen at `xhigh`); the backend still refuses an effort it does not serve.
+
+**What a task asks for**, the first that applies: `model` with `pin_model: true`; `tier`;
+`model` mapped by `[queue].model_as_tier`; `model` as written; `[queue].default_tier`;
+`claude-opus-5-5`. `model_as_tier` is how tasks that already name a model reach other
+backends without being edited; a model it does not name runs as before. `queue add
+--tier strong` writes a tier, `--model ... --pin-model` a pinned model, and with neither
+the task names no model at all.
+
+**Sessions.** A task's session resumes on the account that made it, and a tiered task
+resumes it only with the model and effort that made it (`session_model`,
+`session_effort` in its state). Until that account can take it, it waits, or starts
+fresh once `[dispatch].affinity_ttl_seconds` passes. Each run record names the tier asked
+for and the backend, model and effort that ran.
+
+**A task held for its tier or its data rule** is `deferred` with one of these reasons,
+and is released the first tick after the configuration serves it (`kill -HUP` the
+supervisor after editing `claude_runner.toml`):
+
+| Reason | Meaning | What to do |
+|---|---|---|
+| `tier_undefined` | The task's tier (its own, `model_as_tier`'s or `default_tier`) is not a `[model_tiers.<name>]`. | Define it, or fix the task's `tier`. |
+| `tier_unserved` | No row of the tier names a backend of a configured account that serves the row's model and effort on one of its pools; each row's reason is named. | Add an account or a row, or fix the row. |
+| `data_rule_refused` | No account's provider is allowed by every rule on the task, or a rule it names is not defined. | Define the rule, or add an account of an allowed provider. |
+
+**An account no default reaches.** With no `[queue].default_data_rule` a task may go to
+`anthropic` only, so every `agy` account takes no task that names no data rule. The
+doctor's `data_rules` check warns naming each such account, and the supervisor logs the
+same at start. To let `agy` take the queue's tasks:
+
+```toml
+[data_rules.cloud]
+providers = ["anthropic", "google"]
+
+[queue]
+default_data_rule = "cloud"
+```
+
+`queue add` refuses the first two and an undefined rule. `[queue].model_as_tier`,
+`default_tier` and `default_data_rule` must name defined tiers and rules, or the settings
+do not load.
+
+**No rollback past tiers.** A runner with tiers writes each task's state file at
+`schema_version: 3`, since the state records the model and effort every attempt ran
+with. A runner from before tiers reads version 2 only. It refuses each such file with
+`schema_version=3 does not match supported version 2`, and so it does not run those
+tasks. Once a queue has run under tiers, keep the runner at tiers or later. The task
+files are not affected: one that names no tier, `pin_model` or data rule reads as before.
 
 ## A run failed with `guard_tampered`
 

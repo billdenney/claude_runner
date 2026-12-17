@@ -33,6 +33,7 @@ from claude_task_runner.runner import force_dispatch as fd_mod
 from claude_task_runner.runner.orchestrator import _dispatch_one_safely
 from claude_task_runner.runner.session import ResumeStrategy
 
+from ._routing_settings import ROUTING
 from .test_force_dispatch_affinity import _make_task, _multi_account_settings, _seed_sessioned_state
 
 SESSION_ID = "11111111-2222-3333-4444-555555555555"
@@ -65,6 +66,7 @@ def _seed_session(config_dir: Path) -> None:
 def _thread_settings() -> Any:
     return SimpleNamespace(
         effort_levels=load_defaults()["effort_levels"],
+        **ROUTING,
         session=SessionSettings(max_resume_attempts=3),
         task_caps=SimpleNamespace(),
         agent_of=lambda _account: None,

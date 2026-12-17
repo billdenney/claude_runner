@@ -176,6 +176,7 @@ def _dispatch(
     *,
     caps: TaskCapsSettings | None = None,
     state: TaskState | None = None,
+    **extra: Any,
 ) -> dispatcher_mod.DispatchOutcome:
     return dispatch_by_lease(
         table=table,
@@ -194,6 +195,7 @@ def _dispatch(
         account=ACCOUNT,
         backend=_Backend(),
         backend_settings=None,
+        **extra,
     )
 
 
@@ -882,3 +884,60 @@ def test_an_account_whose_backend_hands_its_worker_a_secret_is_refused(
     env, prefix, stdin = dispatcher_mod._agent_env(_Backend(), "/cfg", "t1")
     assert "HOME" not in env, "the agent runs the worker as the user, with that user's HOME"
     assert (env["TASK_ID"], prefix, stdin) == ("t1", [], None)
+
+
+def test_a_leased_tiered_run_records_what_it_asked_for(
+    queue_dir: Path, workdir: Path, config_dir: Path
+) -> None:
+    """The tier's row serves the attempt (ADR-0046): the grant runs its model, and the
+    running state, the session and the run record name the tier, backend, model and
+    effort, though a leased run has no pid."""
+    from claude_task_runner.backends.base import ModelResolution
+    from claude_task_runner.backends.routing import Serving
+    from claude_task_runner.backends.tiers import Ask
+
+    table = _table(queue_dir)
+    asked = Serving(
+        tier="strong",
+        ask=Ask("claude-sonnet-5-5", "high", backend="claude"),
+        resolution=ModelResolution("claude-sonnet-5-5", "high"),
+        backend="claude",
+    )
+    seen: dict[str, Any] = {}
+
+    def script(agent: ScriptedAgent, grant: Any) -> None:
+        seen["argv"] = list(grant.argv)
+        agent.renew(_init(), _assistant())
+        seen["running"] = load_state(state_path_for(queue_dir, "t1"))
+        agent.renew(_result())
+        agent.result(exit_code=0)
+        agent.push("nothing")
+
+    agent = ScriptedAgent(table, script).start()
+    outcome = _dispatch(table, queue_dir, workdir, config_dir, asked=asked)
+    agent.join()
+
+    assert "claude-sonnet-5-5" in seen["argv"]
+    running = seen["running"]
+    assert (running.tier, running.model, running.effort) == ("strong", "claude-sonnet-5-5", "high")
+    assert running.pid is None
+    assert (running.session_id, running.session_model, running.session_effort) == (
+        "sess-1",
+        "claude-sonnet-5-5",
+        "high",
+    ), "the session written while the worker runs keeps its model pin"
+    run = outcome.run_record
+    assert (run.tier, run.backend, run.model, run.effort) == (
+        "strong",
+        "claude",
+        "claude-sonnet-5-5",
+        "high",
+    )
+    on_disk = load_state(state_path_for(queue_dir, "t1"))
+    assert on_disk.session_id == "sess-1"
+    assert (on_disk.session_backend, on_disk.session_model, on_disk.session_effort) == (
+        "claude",
+        "claude-sonnet-5-5",
+        "high",
+    )
+    assert on_disk.schema_version == 3

@@ -71,6 +71,7 @@ from ._mixed_queue import (
     build_mixed_queue,
     forbid_selector_writes,
 )
+from ._routing_settings import ROUTING
 from ._sidecar_files import make_request, write_request
 
 ORCHESTRATOR_LOGGER = "claude_task_runner.runner.orchestrator"
@@ -333,6 +334,7 @@ def _settings(max_c: int = 5) -> Any:
         agent_of=lambda _account: None,
         session=SimpleNamespace(),
         effort_levels=load_defaults()["effort_levels"],
+        **ROUTING,
         hooks=SimpleNamespace(),
         failure_classifier=None,
         dispatch=SimpleNamespace(auto_detect_paths_in_prompt=False),
