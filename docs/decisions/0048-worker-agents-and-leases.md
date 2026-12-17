@@ -86,10 +86,13 @@ restart, expiry, release) is made under the per-task state lock.
   the supervisor acknowledged, measured on the host's monotonic clock. Since the
   agent sent that renewal before the supervisor received it, the agent's deadline
   always falls before the supervisor's expiry.
-- **The deadline is enforced without the agent.** The worker's systemd scope
-  carries the deadline itself (`RuntimeMaxSec`, moved forward by the agent at each
-  acknowledged renewal), and the agent's journal records the time of the last
-  acknowledged renewal. So a worker is stopped at its deadline even when its agent
+- **The deadline is enforced without the agent.** At each acknowledged renewal
+  the agent starts a transient systemd timer in the worker user's manager that
+  stops the worker's scope at the new deadline, and then stops the previous
+  timer, so one is always armed. (systemd 259 refuses to change `RuntimeMaxSec` on
+  a running scope or service, so a single timeout cannot be moved forward.) The
+  worker user needs lingering enabled, so its manager outlives a logout. The
+  agent's journal records the time of the last acknowledged renewal. So a worker is stopped at its deadline even when its agent
   has crashed or been stopped and has not come back. At the deadline the agent,
   or systemd in its place, stops the worker, and the agent pushes nothing after
   it (§6).
@@ -211,6 +214,14 @@ supervisor could then count that commit as a later attempt's evidence. So the
 worker commits, and the **agent pushes**: the worker user holds no push
 credentials; the agent user does. After the worker exits, the agent renews the
 lease, pushes the branch, and reports the pushed commit with the lease's token.
+
+The agent never runs git in the worker's clone. That clone's `.git/config` is the
+worker's to write (ADR-0045 §8), and git runs what it names (`core.fsmonitor`,
+`core.hooksPath`, `core.sshCommand`, `credential.helper`), so git run there as the
+agent user would hand the worker the agent's key and push credentials. Instead,
+the worker user writes the branch as a `git bundle` to a file the agent can read;
+the agent checks it with `git bundle verify`, fetches it into a bare mirror the
+agent owns, with the agent's own configuration, and pushes from the mirror.
 The agent starts a push only on a renewal acknowledged within the last
 `renew_interval_s`, and never after its deadline (§2), so a push cannot move the
 branch under an attempt granted after this one.
@@ -311,6 +322,16 @@ another host, so that run starts fresh, without the transcript.
 - **A job-queue service (Redis, a broker).** An infrastructure dependency for what
   one supervisor and a lease table already do, and the state would live in two
   places.
+- **A batch system for the lease and agent layer (HTCondor, Temporal, Nomad).**
+  HTCondor's per-host daemons, matchmaking and job leases, and Temporal's
+  task-queue workers with activity heartbeats, already do much of §2 and §7;
+  Nomad reschedules a lost job elsewhere rather than resuming it on the same host.
+  None of them knows the per-account five-hour and weekly limits, the sidecar,
+  session affinity, tiers or data rules, which stay the runner's either way and
+  would have to drive the batch system from outside. At one supervisor, a few
+  hosts and about ten workers at once, a lease table of the runner's own, tested
+  with the rest of it, costs less than a second system to run, upgrade and fit the
+  throttle around.
 - **The agent runs as the worker user.** Simpler, but the worker could read the
   agent's key and push credentials, which undoes ADR-0045 §8's isolation.
 - **No kill at expiry; the supervisor only ignores late results.** Two workers
