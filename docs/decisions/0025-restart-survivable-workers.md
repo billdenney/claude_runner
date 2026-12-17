@@ -211,8 +211,19 @@ work.
   >   while the hook ran stands, with a WARNING, and is the outcome's state.
   >   Without the lock, or when the file cannot be read again, the record is
   >   written all the same with an ERROR: nothing else records the attempt.
-  > - The dispatch's pid write writes under the lock, and without it writes
-  >   all the same with an ERROR (`_write_dispatch_state`).
+  > - The dispatch's pid write reads the state again under the lock and
+  >   checks it still holds the dispatch's start (`_write_dispatch_state`).
+  >   Its worker already runs and nothing else records the pid, so a state
+  >   changed since the start, a lock it cannot have, or a file it cannot
+  >   read again, writes the pid all the same, with an ERROR saying which.
+  >
+  > Every other writer that builds a write from a state it read already
+  > reads it again under the lock first, with its own test of what still
+  > holds: the selector's `_write_if_unchanged` and input-hold recheck,
+  > the run's monitor and record (`_write_unless_finalized`, the same
+  > attempt still `running`, or a park of its own worker), the reapers'
+  > `_demote_if_still_running`, and `reconcile_orphans`, whose read is
+  > inside its lock.
   > - `queue restart-fresh` and `queue release` read, check and write under
   >   the lock, and without it exit 2 with the lock's message, having
   >   changed nothing.

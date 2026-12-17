@@ -608,17 +608,68 @@ def test_a_corrupt_state_unreadable_under_the_lock_is_kept_and_logged(
 # ---------------------------------------------------------------------------
 
 
-def test_a_dispatch_state_written_without_the_lock_is_written_with_an_error(
+_STARTED = TaskState(task_id=_T, status="running", attempts=1, last_started_at=NOW)
+_WITH_PID = _STARTED.model_copy(update={"pid": 4242})
+
+
+def test_a_pid_write_without_the_lock_is_written_with_an_error(
     sp: Path, held_elsewhere: None, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Each records what happened to an attempt, which nothing else records."""
-    state = TaskState(task_id=_T, status="running", attempts=1, last_started_at=NOW)
+    """Its worker already runs, and nothing else records its pid."""
+    _write(sp, _STARTED)
     with caplog.at_level(logging.ERROR):
-        dispatcher_mod._write_dispatch_state(state, sp, "its start")
-    assert load_state(sp) == state
+        dispatcher_mod._write_dispatch_state(_STARTED, _WITH_PID, sp, "its worker pid=4242")
+    assert load_state(sp) == _WITH_PID
     (line,) = _messages(caplog, logging.ERROR)
     assert line.startswith(f"task {_T}: could not lock its state (")
-    assert line.endswith("); recording its start without the lock")
+    assert line.endswith("); recording its worker pid=4242 without the lock")
+
+
+def test_a_pid_write_over_its_start_is_written_under_the_lock_quietly(
+    sp: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _write(sp, _STARTED)
+    seen = _spy(monkeypatch, dispatcher_mod, sp, "load_state", "write_state_atomic")
+    with caplog.at_level(logging.WARNING):
+        dispatcher_mod._write_dispatch_state(_STARTED, _WITH_PID, sp, "its worker pid=4242")
+    assert seen == [("load_state", True), ("write_state_atomic", True)]
+    assert load_state(sp) == _WITH_PID
+    assert _messages(caplog, logging.WARNING) == _messages(caplog, logging.ERROR) == []
+
+
+def test_a_pid_write_over_a_state_changed_since_its_start_is_written_with_an_error(
+    sp: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A park made between the start and the pid write: the worker runs all
+    the same, and the dispatch watching it records its pid over the park."""
+    _write(sp, dispatcher_mod.park_live_worker(_STARTED, why="test"))
+    with caplog.at_level(logging.ERROR):
+        dispatcher_mod._write_dispatch_state(_STARTED, _WITH_PID, sp, "its worker pid=4242")
+    assert load_state(sp) == _WITH_PID
+    assert _messages(caplog, logging.ERROR) == [
+        f"task {_T}: its state changed since its start (status possibly_hung); recording "
+        "its worker pid=4242 over it, since the worker runs"
+    ]
+
+
+def test_a_pid_write_whose_state_cannot_be_read_again_is_written_with_an_error(
+    sp: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _write(sp, _STARTED)
+
+    def denied(path: Path) -> TaskState:
+        raise store.QueueIOError(f"failed to read {path}: denied") from PermissionError(
+            13, "denied"
+        )
+
+    monkeypatch.setattr(dispatcher_mod, "load_state", denied)
+    with caplog.at_level(logging.ERROR):
+        dispatcher_mod._write_dispatch_state(_STARTED, _WITH_PID, sp, "its worker pid=4242")
+    assert load_state(sp) == _WITH_PID
+    assert _messages(caplog, logging.ERROR) == [
+        f"task {_T}: could not read its state again (failed to read {sp}: denied); "
+        "recording its worker pid=4242 all the same"
+    ]
 
 
 _PLAN = SpawnPlan(ResumeStrategy.FRESH, None, "p", [])

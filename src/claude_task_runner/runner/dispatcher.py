@@ -2727,9 +2727,13 @@ def dispatch(
                 "pid": process.pid,
                 "log_path": str(stdout_log_path) if stdout_log_path is not None else None,
             }
+            started_state = new_state
             new_state = new_state.model_copy(update=pid_update)
             _write_dispatch_state(
-                new_state, state_path_for(queue_dir, task.id), f"its worker pid={process.pid}"
+                started_state,
+                new_state,
+                state_path_for(queue_dir, task.id),
+                f"its worker pid={process.pid}",
             )
         except Exception as exc:
             logger.error(
@@ -3456,21 +3460,43 @@ def _write_unless_finalized(
         return _recheck_and_write(state, state_path, worker_pid=worker_pid)
 
 
-def _write_dispatch_state(state: TaskState, state_path: Path, what: str) -> None:
-    """Write ``state``, which the dispatch built from the state it was
-    handed, under the state file's lock (:func:`queue.store.state_write_lock`),
-    so no other writer's read and write straddle it. It records ``what``
-    happened to the attempt (its worker's pid), which nothing else records,
-    so a refused lock writes all the same, with an ERROR naming ``what``. An
-    error from the write itself propagates as before."""
+def _write_dispatch_state(seen: TaskState, state: TaskState, state_path: Path, what: str) -> None:
+    """Write ``state``, built from ``seen``, the dispatch's own start, under
+    the state file's lock (:func:`queue.store.state_write_lock`), so no other
+    writer's read and write straddle it. It records ``what`` happened to the
+    attempt (its worker's pid), which nothing else records and whose worker
+    already runs, so it is written all the same, with an ERROR naming
+    ``what``, when the lock is refused, when the file cannot be read again,
+    and when another writer changed the state since the start
+    (:func:`_changed_since`). An error from the write itself propagates."""
+    task_id = state.task_id
     with try_state_write_lock(state_path) as exc:
         if exc is not None:
             logger.error(
                 "task %s: could not lock its state (%s); recording %s without the lock",
-                state.task_id,
+                task_id,
                 exc,
                 what,
             )
+        else:
+            try:
+                changed = _changed_since(seen, state_path, what)
+            except QueueIOError as load_exc:
+                logger.error(
+                    "task %s: could not read its state again (%s); recording %s all the same",
+                    task_id,
+                    load_exc,
+                    what,
+                )
+            else:
+                if changed is not None:
+                    logger.error(
+                        "task %s: its state changed since its start (status %s); recording "
+                        "%s over it, since the worker runs",
+                        task_id,
+                        changed.status,
+                        what,
+                    )
         write_state_atomic(state, state_path)
 
 
