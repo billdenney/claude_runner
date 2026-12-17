@@ -540,6 +540,23 @@ def test_a_restarted_supervisor_follows_a_held_lease_to_its_end(
     assert Path(state.log_path or "").read_text().splitlines() == [_init(), _assistant(), _result()]
 
 
+def test_a_lease_that_ends_before_its_follower_starts_is_recorded_from_its_events(
+    queue_dir: Path, workdir: Path, config_dir: Path
+) -> None:
+    table, agent, state = _restarted(queue_dir, workdir, phase_after=lambda agent: None)
+    agent.table = table
+    table.hello(AGENT, HelloRequest(agent=AGENT, accounts=[ACCOUNT], slots=1))
+    agent.renew(_assistant(), _result())
+    agent.result()
+    agent.push("nothing")
+    assert table.phase("t1") is Phase.DONE
+
+    outcome = _follow(table, queue_dir, workdir, config_dir, state)
+
+    assert outcome.new_state.status == "completed"
+    assert outcome.run_record.stop_reason == "end_turn"
+
+
 def test_a_restarted_supervisor_records_a_result_it_had_received_before(
     queue_dir: Path, workdir: Path, config_dir: Path
 ) -> None:

@@ -337,11 +337,14 @@ def follow_lease(
     say: the run is recorded from the log at once, failed as
     :data:`runner.dispatcher.LEASE_ENDED_STOP_REASON`.
     """
+    # A lease that is done or released has its events queued for this follower, since
+    # it was held or resulted when it was loaded; one that expired at the restart, or
+    # holds a worker that could not be stopped, will send nothing more.
     phase = table.phase(task.id)
     ended = (
-        None
-        if phase in (Phase.HELD, Phase.RESULTED)
-        else f"its lease was {phase.value if phase else 'gone'} at a restart"
+        f"its lease was {phase.value if phase else 'gone'} at a restart"
+        if phase in (None, Phase.EXPIRED, Phase.UNSTOPPABLE)
+        else None
     )
     if state.log_path is None or state.last_started_at is None:
         raise ValueError(f"task {task.id}'s running state names no log or start time")
