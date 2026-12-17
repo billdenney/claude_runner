@@ -702,6 +702,21 @@ supervisor):
    accounts, is unchanged. The path is recorded on the task's state, and a resume of
    the session runs there again. The template takes `{task_id}` only and must name an
    absolute path, or the settings do not load.
+
+   Both pool accounts of the block (`work-agy.3p` and `work-agy.gemini`) run a task in
+   the same workspace. That is safe because the block has one `linux_user`, which owns
+   the clone for both. It also means that work one pool's attempt left uncommitted is
+   still in the directory when the other pool's attempt runs there.
+
+   **Nothing removes these clones yet.** `worktree reclaim` looks only at a task's own
+   `working_dir`, which an `agy` attempt never used. Remove the clone of a finished
+   task by hand, as the user, once its branch is pushed and merged:
+   `sudo -u agy-worker git -C /srv/agy-work/<id> status` to check it is clean, then
+   `sudo -u agy-worker rm -rf /srv/agy-work/<id>`.
+
+   **Rolling back** to a runner from before `workspace_template` fails on every task
+   whose state records a workspace (a task an `agy` account ran with the template).
+   That runner does not know the `workspace` key, so it cannot read the state.
 7. **Switch the backend on and declare the account** in the queue's `claude_runner.toml`.
    The block stands for **two accounts**, `work-agy.3p` (the Claude and GPT models'
    quota pool) and `work-agy.gemini` (the Gemini pool), each with its own throttle,
@@ -733,8 +748,10 @@ supervisor):
 
 8. **Change the queue's pre-dispatch hook** to make a clone, not a worktree, for an `agy`
    task. The runner gives the hook the environment `TASK_ID`, `TASK_WORKING_DIR` (where
-   it expects the workspace), `TASK_BACKEND` (`claude` or `agy`), `TASK_ACCOUNT` and
-   `TASK_LINUX_USER` (empty for your own user). A sketch, to adapt, that borrows
+   it expects the workspace: `workspace_template`'s path when it is set),
+   `TASK_SOURCE_WORKING_DIR` (the task's own `working_dir`, the same as
+   `TASK_WORKING_DIR` when there is no template), `TASK_BACKEND` (`claude` or `agy`),
+   `TASK_ACCOUNT` and `TASK_LINUX_USER` (empty for your own user). A sketch, to adapt, that borrows
    objects from a mirror the user can read and never write, and pushes with the user's
    credentials:
 
