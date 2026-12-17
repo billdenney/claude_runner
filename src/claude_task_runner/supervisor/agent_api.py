@@ -45,7 +45,10 @@ from claude_task_runner.agent.protocol import (
 )
 from claude_task_runner.clock import Clock
 from claude_task_runner.config.schema import AgentApiSettings, AgentEntry, Settings
+from claude_task_runner.runner.account_dispatch import _DISPATCHABLE_STATES
+from claude_task_runner.supervisor import account_pause
 from claude_task_runner.supervisor.leases import LeaseError, LeaseTable
+from claude_task_runner.supervisor.states import SupervisorSnapshot
 
 logger = logging.getLogger(__name__)
 
@@ -259,6 +262,30 @@ def _short(exc: ValidationError) -> str:
         for err in exc.errors()[:3]
     ]
     return "; ".join(parts)
+
+
+def admission(
+    queue_dir: Path, snapshot: Callable[[], SupervisorSnapshot]
+) -> Callable[[str], str | None]:
+    """The ``admit`` of a :class:`LeaseTable`: whether an account may restart a worker
+    now (ADR-0048 section 7). It may unless the operator has paused it or its state in
+    the supervisor's latest ``snapshot`` is not one that dispatches (throttled, say). The
+    restart keeps the attempt's slot, so the account's capacity is not asked."""
+
+    def admit(account: str) -> str | None:
+        try:
+            if account in account_pause.paused_names(queue_dir):
+                return f"account {account} is paused"
+        except OSError as exc:
+            return f"the account pause markers cannot be read ({exc})"
+        state = snapshot().accounts.get(account)
+        if state is None:
+            return f"account {account} has no state yet"
+        if state.state not in _DISPATCHABLE_STATES:
+            return f"account {account} is {state.state.value}"
+        return None
+
+    return admit
 
 
 def start_agent_api(

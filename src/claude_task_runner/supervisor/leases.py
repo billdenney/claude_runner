@@ -162,6 +162,8 @@ class _Lease:
     """Monotonic; while EXPIRED: when the task may be offered again."""
     stop: RenewAnswer | None = None
     reason: str = ""
+    result: ResultRequest | None = None
+    """The worker's result, kept so a restarted supervisor's follower has it."""
     offered_at: float = 0.0
     events: deque[LeaseEvent] = field(default_factory=deque)
 
@@ -189,6 +191,26 @@ def leases_dir(queue_dir: Path) -> Path:
 
 def lease_path(queue_dir: Path, task_id: str) -> Path:
     return leases_dir(queue_dir) / f"{task_id}.json"
+
+
+def lease_is_live(queue_dir: Path, task_id: str) -> bool:
+    """Whether ``task_id`` has a lease on record that an agent may still act on: held,
+    resulted, expired in its grace, or held for a worker that could not be stopped.
+
+    The reapers leave such a task alone: its dispatch thread, or the follower a restarted
+    supervisor starts for it, records its run. A file that cannot be read may be a live
+    lease, so it counts as one, with an ERROR.
+    """
+    path = lease_path(queue_dir, task_id)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError) as exc:
+        logger.error("task %s: its lease file %s cannot be read (%s)", task_id, path, exc)
+        return True
+    phase = data.get("phase") if isinstance(data, dict) else None
+    return phase not in (Phase.DONE.value, Phase.RELEASED.value)
 
 
 def _new_token() -> str:
@@ -320,6 +342,12 @@ class LeaseTable:
             lease = self._leases.get(task_id)
             if lease is not None and lease.phase in _LIVE:
                 lease.stop = RenewAnswer(status=status, detail=detail)
+
+    def offer_of(self, task_id: str) -> Offer | None:
+        """What ``task_id``'s lease was offered with: its account, user and attempt."""
+        with self._cond:
+            lease = self._leases.get(task_id)
+            return None if lease is None else lease.offer
 
     def phase(self, task_id: str) -> Phase | None:
         with self._cond:
@@ -527,6 +555,7 @@ class LeaseTable:
             if lease.phase is not Phase.HELD:
                 raise LeaseError(ErrorCode.REFUSED, "the result is already in")
             lease.phase = Phase.RESULTED
+            lease.result = request.model_copy(update={"events": []})
             lease.expires_at = self._now() + self._settings.lease_ttl_s
             self._settle(agent, request.task_id)
             self._persist(lease)
@@ -566,6 +595,10 @@ class LeaseTable:
                     continue
                 if lease.phase in _LIVE:
                     lease.expires_at = self._now() + self._settings.lease_ttl_s
+                    if lease.result is not None:
+                        # The result's lines are in the stdout log already, as the
+                        # follower before the restart wrote them on receipt.
+                        lease.events.append(LeaseEvent(EventKind.RESULT, result=lease.result))
                 elif lease.phase is Phase.EXPIRED:
                     lease.free_at = self._now() + self._settings.regrant_grace_s
                 elif lease.phase is not Phase.UNSTOPPABLE:
@@ -693,6 +726,7 @@ def _to_record(lease: _Lease) -> dict[str, Any]:
         "restarts": lease.restarts,
         "restart_requests": lease.restart_requests,
         "reason": lease.reason,
+        "result": None if lease.result is None else lease.result.model_dump(mode="json"),
     }
 
 
@@ -718,5 +752,6 @@ def _from_record(data: dict[str, Any]) -> _Lease:
         restarts=int(data["restarts"]),
         restart_requests={str(k): str(v) for k, v in data["restart_requests"].items()},
         reason=str(data["reason"]),
+        result=None if data.get("result") is None else ResultRequest.model_validate(data["result"]),
     )
     return lease

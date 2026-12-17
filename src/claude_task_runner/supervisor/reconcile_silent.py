@@ -221,6 +221,7 @@ from claude_task_runner.runner.heartbeat import (
     HeartbeatVerdict,
     evaluate,
 )
+from claude_task_runner.supervisor.leases import lease_is_live
 
 logger = logging.getLogger(__name__)
 
@@ -1152,6 +1153,10 @@ def _classify_and_act(
         return None
 
     if state.status != "running":
+        return None
+    if lease_is_live(queue_dir, state.task_id):
+        # An agent runs this worker (ADR-0048): its lease, not its silence here, says
+        # whether it lives, and its dispatch thread or follower records the run.
         return None
 
     # A running state without a recorded start is anomalous; leave it for

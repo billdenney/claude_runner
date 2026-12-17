@@ -147,6 +147,11 @@ WORKSPACE_GIT_STOP_REASON = "workspace_git_failed"
 """The ``stop_reason`` of a run whose workspace could not be inspected afterwards
 (:class:`WorkspaceGitError`)."""
 
+LEASE_ENDED_STOP_REASON = "lease_ended"
+"""The ``stop_reason`` of a run whose worker an agent ran (ADR-0048) and which has no
+result of the worker's own: its lease ended first (given back or expired), or the agent
+stopped the worker (at its deadline, or for a stale lease). ``error`` says which."""
+
 
 @dataclass(frozen=True)
 class DispatchOutcome:
@@ -2216,13 +2221,18 @@ def _uncommitted_paths(working_dir: Path, *, git_user: str | None = None) -> lis
     return [ln[3:].strip() for ln in completed.stdout.splitlines() if ln.strip()]
 
 
-def _unpushed_commits(working_dir: Path, *, git_user: str | None = None) -> list[str]:
+def _unpushed_commits(
+    working_dir: Path, *, git_user: str | None = None, pushed: str | None = None
+) -> list[str]:
     """Return one-line summaries of commits on HEAD that no remote ref contains.
 
     Uses ``git rev-list HEAD --not --remotes``, the canonical "not pushed
     anywhere" query. Remote-tracking refs are updated by ``git push`` itself,
     so a branch pushed during the run is seen as pushed without needing a
     fetch.
+
+    ``pushed`` names a commit pushed from another copy of the repository, which no
+    remote-tracking ref here shows: what it holds counts as pushed.
 
     Returns ``[]`` -- explicitly NOT flagging -- when the repository has no
     remote-tracking refs at all. Without that guard every commit in a
@@ -2247,7 +2257,7 @@ def _unpushed_commits(working_dir: Path, *, git_user: str | None = None) -> list
     try:
         completed = run_git(
             working_dir,
-            ["rev-list", "--oneline", "HEAD", "--not", "--remotes"],
+            ["rev-list", "--oneline", "HEAD", "--not", "--remotes", *([pushed] if pushed else [])],
             timeout=15,
             git_user=git_user,
         )
@@ -2265,6 +2275,7 @@ def _verify_output_evidence(
     pre_sha: str | None,
     has_open_sidecar: bool,
     git_user: str | None = None,
+    pushed: str | None = None,
 ) -> OutputEvidence:
     """Check whether a clean-exit run left an observable artifact behind.
 
@@ -2275,7 +2286,8 @@ def _verify_output_evidence(
 
     When ``task.working_dir is None`` the dispatcher caller skips
     calling this function entirely (existing non-worktree-task
-    behavior is preserved).
+    behavior is preserved). ``pushed`` is a commit pushed from a copy of the
+    workspace (an agent's push, ADR-0048 section 6): what it holds is pushed.
     """
     working_dir = task.working_dir
     assert working_dir is not None  # caller ensures
@@ -2310,7 +2322,7 @@ def _verify_output_evidence(
         has_sidecar=has_open_sidecar,
         has_deliverable=has_deliverable,
         uncommitted=leftover,
-        unpushed=tuple(_unpushed_commits(working_dir, git_user=git_user)),
+        unpushed=tuple(_unpushed_commits(working_dir, git_user=git_user, pushed=pushed)),
     )
 
 
@@ -2536,6 +2548,8 @@ def _finish_attempt(
     pid: int | None,
     stopped_for: Exception | None,
     backend: Backend,
+    pushed: str | None = None,
+    lease_end: str | None = None,
     claude_config_dir: str,
     account: str | None,
     backend_settings: Settings | None,
@@ -2553,7 +2567,10 @@ def _finish_attempt(
     output-evidence gates, an open sidecar, the final write and the post-dispatch hook.
 
     ``pid`` is the worker's, or ``None`` for one an agent ran (ADR-0048), whose task no
-    reaper parks; ``alive_monitor`` ``None`` keeps no state (``persist_state=False``).
+    reaper parks; ``pushed`` is then the commit the agent pushed, which the
+    output-evidence gate counts as pushed, and ``lease_end`` why its lease ended with
+    no outcome from the worker, which fails the run as :data:`LEASE_ENDED_STOP_REASON`.
+    ``alive_monitor`` ``None`` keeps no state (``persist_state=False``).
     """
     run_record = _build_run_record(
         task_id=task.id,
@@ -2569,6 +2586,10 @@ def _finish_attempt(
         pid=pid,
     )
     run_record = _name_loop_error(run_record, stopped_for, summary)
+    if lease_end is not None and summary.final_result is None:
+        run_record = run_record.model_copy(
+            update={"stop_reason": LEASE_ENDED_STOP_REASON, "error": lease_end}
+        )
 
     # The backend's check that the guard the worker ran under is as it was built
     # (ADR-0045 §8). A worker that changed it ran its later tool calls under another
@@ -2604,6 +2625,7 @@ def _finish_attempt(
         settings_dispatch=settings_dispatch,
         git_user=git_user,
         clock=clock,
+        pushed=pushed,
     )
 
     if has_open_sidecar:
@@ -2626,7 +2648,7 @@ def _finish_attempt(
         recorded = final_state
         final_state, _wrote = alive_monitor.record_final(
             lambda: _write_unless_finalized(
-                recorded, state_path_for(queue_dir, task.id), worker_pid=pid
+                recorded, state_path_for(queue_dir, task.id), worker_pid=pid, record=True
             )
         )
 
@@ -2644,6 +2666,38 @@ def _finish_attempt(
         run_record=run_record,
         new_state=final_state,
         summary=summary,
+    )
+
+
+def _running_state(
+    state: TaskState, *, started_at: datetime, pre_sha: str | None, backend: Backend
+) -> TaskState:
+    """``state`` as an attempt starting at ``started_at`` writes it: ``running``, one
+    more attempt, and no worker or log on record yet."""
+    return state.model_copy(
+        update={
+            "status": "running",
+            "attempts": state.attempts + 1,
+            "last_started_at": started_at,
+            "pre_dispatch_sha": pre_sha,
+            # What reads this worker's stream if the supervisor restarts. Only a
+            # backend other than claude is written (``queue.schema.TaskState.backend``).
+            "backend": None if backend.name == "claude" else backend.name,
+            # A state demoted at a restart keeps its old worker's pid and
+            # log. Until this attempt's own are recorded, the state must not
+            # point at that worker.
+            "pid": None,
+            "log_path": None,
+            # The task is dispatching, so any deferral has ended. A worker
+            # that then fails to start defers from the prior state, which keeps
+            # the count of deferrals in a row and the turn-back marks.
+            "deferral_count": 0,
+            "deferred_reason": None,
+            "next_eligible_at": None,
+            "consecutive_hook_deferrals": 0,
+            "last_turned_back_at": None,
+            "hold": None,
+        }
     )
 
 
@@ -2762,31 +2816,7 @@ def dispatch(
     unstartable = prepared.unstartable
 
     started_at = clock.now()
-    new_state = state.model_copy(
-        update={
-            "status": "running",
-            "attempts": state.attempts + 1,
-            "last_started_at": started_at,
-            "pre_dispatch_sha": pre_sha,
-            # What reads this worker's stream if the supervisor restarts. Only a
-            # backend other than claude is written (``queue.schema.TaskState.backend``).
-            "backend": None if backend.name == "claude" else backend.name,
-            # A state demoted at a restart keeps its old worker's pid and
-            # log. Until this attempt's own are recorded below, the state
-            # must not point at that worker.
-            "pid": None,
-            "log_path": None,
-            # The task is dispatching, so any deferral has ended. A worker
-            # that then fails to start defers from ``state``, which keeps
-            # the count of deferrals in a row and the turn-back marks.
-            "deferral_count": 0,
-            "deferred_reason": None,
-            "next_eligible_at": None,
-            "consecutive_hook_deferrals": 0,
-            "last_turned_back_at": None,
-            "hold": None,
-        }
-    )
+    new_state = _running_state(state, started_at=started_at, pre_sha=pre_sha, backend=backend)
     if persist_state:
         write_state_atomic(new_state, state_path_for(queue_dir, task.id))
 
@@ -2962,35 +2992,13 @@ def dispatch(
     # the reaper does not look for them.
     heartbeat_persist_fn: Callable[[datetime], None] | None
     alive_monitor: _DispatcherAliveMonitor | None
+    writes: _RunningWrites | None = None
     if persist_state:
-        state_lock = threading.Lock()
-        state_path = state_path_for(queue_dir, task.id)
-
-        def _persist_heartbeat(when: datetime) -> None:
-            nonlocal new_state
-            with state_lock:
-                new_state = _write_running(new_state, state_path, {"last_heartbeat_at": when})
-
-        def _persist_alive(when: datetime) -> None:
-            nonlocal new_state
-            with state_lock:
-                new_state = _write_running(new_state, state_path, {"dispatcher_alive_at": when})
-
-        def _persist_session(session_id: str) -> None:
-            nonlocal new_state
-            with state_lock:
-                if session_id == new_state.session_id:
-                    return  # a resumed session, already on record
-                # A new session is hosted on the account it runs on
-                # (ADR-0024), as _finalize_state records it at the end.
-                new_state = _write_running(
-                    new_state, state_path, {"session_id": session_id, "session_account": account}
-                )
-
-        heartbeat_persist_fn = _persist_heartbeat
-        session_persist_fn: Callable[[str], None] | None = _persist_session
+        writes = _RunningWrites(new_state, state_path_for(queue_dir, task.id), account=account)
+        heartbeat_persist_fn = writes.heartbeat
+        session_persist_fn: Callable[[str], None] | None = writes.session
         alive_monitor = _DispatcherAliveMonitor(
-            persist_fn=_persist_alive,
+            persist_fn=writes.alive,
             clock=clock,
             interval_s=settings_caps.dispatcher_alive_write_interval_s,
             task_id=task.id,
@@ -2999,6 +3007,9 @@ def dispatch(
         heartbeat_persist_fn = None
         session_persist_fn = None
         alive_monitor = None
+
+    def _current() -> TaskState:
+        return writes.state if writes is not None else new_state
 
     # Build the line source + terminate callback for the loop. Both
     # owned paths kill via the live Popen group; only the source of
@@ -3063,7 +3074,7 @@ def dispatch(
                 outcome = "is not parked: this dispatch keeps no state"
                 if persist_state:
                     outcome = _park_unstopped_worker(
-                        new_state, state_path_for(queue_dir, task.id), process.pid, on_park
+                        _current(), state_path_for(queue_dir, task.id), process.pid, on_park
                     )
                 raise _unstopped_after_loop_error(
                     task.id, process.pid, loop_error, outcome=outcome
@@ -3146,7 +3157,7 @@ def dispatch(
         return _finish_attempt(
             task=task,
             plan=plan,
-            new_state=new_state,
+            new_state=_current(),
             started_at=started_at,
             finished_at=finished_at,
             summary=summary,
@@ -3294,36 +3305,12 @@ def adopt_worker(
         state.attempts,
     )
 
-    # Shared running-state writer (heartbeat + dispatcher-alive) — same
-    # lock discipline as dispatch()'s monitor so the two fields don't
-    # clobber each other. ``new_state`` is the local source of truth, and
-    # it is written only while the YAML still says ``running``
-    # (``_write_running``).
-    new_state = state
-    state_lock = threading.Lock()
+    # The same running-state writes as dispatch()'s (_RunningWrites).
     state_path = state_path_for(queue_dir, task.id)
-
-    def _persist_heartbeat(when: datetime) -> None:
-        nonlocal new_state
-        with state_lock:
-            new_state = _write_running(new_state, state_path, {"last_heartbeat_at": when})
-
-    def _persist_alive(when: datetime) -> None:
-        nonlocal new_state
-        with state_lock:
-            new_state = _write_running(new_state, state_path, {"dispatcher_alive_at": when})
-
-    def _persist_session(session_id: str) -> None:
-        nonlocal new_state
-        with state_lock:
-            if session_id == new_state.session_id:
-                return  # recorded by the supervisor that started the worker
-            new_state = _write_running(
-                new_state, state_path, {"session_id": session_id, "session_account": account}
-            )
+    writes = _RunningWrites(state, state_path, account=account)
 
     alive_monitor = _DispatcherAliveMonitor(
-        persist_fn=_persist_alive,
+        persist_fn=writes.alive,
         clock=clock,
         interval_s=settings_caps.dispatcher_alive_write_interval_s,
         task_id=task.id,
@@ -3358,9 +3345,9 @@ def adopt_worker(
                 clock=clock,
                 task=task,
                 started_at=started_at,
-                heartbeat_persist_fn=_persist_heartbeat,
+                heartbeat_persist_fn=writes.heartbeat,
                 cap_kill=cap_kill,
-                session_persist_fn=_persist_session,
+                session_persist_fn=writes.session,
                 parse=backend.parse_lines,
                 backlog=backlog,
                 backlog_written_at=_last_log_write_at(
@@ -3387,7 +3374,7 @@ def adopt_worker(
             if after is _AfterLoopError.RUNNING:
                 # No tick may write the running state back over the park.
                 alive_monitor.stop()
-                outcome = _park_unstopped_worker(new_state, state_path, pid, on_park)
+                outcome = _park_unstopped_worker(writes.state, state_path, pid, on_park)
                 raise _unstopped_after_loop_error(
                     task.id, pid, loop_error, outcome=outcome
                 ) from loop_error
@@ -3407,7 +3394,7 @@ def adopt_worker(
 
         return _finalize_adopted(
             task=task,
-            prior=new_state,
+            prior=writes.state,
             summary=summary,
             cap_violation=cap_violation,
             started_at=started_at,
@@ -3541,8 +3528,45 @@ def _last_log_write_at(
     return max(started_at, min(mtime, now))
 
 
+class _RunningWrites:
+    """The writes into a running task's state while its worker runs: the heartbeat,
+    the dispatcher-alive tick and a new session id.
+
+    :attr:`state` is the local source of truth, written only while the YAML still
+    says ``running`` (:func:`_write_running`). One lock serializes the
+    read-modify-writes, so the heartbeat and the monitor's tick do not clobber each
+    other's field.
+    """
+
+    def __init__(self, state: TaskState, state_path: Path, *, account: str | None) -> None:
+        self.state = state
+        self._state_path = state_path
+        self._account = account
+        self._lock = threading.Lock()
+
+    def heartbeat(self, when: datetime) -> None:
+        with self._lock:
+            self.state = _write_running(self.state, self._state_path, {"last_heartbeat_at": when})
+
+    def alive(self, when: datetime) -> None:
+        with self._lock:
+            self.state = _write_running(self.state, self._state_path, {"dispatcher_alive_at": when})
+
+    def session(self, session_id: str) -> None:
+        with self._lock:
+            if session_id == self.state.session_id:
+                return  # a resumed session, already on record
+            # A new session is hosted on the account it runs on (ADR-0024), as
+            # _finalize_state records it at the end.
+            self.state = _write_running(
+                self.state,
+                self._state_path,
+                {"session_id": session_id, "session_account": self._account},
+            )
+
+
 def _write_unless_finalized(
-    state: TaskState, state_path: Path, *, worker_pid: int | None
+    state: TaskState, state_path: Path, *, worker_pid: int | None, record: bool | None = None
 ) -> tuple[TaskState, bool]:
     """Persist ``state`` unless another writer recorded the attempt first;
     return what is on disk afterwards, and whether this wrote it.
@@ -3565,13 +3589,17 @@ def _write_unless_finalized(
     own recheck and write, so neither lands between the other's. When the
     lock cannot be had, a running-state write is skipped with a WARNING
     (the next tick writes again), and a record of the run is written
-    without it, with an ERROR, rather than lost.
+    without it, with an ERROR, rather than lost. ``record`` says which this
+    write is; ``None`` takes a write with a ``worker_pid`` for a record. A
+    worker an agent ran (ADR-0048) has no pid here, so its record says so.
     """
+    if record is None:
+        record = worker_pid is not None
     with contextlib.ExitStack() as held:
         try:
             held.enter_context(state_write_lock(state_path))
         except (LockTimeout, OSError) as exc:
-            if worker_pid is None:
+            if not record:
                 logger.warning(
                     "task %s: could not lock its state (%s); skipping this write",
                     state.task_id,
@@ -3889,6 +3917,7 @@ def _finalize_state(
     settings_dispatch: DispatchSettings | None = None,
     git_user: str | None = None,
     clock: Clock | None = None,
+    pushed: str | None = None,
 ) -> tuple[TaskState, RunRecord]:
     """Apply a RunRecord to a TaskState, returning the post-attempt state
     and the (possibly amended) RunRecord.
@@ -3942,6 +3971,7 @@ def _finalize_state(
                 pre_sha=pre_sha,
                 has_open_sidecar=has_open_sidecar,
                 git_user=git_user,
+                pushed=pushed,
             )
         except WorkspaceGitError as exc:
             # The workspace could not be looked at, so the run cannot be called

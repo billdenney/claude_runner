@@ -82,6 +82,7 @@ if TYPE_CHECKING:
     from claude_task_runner.clock import Clock
     from claude_task_runner.config.schema import ResolvedAccount, Settings
     from claude_task_runner.runner.orchestrator import ParkCallback
+    from claude_task_runner.supervisor.leases import LeaseTable
 
 logger = logging.getLogger(__name__)
 
@@ -420,6 +421,7 @@ def tick_consume(
     spawn_gate: SpawnGate | None = None,
     prior_in_flight: Sequence[InFlightRecord] = (),
     on_park: ParkCallback | None = None,
+    lease_table: LeaseTable | None = None,
 ) -> int:
     """Drain the force-dispatch request queue; return tasks actually dispatched.
 
@@ -431,7 +433,7 @@ def tick_consume(
 
     Force-dispatched tasks honour ``task.account`` pinning when set;
     otherwise they route to the first configured account that exists.
-    ``spawn_gate`` and ``on_park`` go to each dispatch thread, as in
+    ``spawn_gate``, ``on_park`` and ``lease_table`` go to each dispatch thread, as in
     :func:`runner.orchestrator.tick_dispatch`.
 
     ``prior_in_flight`` is the in-flight list the last tick persisted
@@ -621,6 +623,7 @@ def tick_consume(
             spawn_gate=spawn_gate,
             allow_live_worker=req.allow_live_worker,
             on_park=on_park,
+            lease_table=lease_table,
         )
         dispatched += 1
 
@@ -641,6 +644,7 @@ def _spawn_dispatch_thread(
     spawn_gate: SpawnGate | None = None,
     allow_live_worker: bool = False,
     on_park: ParkCallback | None = None,
+    lease_table: LeaseTable | None = None,
 ) -> None:
     """Spawn the same shape of dispatch thread the orchestrator does."""
     # Local import to avoid a circular dependency at module-load time:
@@ -665,6 +669,7 @@ def _spawn_dispatch_thread(
             "spawn_gate": spawn_gate,
             "allow_live_worker": allow_live_worker,
             "on_park": on_park,
+            "lease_table": lease_table,
         },
         name=f"force-dispatch-{task.id}",
         # ADR-0025: match the orchestrator's thread lifetime — daemon when

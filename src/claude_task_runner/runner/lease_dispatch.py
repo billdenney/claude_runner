@@ -1,0 +1,510 @@
+"""Dispatch through a worker agent's lease (ADR-0048).
+
+An account that an agent serves (``[[agents]]``) has its workers run by that agent, as
+the account's own user, on a lease from the supervisor's :class:`LeaseTable`. The
+attempt is prepared as :func:`runner.dispatcher.dispatch` prepares one (the account's
+checks, the pre-dispatch hook, the HEAD snapshot and the worker's command line) and
+recorded as it records one (the run, the guard check, the output-evidence gates, the
+post-dispatch hook). In between, the dispatch thread puts the attempt on offer, and
+once the agent has taken it, follows the lease:
+
+* the worker's stream lines, which the agent sends with each renewal, are appended to
+  the attempt's stdout log and read by the dispatch loop, which meets the caps on them
+  as it does for a worker of its own; a cap asks the agent to stop the worker
+  (``cap_reached`` in the answer to its next renewal);
+* the worker's result, then the agent's push report, end the lease; the push's commit
+  counts as pushed in the output-evidence gate, since the agent pushed it from a copy
+  of the workspace;
+* a lease that ends with no result (given back, or expired) fails the run as
+  :data:`runner.dispatcher.LEASE_ENDED_STOP_REASON`.
+
+A supervisor that restarts reloads its leases (:meth:`LeaseTable.load`) and follows
+each one still live with :func:`follow_lease`, from the stdout log so far.
+
+No worker of the lease path has a pid on record: the reapers and adoption leave a task
+whose lease is live alone (:func:`supervisor.leases.lease_is_live`).
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from collections.abc import Iterator
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import IO
+
+from claude_task_runner.agent.protocol import PushRequest, RenewStatus, ResultRequest
+from claude_task_runner.backends.base import Backend, ModelResolution
+from claude_task_runner.clock import Clock
+from claude_task_runner.config.schema import (
+    DispatchSettings,
+    FailureClassifierSettings,
+    HookSettings,
+    Settings,
+    TaskCapsSettings,
+)
+from claude_task_runner.queue.schema import Task, TaskState
+from claude_task_runner.queue.store import state_path_for, write_state_atomic
+from claude_task_runner.runner import dispatcher as dispatcher_mod
+from claude_task_runner.runner.dispatcher import (
+    _ADOPT_PLAN,
+    DispatchOutcome,
+    _attempt_log_paths,
+    _CapKill,
+    _defer_unstartable,
+    _dispatch_loop,
+    _DispatcherAliveMonitor,
+    _finish_attempt,
+    _git_user,
+    _log_backlog,
+    _prepare_attempt,
+    _reparse_stdout_file,
+    _running_state,
+    _RunningWrites,
+    _stderr_path_for_stdout_log,
+)
+from claude_task_runner.runner.session import SpawnPlan
+from claude_task_runner.runner.stream import StreamSummary
+from claude_task_runner.supervisor.leases import (
+    EventKind,
+    LeaseBusy,
+    LeaseError,
+    LeaseEvent,
+    LeaseTable,
+    Offer,
+    Phase,
+)
+
+logger = logging.getLogger(__name__)
+
+_COMMIT_RE = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
+"""A full SHA-1 or SHA-256 object name, as the agent reports the commit it pushed."""
+
+_STOPPED_BY_AGENT = {
+    "deadline": "the agent stopped the worker at its deadline",
+    "stale_lease": "the agent stopped the worker: its lease was no longer current",
+    "stop": "the agent stopped the worker at the supervisor's request",
+}
+"""A result's ``stopped_by`` that ends the worker without an outcome of its own."""
+
+
+@dataclass
+class _Ending:
+    """What the lease's events said about how the attempt ended."""
+
+    result: ResultRequest | None = None
+    push: PushRequest | None = None
+    ended: str | None = None
+    """Why the lease ended with no push report (given back, expired), or ``None``."""
+
+    @property
+    def finished(self) -> bool:
+        return self.push is not None or self.ended is not None
+
+
+class _LeaseLines:
+    """The worker's stream lines as the lease's events bring them, appended to the
+    attempt's stdout log as they come; a ``None`` (a tick) when none came for
+    :data:`runner.dispatcher._CAP_TICK_S`."""
+
+    def __init__(self, table: LeaseTable, task_id: str, log: IO[bytes], tick_s: float) -> None:
+        self._table = table
+        self._task_id = task_id
+        self._log = log
+        self._tick_s = tick_s
+        self.ending = _Ending()
+
+    def stream(self) -> Iterator[str | None]:
+        """Lines until the worker's result is in or the lease ends."""
+        while self.ending.result is None and not self.ending.finished:
+            event = self._table.next_event(self._task_id, self._tick_s)
+            if event is None:
+                yield None
+                continue
+            yield from self._take(event)
+
+    def drain(self) -> None:
+        """Wait for the push report, or the end of the lease, keeping what comes in the
+        log. The lease's TTL bounds the wait: an agent that stops renewing lets it
+        expire."""
+        while not self.ending.finished:
+            event = self._table.next_event(self._task_id, self._tick_s)
+            if event is not None:
+                for _line in self._take(event):
+                    pass
+
+    def _take(self, event: LeaseEvent) -> list[str]:
+        kind = event.kind
+        if kind is EventKind.LINES:
+            self._write(event.lines)
+            return list(event.lines)
+        if kind is EventKind.RESULT:
+            self.ending.result = event.result
+        elif kind is EventKind.PUSH:
+            self.ending.push = event.push
+        elif kind in (EventKind.RELEASED, EventKind.EXPIRED):
+            self.ending.ended = f"its lease {kind.value}: {event.detail}"
+        else:
+            logger.info("task %s: lease %s %s", self._task_id, kind.value, event.detail)
+        return []
+
+    def _write(self, lines: tuple[str, ...]) -> None:
+        data = "".join(line + "\n" for line in lines).encode("utf-8", errors="replace")
+        self._log.write(data)
+        self._log.flush()
+
+
+@dataclass(frozen=True)
+class _Attempt:
+    """An attempt on a lease, as its follower needs it."""
+
+    task: Task
+    plan: SpawnPlan
+    state: TaskState
+    started_at: datetime
+    pre_sha: str | None
+    git_user: str | None
+    stdout_log: Path
+    account: str
+    linux_user: str
+
+
+def dispatch_by_lease(
+    *,
+    table: LeaseTable,
+    task: Task,
+    state: TaskState,
+    plan: SpawnPlan,
+    queue_dir: Path,
+    clock: Clock,
+    settings_caps: TaskCapsSettings,
+    settings_hooks: HookSettings,
+    settings_failure_classifier: FailureClassifierSettings | None,
+    settings_dispatch: DispatchSettings | None,
+    claude_executable: str,
+    claude_config_dir: str,
+    linux_user: str | None,
+    account: str,
+    backend: Backend,
+    backend_settings: Settings | None,
+    resolution: ModelResolution | None = None,
+) -> DispatchOutcome:
+    """Run one attempt of ``task`` on the lease of the agent that serves ``account``.
+
+    Writes the running state with the attempt's stdout log and no pid, offers the
+    attempt, and follows its lease to the end (see the module docstring). The task is
+    deferred, with no attempt counted, when the attempt cannot be offered (an earlier
+    lease of the task still lives or is in its regrant grace, or no agent serves the
+    account) or when no agent takes it within ``[agent_api] offer_timeout_s``.
+    """
+    resolution = resolution if resolution is not None else ModelResolution(task.model, task.effort)
+    prepared = _prepare_attempt(
+        task=task,
+        state=state,
+        plan=plan,
+        queue_dir=queue_dir,
+        clock=clock,
+        settings_hooks=settings_hooks,
+        settings_failure_classifier=settings_failure_classifier,
+        settings_dispatch=settings_dispatch,
+        claude_executable=claude_executable,
+        claude_config_dir=claude_config_dir,
+        linux_user=linux_user,
+        account=account,
+        persist_state=True,
+        backend=backend,
+        backend_settings=backend_settings,
+        resolution=resolution,
+        for_agent=True,
+    )
+    if isinstance(prepared, DispatchOutcome):
+        return prepared
+    if not linux_user:
+        return _defer_unstartable(
+            prepared.unstartable,
+            f"account {account} has no linux_user: an agent runs its workers as that user",
+        )
+    if task.working_dir is None:
+        return _defer_unstartable(
+            prepared.unstartable, "an agent runs a worker in the task's working_dir; it has none"
+        )
+
+    started_at = clock.now()
+    running = _running_state(
+        state, started_at=started_at, pre_sha=prepared.pre_sha, backend=backend
+    )
+    stdout_log, _stderr_log = _attempt_log_paths(queue_dir, task.id, running.attempts)
+    running = running.model_copy(update={"log_path": str(stdout_log)})
+    state_path = state_path_for(queue_dir, task.id)
+    write_state_atomic(running, state_path)
+
+    writes = _RunningWrites(running, state_path, account=account)
+    alive_monitor = _DispatcherAliveMonitor(
+        persist_fn=writes.alive,
+        clock=clock,
+        interval_s=settings_caps.dispatcher_alive_write_interval_s,
+        task_id=task.id,
+    )
+    alive_monitor.start()
+    try:
+        offer = Offer(
+            task_id=task.id,
+            attempt=running.attempts,
+            account=account,
+            linux_user=linux_user,
+            argv=prepared.argv,
+            env=dict(prepared.spawn_env or {}),
+            cwd=str(task.working_dir),
+            session_id=state.session_id,
+            start_sha=prepared.pre_sha,
+        )
+        try:
+            table.offer(offer)
+        except (LeaseBusy, LeaseError) as exc:
+            alive_monitor.stop()
+            return _defer_unstartable(prepared.unstartable, str(exc))
+        if not table.wait_taken(task.id):
+            alive_monitor.stop()
+            return _defer_unstartable(
+                prepared.unstartable, f"no agent took the attempt on account {account}"
+            )
+        logger.info(
+            "[dispatch] task_id=%s model=%s effort=%s attempt=%d on a lease of account %s",
+            task.id,
+            task.model,
+            task.effort,
+            running.attempts,
+            account,
+        )
+        attempt = _Attempt(
+            task=task,
+            plan=plan,
+            state=running,
+            started_at=started_at,
+            pre_sha=prepared.pre_sha,
+            git_user=prepared.git_user,
+            stdout_log=stdout_log,
+            account=account,
+            linux_user=linux_user,
+        )
+        return _follow(
+            table=table,
+            attempt=attempt,
+            writes=writes,
+            alive_monitor=alive_monitor,
+            backlog=(),
+            ended=None,
+            queue_dir=queue_dir,
+            clock=clock,
+            settings_caps=settings_caps,
+            settings_hooks=settings_hooks,
+            settings_failure_classifier=settings_failure_classifier,
+            settings_dispatch=settings_dispatch,
+            claude_config_dir=claude_config_dir,
+            backend=backend,
+            backend_settings=backend_settings,
+        )
+    finally:
+        alive_monitor.stop()
+
+
+def follow_lease(
+    *,
+    table: LeaseTable,
+    task: Task,
+    state: TaskState,
+    queue_dir: Path,
+    clock: Clock,
+    settings_caps: TaskCapsSettings,
+    settings_hooks: HookSettings,
+    settings_failure_classifier: FailureClassifierSettings | None,
+    settings_dispatch: DispatchSettings | None,
+    claude_config_dir: str,
+    linux_user: str,
+    account: str,
+    backend: Backend,
+    backend_settings: Settings | None,
+) -> DispatchOutcome:
+    """Follow the live lease of a task a supervisor before this one dispatched, from its
+    stdout log so far (``state.log_path``), and record its run when the lease ends.
+
+    The log so far fills the summary and meets the per-event caps, but is no
+    heartbeat, as for an adopted worker (:func:`runner.dispatcher.adopt_worker`). A
+    lease that expired or holds a worker that could not be stopped has nothing more to
+    say: the run is recorded from the log at once, failed as
+    :data:`runner.dispatcher.LEASE_ENDED_STOP_REASON`.
+    """
+    phase = table.phase(task.id)
+    ended = (
+        None
+        if phase in (Phase.HELD, Phase.RESULTED)
+        else f"its lease was {phase.value if phase else 'gone'} at a restart"
+    )
+    if state.log_path is None or state.last_started_at is None:
+        raise ValueError(f"task {task.id}'s running state names no log or start time")
+    stdout_log = Path(state.log_path)
+    backlog, _end = _log_backlog(stdout_log)
+    attempt = _Attempt(
+        task=task,
+        plan=_ADOPT_PLAN,
+        state=state,
+        started_at=state.last_started_at,
+        pre_sha=state.pre_dispatch_sha,
+        git_user=_git_user(backend, linux_user),
+        stdout_log=stdout_log,
+        account=account,
+        linux_user=linux_user,
+    )
+    writes = _RunningWrites(state, state_path_for(queue_dir, task.id), account=account)
+    alive_monitor = _DispatcherAliveMonitor(
+        persist_fn=writes.alive,
+        clock=clock,
+        interval_s=settings_caps.dispatcher_alive_write_interval_s,
+        task_id=task.id,
+    )
+    alive_monitor.start()
+    logger.info(
+        "[follow] task_id=%s attempt=%d on its lease after a restart", task.id, state.attempts
+    )
+    try:
+        return _follow(
+            table=table,
+            attempt=attempt,
+            writes=writes,
+            alive_monitor=alive_monitor,
+            backlog=backlog,
+            ended=ended,
+            queue_dir=queue_dir,
+            clock=clock,
+            settings_caps=settings_caps,
+            settings_hooks=settings_hooks,
+            settings_failure_classifier=settings_failure_classifier,
+            settings_dispatch=settings_dispatch,
+            claude_config_dir=claude_config_dir,
+            backend=backend,
+            backend_settings=backend_settings,
+        )
+    finally:
+        alive_monitor.stop()
+
+
+def _follow(
+    *,
+    table: LeaseTable,
+    attempt: _Attempt,
+    writes: _RunningWrites,
+    alive_monitor: _DispatcherAliveMonitor,
+    backlog: list[bytes] | tuple[()],
+    ended: str | None,
+    queue_dir: Path,
+    clock: Clock,
+    settings_caps: TaskCapsSettings,
+    settings_hooks: HookSettings,
+    settings_failure_classifier: FailureClassifierSettings | None,
+    settings_dispatch: DispatchSettings | None,
+    claude_config_dir: str,
+    backend: Backend,
+    backend_settings: Settings | None,
+) -> DispatchOutcome:
+    task = attempt.task
+    cap_kill = _CapKill()
+
+    def _stop_for_cap() -> None:
+        violation = cap_kill.violation
+        detail = "a cap was reached" if violation is None else f"the {violation.which} cap"
+        table.request_stop(task.id, RenewStatus.CAP_REACHED, detail)
+
+    with open(attempt.stdout_log, "ab") as log:
+        lines = _LeaseLines(table, task.id, log, dispatcher_mod._CAP_TICK_S)
+        lines.ending.ended = ended
+        loop_error: Exception | None = None
+        try:
+            _dispatch_loop(
+                lines=lines.stream(),
+                terminate=_stop_for_cap,
+                settings_caps=settings_caps,
+                clock=clock,
+                task=task,
+                started_at=attempt.started_at,
+                heartbeat_persist_fn=writes.heartbeat,
+                summary=StreamSummary(),
+                cap_kill=cap_kill,
+                session_persist_fn=writes.session,
+                backlog=backlog,
+                parse=backend.parse_lines,
+            )
+        except Exception as exc:
+            # The agent runs the worker, so nothing here can leave it unwatched: ask the
+            # agent to stop it, and record the run when the lease ends.
+            logger.error(
+                "task %s: its dispatch loop raised (%s); stopping its worker", task.id, exc
+            )
+            loop_error = exc
+            table.request_stop(task.id, RenewStatus.STOP, f"the supervisor's loop failed: {exc}")
+        lines.drain()
+    alive_monitor.worker_exited()
+    ending = lines.ending
+
+    summary = _reparse_stdout_file(attempt.stdout_log, backend.parse_lines)
+    result = ending.result
+    stderr_tail = result.stderr_tail if result is not None else ""
+    _write_stderr(attempt.stdout_log, stderr_tail)
+
+    lease_end: str | None = ending.ended
+    if result is not None and result.stopped_by in _STOPPED_BY_AGENT:
+        lease_end = _STOPPED_BY_AGENT[result.stopped_by]
+    if result is None and lease_end is None:
+        lease_end = "its lease ended with no result"
+
+    pushed: str | None = None
+    push = ending.push
+    if push is not None:
+        if push.status == "pushed" and push.commit and _COMMIT_RE.fullmatch(push.commit):
+            pushed = push.commit
+            logger.info("task %s: the agent pushed %s to %s", task.id, push.commit, push.branch)
+        elif push.status in ("failed", "skipped"):
+            logger.warning("task %s: the agent's push %s: %s", task.id, push.status, push.detail)
+
+    outcome = _finish_attempt(
+        task=task,
+        plan=attempt.plan,
+        new_state=writes.state,
+        started_at=attempt.started_at,
+        finished_at=clock.now(),
+        summary=summary,
+        cap_violation=cap_kill.violation,
+        exit_code=result.exit_code if result is not None else -1,
+        stderr_tail=stderr_tail,
+        pid=None,
+        stopped_for=loop_error,
+        backend=backend,
+        claude_config_dir=claude_config_dir,
+        account=attempt.account,
+        backend_settings=backend_settings,
+        queue_dir=queue_dir,
+        settings_failure_classifier=settings_failure_classifier,
+        settings_dispatch=settings_dispatch,
+        settings_hooks=settings_hooks,
+        git_user=attempt.git_user,
+        linux_user=attempt.linux_user,
+        clock=clock,
+        pre_sha=attempt.pre_sha,
+        alive_monitor=alive_monitor,
+        pushed=pushed,
+        lease_end=lease_end,
+    )
+    table.forget(task.id)
+    return outcome
+
+
+def _write_stderr(stdout_log: Path, tail: str) -> None:
+    """Keep the worker's stderr tail beside its stdout log, as a worker of the
+    supervisor's own leaves its stderr there."""
+    if not tail:
+        return
+    try:
+        _stderr_path_for_stdout_log(stdout_log).write_text(tail, encoding="utf-8")
+    except OSError as exc:
+        logger.warning("could not keep the stderr tail beside %s (%s)", stdout_log, exc)
