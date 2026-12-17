@@ -176,3 +176,45 @@ reported with its directory (`done/<stem>`).
 YAMLs next to the 5,192 in `todo/`, about 4 % more parsing.
 
 **Reversibility.** `task_dirs = ["todo"]` restores the earlier scan exactly.
+
+## Amendment (2026-12-17) — `agy` workspace clones
+
+**What happened.** ADR-0045 runs an `agy` task in a clone its worker's Linux
+user owns (`[backends.agy].workspace_template`, for example
+`/srv/agy-work/<task id>`), recorded as `workspace` on the task's state and on
+each run, not in the task's `working_dir`. The reclaim looked only at
+`working_dir`, so these clones piled up and the runbook said to remove them by
+hand.
+
+**Change.** A task's candidates are now every directory its attempts ran in:
+its `working_dir`, as before, plus each distinct `workspace` its state and its
+runs record. A workspace is judged as what it is, a plain clone with a
+repository of its own, not a linked worktree:
+
+- It must be a plain directory holding a `.git` directory, both owned by one
+  user who is neither root nor the supervisor (`not_a_clone` otherwise). A
+  gitfile there is a linked worktree, whose repository is someone else's.
+- The clone's `.git/config` is its owner's to write, and git runs the commands
+  it names, so every git call on it runs as that owner through
+  `runner/git_as.py`, the way the dispatcher's checks do, and the removal is
+  `rm -rf --one-file-system` run as that owner. A failure to run git as the
+  owner keeps the clone as `git_error`.
+- The linked-worktree, lock and branch-name checks do not apply. The task
+  must still be `completed` and not in flight, the directory named by no other
+  task, and `git status` clean by the same rule. A stash keeps it (`dirty`).
+- In place of the merge check: no commit on `HEAD` or on a local branch may be
+  missing from every remote-tracking ref (`unpushed` otherwise); a clone with
+  no remote-tracking ref keeps every commit. No fetch is needed, since `git
+  push` updates those refs. "Pushed" suffices here, where it did not for a
+  worktree (see *Alternatives*): the clone is not the operator's repository,
+  whose local branch was the copy that mattered, and the pushed task branch is
+  deleted by consolidation housekeeping only once it is merged.
+- The status, the owner, the pushed check and `git status` are read again
+  under `lock_file` right before the removal. Clones share `--limit` and
+  `max_per_pass` with worktrees.
+
+Each result now carries `kind` (`worktree` or `clone`) in its JSON.
+
+**Reversibility.** A task whose state records no workspace is judged exactly as
+before. The clones themselves are lossless to remove by the checks above; the
+remote keeps their branches.

@@ -11,7 +11,9 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import os
+import pwd
 import shutil
+import subprocess
 import threading
 import time
 from collections.abc import Iterator
@@ -21,6 +23,7 @@ from typing import Any, get_args
 import pydantic
 import pytest
 
+from claude_task_runner import as_user as as_user_mod
 from claude_task_runner import path_stat
 from claude_task_runner.config.schema import WorktreeReclaimSettings
 from claude_task_runner.queue.schema import Task, TaskStatus
@@ -30,6 +33,7 @@ from claude_task_runner.queue.store import (
     todo_dir,
     write_task_atomic,
 )
+from claude_task_runner.runner import git_as as git_as_mod
 from claude_task_runner.worktree import reclaim as reclaim_mod
 from claude_task_runner.worktree.reclaim import (
     KeepReason,
@@ -40,6 +44,8 @@ from claude_task_runner.worktree.reclaim import (
     reclaim_worktrees,
 )
 
+from . import _fake_sudo as fake_sudo
+from ._fake_sudo import FakeSudo
 from ._git_world import World, git, real
 
 NON_COMPLETED_STATUSES = sorted(set(get_args(TaskStatus)) - {"completed"})
@@ -487,10 +493,12 @@ def _fail_git(
 ) -> None:
     real_git = reclaim_mod._git
 
-    def fake(args: list[str], *, cwd: Path, timeout_s: float) -> reclaim_mod._GitResult:
+    def fake(
+        args: list[str], *, cwd: Path, timeout_s: float, user: str | None = None
+    ) -> reclaim_mod._GitResult:
         if args[: len(prefix)] == prefix:
             return reclaim_mod._GitResult(128, "", stderr)
-        return real_git(args, cwd=cwd, timeout_s=timeout_s)
+        return real_git(args, cwd=cwd, timeout_s=timeout_s, user=user)
 
     monkeypatch.setattr(reclaim_mod, "_git", fake)
 
@@ -754,9 +762,9 @@ def hold_lock(path: Path) -> Iterator[None]:
         yield
 
 
-def _intercept_removal_lock(monkeypatch: pytest.MonkeyPatch, action: Any) -> None:
-    """Run ``action`` inside the lock taken for the removal (the second one:
-    the first guards the fetch)."""
+def _intercept_removal_lock(monkeypatch: pytest.MonkeyPatch, action: Any, *, nth: int = 2) -> None:
+    """Run ``action`` inside the lock taken for the removal (the second one by
+    default: the first guards the fetch, which a clone has none of)."""
     real_lock = reclaim_mod._hook_lock
     calls = {"n": 0}
 
@@ -764,7 +772,7 @@ def _intercept_removal_lock(monkeypatch: pytest.MonkeyPatch, action: Any) -> Non
     def intercepting(path: Path | None, timeout_s: float) -> Iterator[None]:
         calls["n"] += 1
         with real_lock(path, timeout_s):
-            if calls["n"] == 2:
+            if calls["n"] == nth:
                 action()
             yield
 
@@ -881,10 +889,12 @@ class TestQueueDiscovery:
         real_git = reclaim_mod._git
         fetches: list[list[str]] = []
 
-        def counting(args: list[str], *, cwd: Path, timeout_s: float) -> reclaim_mod._GitResult:
+        def counting(
+            args: list[str], *, cwd: Path, timeout_s: float, user: str | None = None
+        ) -> reclaim_mod._GitResult:
             if args[0] == "fetch":
                 fetches.append(args)
-            return real_git(args, cwd=cwd, timeout_s=timeout_s)
+            return real_git(args, cwd=cwd, timeout_s=timeout_s, user=user)
 
         monkeypatch.setattr(reclaim_mod, "_git", counting)
         report = run(world)
@@ -1043,6 +1053,7 @@ class TestReportShape:
             {
                 "task_id": "t-json",
                 "working_dir": str(wt),
+                "kind": "worktree",
                 "branch": "claude/t-json",
                 "outcome": "would_reclaim",
                 "reason": None,
@@ -1054,6 +1065,7 @@ class TestReportShape:
             {
                 "task_id": "t-open",
                 "working_dir": str(world.worktree("t-open")),
+                "kind": "worktree",
                 "branch": "claude/t-open",
                 "outcome": "kept",
                 "reason": "unmerged",
@@ -1255,3 +1267,246 @@ def test_a_lock_file_that_cannot_be_expanded_is_refused(value: str, reason: str)
     with pytest.raises(pydantic.ValidationError) as excinfo:
         WorktreeReclaimSettings(lock_file=value)
     assert f"[worktree_reclaim].lock_file {value!r} {reason}" in str(excinfo.value)
+
+
+# ---------------------------------------------------------------------------
+# workspace clones (an agy attempt's [backends.agy].workspace_template)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def sudo(monkeypatch: pytest.MonkeyPatch) -> FakeSudo:
+    """The supervisor is ``alice``, so a clone the test's own user owns is a worker's,
+    and every command run as its owner runs here (and is recorded)."""
+    fake = fake_sudo.install(monkeypatch)
+    monkeypatch.setattr(git_as_mod, "run_as_user", fake)
+    return fake
+
+
+OWNER = pwd.getpwuid(os.getuid()).pw_name
+"""The owner of every clone the tests make: the test's own user."""
+
+
+class TestClones:
+    def test_completed_pushed_clean_clone_is_removed_as_its_owner(
+        self, world: World, sudo: FakeSudo
+    ) -> None:
+        clone = world.add_clone("t-agy")
+        report = run(world)
+        result = only(report, "t-agy")
+        assert result.outcome is Outcome.RECLAIMED
+        assert result.kind is reclaim_mod.Kind.CLONE
+        assert result.working_dir == str(clone)
+        assert result.reason is None
+        assert result.branch is None
+        assert result.branch_deleted is None
+        assert not clone.exists()
+        assert report.ok is True
+        # Every git call and the removal ran as the clone's owner, never as the supervisor.
+        assert sudo.calls, "nothing ran as the owner"
+        assert {user for user, _, _ in sudo.calls} == {OWNER}
+        assert sudo.calls[-1][1] == ["rm", "-rf", "--one-file-system", "--", real(clone)]
+        assert all(argv[:3] == ["git", "-C", str(clone)] for _, argv, _ in sudo.calls[:-1])
+        # Judged once in the pass and again under the lock, right before the removal.
+        assert [argv[3] for _, argv, _ in sudo.calls[:-1]] == [
+            "rev-list",
+            "stash",
+            "--no-optional-locks",  # git status
+        ] * 2
+        # The branch went to the remote, which keeps it.
+        assert git(world.origin, "rev-parse", "--verify", "refs/heads/claude/t-agy")
+
+    def test_a_clone_recorded_only_on_a_run_is_a_candidate(
+        self, world: World, sudo: FakeSudo
+    ) -> None:
+        clone = world.add_clone("t-run", in_state=False)
+        assert only(run(world), "t-run").outcome is Outcome.RECLAIMED
+        assert not clone.exists()
+
+    def test_a_clone_recorded_only_on_the_state_is_a_candidate(
+        self, world: World, sudo: FakeSudo
+    ) -> None:
+        clone = world.add_clone("t-state", in_run=False)
+        assert only(run(world), "t-state").outcome is Outcome.RECLAIMED
+        assert not clone.exists()
+
+    def test_every_distinct_clone_of_a_task_is_judged(self, world: World, sudo: FakeSudo) -> None:
+        older = world.add_clone("t-two")
+        newer = world.root / "agy-work" / "t-two-again"
+        git(world.root, "clone", "-q", str(world.origin), str(newer))
+        world.write_clone_state("t-two", "completed", [older, newer, newer], newer)
+        report = run(world)
+        assert sorted((r.working_dir, r.outcome) for r in report.results) == [
+            (str(older), Outcome.RECLAIMED),
+            (str(newer), Outcome.RECLAIMED),
+        ]
+
+    def test_dry_run_touches_nothing(self, world: World, sudo: FakeSudo) -> None:
+        clone = world.add_clone("t-dry")
+        result = only(run(world, apply=False), "t-dry")
+        assert result.outcome is Outcome.WOULD_RECLAIM
+        assert (clone / ".git").is_dir()
+        assert not any(argv[0] == "rm" for _, argv, _ in sudo.calls)
+
+    def test_unpushed_commit_keeps_it(self, world: World, sudo: FakeSudo) -> None:
+        clone = world.add_clone("t-local", push=False)
+        result = only(run(world), "t-local")
+        assert result.outcome is Outcome.KEPT
+        assert result.reason is KeepReason.UNPUSHED
+        assert result.detail.startswith("1 commit(s) on no remote ref: ")
+        assert result.detail.endswith(" Add models/t-local.R")
+        assert (clone / ".git").is_dir()
+
+    def test_a_commit_on_another_local_branch_keeps_it(self, world: World, sudo: FakeSudo) -> None:
+        clone = world.add_clone("t-side")
+        git(clone, "checkout", "-q", "-b", "side")
+        world.commit(clone, "side.R")
+        git(clone, "checkout", "-q", "claude/t-side")
+        result = only(run(world), "t-side")
+        assert result.reason is KeepReason.UNPUSHED
+        assert result.detail.endswith(" Add side.R")
+        assert (clone / ".git").is_dir()
+
+    def test_a_stash_keeps_it(self, world: World, sudo: FakeSudo) -> None:
+        clone = world.add_clone("t-stash")
+        (clone / "models/t-stash.R").write_text("# edited\n")
+        git(clone, "stash", "push", "-q", "-m", "parked")
+        result = only(run(world), "t-stash")
+        assert result.reason is KeepReason.DIRTY
+        assert result.detail == "1 stash entry: stash@{0}: On claude/t-stash: parked"
+        assert (clone / ".git").is_dir()
+
+    def test_a_clone_with_no_remote_ref_keeps_it(self, world: World, sudo: FakeSudo) -> None:
+        clone = world.add_clone("t-orphan")
+        git(clone, "remote", "remove", "origin")
+        result = only(run(world), "t-orphan")
+        assert result.reason is KeepReason.UNPUSHED
+        assert (clone / ".git").is_dir()
+
+    def test_uncommitted_work_keeps_it(self, world: World, sudo: FakeSudo) -> None:
+        clone = world.add_clone("t-dirty")
+        (clone / "models" / "t-dirty.R").write_text("# edited after the push\n")
+        (clone / "new.R").write_text("# never added\n")
+        result = only(run(world), "t-dirty")
+        assert result.outcome is Outcome.KEPT
+        assert result.reason is KeepReason.DIRTY
+        assert result.detail == "uncommitted:  M models/t-dirty.R; ?? new.R"
+        assert (clone / "new.R").exists()
+
+    def test_allow_listed_untracked_paths_go_with_it(self, world: World, sudo: FakeSudo) -> None:
+        clone = world.add_clone("t-problems")
+        (clone / "tests" / "testthat" / "_problems").mkdir()
+        (clone / "tests" / "testthat" / "_problems" / "x.R").write_text("# x\n")
+        settings = WorktreeReclaimSettings(discardable_untracked=["tests/testthat/_problems/"])
+        result = only(run(world, settings=settings), "t-problems")
+        assert result.outcome is Outcome.RECLAIMED
+        assert result.discarded == ("tests/testthat/_problems/",)
+        assert not clone.exists()
+
+    @pytest.mark.parametrize("status", NON_COMPLETED_STATUSES)
+    def test_a_task_that_is_not_completed_keeps_it(
+        self, world: World, sudo: FakeSudo, status: str
+    ) -> None:
+        clone = world.add_clone(f"t-{status}", status=status)
+        result = only(run(world), f"t-{status}")
+        assert result.reason is KeepReason.STATUS
+        assert (clone / ".git").is_dir()
+
+    def test_an_in_flight_task_keeps_it(self, world: World, sudo: FakeSudo) -> None:
+        clone = world.add_clone("t-busy")
+        result = only(run(world, in_flight_task_ids={"t-busy"}), "t-busy")
+        assert result.reason is KeepReason.IN_FLIGHT
+        assert (clone / ".git").is_dir()
+
+    def test_a_clone_the_supervisor_owns_is_kept(self, world: World) -> None:
+        clone = world.add_clone("t-mine")
+        result = only(run(world), "t-mine")
+        assert result.reason is KeepReason.NOT_A_CLONE
+        assert result.detail == (
+            f"the workspace is owned by the supervisor's own user {OWNER}, "
+            "not by a worker's own user"
+        )
+        assert (clone / ".git").is_dir()
+
+    def test_a_linked_worktree_recorded_as_a_workspace_is_kept(
+        self, world: World, sudo: FakeSudo
+    ) -> None:
+        linked = world.root / "linked"
+        git(
+            world.repo, "worktree", "add", "-q", "-b", "claude/t-linked", str(linked), "origin/main"
+        )
+        world.write_task("t-linked", working_dir=world.worktree("t-linked"))
+        world.write_clone_state("t-linked", "completed", [linked], linked)
+        result = only(run(world), "t-linked")
+        assert result.kind is reclaim_mod.Kind.CLONE
+        assert result.reason is KeepReason.NOT_A_CLONE
+        assert result.detail == (
+            ".git is not a directory: the workspace is not a clone with a repository of its own"
+        )
+        assert (linked / ".git").is_file()
+        assert sudo.calls == []
+
+    def test_a_clone_another_task_names_is_kept(self, world: World, sudo: FakeSudo) -> None:
+        clone = world.add_clone("t-one")
+        world.write_task("t-other", working_dir=clone)
+        result = only(run(world), "t-one")
+        assert result.reason is KeepReason.SHARED_WORKING_DIR
+        assert (clone / ".git").is_dir()
+
+    def test_sudo_refusal_is_a_git_error_and_keeps_it(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fake = fake_sudo.install(monkeypatch, refuse=True)
+        monkeypatch.setattr(git_as_mod, "run_as_user", fake)
+        clone = world.add_clone("t-nosudo")
+        report = run(world)
+        result = only(report, "t-nosudo")
+        assert result.reason is KeepReason.GIT_ERROR
+        assert "sudo: a password is required" in result.detail
+        assert report.ok is False
+        assert (clone / ".git").is_dir()
+
+    def test_a_failed_removal_is_reported(
+        self, world: World, sudo: FakeSudo, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        clone = world.add_clone("t-stuck")
+
+        def refuse_rm(user: str, argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+            if argv[0] == "rm":
+                return subprocess.CompletedProcess(argv, 1, "", "rm: cannot remove: busy")
+            return sudo(user, argv, **kw)
+
+        monkeypatch.setattr(as_user_mod, "run_as_user", refuse_rm)
+        result = only(run(world), "t-stuck")
+        assert result.outcome is Outcome.FAILED
+        assert result.detail == f"rm -rf as {OWNER}: rm: cannot remove: busy"
+        assert (clone / ".git").is_dir()
+
+    def test_work_that_appears_before_removal_keeps_it(
+        self, world: World, sudo: FakeSudo, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        clone = world.add_clone("t-late")
+        _intercept_removal_lock(monkeypatch, lambda: world.commit(clone, "late.R"), nth=1)
+        result = only(run(world), "t-late")
+        assert result.reason is KeepReason.UNPUSHED
+        assert (clone / "late.R").exists()
+
+    def test_a_clone_and_a_worktree_share_the_limit(self, world: World, sudo: FakeSudo) -> None:
+        world.add_task("t-a")
+        world.add_clone("t-b")
+        report = run(world, limit=1)
+        assert [(r.task_id, r.outcome, r.reason) for r in report.results] == [
+            ("t-a", Outcome.RECLAIMED, None),
+            ("t-b", Outcome.KEPT, KeepReason.LIMIT),
+        ]
+
+    def test_a_claude_only_task_is_unchanged(self, world: World, sudo: FakeSudo) -> None:
+        wt = world.add_task("t-claude")
+        report = run(world)
+        result = only(report, "t-claude")
+        assert result.outcome is Outcome.RECLAIMED
+        assert result.kind is reclaim_mod.Kind.WORKTREE
+        assert result.branch_deleted is True
+        assert not wt.exists()
+        assert len(report.results) == 1
+        assert sudo.calls == []

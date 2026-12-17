@@ -35,6 +35,21 @@ lock``. ``task_dirs`` is ``todo/`` plus ``done/`` by default: some queues move
 a finished task's YAML to ``done/`` with their own tooling, and a pass that
 read only ``todo/`` never saw those worktrees again. Where a YAML sits is not
 evidence of anything; the three conditions above decide.
+
+A task can also have run somewhere other than its ``working_dir``: a backend
+whose worker runs as its own Linux user (``agy``, ADR-0045) works in a clone
+that user owns (``[backends.agy].workspace_template``), recorded as
+``workspace`` on the task's state and on each run. Each such directory is a
+candidate too, judged as what it is, a plain clone with a repository of its
+own: there is no linked worktree to look up and no branch name to expect. The
+clone's ``.git/config`` is its owner's to write, so every git call on it runs
+as that owner (:func:`runner.git_as.run_git`), never as the supervisor, and the
+removal is ``rm -rf`` run as that owner too. A clone is removed when the task
+is ``completed`` and not in flight, ``git status`` is clean by the rule above,
+no commit on ``HEAD`` or a local branch is missing from every remote-tracking
+ref (``git push`` updates those, so a pushed branch counts without a fetch),
+and there is no stash. A clone owned by root or by the supervisor itself is never
+an ``agy`` worker's and is kept.
 """
 
 from __future__ import annotations
@@ -42,6 +57,8 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import pwd
+import stat
 import subprocess
 from collections import Counter, defaultdict
 from collections.abc import Collection, Iterable, Iterator, Sequence
@@ -49,10 +66,12 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
-from claude_task_runner import path_stat
+from claude_task_runner import as_user, path_stat
+from claude_task_runner.config import linux_user as linux_user_mod
 from claude_task_runner.config.paths import TaskPathError, expand_task_path
 from claude_task_runner.config.schema import WorktreeReclaimSettings
 from claude_task_runner.filelock import LockTimeout, flock_exclusive
+from claude_task_runner.queue.schema import Task, TaskState
 from claude_task_runner.queue.store import (
     QueueIOError,
     QueueSchemaError,
@@ -61,6 +80,7 @@ from claude_task_runner.queue.store import (
     load_task,
     state_file_path,
 )
+from claude_task_runner.runner.git_as import WorkspaceGitError, run_git
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +93,23 @@ bounded by ``[worktree_reclaim].lock_timeout_s``."""
 
 _DIRT_SHOWN = 3
 """How many blocking ``git status`` entries a DIRTY keep reason quotes."""
+
+_ALL_EXIT_CODES = range(256)
+"""``ok_codes`` for :func:`run_git`: every exit status comes back as data and is
+judged here, as for the supervisor's own git calls. Only a git that could not be
+run at all (``sudo`` refused, a timeout, a signal) is a :class:`WorkspaceGitError`."""
+
+
+class Kind(StrEnum):
+    """What sort of directory a result is about."""
+
+    WORKTREE = "worktree"
+    """The task's ``working_dir``: a linked worktree of the operator's repository."""
+
+    CLONE = "clone"
+    """A workspace a backend gave the task in place of its ``working_dir``
+    (``TaskState.workspace``, ``RunRecord.workspace``): a clone its worker's
+    Linux user owns."""
 
 
 class ReclaimError(RuntimeError):
@@ -112,6 +149,11 @@ class KeepReason(StrEnum):
     """The working_dir is a repository's main worktree, or not a worktree git
     has registered. Only linked worktrees are ever removed."""
 
+    NOT_A_CLONE = "not_a_clone"
+    """A recorded workspace that is not a plain directory holding its own
+    ``.git`` directory, both owned by one user other than root and the
+    supervisor."""
+
     LOCKED = "locked"
     """Someone ran ``git worktree lock`` on it."""
 
@@ -121,9 +163,13 @@ class KeepReason(StrEnum):
     UNMERGED = "unmerged"
     """The branch is not an ancestor of ``<remote>/<parent_branch>``."""
 
+    UNPUSHED = "unpushed"
+    """A workspace clone has commits that no remote-tracking ref contains."""
+
     DIRTY = "dirty"
     """``git status --porcelain`` shows work outside ``discardable_untracked``,
-    or a declared deliverable inside the worktree is gitignored."""
+    or a declared deliverable inside the worktree is gitignored, or a
+    workspace clone holds a stash."""
 
     LOCK_BUSY = "lock_busy"
     """``lock_file`` stayed held past ``lock_timeout_s``; retried next pass."""
@@ -162,7 +208,10 @@ class ReclaimResult:
     """The untracked paths the removal discards (or would discard)."""
     branch_deleted: bool | None = None
     """Whether ``git branch -d`` deleted the local branch. ``None`` when no
-    removal happened (kept, failed, or a dry run)."""
+    removal happened (kept, failed, or a dry run), and for a clone, whose
+    branches go with it."""
+    kind: Kind = Kind.WORKTREE
+    """Whether ``working_dir`` is the task's own worktree or a workspace clone."""
 
     @property
     def is_error(self) -> bool:
@@ -172,6 +221,7 @@ class ReclaimResult:
         return {
             "task_id": self.task_id,
             "working_dir": self.working_dir,
+            "kind": self.kind.value,
             "branch": self.branch,
             "outcome": self.outcome.value,
             "reason": self.reason.value if self.reason is not None else None,
@@ -271,8 +321,18 @@ class _GitResult:
         return (self.stderr or self.stdout).strip() or f"exit status {self.returncode}"
 
 
-def _git(args: list[str], *, cwd: Path, timeout_s: float) -> _GitResult:
-    """Run ``git <args>`` in ``cwd``. Never raises: failures come back as data."""
+def _git(args: list[str], *, cwd: Path, timeout_s: float, user: str | None = None) -> _GitResult:
+    """Run ``git <args>`` in ``cwd``. Never raises: failures come back as data.
+
+    With ``user`` the command runs as that user (:func:`run_git`): ``cwd`` is a
+    clone it owns, whose ``.git/config`` may name commands git runs.
+    """
+    if user is not None:
+        try:
+            proc = run_git(cwd, args, timeout=timeout_s, git_user=user, ok_codes=_ALL_EXIT_CODES)
+        except WorkspaceGitError as exc:
+            return _GitResult(-1, "", str(exc))
+        return _GitResult(proc.returncode, proc.stdout, proc.stderr)
     env = dict(os.environ)
     # A supervisor has no terminal: a fetch that wanted credentials would
     # otherwise block on a prompt until the timeout.
@@ -382,7 +442,7 @@ def _is_discardable(path: str, allowed: Collection[str]) -> bool:
 
 
 def _worktree_dirt(
-    worktree: Path, settings: WorktreeReclaimSettings
+    worktree: Path, settings: WorktreeReclaimSettings, *, user: str | None = None
 ) -> tuple[list[str], list[str]]:
     """Split ``git status --porcelain`` into (blocking, discardable) entries.
 
@@ -403,6 +463,7 @@ def _worktree_dirt(
         ],
         cwd=worktree,
         timeout_s=settings.git_timeout_s,
+        user=user,
     )
     if res.returncode != 0:
         raise _ProbeError(f"git status: {res.message}")
@@ -471,10 +532,53 @@ def _task_status(queue_dir: Path, task_id: str) -> tuple[str | None, str]:
 class _TaskEntry:
     task_id: str
     working_dir: Path
+    """The directory judged: the task's ``working_dir``, or a workspace clone."""
     deliverables: tuple[str, ...]
-    """Declared ``deliverable_paths`` that fall inside the working_dir,
+    """Declared ``deliverable_paths`` that fall inside the directory,
     relative to it. Outside ones (e.g. a report in the queue dir) cannot be
-    affected by removing the worktree."""
+    affected by removing it."""
+    kind: Kind = Kind.WORKTREE
+
+
+def _recorded_workspaces(queue_dir: Path, task_id: str) -> list[Path]:
+    """The workspaces the task's state records (its own and each run's), in order.
+
+    A state that is missing or unreadable records none here; the task's
+    ``working_dir`` entry is kept with that reason, so nothing goes unreported.
+    """
+    path = state_file_path(queue_dir, task_id)
+    try:
+        if not path_stat.exists(path):
+            return []
+        state: TaskState = load_state(path)
+    except (OSError, QueueIOError, QueueSchemaError) as exc:
+        logger.warning("worktree reclaim: no workspaces read for task %s: %s", task_id, exc)
+        return []
+    recorded = [run.workspace for run in state.runs] + [state.workspace]
+    found: dict[str, Path] = {}
+    for raw in recorded:
+        if raw is None:
+            continue
+        workspace = Path(raw)
+        if not workspace.is_absolute():
+            logger.warning(
+                "worktree reclaim: task %s records a relative workspace %s; skipped",
+                task_id,
+                raw,
+            )
+            continue
+        found.setdefault(os.path.realpath(workspace), workspace)
+    return list(found.values())
+
+
+def _deliverables_inside(task: Task, root: Path) -> tuple[str, ...]:
+    """``task``'s ``deliverable_paths`` inside ``root``, relative to it.
+
+    A relative deliverable is resolved against ``root``, as it is against the
+    directory the worker ran in. An absolute path has no leading "~" to expand.
+    """
+    inside = (_inside(d if d.is_absolute() else root / d, root) for d in task.deliverable_paths)
+    return tuple(rel for rel in inside if rel is not None)
 
 
 def _inside(path: Path, root: Path) -> str | None:
@@ -534,34 +638,48 @@ def _task_entries(
             )
             continue
         found_in[task.id] = directory
-        if task.working_dir is None:
-            continue
-        try:
-            working_dir = expand_task_path(task.working_dir, "working_dir")
-        except TaskPathError as exc:
-            # Its worktree cannot be found, so it is kept.
-            logger.error("worktree reclaim: skipping task %s: %s", task.id, exc)
-            continue
-        if not working_dir.is_absolute():
-            logger.warning(
-                "worktree reclaim: task %s has a relative working_dir %s; skipped",
-                task.id,
-                working_dir,
+        working_dir = _task_working_dir(task)
+        if working_dir is not None:
+            entries.append(
+                _TaskEntry(
+                    task_id=task.id,
+                    working_dir=working_dir,
+                    deliverables=_deliverables_inside(task, working_dir),
+                )
             )
-            continue
-        # An absolute path has no leading "~" to expand.
-        inside = (
-            _inside(d if d.is_absolute() else working_dir / d, working_dir)
-            for d in task.deliverable_paths
-        )
-        entries.append(
-            _TaskEntry(
-                task_id=task.id,
-                working_dir=working_dir,
-                deliverables=tuple(rel for rel in inside if rel is not None),
+        own = None if working_dir is None else os.path.realpath(working_dir)
+        for workspace in _recorded_workspaces(queue_dir, task.id):
+            if os.path.realpath(workspace) == own:
+                continue  # the attempt ran in the working_dir itself, judged above
+            entries.append(
+                _TaskEntry(
+                    task_id=task.id,
+                    working_dir=workspace,
+                    deliverables=_deliverables_inside(task, workspace),
+                    kind=Kind.CLONE,
+                )
             )
-        )
     return entries, unparseable, scanned
+
+
+def _task_working_dir(task: Task) -> Path | None:
+    """``task``'s absolute ``working_dir``, or None when it has none to judge."""
+    if task.working_dir is None:
+        return None
+    try:
+        working_dir = expand_task_path(task.working_dir, "working_dir")
+    except TaskPathError as exc:
+        # Its worktree cannot be found, so it is kept.
+        logger.error("worktree reclaim: skipping task %s: %s", task.id, exc)
+        return None
+    if not working_dir.is_absolute():
+        logger.warning(
+            "worktree reclaim: task %s has a relative working_dir %s; skipped",
+            task.id,
+            working_dir,
+        )
+        return None
+    return working_dir
 
 
 def _lock_path(queue_dir: Path, settings: WorktreeReclaimSettings) -> Path | None:
@@ -586,13 +704,19 @@ class _Candidate:
 
     task_id: str
     working_dir: Path
-    branch: str
+    branch: str | None
+    """The task's branch; ``None`` for a clone, whose branches go with it."""
     worktree_path: Path
-    """The path as git registered it (symlinks resolved)."""
+    """The path as git registered it (symlinks resolved); a clone's real path."""
     repo_root: Path
     """The repository's main worktree (or bare dir): where repo-level
-    commands -- ``git fetch``, ``git worktree remove``, ``git branch -d`` -- run."""
+    commands -- ``git fetch``, ``git worktree remove``, ``git branch -d`` -- run.
+    A clone is its own."""
     deliverables: tuple[str, ...] = ()
+    kind: Kind = Kind.WORKTREE
+    user: str | None = None
+    """The Linux user a clone's git calls and removal run as; ``None`` for a
+    worktree, which is the supervisor's own."""
 
 
 def _kept(
@@ -602,6 +726,7 @@ def _kept(
     detail: str,
     *,
     branch: str | None = None,
+    kind: Kind = Kind.WORKTREE,
 ) -> ReclaimResult:
     return ReclaimResult(
         task_id=task_id,
@@ -610,6 +735,117 @@ def _kept(
         branch=branch,
         reason=reason,
         detail=detail,
+        kind=kind,
+    )
+
+
+def _screen_task(
+    entry: _TaskEntry,
+    *,
+    queue_dir: Path,
+    in_flight: frozenset[str],
+    owners: dict[str, list[str]],
+) -> ReclaimResult | None:
+    """The checks a worktree and a clone share: completed, not in flight, not shared."""
+    task_id, working_dir, kind = entry.task_id, entry.working_dir, entry.kind
+    status, why = _task_status(queue_dir, task_id)
+    if status != RECLAIMABLE_STATUS:
+        return _kept(
+            task_id,
+            working_dir,
+            KeepReason.STATUS,
+            f"status={status}" if status else why,
+            kind=kind,
+        )
+    if task_id in in_flight:
+        return _kept(
+            task_id,
+            working_dir,
+            KeepReason.IN_FLIGHT,
+            "a dispatch thread still holds the task",
+            kind=kind,
+        )
+    sharers = owners[os.path.realpath(working_dir)]
+    if len(sharers) > 1:
+        return _kept(
+            task_id,
+            working_dir,
+            KeepReason.SHARED_WORKING_DIR,
+            f"working_dir is named by {len(sharers)} tasks: {', '.join(sorted(sharers))}",
+            kind=kind,
+        )
+    return None
+
+
+def _clone_owner(workspace: Path) -> tuple[str | None, str]:
+    """``(owner, "")`` when ``workspace`` is a clone a worker's own user owns,
+    else ``(None, why)``.
+
+    The directory must be a plain directory (not a symlink) holding a ``.git``
+    directory (not a gitfile: that is a linked worktree, whose repository is
+    someone else's), both owned by one user, who is neither root nor the
+    supervisor. Raises :class:`OSError` when either cannot be looked at.
+    """
+    info = os.lstat(workspace)
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        return None, "the workspace is not a plain directory"
+    git_info = os.lstat(workspace / ".git")
+    if stat.S_ISLNK(git_info.st_mode) or not stat.S_ISDIR(git_info.st_mode):
+        return None, (
+            ".git is not a directory: the workspace is not a clone with a repository of its own"
+        )
+    if git_info.st_uid != info.st_uid:
+        return None, (
+            f"the workspace is owned by uid {info.st_uid} and its .git by uid {git_info.st_uid}"
+        )
+    if info.st_uid == 0:
+        return None, "the workspace is owned by root, not by a worker's own user"
+    try:
+        owner = pwd.getpwuid(info.st_uid).pw_name
+    except KeyError:
+        return None, f"the workspace's owner, uid {info.st_uid}, has no user name"
+    if not linux_user_mod.needs_sudo(owner):
+        return None, (
+            f"the workspace is owned by the supervisor's own user {owner}, "
+            "not by a worker's own user"
+        )
+    return owner, ""
+
+
+def _screen_clone(
+    entry: _TaskEntry,
+    *,
+    queue_dir: Path,
+    in_flight: frozenset[str],
+    owners: dict[str, list[str]],
+) -> ReclaimResult | _Candidate:
+    """Apply every check on a workspace clone that needs no git."""
+    kept = _screen_task(entry, queue_dir=queue_dir, in_flight=in_flight, owners=owners)
+    if kept is not None:
+        return kept
+    task_id, workspace = entry.task_id, entry.working_dir
+    try:
+        owner, why = _clone_owner(workspace)
+    except OSError as exc:
+        return _kept(
+            task_id,
+            workspace,
+            KeepReason.GIT_ERROR,
+            _cannot_look("the clone", exc),
+            kind=Kind.CLONE,
+        )
+    if owner is None:
+        return _kept(task_id, workspace, KeepReason.NOT_A_CLONE, why, kind=Kind.CLONE)
+    real = Path(os.path.realpath(workspace))
+    return _Candidate(
+        task_id=task_id,
+        working_dir=workspace,
+        branch=None,
+        worktree_path=real,
+        repo_root=real,
+        deliverables=entry.deliverables,
+        kind=Kind.CLONE,
+        user=owner,
     )
 
 
@@ -624,21 +860,9 @@ def _screen(
 ) -> ReclaimResult | _Candidate:
     """Apply every check that needs no fetch, cheapest first."""
     task_id, working_dir = entry.task_id, entry.working_dir
-    status, why = _task_status(queue_dir, task_id)
-    if status != RECLAIMABLE_STATUS:
-        return _kept(task_id, working_dir, KeepReason.STATUS, f"status={status}" if status else why)
-    if task_id in in_flight:
-        return _kept(
-            task_id, working_dir, KeepReason.IN_FLIGHT, "a dispatch thread still holds the task"
-        )
-    sharers = owners[os.path.realpath(working_dir)]
-    if len(sharers) > 1:
-        return _kept(
-            task_id,
-            working_dir,
-            KeepReason.SHARED_WORKING_DIR,
-            f"working_dir is named by {len(sharers)} tasks: {', '.join(sorted(sharers))}",
-        )
+    kept = _screen_task(entry, queue_dir=queue_dir, in_flight=in_flight, owners=owners)
+    if kept is not None:
+        return kept
     try:
         linked = path_stat.is_file(working_dir / ".git")
     except OSError as exc:
@@ -750,7 +974,59 @@ def _result(
         forced=forced,
         discarded=discarded,
         branch_deleted=branch_deleted,
+        kind=cand.kind,
     )
+
+
+def _check_pushed(cand: _Candidate, settings: WorktreeReclaimSettings) -> ReclaimResult | None:
+    """Keep a clone that holds a commit no remote-tracking ref contains, or a stash.
+
+    ``HEAD`` and every local branch are looked at, so a commit on a branch the
+    worker left is not lost with the clone. A clone with no remote-tracking ref
+    at all has every commit unpushed, and is kept. A stash is work too, and its
+    older entries live only in the reflog of ``refs/stash``, so ``git stash list``
+    is asked for them.
+    """
+    res = _git(
+        ["rev-list", "--oneline", "HEAD", "--branches", "--not", "--remotes"],
+        cwd=cand.working_dir,
+        timeout_s=settings.git_timeout_s,
+        user=cand.user,
+    )
+    if res.returncode != 0:
+        return _result(
+            cand, Outcome.KEPT, reason=KeepReason.GIT_ERROR, detail=f"git rev-list: {res.message}"
+        )
+    unpushed = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+    if unpushed:
+        shown = "; ".join(unpushed[:_DIRT_SHOWN])
+        more = len(unpushed) - _DIRT_SHOWN
+        return _result(
+            cand,
+            Outcome.KEPT,
+            reason=KeepReason.UNPUSHED,
+            detail=f"{len(unpushed)} commit(s) on no remote ref: {shown}"
+            + (f" (+{more} more)" if more > 0 else ""),
+        )
+    stashes = _git(
+        ["stash", "list"], cwd=cand.working_dir, timeout_s=settings.git_timeout_s, user=cand.user
+    )
+    if stashes.returncode != 0:
+        return _result(
+            cand,
+            Outcome.KEPT,
+            reason=KeepReason.GIT_ERROR,
+            detail=f"git stash list: {stashes.message}",
+        )
+    entries = [line for line in stashes.stdout.splitlines() if line.strip()]
+    if entries:
+        return _result(
+            cand,
+            Outcome.KEPT,
+            reason=KeepReason.DIRTY,
+            detail=f"{len(entries)} stash entr{'y' if len(entries) == 1 else 'ies'}: {entries[0]}",
+        )
+    return None
 
 
 def _check_merged(cand: _Candidate, settings: WorktreeReclaimSettings) -> ReclaimResult | None:
@@ -783,7 +1059,7 @@ def _check_clean(
 ) -> ReclaimResult | tuple[str, ...]:
     """Keep ``cand`` if it holds work; else return the discardable paths."""
     try:
-        blocking, discardable = _worktree_dirt(cand.working_dir, settings)
+        blocking, discardable = _worktree_dirt(cand.working_dir, settings, user=cand.user)
     except _ProbeError as exc:
         return _result(cand, Outcome.KEPT, reason=KeepReason.GIT_ERROR, detail=str(exc))
     if blocking:
@@ -805,6 +1081,7 @@ def _check_clean(
             ["check-ignore", "-q", "--", rel],
             cwd=cand.working_dir,
             timeout_s=settings.git_timeout_s,
+            user=cand.user,
         )
         if ignored.returncode == 0:
             return _result(
@@ -836,6 +1113,7 @@ def _check_clean(
                 ],
                 cwd=cand.working_dir,
                 timeout_s=settings.git_timeout_s,
+                user=cand.user,
             )
             if inside.returncode != 0:
                 return _result(
@@ -867,6 +1145,7 @@ def _remove(
     lock: Path | None,
 ) -> ReclaimResult:
     """Re-verify under the hook lock, then remove the worktree and branch."""
+    assert cand.branch is not None  # a worktree candidate always names its branch
     try:
         with _hook_lock(lock, settings.lock_timeout_s):
             # The first checks ran without the lock, possibly seconds ago:
@@ -941,6 +1220,80 @@ def _remove(
         return _result(cand, Outcome.KEPT, reason=KeepReason.LOCK_BUSY, detail=str(exc))
 
 
+def _remove_clone(
+    cand: _Candidate,
+    *,
+    queue_dir: Path,
+    settings: WorktreeReclaimSettings,
+    lock: Path | None,
+) -> ReclaimResult:
+    """Re-verify a clone under the hook lock, then ``rm -rf`` it as its owner."""
+    assert cand.user is not None
+    try:
+        with _hook_lock(lock, settings.lock_timeout_s):
+            status, why = _task_status(queue_dir, cand.task_id)
+            if status != RECLAIMABLE_STATUS:
+                return _result(
+                    cand,
+                    Outcome.KEPT,
+                    reason=KeepReason.STATUS,
+                    detail=f"status changed to {status or why} before removal",
+                )
+            try:
+                still_there = path_stat.exists(cand.working_dir / ".git")
+                owner, why = _clone_owner(cand.working_dir) if still_there else (None, "")
+            except OSError as exc:
+                return _result(
+                    cand,
+                    Outcome.KEPT,
+                    reason=KeepReason.GIT_ERROR,
+                    detail=_cannot_look("the clone", exc),
+                )
+            if not still_there:
+                return _result(
+                    cand,
+                    Outcome.KEPT,
+                    reason=KeepReason.GONE,
+                    detail="the clone disappeared before removal",
+                )
+            if owner != cand.user:
+                return _result(
+                    cand,
+                    Outcome.KEPT,
+                    reason=KeepReason.NOT_A_CLONE,
+                    detail=why or f"the clone's owner changed from {cand.user} to {owner}",
+                )
+            unpushed = _check_pushed(cand, settings)
+            if unpushed is not None:
+                return unpushed
+            clean = _check_clean(cand, settings)
+            if isinstance(clean, ReclaimResult):
+                return clean
+            argv = ["rm", "-rf", "--one-file-system", "--", str(cand.worktree_path)]
+            try:
+                removed = as_user.run_as_user(cand.user, argv, timeout=settings.git_timeout_s)
+            except as_user.AsUserError as exc:
+                return _result(cand, Outcome.FAILED, detail=str(exc), discarded=clean)
+            if removed.returncode != 0:
+                message = removed.stderr.strip() or f"exit status {removed.returncode}"
+                return _result(
+                    cand,
+                    Outcome.FAILED,
+                    detail=f"rm -rf as {cand.user}: {message}",
+                    discarded=clean,
+                )
+            logger.info(
+                "reclaimed clone %s (task %s, as %s%s)",
+                cand.working_dir,
+                cand.task_id,
+                cand.user,
+                f", discarded {len(clean)} untracked path(s)" if clean else "",
+            )
+            return _result(cand, Outcome.RECLAIMED, discarded=clean)
+    except _LockBusy as exc:
+        return _result(cand, Outcome.KEPT, reason=KeepReason.LOCK_BUSY, detail=str(exc))
+
+
 def reclaim_worktrees(
     queue_dir: Path,
     settings: WorktreeReclaimSettings,
@@ -987,6 +1340,7 @@ def reclaim_worktrees(
     results: list[ReclaimResult] = []
     by_repo: dict[Path, list[_Candidate]] = defaultdict(list)
 
+    clones: list[_Candidate] = []
     for entry in sorted(entries, key=lambda e: (e.task_id, str(e.working_dir))):
         try:
             checked_out = path_stat.exists(entry.working_dir / ".git")
@@ -999,11 +1353,19 @@ def reclaim_worktrees(
                     entry.working_dir,
                     KeepReason.GIT_ERROR,
                     _cannot_look(".git", exc),
+                    kind=entry.kind,
                 )
             )
             continue
         if not checked_out:
             continue  # nothing checked out: never dispatched, or already reclaimed
+        if entry.kind is Kind.CLONE:
+            screened = _screen_clone(entry, queue_dir=queue_dir, in_flight=in_flight, owners=owners)
+            if isinstance(screened, ReclaimResult):
+                results.append(screened)
+            else:
+                clones.append(screened)
+            continue
         verdict = _screen(
             entry,
             queue_dir=queue_dir,
@@ -1061,6 +1423,32 @@ def reclaim_worktrees(
                 results.append(
                     _result(cand, Outcome.WOULD_RECLAIM, forced=bool(clean), discarded=clean)
                 )
+
+    # A clone needs no fetch: a push updates the remote-tracking refs it is judged by.
+    for cand in clones:
+        unpushed = _check_pushed(cand, settings)
+        if unpushed is not None:
+            results.append(unpushed)
+            continue
+        if limit is not None and attempts >= limit:
+            results.append(
+                _result(
+                    cand,
+                    Outcome.KEPT,
+                    reason=KeepReason.LIMIT,
+                    detail=f"this pass already reached its limit of {limit}",
+                )
+            )
+            continue
+        clean = _check_clean(cand, settings)
+        if isinstance(clean, ReclaimResult):
+            results.append(clean)
+            continue
+        attempts += 1
+        if apply:
+            results.append(_remove_clone(cand, queue_dir=queue_dir, settings=settings, lock=lock))
+        else:
+            results.append(_result(cand, Outcome.WOULD_RECLAIM, discarded=clean))
 
     results.sort(key=lambda r: (r.task_id, r.working_dir))
     return ReclaimReport(

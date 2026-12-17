@@ -224,7 +224,9 @@ claude-task-runner worktree reclaim --queue <queue> --apply
 
 A worktree goes only when its task is `completed`, its branch is an ancestor
 of `origin/main` after a fetch, and `git status` is clean apart from
-`[worktree_reclaim].discardable_untracked`. Set
+`[worktree_reclaim].discardable_untracked`. An `agy` workspace clone
+(`[backends.agy].workspace_template`) goes, removed as its owner, when its task
+is `completed`, it is clean, it has no stash and every commit is pushed. Set
 `[worktree_reclaim].periodic = true` to have the supervisor do this every
 `interval_s`, and set `[worktree_reclaim].lock_file` to your pre-dispatch
 hook's flock. See ADR-0034 and the runbook.

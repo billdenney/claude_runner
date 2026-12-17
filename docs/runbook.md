@@ -708,10 +708,19 @@ supervisor):
    the clone for both. It also means that work one pool's attempt left uncommitted is
    still in the directory when the other pool's attempt runs there.
 
-   **Nothing removes these clones yet.** `worktree reclaim` looks only at a task's own
-   `working_dir`, which an `agy` attempt never used. Remove the clone of a finished
-   task by hand, as the user, once its branch is pushed and merged:
-   `sudo -u agy-worker git -C /srv/agy-work/<id> status` to check it is clean, then
+   **`worktree reclaim` removes these clones** (ADR-0034, and "Task worktrees filling
+   the disk" below). Besides a task's `working_dir`, it looks at every workspace the
+   task's state records, on the state and on each run, and judges each as a clone: all
+   its git calls, and the `rm -rf` that removes it, run as the user that owns it (`sudo
+   -n -u agy-worker`), never as you. A clone goes when the task is `completed` and no
+   dispatch holds it, `git status` is clean (apart from
+   `[worktree_reclaim].discardable_untracked`), it has no stash, and every commit on
+   `HEAD` and on its local branches is on a remote-tracking ref, which a `git push`
+   updates. It need not be merged: the branch lives on the remote. Its `keep` line
+   says why one stays: `unpushed` (a commit on no remote ref), `dirty`, or
+   `not_a_clone` (it is not a plain directory with a `.git` directory, both owned by
+   one user other than root and you). A clone left over from before this, or whose
+   task YAML is gone, is still yours to remove by hand, as the user:
    `sudo -u agy-worker rm -rf /srv/agy-work/<id>`.
 
    **Rolling back** to a runner from before `workspace_template` fails on every task
@@ -1519,6 +1528,10 @@ On 2026-09-25 the nlmixr2lib queue had 305 of them, holding 36 GB.
    - `status`: the task is not `completed`. A sidecar, resume or retry
      still needs the directory.
    - `in_flight`: a dispatch thread still holds the task; try again later.
+   - `unpushed`: an `agy` workspace clone holds a commit no remote ref
+     has. Push it as the clone's user, or look at it there.
+   - `not_a_clone`: a recorded workspace is not a clone a worker's own user
+     owns (see "Adding an `agy` account", step 6); remove it by hand.
 3. Apply, optionally in batches:
 
    ```sh
