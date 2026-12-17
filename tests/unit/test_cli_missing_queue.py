@@ -349,6 +349,7 @@ class TestMissingQueue:
             "claude_binary",
             "effort_levels_cli",
             "accounts",
+            "data_rules",
             "legacy_claude_config_dir",
             "account_policies",
             "dispatch_pct_legacy",
@@ -360,7 +361,7 @@ class TestMissingQueue:
             "skills_installed",
             "watchdog_installed",
         ]
-        assert payload["results"][10] == {
+        assert payload["results"][11] == {
             "name": "queue_layout",
             "status": "fail",
             "detail": f"queue dir is not an existing directory: {queue.resolve()}; "

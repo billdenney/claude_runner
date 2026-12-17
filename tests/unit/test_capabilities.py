@@ -160,8 +160,12 @@ def _settings(backend: str) -> Any:
         hooks=SimpleNamespace(),
         failure_classifier=None,
         dispatch=SimpleNamespace(),
-        accounts=[SimpleNamespace(name="acct", config_dir="", backend=backend)],
+        accounts=[SimpleNamespace(name="acct", config_dir="", backend=backend, pool=None)],
         backends={"recording": {"enabled": True}},
+        # The test backend's provider is "nobody"; a rule allowing it isolates the
+        # capability check from the data-rule check that runs before it.
+        data_rules={"open": SimpleNamespace(providers=["nobody"])},
+        queue=SimpleNamespace(default_data_rule="open"),
     )
 
 
