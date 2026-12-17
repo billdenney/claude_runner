@@ -669,7 +669,7 @@ class TestCliWalker:
     def test_rejects_fake_top_level_group(self) -> None:
         assert _check(("config", "init")) == (
             "no such command 'config' under 'claude-task-runner' (it has: account, "
-            "doctor, install, install-skills, queue, sidecar, supervisor, usage, watchdog, "
+            "agent-key, doctor, install, install-skills, queue, sidecar, supervisor, usage, watchdog, "
             "worktree)"
         )
 
