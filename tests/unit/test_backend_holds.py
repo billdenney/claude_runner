@@ -51,6 +51,7 @@ from claude_task_runner.runner.effort_levels import (
 from claude_task_runner.runner.orchestrator import _dispatch_one_safely
 
 from ._fake_backend import RecordingBackend, fake_entry_point
+from ._open_data_rules import open_data_rules
 
 NOW = datetime(2026, 12, 12, 12, 0, tzinfo=UTC)
 ORCHESTRATOR_LOGGER = "claude_task_runner.runner.orchestrator"
@@ -82,7 +83,7 @@ def _settings(*, accounts: list[dict[str, Any]] | None = None) -> Settings:
     data = load_defaults()
     data["accounts"] = accounts or [{"name": "p", "config_dir": "", "backend": "plugin"}]
     data["backends"] = {"plugin": {"enabled": True}}
-    return Settings.model_validate(data)
+    return Settings.model_validate(open_data_rules(data))
 
 
 def _settings_with_plugin_off() -> Settings:
@@ -186,10 +187,12 @@ class TestAHoldFromTheBackendStaysUntilSomeAccountCanTakeTheTask:
         refusal = serves(ResolvedAccount(name="p", config_dir=""))
         assert refusal is not None and refusal.code is RefusalCode.CAPABILITY_MISSING
 
-    def test_a_queue_of_claude_accounts_gets_no_filter_and_no_servable_check(self) -> None:
+    def test_a_queue_of_claude_accounts_gets_no_filter_and_only_the_effort_check(self) -> None:
         settings = _settings(accounts=[{"name": "a", "config_dir": "", "backend": "claude"}])
         assert account_filters(Task(id="t1", title="t", prompt="p"), settings) == (None, None)
-        assert orch_mod._servable_by(settings, queue_dir=Path(), now=NOW) is None
+        reason = orch_mod._servable_by(settings, queue_dir=Path(), now=NOW)
+        assert reason is not None
+        assert reason(Task(id="t1", title="t", prompt="p")) is None
 
 
 class TestABackendThatCannotBeUsed:

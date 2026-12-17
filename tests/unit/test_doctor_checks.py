@@ -1930,6 +1930,7 @@ def test_all_checks_missing_queue_leaves_out_the_queue_checks(
         "claude_binary",
         "effort_levels_cli",
         "accounts",
+        "data_rules",
         "legacy_claude_config_dir",
         "account_policies",
         "dispatch_pct_legacy",
@@ -1941,7 +1942,7 @@ def test_all_checks_missing_queue_leaves_out_the_queue_checks(
         "skills_installed",
         "watchdog_installed",
     ]
-    assert results[10].status is CheckStatus.FAIL
+    assert results[11].status is CheckStatus.FAIL
     assert not gone.exists()
 
 
@@ -1952,7 +1953,7 @@ def test_all_checks_existing_queue_runs_the_queue_checks(
     """The contrast to the test above: the same battery plus the queue checks."""
     present = [fn().name for fn in all_checks(settings, queue_dir)]
     missing = [fn().name for fn in all_checks(settings, tmp_path / "gone")]
-    assert present[11:18] == _QUEUE_CHECKS
+    assert present[12:19] == _QUEUE_CHECKS
     assert [name for name in present if name not in _QUEUE_CHECKS] == missing
 
 

@@ -49,7 +49,10 @@ class TestTask:
     def test_minimal_valid(self) -> None:
         t = Task(id="001-foo", title="Foo", prompt="do foo")
         assert t.schema_version == CURRENT_SCHEMA_VERSION
-        assert t.model == "claude-opus-5-5"
+        assert t.model is None
+        assert t.tier is None
+        assert t.pin_model is False
+        assert t.data_rules == []
         assert t.effort == "medium"
         assert t.priority == "normal"
         assert t.allowed_tools == []

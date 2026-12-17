@@ -629,3 +629,85 @@ def test_restart_fresh_corrupt_state_yaml_json(runner: CliRunner, queue_dir: Pat
     payload = json.loads(result.stdout)
     assert payload["ok"] is False
     assert "cannot parse state YAML" in payload["error"]
+
+
+_TIERED_TOML = """
+[[model_tiers.standard.rows]]
+backend = "claude"
+model = "claude-sonnet-5"
+
+[data_rules.cloud]
+providers = ["anthropic", "google"]
+"""
+
+
+def _add(runner: CliRunner, queue_dir: Path, *extra: str) -> typing.Any:
+    return runner.invoke(
+        app,
+        ["add", "--queue", str(queue_dir), "--id", "t1", "--title", "t", "--prompt", "p", *extra],
+    )
+
+
+def _written(queue_dir: Path) -> dict[str, typing.Any]:
+    import yaml
+
+    loaded = yaml.safe_load((queue_dir / "todo" / "t1.yaml").read_text())
+    assert isinstance(loaded, dict)
+    return loaded
+
+
+class TestAddAskingForATier:
+    """ADR-0046: ``queue add`` writes no default model and checks a tier it is given."""
+
+    @pytest.fixture(autouse=True)
+    def _settings(self, queue_dir: Path) -> None:
+        (queue_dir / "claude_runner.toml").write_text(_TIERED_TOML)
+
+    def test_no_model_is_written_when_none_is_given(
+        self, runner: CliRunner, queue_dir: Path
+    ) -> None:
+        result = _add(runner, queue_dir)
+        assert result.exit_code == 0, result.stdout
+        assert {"model", "tier", "pin_model", "data_rules"}.isdisjoint(_written(queue_dir))
+
+    def test_a_defined_tier_is_written(self, runner: CliRunner, queue_dir: Path) -> None:
+        result = _add(runner, queue_dir, "--tier", "standard", "--data-rule", "cloud")
+        assert result.exit_code == 0, result.stdout
+        written = _written(queue_dir)
+        assert (written["tier"], written["data_rules"]) == ("standard", ["cloud"])
+        assert "model" not in written
+
+    def test_a_pinned_model_is_written_with_its_pin(
+        self, runner: CliRunner, queue_dir: Path
+    ) -> None:
+        result = _add(runner, queue_dir, "--model", "claude-opus-5-5", "--pin-model")
+        assert result.exit_code == 0, result.stdout
+        written = _written(queue_dir)
+        assert (written["model"], written["pin_model"]) == ("claude-opus-5-5", True)
+
+    @pytest.mark.parametrize(
+        ("extra", "message"),
+        [
+            (
+                ["--tier", "strng"],
+                "tier_undefined: task t1 asks for tier 'strng' (the task's tier), which no "
+                "[model_tiers.<name>] defines (the tiers: standard)",
+            ),
+            (
+                ["--data-rule", "nope"],
+                "data_rule_refused: data rule 'nope' on the prompt of task t1 is not defined",
+            ),
+            (["--pin-model"], "--pin-model needs --model"),
+            (
+                ["--model", "claude-opus-5-5", "--effort", "nope"],
+                "invalid effort: effort 'nope' not in accepted set for model 'claude-opus-5-5'",
+            ),
+        ],
+    )
+    def test_what_no_account_can_serve_is_refused_and_not_written(
+        self, runner: CliRunner, queue_dir: Path, extra: list[str], message: str
+    ) -> None:
+        result = _add(runner, queue_dir, *extra)
+        assert result.exit_code == 2
+        assert message in " ".join(result.stdout.split())
+        assert not (queue_dir / "todo" / "t1.yaml").exists()

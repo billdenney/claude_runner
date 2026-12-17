@@ -31,6 +31,7 @@ from claude_task_runner.config.schema import (
     AccountConcurrencyPolicy,
     AccountPolicy,
     AccountSettings,
+    QueueSettings,
     ResolvedAccount,
 )
 from claude_task_runner.queue.schema import Task
@@ -82,6 +83,9 @@ def _settings(*, names: list[str], target: int) -> Any:
         task_caps=SimpleNamespace(),
         session=SimpleNamespace(),
         effort_levels=load_defaults()["effort_levels"],
+        queue=QueueSettings(),
+        model_tiers={},
+        data_rules={},
         hooks=SimpleNamespace(),
         failure_classifier=None,
         dispatch=SimpleNamespace(auto_detect_paths_in_prompt=False),

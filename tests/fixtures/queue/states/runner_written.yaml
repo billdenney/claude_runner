@@ -1,9 +1,15 @@
-schema_version: 2
+schema_version: 3
 task_id: 042-smith_2021_examplumab
 status: awaiting_sidecar
 session_id: 9d43c201-fbfd-4b64-ad89-b0ff74ae6225
 backend: recording
 session_account: work
+tier: deep
+model: claude-opus-5-5
+effort: high
+session_backend: recording
+session_model: claude-opus-5-5
+session_effort: high
 attempts: 2
 resume_attempts: 1
 last_started_at: '2026-09-24T22:05:01.543428Z'
@@ -42,7 +48,7 @@ sidecar_refile_count: 1
 next_eligible_at: '2026-09-25T21:05:01.543428Z'
 deferred_reason: 'readiness hold: inputs/smith_2021.pdf missing'
 runs:
-- schema_version: 2
+- schema_version: 3
   attempt: 1
   started_at: '2026-09-24T21:05:01.543428Z'
   finished_at: '2026-09-24T21:07:22.828054Z'
@@ -61,7 +67,11 @@ runs:
   pid: 4242
   account: work
   skipped_stream_lines: 0
-- schema_version: 2
+  tier: deep
+  backend: recording
+  model: claude-opus-5-5
+  effort: high
+- schema_version: 3
   attempt: 2
   started_at: '2026-09-24T22:05:01.543428Z'
   finished_at: '2026-09-24T22:08:01.543428Z'
@@ -79,3 +89,7 @@ runs:
   pid: 4243
   account: personal
   skipped_stream_lines: 3
+  tier: null
+  backend: claude
+  model: claude-sonnet-5
+  effort: medium

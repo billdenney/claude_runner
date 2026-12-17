@@ -87,7 +87,7 @@ def test_queue_show(queue: Path) -> None:
     assert lines[:5] == [
         "h[x]:b:",
         f"  title: T {HOSTILE}",
-        "  model: claude-opus-5-5  effort: medium",
+        "  model: claude-opus-5-5 (default)  effort: medium",
         "  status: pending  attempts: 0",
         "  session_id: s[x]:b:",
     ]

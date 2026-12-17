@@ -240,7 +240,14 @@ class TestArgv:
                 "effort_map": {"xhigh": "high"},
             }
         }
-        task = Task(id="t", title="t", prompt="p", effort="xhigh", needs_capabilities=[])
+        task = Task(
+            id="t",
+            title="t",
+            prompt="p",
+            model="claude-opus-5-5",
+            effort="xhigh",
+            needs_capabilities=[],
+        )
         argv = AgyBackend().build_argv(_request(_settings(tmp_path, models=rows), home, task=task))
         assert argv[argv.index("--effort") + 1] == "high"
 

@@ -40,6 +40,7 @@ from claude_task_runner.filelock import LockTimeout, flock_exclusive
 from claude_task_runner.once import first_time
 from claude_task_runner.queue.schema import (
     CURRENT_SCHEMA_VERSION,
+    READABLE_STATE_SCHEMA_VERSIONS,
     Task,
     TaskState,
 )
@@ -184,16 +185,28 @@ def state_dir(queue_dir: Path) -> Path:
     return queue_runtime_dir(queue_dir) / "state"
 
 
-def _check_schema_version(payload: dict[str, Any], path: Path) -> None:
+def _check_schema_version(
+    payload: dict[str, Any], path: Path, readable: tuple[int, ...] = (CURRENT_SCHEMA_VERSION,)
+) -> None:
+    """Refuse a file whose ``schema_version`` this runner does not read. A version
+    above every one in ``readable`` was written by a newer runner."""
     sv = payload.get("schema_version")
     if sv is None:
         # Older or unversioned files — record the omission but let pydantic
         # apply the v2 default. Operators should add the field manually.
         return
-    if sv != CURRENT_SCHEMA_VERSION:
+    if sv in readable:
+        return
+    if isinstance(sv, int) and not isinstance(sv, bool) and sv > max(readable):
         raise QueueSchemaError(
-            f"{path}: schema_version={sv} does not match supported version {CURRENT_SCHEMA_VERSION}"
+            f"{path}: schema_version={sv} was written by a newer runner; this runner "
+            f"reads schema_version {', '.join(str(v) for v in readable)}. Upgrade the "
+            "runner to read it"
         )
+    raise QueueSchemaError(
+        f"{path}: schema_version={sv} does not match supported version "
+        f"{', '.join(str(v) for v in readable)}"
+    )
 
 
 class _DepthLimit(BaseResolver):
@@ -369,7 +382,7 @@ next write of the state leaves them out."""
 def load_state(path: Path) -> TaskState:
     """Read and validate a single TaskState YAML."""
     payload = _load_yaml(path)
-    _check_schema_version(payload, path)
+    _check_schema_version(payload, path, READABLE_STATE_SCHEMA_VERSIONS)
     for key in _RETIRED_STATE_KEYS:
         payload.pop(key, None)
     return _validate(TaskState, payload, path)
@@ -381,13 +394,27 @@ def _model_to_yaml_dict(model: BaseModel) -> dict[str, Any]:
 
     A field the model lists in ``OMIT_AT_DEFAULT`` is left out while it holds its
     default, so a file that sets nothing there reads on a runner that predates the
-    field."""
+    field. Nested models (a state's run records) are trimmed the same way."""
     data = model.model_dump(mode="json", exclude_none=False)
+    _omit_defaults(model, data)
+    return data
+
+
+def _omit_defaults(model: BaseModel, data: dict[str, Any]) -> None:
+    """Drop from ``data`` (``model`` dumped) each ``OMIT_AT_DEFAULT`` field of
+    ``model`` and of the models nested in it that holds its default."""
     for name in getattr(type(model), "OMIT_AT_DEFAULT", ()):
         default = type(model).model_fields[name].get_default(call_default_factory=True)
         if getattr(model, name) == default:
             data.pop(name, None)
-    return data
+    for name in type(model).model_fields:
+        value = getattr(model, name)
+        if isinstance(value, BaseModel) and isinstance(data.get(name), dict):
+            _omit_defaults(value, data[name])
+        elif isinstance(value, list) and isinstance(data.get(name), list):
+            for item, dumped in zip(value, data[name], strict=True):
+                if isinstance(item, BaseModel) and isinstance(dumped, dict):
+                    _omit_defaults(item, dumped)
 
 
 def write_state_atomic(state: TaskState, path: Path) -> None:
