@@ -11,10 +11,10 @@ import json as _json
 from pathlib import Path
 
 import typer
-from rich.console import Console
 
 from claude_task_runner.cli._helpers import (
     CWD_DEFAULT_LABEL,
+    cli_console,
     literal,
     load_settings_or_exit,
     resolve_per_queue_config,
@@ -72,7 +72,7 @@ def doctor(
     """
     queue_path = queue_dir.resolve()
     settings = load_settings_or_exit(
-        resolve_per_queue_config(config, queue_path), Console(), json=json
+        resolve_per_queue_config(config, queue_path), cli_console(), json=json
     )
 
     results = [
@@ -100,7 +100,7 @@ def doctor(
         }
         print(_json.dumps(payload, indent=2))
     else:
-        console = Console()
+        console = cli_console()
         console.print(literal(styled("Queue:", "bold"), " ", queue_path, "\n"))
         for r in results:
             color = _STATUS_COLOR[r.status]

@@ -392,8 +392,10 @@ class TestListReportsOutstandingQuestions:
         path = request_path(queue_dir, "t1", 1)
         path.write_text("{not json")
         monkeypatch.setattr(
-            "claude_task_runner.cli.sidecar_cmd.Console",
-            functools.partial(Console, force_terminal=True, color_system="standard", width=500),
+            "claude_task_runner.cli.sidecar_cmd.cli_console",
+            functools.partial(
+                Console, force_terminal=True, color_system="standard", width=500, soft_wrap=True
+            ),
         )
         result = runner.invoke(app, ["list", "--queue", str(queue_dir)])
         assert result.exit_code == 0

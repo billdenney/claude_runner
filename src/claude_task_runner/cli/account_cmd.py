@@ -33,6 +33,7 @@ from rich.console import Console
 
 from claude_task_runner.cli._helpers import (
     CWD_DEFAULT_LABEL,
+    cli_console,
     literal,
     load_settings_or_exit,
     queue_ceiling_json,
@@ -258,7 +259,7 @@ def list_accounts(
          markers cannot be read ("ok": false)
      78  the queue TOML's content is wrong ("ok": false)
     """
-    console = Console()
+    console = cli_console()
     qd = require_queue_option(queue_dir, console, json=json)
     settings = load_settings_or_exit(resolve_per_queue_config(config, qd), console, json=json)
     resolution = resolve_accounts(settings)
@@ -445,7 +446,7 @@ def pause_account(
     killed (use ``queue states`` and SIGTERM if needed), and
     ``queue force-dispatch`` still dispatches to a paused account.
     """
-    console = Console()
+    console = cli_console()
     qd = require_queue_option(queue_dir, console, json=json)
     settings = load_settings_or_exit(resolve_per_queue_config(config, qd), console, json=json)
     changed, message = _update_paused(qd, settings, name, paused=True)
@@ -468,7 +469,7 @@ def resume_account(
     json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
 ) -> None:
     """Reverse ``account pause <name>``; dispatch includes it again."""
-    console = Console()
+    console = cli_console()
     qd = require_queue_option(queue_dir, console, json=json)
     settings = load_settings_or_exit(resolve_per_queue_config(config, qd), console, json=json)
     changed, message = _update_paused(qd, settings, name, paused=False)

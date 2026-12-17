@@ -73,6 +73,7 @@ from claude_task_runner.queue.store import (
     load_task,
     state_file_path,
     state_path_for,
+    try_state_write_lock,
     write_state_atomic,
 )
 from claude_task_runner.runner import account_dispatch as account_dispatch_mod
@@ -652,8 +653,8 @@ def _route(
     if choice.account is None and affined is not None:
         ttl = _affinity_ttl_s(settings)
         if _session_affinity_expired(queue_dir, task.id, now=now, ttl_seconds=ttl):
-            if not read_only:
-                _clear_session_for_fresh_dispatch(queue_dir, task.id)
+            if not read_only and not _clear_session_for_fresh_dispatch(queue_dir, task.id):
+                return choice
             serves, rank = account_filters(task, settings)
             choice = account_dispatch_mod.choose_account(
                 task=task,
@@ -1091,32 +1092,114 @@ def _session_affinity_expired(
     return (now - last).total_seconds() > ttl_seconds
 
 
-def _clear_session_for_fresh_dispatch(queue_dir: Path, task_id: str) -> None:
+def _clear_session_for_fresh_dispatch(queue_dir: Path, task_id: str) -> bool:
     """Clear a task's session so its next dispatch starts fresh anywhere.
 
     The automatic, time-gated form of ``queue restart-fresh``: drops
     ``session_id`` / ``session_account`` / ``resume_attempts`` so the
     dispatcher spawns a new session (no ``--resume``) on whichever
-    account ``choose_account`` picks. Best-effort — a load/write failure
-    leaves the existing affinity intact (the task simply stays blocked
-    this tick rather than dispatching incorrectly).
+    account ``choose_account`` picks. The read and the write run under the
+    state file's lock (:func:`queue.store.state_write_lock`).
+
+    Returns whether the session was cleared. A lock not had (logged at
+    WARNING), or a read or write that fails, leaves the affinity intact, and
+    the caller keeps the task blocked this tick rather than dispatch it on
+    another account with the session still on record; the next tick tries
+    again.
     """
     sp = state_path_for(queue_dir, task_id)
-    try:
-        state = load_state(sp)
-        new_state = state.model_copy(
-            update={
-                "session_id": None,
-                "session_account": None,
-                "session_backend": None,
-                "session_model": None,
-                "session_effort": None,
-                "resume_attempts": 0,
-            }
-        )
-        write_state_atomic(new_state, sp)
-    except Exception:
-        pass
+    with try_state_write_lock(sp) as exc:
+        if exc is not None:
+            logger.warning(
+                "task %s: could not lock its state (%s); its expired session is cleared "
+                "on a later tick",
+                task_id,
+                exc,
+            )
+            return False
+        try:
+            state = load_state(sp)
+            new_state = state.model_copy(
+                update={
+                    "session_id": None,
+                    "session_account": None,
+                    "session_backend": None,
+                    "session_model": None,
+                    "session_effort": None,
+                    "resume_attempts": 0,
+                }
+            )
+            write_state_atomic(new_state, sp)
+        except Exception as write_exc:
+            logger.warning(
+                "task %s: could not clear its expired session (%s); it stays on its "
+                "session's account",
+                task_id,
+                write_exc,
+            )
+            return False
+    return True
+
+
+_UnchangedWrite = Literal["written", "changed", "lock_failed"]
+
+
+def _write_if_unchanged(
+    queue_dir: Path,
+    task_id: str,
+    seen: TaskState | None,
+    new: TaskState,
+    what: str,
+    *,
+    seen_unreadable: bool = False,
+) -> tuple[_UnchangedWrite, TaskState | None]:
+    """Write ``new``, decided from ``seen``, while the task's state is still
+    ``seen``, and return what happened with the state now on disk.
+
+    The read and the write run under the state file's lock
+    (:func:`queue.store.state_write_lock`), so no other writer's write lands
+    between them. ``"changed"``: another writer wrote since ``seen`` was read
+    (or the state no longer loads), and its state is left as it is, with an
+    INFO line. With ``seen_unreadable`` the decision came from a file that did
+    not load, and the state is unchanged while it still does not.
+    ``"lock_failed"``: the lock could not be had, nothing is
+    written, and a WARNING names ``what``. These are the selector's
+    bookkeeping writes, which the next tick makes again. An error from the
+    write itself propagates.
+    """
+    sp = state_path_for(queue_dir, task_id)
+    with try_state_write_lock(sp) as exc:
+        if exc is not None:
+            logger.warning(
+                "task %s: could not lock its state (%s); %s is not written this tick",
+                task_id,
+                exc,
+                what,
+            )
+            return "lock_failed", seen
+        try:
+            current = load_state(sp) if sp.exists() else None
+        except Exception as load_exc:
+            if seen_unreadable:
+                write_state_atomic(new, sp)
+                return "written", new
+            logger.info(
+                "task %s: its state no longer loads (%s); %s is not written",
+                task_id,
+                load_exc,
+                what,
+            )
+            return "changed", None
+        if seen_unreadable or current != seen:
+            logger.info(
+                "task %s: its state changed since it was read; %s is not written, and "
+                "the state is left as it is now",
+                task_id,
+                what,
+            )
+            return "changed", current
+        write_state_atomic(new, sp)
+        return "written", new
 
 
 def _is_parked_with(state: TaskState | None, reason: str) -> bool:
@@ -1129,6 +1212,8 @@ def _park_deferred(
     task_id: str,
     state: TaskState | None,
     reason: str,
+    *,
+    seen_unreadable: bool = False,
 ) -> None:
     """Park a task a selector gate is holding as ``deferred`` + ``reason``.
 
@@ -1162,6 +1247,11 @@ def _park_deferred(
     holds it: ``next_eligible_at`` has passed or was never set (a reason
     written by hand without one is only a label). Its reason is then
     replaced, so the one it had is logged at INFO rather than lost.
+
+    Written only while the state on disk is still ``state``, or, with
+    ``seen_unreadable``, still does not load (:func:`_write_if_unchanged`):
+    another writer's change made meanwhile stands, as does a lock that
+    cannot be had, and the next tick decides again.
     """
     if _is_parked_with(state, reason):
         return  # already parked with this exact reason — no rewrite, no churn
@@ -1184,7 +1274,9 @@ def _park_deferred(
     sp = state_path_for(queue_dir, task_id)
     try:
         sp.parent.mkdir(parents=True, exist_ok=True)
-        write_state_atomic(new_state, sp)
+        _write_if_unchanged(
+            queue_dir, task_id, state, new_state, "its park", seen_unreadable=seen_unreadable
+        )
     except Exception as exc:
         # Best-effort bookkeeping: the task is already being skipped by the
         # caller, so a failed write costs visibility, never correctness.
@@ -1206,22 +1298,29 @@ def _unpark(
     are left exactly as they are — self-healing must never quietly undo a
     human's decision to hold a task.
 
-    Returns the state the rest of the selector should see: the un-parked
-    one (even when the write fails, since un-parking is bookkeeping and the
-    task is admitted either way), or ``state`` itself when there was
-    nothing to clear.
+    Written only while the state on disk is still ``state``
+    (:func:`_write_if_unchanged`). Returns the state on disk, which the
+    rest of the selector sees and a later gate's park is checked against:
+    the un-parked one when it was written; ``state`` when there was nothing
+    to clear, or the lock could not be had or the write failed (the task is
+    admitted either way, as un-parking is bookkeeping, and the next tick
+    un-parks it); and when another writer changed it meanwhile, that
+    writer's state, which stands (``None`` when the file is gone or does
+    not load).
     """
     if state is None or state.status != "deferred" or not owns(state.deferred_reason):
         return state
     new_state = state.model_copy(
         update={"status": "pending", "deferred_reason": None, "next_eligible_at": None}
     )
-    logger.info("task %s: un-parked, its hold has cleared: %s", task_id, state.deferred_reason)
     try:
-        write_state_atomic(new_state, state_path_for(queue_dir, task_id))
+        outcome, current = _write_if_unchanged(queue_dir, task_id, state, new_state, "its un-park")
     except Exception as exc:
         logger.warning("could not un-park task %s: %s", task_id, exc)
-    return new_state
+        return state
+    if outcome == "written":
+        logger.info("task %s: un-parked, its hold has cleared: %s", task_id, state.deferred_reason)
+    return current
 
 
 def _servable_by(
@@ -1777,7 +1876,7 @@ def _skip_category(
             is dispatcher_mod.WorkerProbe.ALIVE
         ):
             if not read_only:
-                _park_live_worker(queue_dir, state, _SELECTOR_PARK, on_park)
+                _park_live_worker(queue_dir, state, state, _SELECTOR_PARK, on_park)
             return _SKIP_LIVE_WORKER
 
     # Holds the pre-dispatch hook asked for (ADR-0042): checked without
@@ -1947,19 +2046,31 @@ def _write_hold_refresh(queue_dir: Path, state: TaskState, hold: TaskHold) -> No
     while the state on disk still carries the hold ``state`` was checked
     against (:func:`_same_hold_on_disk`), so a ``queue release`` made during
     the check stands. Best-effort: a write not made costs one more hash next
-    tick, never the hold."""
-    same, current = _same_hold_on_disk(queue_dir, state)
-    if not same or current is None:
-        logger.info(
-            "task %s: its hold changed while it was checked; left as it is now", state.task_id
-        )
-        return
-    try:
-        write_state_atomic(
-            current.model_copy(update={"hold": hold}), state_path_for(queue_dir, state.task_id)
-        )
-    except Exception as exc:
-        logger.warning("could not refresh the input hold of task %s: %s", state.task_id, exc)
+    tick, never the hold. The read again and the write run under the state
+    file's lock (:func:`queue.store.state_write_lock`); without it nothing is
+    written, with a WARNING."""
+    sp = state_path_for(queue_dir, state.task_id)
+    with try_state_write_lock(sp) as exc:
+        if exc is not None:
+            logger.warning(
+                "task %s: could not lock its state (%s); its input hold is not refreshed this tick",
+                state.task_id,
+                exc,
+            )
+            return
+        same, current = _same_hold_on_disk(queue_dir, state)
+        if not same or current is None:
+            logger.info(
+                "task %s: its hold changed while it was checked; left as it is now",
+                state.task_id,
+            )
+            return
+        try:
+            write_state_atomic(current.model_copy(update={"hold": hold}), sp)
+        except Exception as write_exc:
+            logger.warning(
+                "could not refresh the input hold of task %s: %s", state.task_id, write_exc
+            )
 
 
 def _release_input_hold(queue_dir: Path, state: TaskState, changed: list[str]) -> TaskState:
@@ -1973,24 +2084,39 @@ def _release_input_hold(queue_dir: Path, state: TaskState, changed: list[str]) -
     a new hold, which the caller then honours. A state that is gone or cannot
     be read is not written either; the released state is returned, and the
     task is admitted, as its dispatch writes the state again. A failed write
-    also returns the released state."""
-    same, current = _same_hold_on_disk(queue_dir, state)
-    if not same:
-        if current is not None:
-            logger.info(
-                "task %s: its hold changed while it was checked; left as it is now",
+    also returns the released state.
+
+    The read again and the write run under the state file's lock
+    (:func:`queue.store.state_write_lock`). Without it nothing is written,
+    with a WARNING, and ``state`` is returned still held: the task waits for
+    the next tick, whose check finds the same change and releases it then."""
+    sp = state_path_for(queue_dir, state.task_id)
+    with try_state_write_lock(sp) as exc:
+        if exc is not None:
+            logger.warning(
+                "task %s: could not lock its state (%s); its input hold is released on a "
+                "later tick",
                 state.task_id,
+                exc,
             )
-            return current
-        return holds_mod.released(state)
-    assert current is not None
-    new_state = holds_mod.released(current)
-    logger.info("task %s: input hold released: %s", state.task_id, "; ".join(changed))
-    try:
-        write_state_atomic(new_state, state_path_for(queue_dir, state.task_id))
-    except Exception as exc:
-        logger.warning("could not record the release of task %s: %s", state.task_id, exc)
-    return new_state
+            return state
+        same, current = _same_hold_on_disk(queue_dir, state)
+        if not same:
+            if current is not None:
+                logger.info(
+                    "task %s: its hold changed while it was checked; left as it is now",
+                    state.task_id,
+                )
+                return current
+            return holds_mod.released(state)
+        assert current is not None
+        new_state = holds_mod.released(current)
+        logger.info("task %s: input hold released: %s", state.task_id, "; ".join(changed))
+        try:
+            write_state_atomic(new_state, sp)
+        except Exception as write_exc:
+            logger.warning("could not record the release of task %s: %s", state.task_id, write_exc)
+        return new_state
 
 
 _SELECTOR_PARK = "though its task was dispatchable"
@@ -1998,14 +2124,34 @@ _BACKSTOP_PARK = "when its task was about to be dispatched again"
 
 
 def _park_live_worker(
-    queue_dir: Path, live: TaskState, why: str, on_park: ParkCallback | None
+    queue_dir: Path,
+    seen: TaskState | None,
+    live: TaskState,
+    why: str,
+    on_park: ParkCallback | None,
+    *,
+    seen_unreadable: bool = False,
 ) -> None:
     """Refuse to dispatch ``live``'s task: its worker still runs. Park it
     (:func:`runner.dispatcher.park_live_worker`), log a WARNING, and hand the
-    park to ``on_park`` to be reported and counted."""
+    park to ``on_park`` to be reported and counted.
+
+    ``seen`` is the state read from disk that ``live`` was found from:
+    ``None`` when there was no file, or, with ``seen_unreadable``, when the
+    file did not load. The park is written only while the state on disk is
+    still that (:func:`_write_if_unchanged`), so a record another writer made
+    meanwhile stands. Either way, and without the lock, the task
+    is not dispatched; the next tick looks again."""
     parked = dispatcher_mod.park_live_worker(live, why=why)
     try:
-        write_state_atomic(parked, state_path_for(queue_dir, live.task_id))
+        outcome, _ = _write_if_unchanged(
+            queue_dir,
+            live.task_id,
+            seen,
+            parked,
+            "its park with its worker still running",
+            seen_unreadable=seen_unreadable,
+        )
     except Exception as exc:
         logger.error(
             "refusing to dispatch task %s: its worker pid=%s is still running, and its "
@@ -2014,6 +2160,8 @@ def _park_live_worker(
             live.pid,
             exc,
         )
+        return
+    if outcome != "written":
         return
     logger.warning(
         "refusing to dispatch task %s: its worker pid=%s is still running (log=%s); "
@@ -2278,20 +2426,29 @@ def _dispatch_one_safely(
     so the supervisor can reuse the slot before its next tick (ADR-0042).
     """
     sp = state_path_for(queue_dir, task.id)
+    seen: TaskState | None = None
+    unreadable = False
     if sp.exists():
         try:
-            state = load_state(sp)
+            state = seen = load_state(sp)
         except Exception:
             # An unreadable file still says which backend started the worker that
-            # may be running; the state built here keeps it.
+            # may be running; the state built here keeps it, and a park of that
+            # worker replaces the file.
             state = TaskState(task_id=task.id, backend=salvage_backend(sp))
+            unreadable = True
     else:
         state = TaskState(task_id=task.id)
+    # What a park below is built from and checked against: the state on
+    # disk, or the one built from an unreadable file.
+    park_base = state if unreadable else seen
 
     if not allow_live_worker:
         live = dispatcher_mod.live_worker_record(state, queue_dir)
         if live is not None:
-            _park_live_worker(queue_dir, live, _BACKSTOP_PARK, on_park)
+            _park_live_worker(
+                queue_dir, seen, live, _BACKSTOP_PARK, on_park, seen_unreadable=unreadable
+            )
             return
 
     try:
@@ -2299,7 +2456,7 @@ def _dispatch_one_safely(
     except BackendLoadError as exc:
         reason = effort_levels_mod.NO_BACKEND_HOLD_PREFIX + str(exc)
         logger.warning("refusing to dispatch task %s: %s", task.id, reason)
-        _park_deferred(queue_dir, task.id, state, reason)
+        _park_deferred(queue_dir, task.id, park_base, reason, seen_unreadable=unreadable)
         return
     if backend.name != "claude":
         # The caller's executable is ``[claude].executable`` (or a test's shim);
@@ -2321,7 +2478,7 @@ def _dispatch_one_safely(
     if isinstance(served, Refusal):
         reason = _backstop_hold_reason(task, settings, served)
         logger.warning("refusing to dispatch task %s: %s", task.id, reason)
-        _park_deferred(queue_dir, task.id, state, reason)
+        _park_deferred(queue_dir, task.id, park_base, reason, seen_unreadable=unreadable)
         return
 
     unmet_reqs = readiness_mod.unmet_requirements(task, queue_dir)
@@ -2332,7 +2489,13 @@ def _dispatch_one_safely(
             len(unmet_reqs),
             "; ".join(unmet_reqs),
         )
-        _park_deferred(queue_dir, task.id, state, readiness_mod.hold_reason(unmet_reqs))
+        _park_deferred(
+            queue_dir,
+            task.id,
+            park_base,
+            readiness_mod.hold_reason(unmet_reqs),
+            seen_unreadable=unreadable,
+        )
         return
 
     try:

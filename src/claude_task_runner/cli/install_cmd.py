@@ -19,6 +19,7 @@ from rich.prompt import Confirm
 from claude_task_runner.cli._helpers import (
     CWD_DEFAULT_LABEL,
     broken_accounts_message,
+    cli_console,
     literal,
     load_settings_or_exit,
     require_queue_option,
@@ -134,7 +135,7 @@ def install(
     if ctx.invoked_subcommand is not None:
         return  # Subcommand handles itself.
 
-    console = Console()
+    console = cli_console()
     # Before any plan is shown: a queue that is not there would be recreated,
     # by the unit's supervisor under systemd or by the next tick under cron.
     queue_path = require_queue_option(queue_dir, console)
@@ -384,7 +385,7 @@ def uninstall(
     without the cron block, and a later cron ``install`` replaces it
     with its own queue.
     """
-    console = Console()
+    console = cli_console()
     load_settings_or_exit(config, console)  # a config that does not load ends the command here
 
     # The unit file is looked for whichever init system [supervisor].preferred_init_system
