@@ -430,15 +430,18 @@ class LeaseTable:
                     return None
                 self._wait(remaining)
 
+    @_flushing
     def request_stop(self, task_id: str, status: RenewStatus, detail: str) -> None:
         """Answer the lease's next renewal with ``status`` (``cap_reached`` or ``stop``).
-        The stop stands until the lease ends, and a pending one refuses a restart."""
+        The stop stands until the lease ends, across a supervisor restart too, and a
+        pending one refuses a restart."""
         if status not in (RenewStatus.CAP_REACHED, RenewStatus.STOP):
             raise ValueError(f"not a stop: {status}")
         with self._cond:
             lease = self._leases.get(task_id)
             if lease is not None and lease.phase in _LIVE:
                 lease.stop = RenewAnswer(status=status, detail=detail)
+                self._dirty.add(task_id)
 
     @_flushing
     def phase(self, task_id: str) -> Phase | None:
@@ -981,7 +984,11 @@ class LeaseTable:
             self._cond.notify_all()
 
     def _unchanged_since(self, lease: _Lease, pending: _Pending) -> bool:
-        return pending.record == _to_record(lease)
+        """Whether nothing but a stop changed ``lease`` since ``pending`` was taken: a
+        stop asked for meanwhile is not part of the change being undone."""
+        assert pending.record is not None
+        now = _to_record(lease)
+        return {**pending.record, "stop": None} == {**now, "stop": None}
 
     def _flush(self) -> None:
         """Write the leases a renewal or an expiry changed. A failure is logged: the
@@ -1046,6 +1053,7 @@ def _to_record(lease: _Lease) -> dict[str, Any]:
         "reason": lease.reason,
         "result": None if lease.result is None else lease.result.model_dump(mode="json"),
         "push": None if lease.push is None else lease.push.model_dump(mode="json"),
+        "stop": None if lease.stop is None else lease.stop.model_dump(mode="json"),
     }
 
 
@@ -1078,5 +1086,6 @@ def _from_record(data: dict[str, Any]) -> _Lease:
         reason=str(data["reason"]),
         result=None if data.get("result") is None else ResultRequest.model_validate(data["result"]),
         push=None if data.get("push") is None else PushRequest.model_validate(data["push"]),
+        stop=None if data.get("stop") is None else RenewAnswer.model_validate(data["stop"]),
     )
     return lease
