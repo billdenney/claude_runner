@@ -1000,3 +1000,67 @@ def test_state_drops_the_retired_spawn_identity_keys(tmp_path: Path) -> None:
     text = path.read_text()
     assert "worker_boot_id" not in text
     assert "worker_start_ticks" not in text
+
+
+# ---------------------------------------------------------------------------
+# recheck_state: the shared recheck of a write decided from an earlier read
+# ---------------------------------------------------------------------------
+
+
+def test_recheck_finds_the_state_read_before(tmp_path: Path) -> None:
+    path = tmp_path / "t.yaml"
+    seen = TaskState(task_id="t", status="failed", attempts=1)
+    write_state_atomic(seen, path)
+    assert store_mod.recheck_state(path, seen) == store_mod.StateRecheck(True, seen)
+
+
+def test_recheck_returns_the_state_that_replaced_it(tmp_path: Path) -> None:
+    path = tmp_path / "t.yaml"
+    now = TaskState(task_id="t", status="deferred")
+    write_state_atomic(now, path)
+    seen = TaskState(task_id="t", status="failed")
+    assert store_mod.recheck_state(path, seen) == store_mod.StateRecheck(False, now)
+
+
+@pytest.mark.parametrize(
+    ("seen", "missing_as_empty", "expected"),
+    [
+        (None, False, store_mod.StateRecheck(True, None)),
+        (TaskState(task_id="t"), False, store_mod.StateRecheck(False, None)),
+        (TaskState(task_id="t"), True, store_mod.StateRecheck(True, TaskState(task_id="t"))),
+        (
+            TaskState(task_id="t", status="failed"),
+            True,
+            store_mod.StateRecheck(False, TaskState(task_id="t")),
+        ),
+        (None, True, store_mod.StateRecheck(True, None)),
+    ],
+    ids=["none-seen", "state-seen", "empty-seen-as-empty", "state-seen-as-empty", "none-as-empty"],
+)
+def test_recheck_of_a_missing_file(
+    tmp_path: Path,
+    seen: TaskState | None,
+    missing_as_empty: bool,
+    expected: store_mod.StateRecheck,
+) -> None:
+    got = store_mod.recheck_state(tmp_path / "t.yaml", seen, missing_as_empty=missing_as_empty)
+    assert got == expected
+
+
+def test_recheck_of_a_file_that_does_not_parse_returns_its_error(tmp_path: Path) -> None:
+    path = tmp_path / "t.yaml"
+    path.write_text("status: [unterminated\n", encoding="utf-8")
+    got = store_mod.recheck_state(path, TaskState(task_id="t"), missing_as_empty=True)
+    assert (got.same, got.current) == (False, None)
+    assert isinstance(got.error, QueueSchemaError)
+
+
+def test_recheck_of_a_file_that_cannot_be_read_returns_its_error(tmp_path: Path) -> None:
+    """A directory in the state file's place: read fails with an OSError that is not
+    a missing file, so it is not taken for one."""
+    path = tmp_path / "t.yaml"
+    path.mkdir()
+    got = store_mod.recheck_state(path, None)
+    assert (got.same, got.current) == (False, None)
+    assert isinstance(got.error, QueueIOError)
+    assert not isinstance(got.error.__cause__, FileNotFoundError)

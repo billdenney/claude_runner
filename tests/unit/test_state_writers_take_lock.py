@@ -96,17 +96,21 @@ def _spy(
     monkeypatch: pytest.MonkeyPatch, module: ModuleType, sp: Path, *names: str
 ) -> list[tuple[str, bool]]:
     """Record, for each call of ``module``'s ``names`` on ``sp``, whether the
-    lock was held at that moment. A spy that lost the lock leaves ``False``."""
+    lock was held at that moment. A spy that lost the lock leaves ``False``.
+    ``load_state`` is watched in :mod:`queue.store` too, where the writers'
+    shared recheck (``store.recheck_state``) calls it."""
     seen: list[tuple[str, bool]] = []
     for name in names:
-        real: Callable[..., Any] = getattr(module, name)
+        homes = [module, store] if name == "load_state" and module is not store else [module]
+        for home in homes:
+            real: Callable[..., Any] = getattr(home, name)
 
-        def spy(*args: Any, _name: str = name, _real: Callable[..., Any] = real) -> Any:
-            if sp in args:
-                seen.append((_name, _lock_held(sp)))
-            return _real(*args)
+            def spy(*args: Any, _name: str = name, _real: Callable[..., Any] = real) -> Any:
+                if sp in args:
+                    seen.append((_name, _lock_held(sp)))
+                return _real(*args)
 
-        monkeypatch.setattr(module, name, spy)
+            monkeypatch.setattr(home, name, spy)
     return seen
 
 
@@ -662,7 +666,7 @@ def test_a_pid_write_whose_state_cannot_be_read_again_is_written_with_an_error(
             13, "denied"
         )
 
-    monkeypatch.setattr(dispatcher_mod, "load_state", denied)
+    monkeypatch.setattr(store, "load_state", denied)
     with caplog.at_level(logging.ERROR):
         dispatcher_mod._write_dispatch_state(_STARTED, _WITH_PID, sp, "its worker pid=4242")
     assert load_state(sp) == _WITH_PID
@@ -847,7 +851,7 @@ def test_a_start_whose_state_cannot_be_read_again_is_refused(
             13, "denied"
         )
 
-    monkeypatch.setattr(dispatcher_mod, "load_state", denied)
+    monkeypatch.setattr(store, "load_state", denied)
     with pytest.raises(dispatcher_mod.StartRefused) as refused:
         dispatcher_mod._write_start_state(seen_state, _start_of(seen_state), sp)
     assert str(refused.value) == (
@@ -1000,7 +1004,7 @@ def test_a_record_whose_state_cannot_be_read_again_is_written_with_an_error(
             13, "denied"
         )
 
-    monkeypatch.setattr(dispatcher_mod, "load_state", denied)
+    monkeypatch.setattr(store, "load_state", denied)
     with caplog.at_level(logging.ERROR):
         got = dispatcher_mod._write_record_state(
             seen_state, _deferred(seen_state), sp, "its deferral"

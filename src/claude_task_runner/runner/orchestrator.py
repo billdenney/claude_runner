@@ -67,6 +67,7 @@ from claude_task_runner.queue.store import (
     list_pending_tasks,
     load_state,
     load_task,
+    recheck_state,
     state_file_path,
     state_path_for,
     try_state_write_lock,
@@ -1155,27 +1156,26 @@ def _write_if_unchanged(
                 what,
             )
             return "lock_failed", seen
-        try:
-            current = load_state(sp) if sp.exists() else None
-        except Exception as load_exc:
+        recheck = recheck_state(sp, seen)
+        if recheck.error is not None:
             if seen_unreadable:
                 write_state_atomic(new, sp)
                 return "written", new
             logger.info(
                 "task %s: its state no longer loads (%s); %s is not written",
                 task_id,
-                load_exc,
+                recheck.error,
                 what,
             )
             return "changed", None
-        if seen_unreadable or current != seen:
+        if seen_unreadable or not recheck.same:
             logger.info(
                 "task %s: its state changed since it was read; %s is not written, and "
                 "the state is left as it is now",
                 task_id,
                 what,
             )
-            return "changed", current
+            return "changed", recheck.current
         write_state_atomic(new, sp)
         return "written", new
 

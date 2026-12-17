@@ -27,6 +27,7 @@ import logging
 import os
 import tempfile
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeAlias, TypeVar, cast
 
@@ -515,6 +516,44 @@ def try_state_write_lock(state_path: Path) -> Iterator[LockTimeout | OSError | N
             yield exc
         else:
             yield None
+
+
+@dataclass(frozen=True)
+class StateRecheck:
+    """A state file read again, against ``seen``, the state read before it
+    (:func:`recheck_state`)."""
+
+    same: bool
+    """Whether the file still holds ``seen``."""
+    current: TaskState | None
+    """What it holds now: ``None`` for no file, or one that did not load."""
+    error: Exception | None = None
+    """Why it did not load, when it did not; ``same`` is then ``False``."""
+
+
+def recheck_state(
+    state_path: Path, seen: TaskState | None, *, missing_as_empty: bool = False
+) -> StateRecheck:
+    """Read the state file ``state_path`` again and compare it with ``seen``.
+
+    The shared step of every write decided from an earlier read; the caller
+    holds the lock (:func:`state_write_lock`) and decides what a change, or a
+    file that does not load, means for its write. ``seen`` is ``None`` when
+    no file was there. A missing file is ``None``, or with
+    ``missing_as_empty`` a new task's empty state, which is what a caller
+    that built ``seen`` for a task with no file holds. Any other failure to
+    load (a parse error, an unreadable file) comes back as ``error``.
+    """
+    try:
+        current = load_state(state_path)
+    except QueueIOError as exc:
+        if not isinstance(exc.__cause__, FileNotFoundError):
+            return StateRecheck(False, None, exc)
+        empty = TaskState(task_id=seen.task_id) if missing_as_empty and seen is not None else None
+        return StateRecheck(empty == seen, empty)
+    except Exception as exc:
+        return StateRecheck(False, None, exc)
+    return StateRecheck(current == seen, current)
 
 
 def remove_state_lock(state_path: Path) -> None:

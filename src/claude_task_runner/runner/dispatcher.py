@@ -103,6 +103,7 @@ from claude_task_runner.queue.sidecar import list_open_sidecars
 from claude_task_runner.queue.store import (
     QueueIOError,
     load_state,
+    recheck_state,
     state_path_for,
     try_state_write_lock,
     write_state_atomic,
@@ -3504,25 +3505,26 @@ def _changed_since(seen: TaskState, state_path: Path, what: str) -> TaskState | 
     """Read the state file again, under its lock, and return ``None`` while it
     still holds ``seen``, or the state that replaced it.
 
-    A missing file holds ``seen`` when ``seen`` is a new task's empty state;
-    otherwise it was removed, and a new task's empty state is returned, which
-    is what no file means. A file that does not load holds ``seen``, logged at
-    WARNING as replaced by ``what``: there is nothing in it to keep. Any other
-    read error raises :class:`queue.store.QueueIOError`; the caller decides.
+    The dispatch's policy over :func:`queue.store.recheck_state`: a missing
+    file holds ``seen`` when ``seen`` is a new task's empty state; otherwise it
+    was removed, and a new task's empty state is returned, which is what no
+    file means. A file that does not parse holds ``seen``, logged at WARNING
+    as replaced by ``what``: there is nothing in it to keep. A file that
+    cannot be read raises its :class:`queue.store.QueueIOError`; the caller
+    decides.
     """
-    empty = TaskState(task_id=seen.task_id)
-    try:
-        current = load_state(state_path)
-    except QueueIOError as exc:
-        if not isinstance(exc.__cause__, FileNotFoundError):
-            raise
-        return None if seen == empty else empty
-    except Exception as exc:
+    recheck = recheck_state(state_path, seen, missing_as_empty=True)
+    if isinstance(recheck.error, QueueIOError):
+        raise recheck.error
+    if recheck.error is not None:
         logger.warning(
-            "task %s: its state does not load (%s); %s replaces it", seen.task_id, exc, what
+            "task %s: its state does not load (%s); %s replaces it",
+            seen.task_id,
+            recheck.error,
+            what,
         )
         return None
-    return None if current == seen else current
+    return None if recheck.same else recheck.current
 
 
 def _write_start_state(seen: TaskState, new_state: TaskState, state_path: Path) -> None:
