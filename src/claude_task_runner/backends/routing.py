@@ -502,7 +502,8 @@ def account_filters(
     (:func:`account_serving`, with ``session`` for the account that hosts it). ``rank``
     is the account's ``[dispatch].backend_order`` group, then the index of the row it
     serves (ADR-0046 section 3), so within a group the earliest row with an account
-    that can take the task now wins.
+    that can take the task now wins; for a tier whose ``order`` is ``"utilisation"`` the
+    row is left out, and the group's least-used account wins.
 
     A plain task (:func:`is_plain`) on a queue whose accounts all use ``claude`` gets
     neither: ``claude`` gives every capability and the selector has already checked the
@@ -524,6 +525,9 @@ def account_filters(
     def rank(account: ResolvedAccount) -> tuple[int, int]:
         got = serving(account)
         row = got.ask.row if isinstance(got, Serving) else 0
+        tier = got.tier if isinstance(got, Serving) else None
+        if tier is not None and settings.model_tiers[tier].order == "utilisation":
+            row = 0
         return (backend_rank(settings, account), row)
 
     return serves, rank
