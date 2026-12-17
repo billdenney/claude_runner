@@ -63,6 +63,7 @@ from claude_task_runner.queue.store import (
     QueueIOError,
     list_state_files,
     load_state,
+    remove_state_lock,
     state_dir,
     try_state_write_lock,
     write_state_atomic,
@@ -381,6 +382,17 @@ def quarantine_corrupt_state_files(
                         when,
                     )
                     continue
+                # Its lock goes with it, while it is held (store.remove_state_lock); one
+                # left behind is removed by the next start's orphan-lock sweep.
+                try:
+                    remove_state_lock(sp)
+                except OSError as exc:
+                    logger.warning(
+                        "corrupt-state quarantine: could not remove the lock file of %s (%s); "
+                        "the next start removes it",
+                        sp,
+                        exc,
+                    )
 
             logger.warning(
                 "corrupt-state quarantine: %s was unparseable (%s); moved to %s; %s",

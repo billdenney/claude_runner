@@ -824,6 +824,108 @@ def test_a_dispatch_whose_state_changes_during_its_hook_starts_no_worker(
     assert load_state(sp) == released(held)
 
 
+# Lock files (queue.store.remove_state_lock, remove_orphan_state_locks)
+
+
+def test_a_quarantined_state_takes_its_lock_file_with_it(queue_dir: Path, sp: Path) -> None:
+    sp.write_text("status: pending\nruns: [unterminated\n", encoding="utf-8")
+    (result,) = corrupt_mod.quarantine_corrupt_state_files(queue_dir, now=NOW)
+    assert result.preserved_status is None
+    assert not sp.exists()
+    assert not state_lock_path(sp).exists()
+
+
+def test_a_rebuilt_corrupt_state_keeps_its_lock_file(queue_dir: Path, sp: Path) -> None:
+    sp.write_text(_CORRUPT, encoding="utf-8")
+    (result,) = corrupt_mod.quarantine_corrupt_state_files(queue_dir, now=NOW)
+    assert result.preserved_status == "completed"
+    assert state_lock_path(sp).exists()
+
+
+def test_a_lock_file_that_cannot_be_removed_with_its_state_is_logged(
+    queue_dir: Path, sp: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    sp.write_text("status: pending\nruns: [unterminated\n", encoding="utf-8")
+
+    def refuse(_state_path: Path) -> None:
+        raise PermissionError(13, "denied")
+
+    monkeypatch.setattr(corrupt_mod, "remove_state_lock", refuse)
+    with caplog.at_level(logging.WARNING):
+        (result,) = corrupt_mod.quarantine_corrupt_state_files(queue_dir, now=NOW)
+    assert result.preserved_status is None
+    assert not sp.exists()
+    assert (
+        f"corrupt-state quarantine: could not remove the lock file of {sp} ([Errno 13] "
+        "denied); the next start removes it"
+    ) in _messages(caplog, logging.WARNING)
+
+
+def test_the_sweep_removes_only_lock_files_whose_state_is_gone(queue_dir: Path) -> None:
+    kept = state_path_for(queue_dir, "kept")
+    gone = state_path_for(queue_dir, "gone")
+    _write(kept, TaskState(task_id="kept"))
+    for path in (kept, gone):
+        with store.state_write_lock(path):
+            pass
+    assert store.remove_orphan_state_locks(queue_dir) == [state_lock_path(gone)]
+    assert state_lock_path(kept).exists()
+    assert not state_lock_path(gone).exists()
+
+
+def test_the_sweep_leaves_a_lock_file_another_writer_holds(queue_dir: Path, sp: Path) -> None:
+    with store.state_write_lock(sp):
+        assert store.remove_orphan_state_locks(queue_dir) == []
+    assert state_lock_path(sp).exists()
+
+
+def test_the_sweep_leaves_a_lock_whose_state_appears_once_it_has_the_lock(
+    queue_dir: Path, sp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with store.state_write_lock(sp):
+        pass
+    real = flock_exclusive
+
+    def state_written_meanwhile(path: Path, wait_s: float) -> AbstractContextManager[None]:
+        _write(sp, TaskState(task_id=_T))
+        return real(path, wait_s)
+
+    monkeypatch.setattr(store, "flock_exclusive", state_written_meanwhile)
+    assert store.remove_orphan_state_locks(queue_dir) == []
+    assert state_lock_path(sp).exists()
+
+
+def test_the_sweep_logs_a_lock_file_it_cannot_remove_and_goes_on(
+    queue_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    first, second = state_path_for(queue_dir, "a"), state_path_for(queue_dir, "b")
+    for path in (first, second):
+        with store.state_write_lock(path):
+            pass
+    real = store.remove_state_lock
+
+    def refuse_first(state_path: Path) -> None:
+        if state_path == first:
+            raise PermissionError(13, "denied")
+        real(state_path)
+
+    monkeypatch.setattr(store, "remove_state_lock", refuse_first)
+    with caplog.at_level(logging.WARNING):
+        assert store.remove_orphan_state_locks(queue_dir) == [state_lock_path(second)]
+    assert _messages(caplog, logging.WARNING) == [
+        f"could not remove the lock file {state_lock_path(first)} of a state that is gone: "
+        "[Errno 13] denied"
+    ]
+    assert state_lock_path(first).exists()
+
+
+def test_the_sweep_of_a_queue_with_no_state_directory_finds_none(tmp_path: Path) -> None:
+    qd = tmp_path / "q"
+    qd.mkdir()
+    assert store.remove_orphan_state_locks(qd) == []
+    assert not store.runtime_path(qd).exists()
+
+
 # ---------------------------------------------------------------------------
 # Queue commands (cli.queue_cmd)
 # ---------------------------------------------------------------------------

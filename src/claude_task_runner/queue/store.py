@@ -471,10 +471,15 @@ STATE_LOCK_WAIT_S = 5.0
 (:func:`state_write_lock`). A holder keeps it for one read and one write."""
 
 
+_STATE_LOCK_SUFFIX = ".lock"
+
+
 def state_lock_path(state_path: Path) -> Path:
     """``<id>.yaml.lock`` beside the state file ``state_path``. The listers
-    glob ``*.yaml``, so they never take it for a state file."""
-    return state_path.with_name(state_path.name + ".lock")
+    glob ``*.yaml``, so they never take it for a state file. A holder removes
+    it with its state file (:func:`remove_state_lock`), and
+    :func:`remove_orphan_state_locks` removes one left without its state."""
+    return state_path.with_name(state_path.name + _STATE_LOCK_SUFFIX)
 
 
 def state_write_lock(state_path: Path) -> contextlib.AbstractContextManager[None]:
@@ -510,6 +515,52 @@ def try_state_write_lock(state_path: Path) -> Iterator[LockTimeout | OSError | N
             yield exc
         else:
             yield None
+
+
+def remove_state_lock(state_path: Path) -> None:
+    """Remove the lock file of the state file ``state_path``, which is gone.
+
+    Only a holder of the lock calls this, inside :func:`state_write_lock`. A
+    writer that opened the lock file before it went locks a new one once it
+    has the old (:func:`filelock.flock_exclusive`), so the removal lets no two
+    writers in at once. A lock file already gone is not an error; any other
+    ``OSError`` propagates.
+    """
+    with contextlib.suppress(FileNotFoundError):
+        state_lock_path(state_path).unlink()
+
+
+def remove_orphan_state_locks(queue_dir: Path) -> list[Path]:
+    """Remove each state lock file whose state file is gone, and return them.
+
+    A lock file is made by the first writer that locks a state, and outlives
+    a state file removed by hand, or a lock taken for a task with no state
+    (``queue release`` of a task never run). Each is taken without waiting;
+    one another writer holds, or one whose state file is back, is left alone.
+    One that cannot be locked or removed is logged at WARNING and left for
+    the next sweep; the sweep goes on. A queue with no state directory has
+    none.
+    """
+    removed: list[Path] = []
+    sdir = runtime_path(queue_dir) / "state"
+    for lock in sorted(sdir.glob("*.yaml" + _STATE_LOCK_SUFFIX)):
+        state_path = lock.with_name(lock.name.removesuffix(_STATE_LOCK_SUFFIX))
+        if state_path.exists():
+            continue
+        try:
+            with flock_exclusive(lock, 0.0):
+                if state_path.exists():
+                    continue
+                remove_state_lock(state_path)
+        except LockTimeout:
+            continue
+        except OSError as exc:
+            logger.warning(
+                "could not remove the lock file %s of a state that is gone: %s", lock, exc
+            )
+            continue
+        removed.append(lock)
+    return removed
 
 
 def task_path_for(queue_dir: Path, task_id: str) -> Path:

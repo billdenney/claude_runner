@@ -59,6 +59,7 @@ from claude_task_runner.config.schema import (
     Settings,
     WorktreeReclaimSettings,
 )
+from claude_task_runner.queue import store as store_mod
 from claude_task_runner.runner import force_dispatch as fd_mod
 from claude_task_runner.runner import orchestrator as orch_mod
 from claude_task_runner.runner.account_dispatch import QueueCeiling
@@ -1356,6 +1357,16 @@ def start_daemon(
                         len(corrupt_results),
                         sorted(cr.task_id for cr in corrupt_results),
                     )
+
+            # A state lock file outlives a state file removed by hand, or a lock
+            # taken for a task with no state; nothing else removes it.
+            orphan_locks = store_mod.remove_orphan_state_locks(queue_dir)
+            if orphan_locks:
+                logger.info(
+                    "removed %d lock file(s) of state files that are gone: %s",
+                    len(orphan_locks),
+                    [lock.name for lock in orphan_locks],
+                )
 
             # Exited-worker finalize (ADR-0025, amended 2026-09-26): must
             # precede the silent-orphan reaper and reconcile_orphans. A

@@ -207,6 +207,14 @@ work.
   >   the lock, and without it exit 2 with the lock's message, having
   >   changed nothing.
   >
+  > The quarantine removes a state's lock file with the state, while it
+  > holds the lock (`queue.store.remove_state_lock`), and each supervisor
+  > start removes a lock file whose state is gone, one no writer holds
+  > (`queue.store.remove_orphan_state_locks`). A writer that waited on a
+  > lock file removed meanwhile locks the file the path names once it has
+  > the old one (`filelock.flock_exclusive` checks the path still names the
+  > file it locked), so a removal never lets two writers in at once.
+  >
   > A per-tick kill (`heartbeat_silence_kill_s`, or a stuck sleep loop)
   > signals the worker before it takes the lock to record the kill: held
   > across the kill, up to 7 s, the lock would make the dispatch's own
