@@ -363,6 +363,27 @@ class TestWhichRowServes:
         settings = _tiered(tmp_path, order=["agy", "claude"])
         assert _route(settings, _task(tier="strong"), ALL_OPEN).account == "ag.3p"
 
+    def test_a_tier_ordered_by_utilisation_takes_the_least_used_account(
+        self, tmp_path: Path
+    ) -> None:
+        # native (row 1) is at 40%, ag.3p (row 2) at 10%, ag.gemini (rows 3-4) at 0%.
+        tiers = {"strong": {"rows": STRONG, "order": "utilisation"}}
+        settings = _tiered(tmp_path, tiers=tiers)
+        assert _route(settings, _task(tier="strong"), ALL_OPEN).account == "ag.gemini"
+        served = _serving(settings, _task(tier="strong"), "ag.gemini")
+        assert served.ask == Ask("gemini-4-neon", "medium", "agy", 2)
+
+    def test_a_tier_ordered_by_utilisation_keeps_the_backend_order_groups(
+        self, tmp_path: Path
+    ) -> None:
+        tiers = {"strong": {"rows": STRONG, "order": "utilisation"}}
+        settings = _tiered(tmp_path, tiers=tiers, order=["claude", "agy"])
+        assert _route(settings, _task(tier="strong"), ALL_OPEN).account == "native"
+
+    def test_a_tier_order_other_than_rows_or_utilisation_is_refused(self, tmp_path: Path) -> None:
+        with pytest.raises(ValidationError, match="order"):
+            _tiered(tmp_path, tiers={"strong": {"rows": STRONG, "order": "random"}})
+
     def test_a_row_the_backend_cannot_run_at_the_mapped_effort_is_passed_over(
         self, tmp_path: Path
     ) -> None:

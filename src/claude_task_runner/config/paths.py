@@ -118,6 +118,33 @@ def effective_config_dir(config_dir: str | Path | None, linux_user: str | None =
     return expand_config_dir(DEFAULT_CONFIG_DIR)
 
 
+class TaskTemplateError(ValueError):
+    """A per-task path template could not be rendered: it names a placeholder other
+    than ``{task_id}`` (a typo such as ``{taskid}``) or is not a format string. Raised
+    where the template is used, not when the settings load."""
+
+
+def render_task_template(template: str, task_id: str, setting: str) -> Path | None:
+    """``template`` with ``{task_id}`` substituted, as a :class:`Path`; ``None`` for an
+    empty or blank template (none configured). ``setting`` names the template's key
+    in the :class:`TaskTemplateError` an unknown placeholder or a bad format raises."""
+    stripped = template.strip()
+    if not stripped:
+        return None
+    try:
+        rendered = stripped.format(task_id=task_id)
+    except KeyError as exc:
+        raise TaskTemplateError(
+            f"{setting}={template!r} references unknown placeholder {exc.args[0]!r}; "
+            "only {task_id} is supported"
+        ) from exc
+    except (IndexError, ValueError) as exc:
+        raise TaskTemplateError(
+            f"{setting}={template!r} is not a valid format string: {exc}"
+        ) from exc
+    return Path(rendered)
+
+
 def expand_task_path(path: str | Path, what: str) -> Path:
     """``path`` with a leading ``~`` or ``~user`` expanded.
 

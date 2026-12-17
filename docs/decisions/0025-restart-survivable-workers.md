@@ -189,14 +189,63 @@ work.
   >   file it found unparseable again under the lock and deals with it there,
   >   leaving a state another writer put in its place. Without the lock the
   >   file stays for the next scan, with an ERROR.
-  > - `runner.dispatcher.dispatch`'s start-of-run and pid writes,
-  >   `_record_deferral` and `_record_pre_dispatch_failure` write from the
-  >   state the dispatch was handed, under the lock, and without it write
-  >   all the same with an ERROR (`_write_dispatch_state`): each is the only
-  >   record of what happened to the attempt.
+  > - `runner.dispatcher.dispatch`'s start-of-run write reads the state
+  >   again under the lock and starts the attempt only while it is still the
+  >   state the dispatch was handed (`_write_start_state`). An operator's
+  >   `queue release` or `queue restart-fresh`, or another writer's park,
+  >   made while the pre-dispatch hook ran, stands: the dispatch raises
+  >   `StartRefused`, writes nothing, starts no worker, and the next tick
+  >   decides from the state on disk. Without the lock, or when the file
+  >   cannot be read, it does the same, since nothing has run yet. A file
+  >   that does not parse is replaced by the start, as before. A
+  >   pre-dispatch hook that changes its own task's state file makes the
+  >   start refuse too, and that is intended: the start never overwrites
+  >   what another writer put there.
+  > - A forced dispatch's request is consumed when its thread is spawned.
+  >   When the start is refused, the thread files it again, in its place
+  >   in the order, unless the operator filed a newer one meanwhile, which
+  >   stands. It marks its slot first (`DispatchSlot.refiled`), so a
+  >   force-dispatch pass that finds the request while the thread still
+  >   runs keeps it. The request counts its re-files, and past
+  >   `[dispatch].force_dispatch_max_refiles` in a row (3) it is dropped
+  >   with an ERROR, so a hook that refuses every start does not run every
+  >   tick for ever. A request for a task whose last dispatch has ended but
+  >   whose slot is not yet freed (the thread dead, the reap later in the
+  >   tick) now waits a tick and is then judged on the task's status then;
+  >   before, it was dropped as already in flight.
+  > - The records of an attempt that started no worker, `_record_deferral`
+  >   (the hook's deferral or hold, or a worker that could not start) and
+  >   `_record_pre_dispatch_failure`, read the state again under the lock
+  >   and write only while the file still holds what it held when the
+  >   dispatch decided: the state it was handed, or its own `running`
+  >   write once that was made (`_write_record_state`). A release made
+  >   while the hook ran stands, with a WARNING, and is the outcome's state.
+  >   Without the lock, or when the file cannot be read again, the record is
+  >   written all the same with an ERROR: nothing else records the attempt.
+  > - The dispatch's pid write reads the state again under the lock and
+  >   checks it still holds the dispatch's start (`_write_dispatch_state`).
+  >   Its worker already runs and nothing else records the pid, so a state
+  >   changed since the start, a lock it cannot have, or a file it cannot
+  >   read again, writes the pid all the same, with an ERROR saying which.
+  >
+  > Every other writer that builds a write from a state it read already
+  > reads it again under the lock first, with its own test of what still
+  > holds: the selector's `_write_if_unchanged` and input-hold recheck,
+  > the run's monitor and record (`_write_unless_finalized`, the same
+  > attempt still `running`, or a park of its own worker), the reapers'
+  > `_demote_if_still_running`, and `reconcile_orphans`, whose read is
+  > inside its lock.
   > - `queue restart-fresh` and `queue release` read, check and write under
   >   the lock, and without it exit 2 with the lock's message, having
   >   changed nothing.
+  >
+  > The quarantine removes a state's lock file with the state, while it
+  > holds the lock (`queue.store.remove_state_lock`), and each supervisor
+  > start removes a lock file whose state is gone, one no writer holds
+  > (`queue.store.remove_orphan_state_locks`). A writer that waited on a
+  > lock file removed meanwhile locks the file the path names once it has
+  > the old one (`filelock.flock_exclusive` checks the path still names the
+  > file it locked), so a removal never lets two writers in at once.
   >
   > A per-tick kill (`heartbeat_silence_kill_s`, or a stuck sleep loop)
   > signals the worker before it takes the lock to record the kill: held
