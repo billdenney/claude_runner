@@ -11,8 +11,9 @@ from typing import Any
 import pytest
 
 from claude_task_runner import as_user as as_user_mod
-from claude_task_runner.agent.config import AgentConfigError, load_agent_config
+from claude_task_runner.agent.config import AgentConfigError, PushSettings, load_agent_config
 from claude_task_runner.agent.journal import Journal, JournalEntry
+from claude_task_runner.agent.push import BUNDLE_FILE, mirror_path, push_workspace
 from claude_task_runner.agent.units import (
     EXIT_FILE,
     TerminateFailed,
@@ -138,6 +139,120 @@ def test_the_exit_code_is_read_from_the_run_directory(tmp_path: Path) -> None:
     assert WorkerUnits.exit_code(tmp_path) is None
 
 
+# -- push ------------------------------------------------------------------------------
+
+REMOTE = "git@github.com:org/repo.git"
+
+
+def _worker_git(tmp_path: Path, *, branch: str = "claude/t1", head: str = "c1") -> Recorder:
+    run = Recorder(
+        {
+            "git rev-parse --abbrev-ref HEAD": (0, branch + "\n"),
+            "git rev-parse HEAD": (0, head + "\n"),
+            "git remote get-url origin": (0, REMOTE + "\n"),
+        }
+    )
+    run.on["git bundle create"] = lambda _c: (tmp_path / "run" / BUNDLE_FILE).write_bytes(b"x")
+    return run
+
+
+def _push(tmp_path: Path, worker: Recorder, agent: Recorder, **kw: Any) -> Any:
+    (tmp_path / "run").mkdir(exist_ok=True)
+    args: dict[str, Any] = {
+        "worker_user": "agy-worker",
+        "cwd": "/srv/w/t1",
+        "run_dir": tmp_path / "run",
+        "mirrors_dir": tmp_path / "mirrors",
+        "settings": PushSettings(remotes=[REMOTE]),
+        "task_id": "t1",
+        "start_sha": "c0",
+        "may_push": lambda: True,
+        "run_worker": worker,
+        "run_agent": agent,
+    }
+    args.update(kw)
+    return push_workspace(**args)
+
+
+def test_a_push_goes_through_a_bundle_and_the_agents_mirror(tmp_path: Path) -> None:
+    worker = _worker_git(tmp_path)
+    agent = Recorder({"git -C": (0, "")})
+    agent.answers = {"git rev-parse refs/ctr/t1": (0, "c1\n")}
+    (tmp_path / "mirrors").mkdir()
+    outcome = _push(tmp_path, worker, agent)
+    assert (outcome.status, outcome.branch, outcome.commit) == ("pushed", "claude/t1", "c1")
+    assert all(c[0] == "git" for c in worker.commands)
+    assert worker.commands[-1][:5] == ["git", "-C", "/srv/w/t1", "bundle", "create"]
+    mirror = str(mirror_path(tmp_path / "mirrors", REMOTE))
+    pushed = agent.commands[-1]
+    assert pushed == ["git", "-C", mirror, "push", "--quiet", REMOTE, "c1:refs/heads/claude/t1"]
+    assert not any("--force" in w or w.startswith("+") for w in pushed)
+    assert not any("/srv/w/t1" in " ".join(c) for c in agent.commands), (
+        "the agent never runs git in the worker's clone"
+    )
+
+
+def test_no_new_commit_is_nothing_to_push(tmp_path: Path) -> None:
+    outcome = _push(tmp_path, _worker_git(tmp_path, head="c0"), Recorder())
+    assert outcome.status == "nothing"
+
+
+def test_a_branch_outside_the_patterns_is_not_pushed(tmp_path: Path) -> None:
+    agent = Recorder()
+    outcome = _push(tmp_path, _worker_git(tmp_path, branch="main"), agent)
+    assert outcome.status == "failed"
+    assert "matches no [push] branches" in outcome.detail
+    assert agent.commands == []
+
+
+def test_an_origin_outside_the_remotes_is_not_pushed(tmp_path: Path) -> None:
+    agent = Recorder()
+    outcome = _push(tmp_path, _worker_git(tmp_path), agent, settings=PushSettings(remotes=[]))
+    assert outcome.status == "failed"
+    assert "not one of the [push] remotes" in outcome.detail
+    assert agent.commands == []
+
+
+def test_past_the_deadline_nothing_is_pushed(tmp_path: Path) -> None:
+    agent = Recorder()
+    outcome = _push(tmp_path, _worker_git(tmp_path), agent, may_push=lambda: False)
+    assert outcome.status == "skipped"
+    assert agent.commands == []
+
+
+def test_the_deadline_is_checked_again_right_before_the_push(tmp_path: Path) -> None:
+    answers = iter([True, False])
+    agent = Recorder({"git rev-parse refs/ctr/t1": (0, "c1\n")})
+    (tmp_path / "mirrors").mkdir()
+    outcome = _push(tmp_path, _worker_git(tmp_path), agent, may_push=lambda: next(answers))
+    assert outcome.status == "skipped"
+    assert not any("push" in c for c in agent.commands)
+
+
+def test_a_bundle_the_worker_swapped_for_a_link_is_refused(tmp_path: Path) -> None:
+    worker = _worker_git(tmp_path)
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+
+    def link(_c: list[str]) -> None:
+        (tmp_path / "run" / BUNDLE_FILE).symlink_to(target)
+
+    worker.on["git bundle create"] = link
+    agent = Recorder()
+    (tmp_path / "mirrors").mkdir()
+    outcome = _push(tmp_path, worker, agent)
+    assert outcome.status == "failed"
+    assert not any("fetch" in c for c in agent.commands)
+
+
+def test_a_bundle_that_holds_another_commit_is_not_pushed(tmp_path: Path) -> None:
+    agent = Recorder({"git rev-parse refs/ctr/t1": (0, "other\n")})
+    (tmp_path / "mirrors").mkdir()
+    outcome = _push(tmp_path, _worker_git(tmp_path), agent)
+    assert outcome.status == "failed"
+    assert "not the workspace's head" in outcome.detail
+
+
 # -- journal ---------------------------------------------------------------------------
 
 
@@ -201,7 +316,7 @@ slots = 2
 
 [push]
 remotes = ["{}"]
-""".format(":".join(["CD"] * 31), "git@github.com:org/repo.git")
+""".format(":".join(["CD"] * 31), REMOTE)
 
 
 def test_the_agent_settings_load(tmp_path: Path) -> None:
