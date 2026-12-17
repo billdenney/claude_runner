@@ -41,7 +41,7 @@ def test_run_refuses_a_key_file_others_can_read(tmp_path: Path) -> None:
 class _Agent:
     """Counts the loop's calls; the link is down after the first tick."""
 
-    connected = False
+    connected = True
 
     def __init__(self, stop: threading.Event) -> None:
         self.stop = stop
@@ -49,10 +49,11 @@ class _Agent:
         self.polls = 0
 
     def free_slots(self) -> int:
-        return 0
+        return 1
 
-    def poll_once(self) -> None:
+    def poll_once(self) -> bool:
         self.polls += 1
+        return False
 
     def tick(self) -> None:
         self.ticks += 1
