@@ -286,13 +286,64 @@ def test_cap_reached_stops_the_worker_and_its_result_says_so(world: World) -> No
     assert (results[0].stopped_by, results[0].exit_code) == ("cap_reached", -1)
 
 
-def test_a_worker_that_cannot_be_stopped_holds_the_task(world: World) -> None:
+def test_a_worker_that_cannot_be_stopped_holds_the_task_until_it_is_gone(world: World) -> None:
     unit = world.started_worker()
     world.units.stuck.add(unit)
     world.table.request_stop("t1", RenewStatus.STOP, "cancelled")
     world.advance(30)
     world.agent.tick()
     assert world.table.phase("t1") is Phase.UNSTOPPABLE
+    # The agent keeps the worker's slot and renews nothing for it, so it neither drops
+    # the entry as stale nor removes the workspace while the worker may still run.
+    calls = len(world.link.calls)
+    world.advance(30)
+    world.agent.tick()
+    assert Route.RENEW not in world.link.calls[calls:]
+    assert world.agent.free_slots() == 0
+    assert [e.task_id for e in Journal(world.config.journal_dir).entries()] == ["t1"]
+    assert not any(cmd[0] == "rm" for cmd in world.worker_cmds)
+    # Once the unit is no longer active, the agent reports the worker gone.
+    world.units.active.discard(unit)
+    world.agent.tick()
+    assert world.table.phase("t1") is Phase.RELEASED
+    assert Journal(world.config.journal_dir).entries() == []
+    assert world.agent.free_slots() == 1
+    assert not any(cmd[0] == "rm" for cmd in world.worker_cmds)
+
+
+def test_an_unstoppable_worker_is_still_reported_gone_after_the_agent_restarts(
+    world: World,
+) -> None:
+    unit = world.started_worker()
+    world.units.stuck.add(unit)
+    world.table.request_stop("t1", RenewStatus.STOP, "cancelled")
+    world.advance(30)
+    world.agent.tick()
+    assert world.table.phase("t1") is Phase.UNSTOPPABLE
+
+    world.agent = world.new_agent()
+    world.agent.tick()
+    assert not any(cmd[0] == "rm" for cmd in world.worker_cmds)
+    assert world.agent.free_slots() == 0
+    world.units.active.discard(unit)
+    world.agent.tick()
+    assert world.table.phase("t1") is Phase.RELEASED
+    assert Journal(world.config.journal_dir).entries() == []
+
+
+def test_a_gone_report_the_supervisor_cannot_take_yet_is_sent_again(world: World) -> None:
+    unit = world.started_worker()
+    world.units.stuck.add(unit)
+    world.table.request_stop("t1", RenewStatus.STOP, "cancelled")
+    world.advance(30)
+    world.agent.tick()
+    world.units.active.discard(unit)
+    world.link.down = True
+    world.agent.tick()
+    assert [e.task_id for e in Journal(world.config.journal_dir).entries()] == ["t1"]
+    world.link.down = False
+    world.agent.tick()
+    assert world.table.phase("t1") is Phase.RELEASED
 
 
 def test_a_stale_lease_stops_the_worker_and_removes_the_workspace(world: World) -> None:

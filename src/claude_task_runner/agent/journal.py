@@ -59,6 +59,9 @@ class JournalEntry:
     exit_code: int | None = None
     stopped_by: str = "none"
     resulted: bool = False
+    unstoppable: bool = False
+    """Its worker could not be stopped: the lease is given back as ``terminate_failed``,
+    and the agent reports the worker gone once its unit is no longer active."""
 
     def with_(self, **changes: Any) -> JournalEntry:
         return replace(self, **changes)
