@@ -81,13 +81,6 @@ class ErrorReply(_Message):
     detail: str = ""
 
 
-class LeaseRef(_Message):
-    """A lease named by its task and its current token."""
-
-    task_id: str = Field(min_length=1)
-    token: str = Field(min_length=1)
-
-
 class Grant(_Message):
     """A task granted to an agent on a lease: what the agent needs to start its worker.
 
@@ -208,7 +201,7 @@ ReleaseReason = Literal[
     "workspace_unusable", "restart_failed", "terminate_failed", "worker_gone", "deadline"
 ]
 """Why an agent gives a lease back. ``terminate_failed`` holds the task until the agent
-reports ``worker_gone`` for it or the operator releases it; the others release it."""
+reports ``worker_gone`` for it; the others release it."""
 
 
 class ReleaseRequest(_Message):

@@ -19,7 +19,7 @@ about a lease may do:
   given no new work until it has settled each (renewed, restarted, released or
   reported).
 * **A worker that could not be stopped** holds its task: nothing is offered for it until
-  the agent reports the worker gone or the operator releases it.
+  the agent reports the worker gone.
 
 The dispatch thread of an attempt follows its lease through :meth:`LeaseTable.next_event`
 and asks for the worker to be stopped with :meth:`LeaseTable.request_stop`; what the
@@ -258,7 +258,7 @@ class LeaseTable:
         if lease.phase is Phase.UNSTOPPABLE:
             raise LeaseBusy(
                 f"task {task_id}'s worker could not be stopped on agent {lease.agent!r}: it "
-                "is held until the agent reports it gone or the operator releases it"
+                "is held until the agent reports it gone"
             )
         raise LeaseBusy(f"task {task_id} has a lease in phase {lease.phase.value}")
 
@@ -288,15 +288,6 @@ class LeaseTable:
                     )
                     return False
                 self._cond.wait(remaining)
-
-    def withdraw(self, task_id: str) -> bool:
-        """Withdraw an offer no agent took. ``False`` when it was taken meanwhile."""
-        with self._cond:
-            lease = self._leases.get(task_id)
-            if lease is None or lease.phase is not Phase.OFFERED:
-                return False
-            del self._leases[task_id]
-            return True
 
     def next_event(self, task_id: str, timeout_s: float) -> LeaseEvent | None:
         """The next event of ``task_id``'s lease, waiting ``timeout_s`` at most."""
@@ -336,15 +327,6 @@ class LeaseTable:
                 return
             del self._leases[task_id]
         self._remove_file(task_id)
-
-    def operator_release(self, task_id: str) -> bool:
-        """The operator frees a task held for a worker that could not be stopped."""
-        with self._cond:
-            lease = self._leases.get(task_id)
-            if lease is None or lease.phase is not Phase.UNSTOPPABLE:
-                return False
-            self._end(lease, Phase.RELEASED, "released by the operator")
-        return True
 
     # -- the agent's side -------------------------------------------------------------
 
