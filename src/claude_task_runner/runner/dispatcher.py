@@ -2444,6 +2444,12 @@ def _prepare_attempt(
     source_working_dir = task.working_dir
     if workspace is not None:
         task = task.model_copy(update={"working_dir": workspace})
+    elif for_agent and task.working_dir is None:
+        return _defer_unstartable(
+            unstartable,
+            "an agent runs a worker in its backend's workspace for the task or in the "
+            "task's working_dir; it has neither",
+        )
     # The account's checks run before the pre-dispatch hook, so an account
     # that cannot start a worker does not run the hook for every task.
     spawn_env: dict[str, str] | None
@@ -3659,7 +3665,7 @@ class _RunningWrites:
     :attr:`state` is the local source of truth, written only while the YAML still
     says ``running`` (:func:`_write_running`). One lock serializes the
     read-modify-writes, so the heartbeat and the monitor's tick do not clobber each
-    other's field.
+    other's field. After :meth:`close` none writes.
     """
 
     def __init__(self, state: TaskState, state_path: Path, *, account: str | None) -> None:
@@ -3667,17 +3673,35 @@ class _RunningWrites:
         self._state_path = state_path
         self._account = account
         self._lock = threading.Lock()
+        self._closed = False
+
+    def close(self) -> TaskState:
+        """Stop writing, once a write in progress has landed, and return the state on
+        disk as the last write left it: what a write that replaces the running state
+        (a deferral) compares the file with. A monitor stopped with its tick still
+        writing (its join is capped) cannot change the file after this returns. The
+        wait is bounded by the write's own lock wait
+        (:data:`queue.store.STATE_LOCK_WAIT_S`)."""
+        with self._lock:
+            self._closed = True
+            return self.state
 
     def heartbeat(self, when: datetime) -> None:
         with self._lock:
+            if self._closed:
+                return
             self.state = _write_running(self.state, self._state_path, {"last_heartbeat_at": when})
 
     def alive(self, when: datetime) -> None:
         with self._lock:
+            if self._closed:
+                return
             self.state = _write_running(self.state, self._state_path, {"dispatcher_alive_at": when})
 
     def session(self, session_id: str) -> None:
         with self._lock:
+            if self._closed:
+                return
             if session_id == self.state.session_id:
                 return  # a resumed session, already on record
             # A new session is hosted on the account it runs on (ADR-0024), and

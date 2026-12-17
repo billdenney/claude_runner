@@ -219,8 +219,9 @@ def dispatch_by_lease(
     Writes the running state with the attempt's stdout log and no pid, offers the
     attempt, and follows its lease to the end (see the module docstring). The task is
     deferred, with no attempt counted, when the attempt cannot be offered (the account
-    has no ``linux_user``, the task no ``working_dir``, no agent serves the account or
-    its agent has not connected, which are checked before the pre-dispatch hook runs;
+    has no ``linux_user``, the attempt no directory (no workspace of its backend's and
+    no ``working_dir``), no agent serves the account or its agent has not connected,
+    which are checked before the pre-dispatch hook runs;
     or an earlier lease of the task still lives or is in its regrant grace) or when no
     agent takes it within ``[agent_api] offer_timeout_s``.
 
@@ -232,8 +233,6 @@ def dispatch_by_lease(
     early = (
         f"account {account} has no linux_user: an agent runs its workers as that user"
         if not linux_user
-        else "an agent runs a worker in the task's working_dir; it has none"
-        if task.working_dir is None
         else table.unavailable(account)
     )
     if early is not None:
@@ -250,7 +249,7 @@ def dispatch_by_lease(
             ),
             early,
         )
-    assert linux_user is not None and task.working_dir is not None
+    assert linux_user is not None
     ask = _ask(task, asked, resolution, backend)
     prepared = _prepare_attempt(
         task=task,
@@ -275,8 +274,10 @@ def dispatch_by_lease(
     if isinstance(prepared, DispatchOutcome):
         return prepared
     # The agent runs the worker where the dispatch puts it: the backend's workspace for
-    # the task (``[backends.agy].workspace_template``), else its working_dir.
+    # the task (``[backends.agy].workspace_template``), else its working_dir, which
+    # _prepare_attempt requires.
     task = prepared.task
+    assert task.working_dir is not None
 
     started_at = clock.now()
     running = _running_state(
@@ -318,13 +319,13 @@ def dispatch_by_lease(
             table.offer(offer)
         except (LeaseBusy, LeaseError) as exc:
             alive_monitor.stop()
-            return _defer_unstartable(prepared.unstartable, str(exc), on_disk=writes.state)
+            return _defer_unstartable(prepared.unstartable, str(exc), on_disk=writes.close())
         if not table.wait_taken(task.id):
             alive_monitor.stop()
             return _defer_unstartable(
                 prepared.unstartable,
                 f"no agent took the attempt on account {account}",
-                on_disk=writes.state,
+                on_disk=writes.close(),
             )
         logger.info(
             "[dispatch] task_id=%s model=%s effort=%s attempt=%d on a lease of account %s",

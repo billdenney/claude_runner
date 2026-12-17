@@ -177,13 +177,16 @@ def _dispatch(
     *,
     caps: TaskCapsSettings | None = None,
     state: TaskState | None = None,
+    plan: SpawnPlan | None = None,
+    task: Task | None = None,
     **extra: Any,
 ) -> dispatcher_mod.DispatchOutcome:
     return dispatch_by_lease(
         table=table,
-        task=_task(workdir),
+        task=task or _task(workdir),
         state=state or TaskState(task_id="t1"),
-        plan=SpawnPlan(strategy=ResumeStrategy.FRESH, session_id=None, prompt="p", extra_args=[]),
+        plan=plan
+        or SpawnPlan(strategy=ResumeStrategy.FRESH, session_id=None, prompt="p", extra_args=[]),
         queue_dir=queue_dir,
         clock=RealClock(),
         settings_caps=caps or _caps(),
@@ -796,7 +799,6 @@ def test_a_follower_that_crashes_stops_the_worker_and_forgets_the_lease(
     ("over", "hello", "why"),
     [
         pytest.param({"linux_user": None}, True, "has no linux_user", id="no-linux-user"),
-        pytest.param({"no_working_dir": True}, True, "it has none", id="no-working-dir"),
         pytest.param({}, False, "has not connected", id="agent-not-connected"),
         pytest.param({"account": "other"}, True, "no agent serves account 'other'", id="no-agent"),
     ],
@@ -820,8 +822,6 @@ def test_an_attempt_no_agent_could_take_is_deferred_before_its_hook(
     if hello:
         table.hello(AGENT, HelloRequest(agent=AGENT, accounts=[ACCOUNT], slots=1))
     task = _task(workdir)
-    if over.get("no_working_dir"):
-        task = task.model_copy(update={"working_dir": None})
 
     outcome = dispatch_by_lease(
         table=table,
@@ -1208,3 +1208,183 @@ def test_a_state_changed_while_on_offer_is_not_overwritten_by_the_deferral(
 
     assert load_state(state_path_for(queue_dir, "t1")) == released
     assert outcome.new_state == released
+
+
+def test_a_deferral_after_a_monitor_tick_is_written(
+    queue_dir: Path, workdir: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The monitor's ticks rewrite the running state while the attempt is on offer; the
+    deferral compares the file with the last of them, not with the state before the
+    start, so it is written."""
+    table = _table(queue_dir)
+    table.hello(AGENT, HelloRequest(agent=AGENT, accounts=[ACCOUNT], slots=1))
+
+    def untaken(task_id: str) -> bool:
+        deadline = time.monotonic() + 5
+        while load_state(state_path_for(queue_dir, "t1")).dispatcher_alive_at is None:
+            assert time.monotonic() < deadline, "the monitor never ticked"
+            time.sleep(0.02)
+        return False
+
+    monkeypatch.setattr(table, "wait_taken", untaken)
+
+    outcome = _dispatch(
+        table, queue_dir, workdir, config_dir, caps=_caps(dispatcher_alive_write_interval_s=0.05)
+    )
+
+    on_disk = load_state(state_path_for(queue_dir, "t1"))
+    assert on_disk.status == "deferred"
+    assert on_disk == outcome.new_state
+
+
+def test_a_deferral_waits_for_a_tick_still_writing_after_the_monitor_stopped(
+    queue_dir: Path, workdir: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The monitor's stop gives up on a tick after one interval and a second, with its
+    write on disk but not yet the writer's state. The deferral waits for it and compares
+    the file with what it wrote, so the task is deferred rather than left running with
+    no lease."""
+    real_write = dispatcher_mod._write_running
+    writing = threading.Event()
+    calls: list[str] = []
+
+    def slow(state: TaskState, state_path: Path, update: Any) -> TaskState:
+        # The tick is on disk; the writer has not yet taken it as its state.
+        written = real_write(state, state_path, update)
+        calls.append(threading.current_thread().name)
+        # The first write is the monitor's start, on the dispatching thread; the
+        # second is its first tick.
+        if len(calls) == 2:
+            writing.set()
+            time.sleep(1.6)
+        return written
+
+    monkeypatch.setattr(dispatcher_mod, "_write_running", slow)
+    table = _table(queue_dir)
+    table.hello(AGENT, HelloRequest(agent=AGENT, accounts=[ACCOUNT], slots=1))
+
+    def untaken(task_id: str) -> bool:
+        assert writing.wait(5)
+        return False
+
+    monkeypatch.setattr(table, "wait_taken", untaken)
+
+    outcome = _dispatch(
+        table, queue_dir, workdir, config_dir, caps=_caps(dispatcher_alive_write_interval_s=0.05)
+    )
+
+    on_disk = load_state(state_path_for(queue_dir, "t1"))
+    assert on_disk.status == "deferred"
+    assert on_disk == outcome.new_state
+
+
+def test_an_attempt_with_no_directory_is_deferred_before_its_hook(
+    queue_dir: Path, workdir: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from claude_task_runner.runner import hooks as hooks_mod
+
+    def no_hook(*_a: Any, **_kw: Any) -> None:
+        raise AssertionError("the pre-dispatch hook ran")
+
+    monkeypatch.setattr(hooks_mod, "run_pre_dispatch", no_hook)
+    table = _table(queue_dir)
+    table.hello(AGENT, HelloRequest(agent=AGENT, accounts=[ACCOUNT], slots=1))
+    task = _task(workdir).model_copy(update={"working_dir": None})
+
+    outcome = _dispatch(table, queue_dir, workdir, config_dir, task=task)
+
+    assert outcome.new_state.status == "deferred"
+    assert outcome.new_state.attempts == 0
+    assert "it has neither" in (outcome.run_record.error or "")
+    assert table.phase("t1") is None
+
+
+def test_a_task_with_no_working_dir_runs_in_its_backends_workspace(
+    queue_dir: Path,
+    workdir: Path,
+    config_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """agy's workspace_template gives the attempt a directory of its own; the task
+    needs no working_dir of its own then."""
+    workspace = tmp_path / "agy-work" / "t1"
+    workspace.mkdir(parents=True)
+    (workspace / "REPORT.md").write_text("done\n")
+    monkeypatch.setattr(dispatcher_mod, "attempt_workspace", lambda *_a: workspace)
+    table = _table(queue_dir)
+    seen: dict[str, Any] = {}
+
+    def script(agent: ScriptedAgent, grant: Any) -> None:
+        seen["cwd"] = grant.cwd
+        agent.renew(_init(), _result())
+        agent.result()
+        agent.push("nothing")
+
+    agent = ScriptedAgent(table, script).start()
+    task = _task(workdir).model_copy(update={"working_dir": None})
+    outcome = _dispatch(table, queue_dir, workdir, config_dir, task=task)
+    agent.join()
+
+    assert seen == {"cwd": str(workspace)}
+    assert outcome.new_state.status == "completed"
+
+
+def test_a_resume_on_its_sessions_account_runs_where_the_session_ran(
+    queue_dir: Path, workdir: Path, config_dir: Path, tmp_path: Path
+) -> None:
+    """A resume of a session on the account that made it runs in the workspace the state
+    records (runner.workspace.attempt_workspace), on the lease path too."""
+    workspace = tmp_path / "agy-work" / "t1"
+    workspace.mkdir(parents=True)
+    (workspace / "REPORT.md").write_text("done\n")
+    state = TaskState(
+        task_id="t1",
+        status="failed",
+        attempts=1,
+        session_id="sess-1",
+        session_account=ACCOUNT,
+        workspace=str(workspace),
+    )
+    write_state_atomic(state, state_path_for(queue_dir, "t1"))
+    table = _table(queue_dir)
+    seen: dict[str, Any] = {}
+
+    def script(agent: ScriptedAgent, grant: Any) -> None:
+        seen["cwd"] = grant.cwd
+        seen["running"] = load_state(state_path_for(queue_dir, "t1")).workspace
+        agent.renew(_init(), _result())
+        agent.result()
+        agent.push("nothing")
+
+    agent = ScriptedAgent(table, script).start()
+    outcome = _dispatch(
+        table,
+        queue_dir,
+        workdir,
+        config_dir,
+        state=state,
+        plan=SpawnPlan(
+            strategy=ResumeStrategy.RESUME, session_id="sess-1", prompt="p", extra_args=[]
+        ),
+    )
+    agent.join()
+
+    assert seen == {"cwd": str(workspace), "running": str(workspace)}
+    assert outcome.run_record.workspace == str(workspace)
+
+
+def test_running_writes_write_nothing_once_closed(queue_dir: Path) -> None:
+    """A tick that takes the lock after the deferral read the state cannot change the
+    file under it."""
+    state = TaskState(task_id="t1", status="running", attempts=1)
+    path = state_path_for(queue_dir, "t1")
+    write_state_atomic(state, path)
+    writes = dispatcher_mod._RunningWrites(state, path, account=ACCOUNT)
+
+    assert writes.close() == state
+    writes.alive(datetime.now(UTC))
+    writes.heartbeat(datetime.now(UTC))
+    writes.session("sess-2")
+
+    assert load_state(path) == state
