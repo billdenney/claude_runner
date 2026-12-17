@@ -805,6 +805,142 @@ delivers the skills and the hook; whether a skill behaves the same in another
 harness is for the skill's author. A script file a worker writes and runs is judged by
 its command line, not its contents (the same as under Claude Code).
 
+## Running an `agy` account's workers through an agent
+
+With an agent (ADR-0048), the supervisor no longer starts an account's workers. An agent
+process, running as a user of its own, takes each attempt on a **lease** over HTTPS,
+runs the worker as the account's user in a systemd unit with a deadline, sends its
+output back with every renewal, and pushes the worker's branch itself. The supervisor
+keeps the queue, the pre-dispatch hook (which still prepares the workspace), the caps
+and the record of every run. A supervisor restart no longer touches a running worker: the
+agent keeps it, and the new supervisor reloads the lease. The agent runs on the
+supervisor's own host for now, and serves `agy` accounts only; `claude` accounts keep
+being started by the supervisor.
+
+Three users take part: you (`me`, running the supervisor), the agent's user
+(`ctr-agent`) and the worker's user (`agy-worker`, as set up in "Adding an `agy`
+account"). The agent's user holds the key, the journal and the push credentials, which
+the worker cannot read.
+
+**Steps:**
+
+1. **Create the agent's user** with no password: `sudo adduser --system --group
+   --home /var/lib/claude-task-runner-agent ctr-agent`. Its home holds the journal and
+   must not be a tmpfs (`journal_dir`).
+2. **Let the agent act as the worker's user**, passwordless and only as it: a line in
+   `/etc/sudoers.d/ctr-agent` such as `ctr-agent ALL=(agy-worker) NOPASSWD: ALL`. The
+   workers are transient services of that user's systemd manager, so it must run with
+   no login: `sudo loginctl enable-linger agy-worker`.
+3. **Make the run directory** both users reach: a group they share, and a directory the
+   worker's user owns with mode 2750, under the workspace root:
+   `sudo groupadd ctr-runs; sudo usermod -aG ctr-runs ctr-agent; sudo install -d -o
+   agy-worker -g ctr-runs -m 2750 /srv/agy-work/.ctr-runs`. Each worker's output, exit
+   status and push bundle go there.
+4. **Make the supervisor's certificate**, owned by you, its key mode 600:
+   `openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 825
+   -subj /CN=ctr-supervisor -keyout ~/.config/ctr-agent-api/key.pem
+   -out ~/.config/ctr-agent-api/cert.pem`. The agent trusts no certificate
+   authority: it pins this certificate by its SHA-256, which
+   `openssl x509 -in ~/.config/ctr-agent-api/cert.pem -outform der | sha256sum` prints. During a rotation,
+   give the agent both pins.
+5. **Make the agent's key**, as the agent's user:
+   `sudo -u ctr-agent claude-task-runner agent-key new picasso-agy --key-file
+   /var/lib/claude-task-runner-agent/agent.key`. It writes the key (mode 600) and prints
+   the `[[agents]]` entry with the key's SHA-256; the supervisor keeps only that digest.
+6. **Switch the API on and declare the agent** in the queue's `claude_runner.toml`:
+
+   ```toml
+   [agent_api]
+   enabled = true
+   listen = "127.0.0.1"
+   port = 8443
+   cert_file = "~/.config/ctr-agent-api/cert.pem"
+   key_file = "~/.config/ctr-agent-api/key.pem"
+
+   [[agents]]
+   name = "picasso-agy"
+   key_sha256 = ["<the digest agent-key new printed>"]
+   accounts = ["work-agy"]
+   ```
+
+   An account named here is never started by the supervisor again; an `agy` block's
+   name stands for both its pool accounts. The lease timings (`lease_ttl_s` 900,
+   `renew_interval_s` 30, `kill_margin_s` 60, `regrant_grace_s` 60, `max_restarts` 3,
+   `offer_timeout_s` 120) rarely need changing. A change to `[agent_api]` or
+   `[[agents]]` takes effect when the supervisor next starts, not on a reload.
+7. **Write the agent's settings**, readable by `ctr-agent`, for example
+   `/etc/claude-task-runner-agent/agent.toml`:
+
+   ```toml
+   # agent.toml
+   name = "picasso-agy"
+   supervisor = "127.0.0.1:8443"
+   pins = ["<the certificate's SHA-256>"]
+   key_file = "/var/lib/claude-task-runner-agent/agent.key"
+   journal_dir = "/var/lib/claude-task-runner-agent/journal"
+   worker_user = "agy-worker"
+   workspace_root = "/srv/agy-work"
+   runs_dir = "/srv/agy-work/.ctr-runs"
+   accounts = ["work-agy.3p", "work-agy.gemini"]
+   slots = 2
+
+   [push]
+   remotes = ["git@github.com:org/repo.git"]
+   branches = ["claude/*"]
+   ```
+
+   `accounts` names the pool accounts, as `account list` shows them.
+8. **Give the agent's user the push credentials** (a deploy key of its own, with write
+   access to the branches `branches` allows). The agent pushes a worker's branch only
+   to a remote in `remotes`, never with force, and only on a renewal the supervisor
+   acknowledged moments before. The worker's own user needs no push credentials.
+9. **Start the supervisor, then the agent** as a system service of its user:
+
+   ```ini
+   [Service]
+   User=ctr-agent
+   ExecStart=/usr/local/bin/claude-task-runner agent run --config /etc/claude-task-runner-agent/agent.toml
+   Restart=on-failure
+   ```
+
+   It exits 78 when its settings or key cannot be used, and says why. The supervisor's
+   log then has the agent's hello (`... said hello: 2 slot(s), 0 lease(s) to settle`),
+   and a line for each attempt it is granted.
+
+**What changes for a task.** Its runs have no pid. Its stream log is written by the
+supervisor from what the agent sends, about every `renew_interval_s`, so `queue show`
+lags the worker by that much. A cap stops the worker at the next renewal. The lease file
+`<queue>/.claude_task_runner/leases/<id>.json` exists while an agent holds the task; the
+silent-orphan reaper and the restart recovery leave such a task to its lease.
+
+## A run failed with `lease_ended`
+
+**Symptom:** a run of a task an agent serves has stop reason `lease_ended`, and its
+error says why:
+
+| Error | Meaning |
+|---|---|
+| `its lease expired: no renewal for 900 s` | The supervisor heard nothing from the agent for `lease_ttl_s`. The agent's deadline stopped the worker `kill_margin_s` before that, without the agent. |
+| `its lease released: workspace_unusable: ...` | The workspace the pre-dispatch hook prepared was not there when the agent came to start or restart the worker. |
+| `its lease released: restart_failed: ...` or `its lease released: restart refused: ...` | The worker was gone (an agent or host restart) and could not be started again: the account was paused or throttled, or the attempt had used its `max_restarts`. |
+| `its lease released: terminate_failed: ...` | The agent could not stop the worker. The task is **held**: it is not offered again until the agent reports the worker gone. |
+| `the agent stopped the worker at its deadline` | The agent's deadline passed with no acknowledged renewal. |
+| `the agent stopped the worker: its lease was no longer current` | The supervisor answered a renewal with `stale_lease`. |
+| `its lease was expired at a restart` | The lease expired while the supervisor was down. |
+
+**Cause and steps:** the run counts toward the circuit breaker, and the task is
+dispatched again; an expired lease is not offered again for `regrant_grace_s`, and
+until then the dispatch is deferred. For an expiry, look at the agent's log
+(`journalctl -u <its unit>`) for why it stopped renewing: it could not reach the
+supervisor (`renewal not acknowledged`), or it was down.
+
+A held task stays deferred, saying `its worker could not be stopped on agent ...`. Stop
+the unit by hand, as the worker's user: `sudo -u agy-worker XDG_RUNTIME_DIR=/run/user/$(id
+-u agy-worker) systemctl --user stop ctr-worker-<id>-a<attempt>-r<restarts>`
+(`systemctl --user list-units 'ctr-worker-*'` lists them). The agent reports it gone
+within a tick and the task is free. If the agent will not come back, stop the supervisor,
+delete `<queue>/.claude_task_runner/leases/<id>.json`, and start it again.
+
 ## A run failed with `guard_tampered`
 
 **Symptom:** a task's last run has `stop_reason: guard_tampered`, and `account list`

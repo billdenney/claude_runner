@@ -22,6 +22,7 @@ from typing import Any, get_args, get_origin
 import pytest
 from pydantic import BaseModel
 
+from claude_task_runner.agent.config import AgentConfig
 from claude_task_runner.config.loader import ConfigError, load_settings
 from claude_task_runner.config.schema import Settings
 
@@ -101,6 +102,14 @@ _FENCE = re.compile(r"^```+\s*([a-zA-Z0-9_-]*)\s*$")
 _TOML_TABLE = re.compile(r"^\[\[?([a-z_][\w.<>]*)\]?\]$")
 _TOML_KEY = re.compile(r"^([a-z_][\w]*)\s*=")
 
+AGENT_FILE_MARKER = "# agent.toml"
+"""The first line of a fenced ``toml`` block that shows a worker agent's own settings
+file (``claude-task-runner agent run --config``), not the queue's: its keys are checked
+against :class:`agent.config.AgentConfig`, top-level keys included, and reported with
+the :data:`AGENT_PREFIX`."""
+
+AGENT_PREFIX = "agent.toml:"
+
 
 def _matches(annotation: Any, segments: tuple[str, ...]) -> bool:
     """Walk ``segments`` down a pydantic annotation.
@@ -133,6 +142,8 @@ def _matches(annotation: Any, segments: tuple[str, ...]) -> bool:
 
 
 def _is_known(path: str) -> bool:
+    if path.startswith(AGENT_PREFIX):
+        return _matches(AgentConfig, tuple(path.removeprefix(AGENT_PREFIX).split(".")))
     return _matches(Settings, tuple(path.split(".")))
 
 
@@ -149,12 +160,15 @@ def _iter_doc_refs(text: str) -> list[tuple[int, str]]:
     refs: dict[tuple[int, str], None] = {}
     fence_lang: str | None = None
     toml_table = ""
+    prefix = ""
+    first_line = False
 
     for lineno, line in enumerate(text.splitlines(), 1):
         fence = _FENCE.match(line.strip())
         if fence is not None:
             if fence_lang is None:
                 fence_lang, toml_table = fence.group(1).lower(), ""
+                prefix, first_line = "", True
             else:
                 fence_lang = None
             continue
@@ -162,17 +176,24 @@ def _iter_doc_refs(text: str) -> list[tuple[int, str]]:
         if fence_lang is not None:
             if fence_lang != "toml":
                 continue
+            if first_line:
+                first_line = False
+                if line.strip() == AGENT_FILE_MARKER:
+                    prefix = AGENT_PREFIX
+                    continue
             stripped = line.split("#", 1)[0].strip()
             if not stripped:
                 continue
             table_match = _TOML_TABLE.match(stripped)
             if table_match is not None:
                 toml_table = table_match.group(1)
-                refs[(lineno, toml_table)] = None
+                refs[(lineno, prefix + toml_table)] = None
                 continue
             key = _TOML_KEY.match(stripped)
             if key is not None and toml_table:
-                refs[(lineno, f"{toml_table}.{key.group(1)}")] = None
+                refs[(lineno, f"{prefix}{toml_table}.{key.group(1)}")] = None
+            elif key is not None and prefix:
+                refs[(lineno, prefix + key.group(1))] = None
             continue
 
         for match in _INLINE_REF.finditer(line):
@@ -205,9 +226,12 @@ def _unknown_refs(doc: Path) -> list[str]:
     for lineno, path in _iter_doc_refs(doc.read_text()):
         if _is_retired(path) or _is_known(path):
             continue
+        where = ""
+        if path.startswith(AGENT_PREFIX):
+            where, path = AGENT_PREFIX + " ", path.removeprefix(AGENT_PREFIX)
         table, _, field = path.partition(".")
         shown = f"[{table}].{field}" if field else f"[{table}]"
-        bad.append(f"  {rel}:{lineno}: {shown}")
+        bad.append(f"  {rel}:{lineno}: {where}{shown}")
     return bad
 
 
@@ -293,6 +317,30 @@ class TestDocRefExtraction:
 
     def test_extracts_an_array_of_tables(self) -> None:
         assert _iter_doc_refs("one `[[accounts]]` block per login") == [(1, "accounts")]
+
+    def test_an_agent_settings_block_is_checked_against_the_agent_settings(self) -> None:
+        block = (
+            '```toml\n# agent.toml\nname = "a"\nslots = 2\nwrong = 1\n'
+            "[push]\nremotes = []\nbranch = []\n```"
+        )
+        refs = _iter_doc_refs(block)
+        assert refs == [
+            (3, "agent.toml:name"),
+            (4, "agent.toml:slots"),
+            (5, "agent.toml:wrong"),
+            (6, "agent.toml:push"),
+            (7, "agent.toml:push.remotes"),
+            (8, "agent.toml:push.branch"),
+        ]
+        assert [path for _line, path in refs if not _is_known(path)] == [
+            "agent.toml:wrong",
+            "agent.toml:push.branch",
+        ]
+
+    def test_a_queue_block_keeps_its_top_level_keys_unchecked(self) -> None:
+        # The queue's settings have no top-level keys, so a block without a table
+        # (a fragment of a larger example) names nothing to check.
+        assert _iter_doc_refs("```toml\nname = 1\n```") == []
 
     def test_ignores_non_toml_fence(self) -> None:
         assert _iter_doc_refs("```bash\n[notify].channels\n```") == []
