@@ -20,6 +20,11 @@ One agent serves the accounts its settings name. :meth:`Agent.tick` makes one pa
    ``stop`` stop the worker, whose result is then reported. With no acknowledgement
    the deadline stands, and at it the agent stops the worker (the timer does so too,
    without the agent).
+
+A worker that cannot be stopped is given back as ``terminate_failed``: the supervisor
+holds its task, and the agent keeps the worker's slot and its journal entry, renews
+nothing for it, and reports it gone (``worker_gone``) once its unit is no longer
+active, across a restart of the agent too. Its workspace is left in place.
 """
 
 from __future__ import annotations
@@ -209,7 +214,10 @@ class Agent:
         journaled = {entry.task_id: entry for entry in self._journal.entries()}
         listed = {grant.task_id for grant in reply.leases}
         for task_id, entry in journaled.items():
-            if task_id not in listed:
+            if entry.unstoppable:
+                # Held by the supervisor until it is reported gone (_check_gone).
+                self._held[task_id] = _Held(entry=entry)
+            elif task_id not in listed:
                 self._drop_stale(entry, "the supervisor no longer lists it")
         for grant in reply.leases:
             self._settle(grant, journaled.get(grant.task_id))
@@ -381,6 +389,8 @@ class Agent:
         items: list[RenewItem] = []
         sent: dict[str, int] = {}
         for held in self._held.values():
+            if held.entry.unstoppable:
+                continue
             if held.entry.resulted:
                 worker: WorkerState = "exited"
             else:
@@ -442,6 +452,8 @@ class Agent:
             self._units.stop(held.entry.unit)
         except TerminateFailed as exc:
             logger.error("task %s: %s", held.task_id, exc)
+            held.entry = held.entry.with_(unstoppable=True)
+            self._journal.write(held.entry)
             self._release(held, "terminate_failed", str(exc))
             return
         except UnitError as exc:
@@ -454,7 +466,7 @@ class Agent:
         timings = self._timings
         for held in list(self._held.values()):
             entry = held.entry
-            if entry.resulted or entry.stopped_by != "none":
+            if entry.resulted or entry.unstoppable or entry.stopped_by != "none":
                 continue
             left = entry.deadline_left(
                 timings.lease_ttl_s, timings.kill_margin_s, now=self._clock(), boot=self._boot
@@ -467,6 +479,9 @@ class Agent:
 
     def _check_exit(self, held: _Held) -> None:
         entry = held.entry
+        if entry.unstoppable:
+            self._check_gone(held)
+            return
         if entry.resulted:
             return
         try:
@@ -509,6 +524,40 @@ class Agent:
         held.entry = entry.with_(exit_code=exit_code, resulted=True, deadline_timer=None)
         self._journal.write(held.entry)
         self._report_push(held)
+
+    def _check_gone(self, held: _Held) -> None:
+        """Report a worker that could not be stopped once its unit is no longer active.
+        The entry stays until the supervisor has the report, or refuses it (its operator
+        released the task, or it holds no such lease)."""
+        entry = held.entry
+        try:
+            if self._units.is_active(entry.unit):
+                return
+        except UnitError as exc:
+            logger.error("task %s: cannot ask about its worker: %s", entry.task_id, exc)
+            return
+        try:
+            self._link.call(
+                Route.RELEASE,
+                ReleaseRequest(task_id=entry.task_id, token=entry.token, reason="worker_gone"),
+                Ack,
+            )
+        except AgentLinkError as exc:
+            logger.warning("task %s: its worker is gone; not reported yet: %s", entry.task_id, exc)
+            return
+        except AgentApiError as exc:
+            logger.warning(
+                "task %s: the report that its worker is gone was refused: %s", entry.task_id, exc
+            )
+        else:
+            logger.info("task %s: the worker that could not be stopped is gone", entry.task_id)
+        if entry.deadline_timer:
+            try:
+                self._units.clear_deadline(entry.deadline_timer)
+            except UnitError as exc:
+                logger.error("task %s: could not remove its deadline timer: %s", entry.task_id, exc)
+        self._journal.remove(entry.task_id)
+        self._held.pop(entry.task_id, None)
 
     def _stderr_tail(self, entry: JournalEntry) -> str:
         try:
