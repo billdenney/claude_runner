@@ -322,3 +322,35 @@ def test_keeps_the_in_flight_records_of_parked_live_workers(
         ("t-old-park", "work"),
     ]
     assert new_snap.in_flight_task_ids == ["t-new-park", "t-old-park"]
+
+
+def _lease_file(qd: Path, task_id: str, *, attempt: int, phase: str) -> None:
+    from claude_task_runner.supervisor.leases import lease_path
+
+    path = lease_path(qd, task_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f'{{"version": 1, "attempt": {attempt}, "phase": "{phase}"}}')
+
+
+def test_a_task_on_a_live_lease_no_follower_shields_is_left_running(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """With no lease table (the agent API off, or its records not loaded) nothing
+    follows the lease, and its agent may still run the worker: the task is not demoted,
+    so it is not dispatched again beside it. A released lease, or one of an earlier
+    attempt, shields nothing."""
+    qd = _queue(tmp_path)
+    for task_id in ("t-held", "t-released", "t-old"):
+        write_state_atomic(
+            TaskState(task_id=task_id, status="running", attempts=2),
+            state_path_for(qd, task_id),
+        )
+    _lease_file(qd, "t-held", attempt=2, phase="held")
+    _lease_file(qd, "t-released", attempt=2, phase="released")
+    _lease_file(qd, "t-old", attempt=1, phase="held")
+
+    _snap, orphans, _parked = reconcile_orphans(qd, _empty_snapshot())
+
+    assert sorted(orphans) == ["t-old", "t-released"]
+    assert load_state(state_path_for(qd, "t-held")).status == "running"
+    assert "t-held runs on a lease an agent may hold" in caplog.text

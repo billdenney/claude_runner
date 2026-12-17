@@ -8,6 +8,7 @@ No worker, sudo, systemd or network is involved.
 from __future__ import annotations
 
 import json
+import subprocess
 import threading
 import time
 from collections.abc import Callable
@@ -851,7 +852,12 @@ def test_a_push_report_that_never_comes_ends_the_drain_at_the_leases_expiry(
     queue_dir: Path, workdir: Path, config_dir: Path
 ) -> None:
     table = _table(
-        queue_dir, lease_ttl_s=0.6, kill_margin_s=0.1, renew_interval_s=0.2, regrant_grace_s=0
+        queue_dir,
+        lease_ttl_s=0.6,
+        kill_margin_s=0.1,
+        renew_interval_s=0.2,
+        regrant_grace_s=0,
+        lease_poll_s=0.2,
     )
 
     def script(agent: ScriptedAgent, grant: Any) -> None:
@@ -947,3 +953,119 @@ def test_a_leased_tiered_run_records_what_it_asked_for(
         "high",
     )
     assert on_disk.schema_version == 3
+
+
+def test_a_loop_that_raises_records_its_error_not_the_stop_it_asked_for(
+    queue_dir: Path, workdir: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The supervisor's loop raised and asked the agent to stop the worker: the run says
+    the loop failed and why, not that the agent stopped it at the supervisor's request."""
+    from claude_task_runner.runner import lease_dispatch as lease_dispatch_mod
+    from claude_task_runner.runner.dispatcher import DISPATCH_LOOP_ERROR_STOP_REASON
+
+    def broken(**_kw: Any) -> None:
+        raise RuntimeError("a parser bug")
+
+    monkeypatch.setattr(lease_dispatch_mod, "_dispatch_loop", broken)
+    table = _table(queue_dir)
+
+    def script(agent: ScriptedAgent, grant: Any) -> None:
+        while agent.renew(_init()) is not RenewStatus.STOP:
+            time.sleep(0.02)
+        agent.result(exit_code=-1, stopped_by="stop")
+        agent.push("nothing")
+
+    agent = ScriptedAgent(table, script).start()
+    outcome = _dispatch(table, queue_dir, workdir, config_dir)
+    agent.join()
+
+    assert outcome.run_record.stop_reason == DISPATCH_LOOP_ERROR_STOP_REASON
+    assert "a parser bug" in (outcome.run_record.error or "")
+
+
+def _git(repo: Path, *args: str) -> str:
+    done = subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return done.stdout.strip()
+
+
+@pytest.fixture
+def git_workdir(tmp_path: Path) -> Path:
+    """A clone of a local bare remote, on a task branch; its report is not there yet."""
+    remote = tmp_path / "remote.git"
+    _git(tmp_path, "init", "--quiet", "--bare", "-b", "main", str(remote))
+    wd = tmp_path / "gitwork"
+    _git(tmp_path, "clone", "--quiet", str(remote), str(wd))
+    (wd / "README").write_text("seed\n")
+    _git(wd, "add", "README")
+    _git(wd, "commit", "--quiet", "-m", "seed")
+    _git(wd, "push", "--quiet", "origin", "HEAD:refs/heads/main")
+    _git(wd, "checkout", "--quiet", "-b", "claude/t1")
+    return wd
+
+
+def test_a_leased_commit_the_agent_pushed_completes_the_run(
+    queue_dir: Path, git_workdir: Path, config_dir: Path
+) -> None:
+    """The output-evidence gate on a real worktree: the worker's commit, pushed by the
+    agent, is the run's output (no deliverable is written)."""
+    table = _table(queue_dir)
+
+    def script(agent: ScriptedAgent, grant: Any) -> None:
+        (git_workdir / "work.py").write_text("x = 1\n")
+        _git(git_workdir, "add", "work.py")
+        _git(git_workdir, "commit", "--quiet", "-m", "work")
+        _git(git_workdir, "push", "--quiet", "origin", "claude/t1")
+        agent.renew(_init(), _result())
+        agent.result()
+        agent.push("pushed", commit=_git(git_workdir, "rev-parse", "HEAD"))
+
+    agent = ScriptedAgent(table, script).start()
+    outcome = _dispatch(table, queue_dir, git_workdir, config_dir)
+    agent.join()
+
+    assert outcome.new_state.status == "completed", outcome.run_record.error
+    assert outcome.run_record.stop_reason == "end_turn"
+
+
+def test_a_leased_run_with_no_output_fails_the_gate(
+    queue_dir: Path, git_workdir: Path, config_dir: Path
+) -> None:
+    table = _table(queue_dir)
+
+    def script(agent: ScriptedAgent, grant: Any) -> None:
+        agent.renew(_init(), _result())
+        agent.result()
+        agent.push("nothing")
+
+    agent = ScriptedAgent(table, script).start()
+    outcome = _dispatch(table, queue_dir, git_workdir, config_dir)
+    agent.join()
+
+    assert outcome.new_state.status == "failed"
+    assert outcome.run_record.stop_reason == "end_turn_no_output"
+
+
+def test_a_leased_run_that_leaves_work_uncommitted_fails_the_gate(
+    queue_dir: Path, git_workdir: Path, config_dir: Path
+) -> None:
+    table = _table(queue_dir)
+
+    def script(agent: ScriptedAgent, grant: Any) -> None:
+        (git_workdir / "REPORT.md").write_text("done\n")
+        (git_workdir / "notes.md").write_text("not committed\n")
+        agent.renew(_init(), _result())
+        agent.result()
+        agent.push("nothing")
+
+    agent = ScriptedAgent(table, script).start()
+    outcome = _dispatch(table, queue_dir, git_workdir, config_dir)
+    agent.join()
+
+    assert outcome.new_state.status == "failed"
+    assert outcome.run_record.stop_reason == "uncommitted_work_left"
+    assert "notes.md" in (outcome.run_record.error or "")

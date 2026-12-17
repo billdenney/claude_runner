@@ -288,20 +288,43 @@ def lease_is_live(queue_dir: Path, state: TaskState) -> bool:
     """
     if state.status != "running" or state.pid is not None:
         return False
-    path = lease_path(queue_dir, state.task_id)
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return False
-    except (OSError, ValueError) as exc:
-        logger.error("task %s: its lease file %s cannot be read (%s)", state.task_id, path, exc)
-        return True
-    if not isinstance(data, dict):
-        logger.error("task %s: its lease file %s holds no lease", state.task_id, path)
-        return True
+    data = _lease_on_disk(queue_dir, state.task_id)
+    if data is None or data is _UNREADABLE:
+        return data is _UNREADABLE
     if data.get("attempt") != state.attempts:
         return False
     return data.get("phase") != Phase.RELEASED.value
+
+
+def lease_on_record(queue_dir: Path, task_id: str) -> bool:
+    """Whether a lease of ``task_id`` that is not released is on record, of any attempt:
+    for a task whose state cannot be read, so its attempt cannot be compared. A file that
+    cannot be read counts as one, with an ERROR."""
+    data = _lease_on_disk(queue_dir, task_id)
+    if data is None or data is _UNREADABLE:
+        return data is _UNREADABLE
+    return data.get("phase") != Phase.RELEASED.value
+
+
+_UNREADABLE: dict[str, Any] = {}
+"""What :func:`_lease_on_disk` returns for a lease file it cannot read."""
+
+
+def _lease_on_disk(queue_dir: Path, task_id: str) -> dict[str, Any] | None:
+    """The lease record of ``task_id`` as written; ``None`` when there is none, and
+    :data:`_UNREADABLE` (logged at ERROR) when the file cannot be read as one."""
+    path = lease_path(queue_dir, task_id)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        logger.error("task %s: its lease file %s cannot be read (%s)", task_id, path, exc)
+        return _UNREADABLE
+    if not isinstance(data, dict):
+        logger.error("task %s: its lease file %s holds no lease", task_id, path)
+        return _UNREADABLE
+    return data
 
 
 def _new_token() -> str:

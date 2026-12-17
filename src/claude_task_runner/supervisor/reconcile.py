@@ -96,6 +96,7 @@ from claude_task_runner.queue.store import (
 )
 from claude_task_runner.runner import dispatcher as dispatcher_mod
 from claude_task_runner.runner.dispatcher import LIVE_WORKER_STOP_REASON, park_live_worker
+from claude_task_runner.supervisor.leases import lease_is_live
 from claude_task_runner.supervisor.states import SupervisorSnapshot
 
 logger = logging.getLogger(__name__)
@@ -246,6 +247,16 @@ def _reconcile_one(
         # own it; demoting would orphan the worker and lose the work.
         logger.info(
             "reconcile_orphans: task %s is adopted (live worker); not demoting",
+            state.task_id,
+        )
+        return None
+    if lease_is_live(queue_dir, state):
+        # No follower records this lease's run (the agent API is off, or its records
+        # could not be loaded), and its agent may still run the worker: demoting would
+        # let the task be dispatched again beside it.
+        logger.warning(
+            "reconcile_orphans: task %s runs on a lease an agent may hold, and no run "
+            "follows it; left running until its lease is settled",
             state.task_id,
         )
         return None
