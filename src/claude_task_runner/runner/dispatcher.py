@@ -2983,8 +2983,8 @@ def dispatch(
     #    ``dispatcher_alive_at`` on a fixed cadence regardless of events.
     #
     # The state lock serializes the read-modify-write so neither writer
-    # clobbers the other's field. Both update ``new_state`` (the local
-    # source of truth) and atomic-write the YAML, but only while the YAML
+    # clobbers the other's field. Both update the state ``_RunningWrites``
+    # holds (the local source of truth) and atomic-write the YAML, but only while the YAML
     # still says ``running``: once a reaper has moved the task off it,
     # they stand down rather than write it back (``_write_running``).
     #
