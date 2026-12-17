@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from ._planned_adrs import NOT_YET_IMPLEMENTED, planned_adrs
+from ._planned_adrs import NOT_YET_IMPLEMENTED, PROPOSED, planned_adrs
 
 REPO_ROOT = Path(__file__).parent.parent.parent
 DECISIONS_DIR = REPO_ROOT / "docs" / "decisions"
@@ -156,20 +156,20 @@ class TestIndexMatchesDecisions:
             "number; renumber one of them."
         )
 
-    def test_the_index_marks_exactly_the_adrs_that_are_not_yet_implemented(self) -> None:
+    def test_the_index_marks_exactly_the_exempt_adrs(self) -> None:
         # The Status line of the ADR is what exempts it from the docs gates
         # (see _planned_adrs); the index is what a reader scans, so the two
         # must agree in both directions.
         in_index = {
             number
             for number, status in _index_entries(INDEX.read_text())
-            if status.startswith(NOT_YET_IMPLEMENTED)
+            if status.startswith(NOT_YET_IMPLEMENTED) or status.startswith(f"{PROPOSED} (")
         }
         in_adrs = {Path(rel).name[:4] for rel in planned_adrs(REPO_ROOT)}
         assert in_index == in_adrs, (
-            f"ADR(s) whose Status is '{NOT_YET_IMPLEMENTED} (revisit by ...)' and the rows of "
-            "docs/decisions/README.md that say '"
-            f"{NOT_YET_IMPLEMENTED}' differ: index only {sorted(in_index - in_adrs)}, "
+            f"ADR(s) whose Status is '{NOT_YET_IMPLEMENTED} (revisit by ...)' or "
+            f"'{PROPOSED} (revisit by ...)' and the rows of docs/decisions/README.md that "
+            f"say so differ: index only {sorted(in_index - in_adrs)}, "
             f"ADR only {sorted(in_adrs - in_index)}"
         )
 

@@ -1,7 +1,7 @@
 # ADR-0047: A task is a workload and its parameters; a workload is a template, a context bundle and an output contract
 
 - **Date:** 2026-12-17
-- **Status:** proposed
+- **Status:** proposed (revisit by 2027-03-31)
 - **Related:** ADR-0013 (pre- and post-dispatch hooks), ADR-0020 (complete only
   with an output artifact), ADR-0023 (`working_dir_template`), ADR-0030 (readiness
   gates), ADR-0032 (unpushed-commit evidence), ADR-0036 (`depends_on` holds),
@@ -178,7 +178,10 @@ providers = ["anthropic", "google", "on-premises"]
 providers = ["anthropic", "google", "on-premises"]
 
 [data_rules.licensed-pdf]
-providers = ["anthropic", "on-premises"]
+providers = ["anthropic", "google", "on-premises"]
+
+[data_rules.confidential]      # for example, a sponsor's unpublished report
+providers = ["on-premises"]
 ```
 
 - An account is eligible for a task only when every rule on every input allows the

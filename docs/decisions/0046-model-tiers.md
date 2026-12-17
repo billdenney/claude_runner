@@ -1,7 +1,7 @@
 # ADR-0046: A task asks for a model tier; the queue maps each tier to a model per backend
 
 - **Date:** 2026-12-17
-- **Status:** proposed
+- **Status:** proposed (revisit by 2027-03-31)
 - **Related:** ADR-0005 (resume), ADR-0010 (effort levels are TOML-driven),
   ADR-0024 (session affinity), ADR-0038 (a reading may have no five-hour window),
   ADR-0045 (pluggable backends: §5 models and pools, §6 one account per pool, §7

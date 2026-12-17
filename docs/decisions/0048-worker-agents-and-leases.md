@@ -1,7 +1,7 @@
 # ADR-0048: Workers run under an agent on each host that pulls tasks on renewable leases
 
 - **Date:** 2026-12-17
-- **Status:** proposed
+- **Status:** proposed (revisit by 2027-03-31)
 - **Related:** ADR-0005 (resume), ADR-0024 (session affinity), ADR-0025
   (restart-survivable workers, and its amendments: the silent-worker park and the
   per-task state lock), ADR-0035 (per-account caps), ADR-0037 (time caps on a
@@ -38,8 +38,8 @@ push it, and that a lease is renewed for as long as its job is working.
 
 `claude-task-runner agent` is a long-running process on each worker host. It
 holds the host's connection to the supervisor and the credentials that act on the
-supervisor's behalf: the link's key, and the push credentials for the outputs
-(§6). So it does **not** run as the user its workers run as: a worker could read
+supervisor's behalf: its preshared key (§4), and the push credentials for the
+outputs (§6). So it does **not** run as the user its workers run as: a worker could read
 anything its own user can read, the agent's key included.
 
 - For an isolated account (every `agy` account, ADR-0045 §8, and every account on
@@ -79,7 +79,7 @@ the supervisor's persisted state, written under the per-task state lock.
   The supervisor acknowledges each renewal.
 - **Time on each side.** Neither side compares the other's clock. The supervisor
   times a lease from its own receipt of the last renewal: it expires
-  `lease_ttl_s` (default 600) later. The agent times from a monotonic clock started
+  `lease_ttl_s` (default 900, fifteen minutes) later. The agent times from a monotonic clock started
   when it sent the last renewal the supervisor acknowledged, and **kills the worker
   at `lease_ttl_s - kill_margin_s`** (default margin 60) if no later renewal has
   been acknowledged. Since the agent sent that renewal before the supervisor
@@ -98,16 +98,21 @@ the supervisor's persisted state, written under the per-task state lock.
   (`[task_caps]`, `max_duration_s_override`, `max_tokens_override`) the supervisor
   refuses the next renewal with `cap_reached`, and the agent stops the worker.
 
-**What the TTL trades.** While the supervisor is unreachable, from a partition or
-a supervisor restart, no renewal is acknowledged, and after `lease_ttl_s` minus
-the margin every worker of that agent is stopped. Today's `KillMode=process`
-(ADR-0025) lets workers outlive any supervisor outage. A supervisor restart is
-covered: the supervisor reloads the lease table and, before granting anything,
-gives every unexpired lease a fresh TTL from its restart, since nothing could have
-been granted again while it was down. An outage longer than the TTL, at the
-default ten minutes, loses the work in progress, which is retried. A longer TTL
-keeps work through longer outages and finds a dead host more slowly; it is a
-setting, and the default is chosen for a supervisor that restarts in seconds.
+**Why fifteen minutes.** The TTL is how long work in progress outlives a gap in
+the link, and the gaps that matter are restarts: of the supervisor, of the agent,
+and of a worker host. Fifteen minutes covers a host's reboot (§7), so the work is
+still the agent's when it comes back. The cost is the other side of the same
+number: a host that never comes back holds its tasks for about sixteen minutes
+(TTL plus grace) before they are granted elsewhere. It is a setting.
+
+**A supervisor restart or outage.** No renewal is acknowledged while the
+supervisor is unreachable, and the agent stops its workers at `lease_ttl_s`
+minus the margin. A supervisor that comes back sooner loses nothing: it reloads
+the lease table and, before granting anything, gives every unexpired lease a fresh
+TTL from its restart, since nothing could have been granted again while it was
+down. Today's `KillMode=process` (ADR-0025) lets workers outlive an outage of any
+length; under leases an outage longer than the TTL loses the work in progress,
+which is retried.
 
 ### 3. Signs of life and progress
 
@@ -128,27 +133,39 @@ A finished worker's result arrives as one message on a live lease, so the 2026-1
 case (a gone worker whose record is not yet written) has no window in which to
 happen.
 
-### 4. Transport: one protocol, chosen per host
+### 4. Transport: HTTPS, with a preshared key per agent
 
-Length-prefixed JSON messages over one bidirectional stream, versioned
-(`protocol = 1` in the hello), the agent always the side that connects.
+The agent is always the client, so it works from any host that can reach the
+supervisor, behind NAT included, and the supervisor opens no connection to a
+host. One transport serves every agent, on the supervisor's host and off it.
 
-- **Same host:** a Unix socket under the queue's runtime directory, owned by the
-  operator, with a group that only agent users belong to. Worker users are not in
-  it, so a worker cannot reach the socket.
-- **Another host, default:** the agent runs
-  `ssh <supervisor host> claude-task-runner agent-link --queue <dir>` and speaks
-  the protocol over the SSH channel. The key is restricted on the supervisor's
-  side (`command="claude-task-runner agent-link --agent <name>"`), so it opens
-  that channel and nothing else, and it belongs to the agent user, which the
-  worker user cannot read.
-- **Another host, alternative:** TLS over TCP with a client certificate per agent.
-  The supervisor never listens without client authentication.
+- **Requests.** The protocol is a small versioned HTTP API (`/v1/...`, JSON
+  bodies): `hello`, `lease` (ask for work; a long poll that returns a grant or
+  nothing after about 30 s), `renew` (all of an agent's leases, with the events
+  since the last call), `result`, `push`, and artifact and report transfers. What
+  the supervisor has to say to an agent (a sidecar answer, `cap_reached`, a task
+  cancelled by the operator) rides on the response to the next `renew`, so it
+  arrives within one renewal interval.
+- **TLS.** The supervisor serves HTTPS on a configured address and port with its
+  own certificate, which may be self-signed. Each agent pins it (the certificate
+  file or its SHA-256 fingerprint in the agent's configuration), so the agent
+  never sends its key to anything else.
+- **The preshared key.** Each agent has its own random key, at least 256 bits,
+  sent as `Authorization: Bearer` on every request. On the agent's host it is a
+  file readable only by the agent user; worker users cannot read it. On the
+  supervisor, `[[agents]]` names the file holding each agent's key, readable only
+  by the operator, so no key is in the settings TOML. An entry may list two keys,
+  so a key is rotated by adding the new one, moving the agent to it, and removing
+  the old one. A request with no valid key gets `401` and nothing else.
+- **What a key allows.** A key authenticates an agent, and the agent's
+  `[[agents]]` entry says which accounts it serves. **An account belongs to exactly
+  one agent**: two entries that list one account are refused when the settings
+  load. An agent can ask for work, renew, and report only for its own accounts and
+  leases, and every lease message still carries the lease's token (§2).
 
-Agents are declared on the supervisor (`[[agents]]`: name, the accounts it may
-serve, how it authenticates). **An account belongs to exactly one agent**: two
-entries that list one account are refused when the settings load. An agent may
-claim only its own accounts.
+`claude-task-runner agent-key new <agent>` writes a new key to both files when the
+agent is on the supervisor's host, and prints it once for copying to another host
+otherwise.
 
 ### 5. Artifacts, outputs, usage and sessions travel over the link
 
@@ -180,15 +197,36 @@ This changes the worker's instructions: skills that end with `git push` (the
 extraction skill) end with a commit instead, and the agent reports a run with
 unpushed work as the push's outcome, not the worker's.
 
-### 7. Agent restarts keep their workers
+### 7. Restarts: the agent gets its work back
 
-Each agent keeps a journal on its host (the leases it holds, each worker's PID,
-start time and token). Workers run in their own systemd scope, so stopping or
-upgrading the agent does not stop them. A restarted agent reads its journal,
-checks each PID against its start time, and presents its leases on reconnect;
-those the supervisor still holds continue, and the rest are stopped. This is
-ADR-0025's adoption, done on the host that owns the processes instead of across
-users and hosts.
+Each agent keeps a journal on its host, on persistent storage (under
+`/var/lib`, never a tmpfs `/tmp`): the leases it holds, and for each, the token,
+the workspace, the session id and the worker's PID and start time. Workers run in
+their own systemd scope, so stopping or upgrading the agent does not stop them.
+
+- **An agent restart.** The agent reads its journal and checks each PID against
+  its start time. A worker still running is kept: the agent presents its lease on
+  `hello` and goes on renewing it. This is ADR-0025's adoption, done on the host
+  that owns the processes instead of across users and hosts.
+- **A host reboot.** The workers are gone, but their leases are not, for up to the
+  TTL. On `hello` the agent presents each journal lease whose worker is gone and
+  asks to **restart** it. The supervisor, if the lease is still current, keeps the
+  task with this agent: it issues a new token (so anything still in flight under
+  the old one is rejected), records the restart as an interrupted run, not a
+  failure, and the agent starts a worker on the same workspace. The worker resumes
+  the session (ADR-0005) when its transcript survived on the host, and otherwise
+  starts fresh on the workspace as the last run left it.
+- **An agent that lost its journal.** On `hello` the supervisor lists the leases it
+  holds for this agent. The agent restarts each one it can (the workspace is still
+  on disk) and releases the rest, which go back to the queue at once instead of
+  waiting for the TTL.
+- **A lease that expired meanwhile.** It is gone; the agent's restart request gets
+  `stale_lease`, and the agent removes the workspace. The task was retried
+  elsewhere after the grace.
+
+So a worker host that reboots within the TTL gets its own work back before it is
+given anything new: on `hello`, its current leases are settled first, and only
+then does `lease` grant new work.
 
 ## Consequences
 
@@ -196,12 +234,17 @@ users and hosts.
 - A task never has two live workers: the agent stops a worker before the
   supervisor's deadline, the supervisor waits a grace before granting again, every
   message is fenced, and only the agent pushes.
-- Workers can run on any host that can reach the supervisor, including behind NAT.
-- A worker user can reach neither the link nor the push credentials.
+- Workers can run on any host that can reach the supervisor's HTTPS port,
+  including behind NAT. Adding a host is an agent install, a key and an
+  `[[agents]]` entry; no SSH setup.
+- A worker host that reboots within the TTL resumes its own work.
+- A worker user can read neither the agent's key nor the push credentials.
 - The cost: a second long-running process (and an agent user) per isolated
   account and host, a protocol to version, and a migration that replaces the most
-  intricate part of the runner. Workers no longer outlive a supervisor outage
-  longer than the TTL.
+  intricate part of the runner. The supervisor now listens on a network port, so
+  its certificate and the agents' keys are credentials to protect and rotate.
+  Workers no longer outlive a supervisor outage longer than the TTL, and a dead
+  host's tasks wait about sixteen minutes before they are granted again.
 
 ## Alternatives considered
 
@@ -209,6 +252,17 @@ users and hosts.
   on a port, and it would decide capacity for hosts it cannot see.
 - **A remote-spawn helper over SSH, keeping today's model.** It keeps PID-based
   liveness, the part that fails, and cannot tell a slow link from a dead worker.
+- **SSH (`ssh <supervisor> claude-task-runner agent-link`).** No port to open and
+  no certificate, but every agent needs an SSH account on the supervisor's host, a
+  restricted key and host-key management, which is more to set up per host than a
+  key file.
+- **TLS client certificates per agent.** Stronger than a bearer key, but needs a
+  small certificate authority and issuing a certificate per agent; a pinned server
+  certificate and a per-agent key give the same protection on this network.
+- **A Unix socket on the supervisor's host.** A second transport to build and test
+  for what HTTPS on the loopback address already does.
+- **A short TTL (two to ten minutes).** Finds a dead host sooner, but a reboot
+  then loses the host's work.
 - **A job-queue service (Redis, a broker).** An infrastructure dependency for what
   one supervisor and a lease table already do, and the state would live in two
   places.
@@ -219,13 +273,11 @@ users and hosts.
 
 ## Rollout
 
-1. The protocol, `claude-task-runner agent` over the Unix socket, leases with
-   renewal, expiry, grace and fencing, the agent journal, and agent-side pushes,
-   for the `agy` accounts on picasso. The workspace comes from the queue's
-   pre-dispatch hook and artifacts are read in place (ADR-0047 rollout 1), so this
-   phase does not wait for remote artifact fetching.
+1. The HTTPS API, `claude-task-runner agent` and `agent-key`, leases with
+   renewal, expiry, grace and fencing, the agent journal and restarts, and
+   agent-side pushes, for the `agy` accounts on picasso. The workspace comes from
+   the queue's pre-dispatch hook and artifacts are read in place (ADR-0047 rollout
+   1), so this phase does not wait for remote artifact fetching.
 2. The operator's `claude` accounts move to a local agent; direct spawn, adoption
    across users and the PID reaper are retired in one change.
-3. `agent-link` over SSH, remote agents, and artifact fetching (ADR-0047 rollout
-   5).
-4. TLS transport, if a host needs it.
+3. Agents on other hosts, with artifact fetching (ADR-0047 rollout 5).
