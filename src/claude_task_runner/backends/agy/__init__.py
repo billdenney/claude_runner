@@ -66,6 +66,7 @@ from claude_task_runner.config.paths import (
     TaskPathError,
     expand_config_dir,
     expand_task_path,
+    render_task_template,
 )
 from claude_task_runner.runner.session import ResumeStrategy
 from claude_task_runner.runner.stream import StreamSummary
@@ -153,6 +154,18 @@ class AgyBackend:
     def pools(self, table: Mapping[str, Any]) -> list[str]:
         """The pools the model rows draw on, sorted: one account is made per pool."""
         return sorted({row.pool for row in agy_settings(table).model_table().values()})
+
+    def workspace(self, task: Task, settings: Settings) -> Path | None:
+        """``[backends.agy].workspace_template`` for ``task``, or ``None`` when it is
+        empty and the worker runs in the task's own ``working_dir``."""
+        template = self._cfg(settings).workspace_template
+        try:
+            rendered = render_task_template(template, task.id, "[backends.agy].workspace_template")
+            if rendered is None:
+                return None
+            return expand_task_path(rendered, "[backends.agy].workspace_template")
+        except ValueError as exc:
+            raise BackendUnavailable(str(exc)) from exc
 
     def check_task(self, task: Task) -> Refusal | None:
         """``allowed_tools`` names Claude Code tools and has no meaning for ``agy``."""

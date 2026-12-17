@@ -124,6 +124,7 @@ from claude_task_runner.runner.stream import (
     StreamSummary,
     parse_lines,
 )
+from claude_task_runner.runner.workspace import attempt_workspace
 from claude_task_runner.supervisor import account_pause as account_pause_mod
 
 if TYPE_CHECKING:
@@ -2482,6 +2483,14 @@ def dispatch(
         return _defer_unstartable(
             unstartable, f"{backend.name} binary not found: {claude_executable}"
         )
+    # A backend that runs the task somewhere of its own (``agy``) has that directory in
+    # place of ``working_dir`` for the whole attempt: hooks, worker, git checks, gate.
+    try:
+        workspace = attempt_workspace(task, state, plan, backend, backend_settings, account)
+    except Exception as exc:
+        return _defer_unstartable(unstartable, exc)
+    if workspace is not None:
+        task = task.model_copy(update={"working_dir": workspace})
     # The account's checks run before the pre-dispatch hook, so an account
     # that cannot start a worker does not run the hook for every task.
     try:
@@ -2595,6 +2604,7 @@ def dispatch(
             "tier": ask_tier,
             "model": ask_model,
             "effort": ask_effort,
+            "workspace": None if workspace is None else str(workspace),
             # A state demoted at a restart keeps its old worker's pid and
             # log. Until this attempt's own are recorded below, the state
             # must not point at that worker.
@@ -3142,6 +3152,7 @@ def adopt_worker(
     after its loop failed, with its ``why``, so the supervisor reports it
     as it reports its other parks.
     """
+    task = state.in_its_workspace(task)
     started_at = state.last_started_at if state.last_started_at is not None else clock.now()
     log_path = Path(state.log_path) if state.log_path is not None else None
     pid = state.pid
@@ -3368,6 +3379,7 @@ def finalize_exited_worker(
     signals or waits on a process. It applies no cap itself: a caller that
     stopped the worker at its cap passes ``cap_violation``.
     """
+    task = state.in_its_workspace(task)
     log_path = Path(state.log_path) if state.log_path is not None else None
     summary = (
         _reparse_stdout_file(log_path, backend.parse_lines)
@@ -3965,6 +3977,7 @@ def _finalize_state(
                 "backend": prior.backend or "claude",
                 "model": prior.model,
                 "effort": prior.effort,
+                "workspace": prior.workspace,
             }
         )
     new_runs = [*prior.runs, run]
