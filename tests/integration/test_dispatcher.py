@@ -29,6 +29,7 @@ from claude_task_runner.queue.store import (
     load_state,
     queue_runtime_dir,
     state_path_for,
+    write_state_atomic,
 )
 from claude_task_runner.runner import dispatcher as dispatcher_mod
 from claude_task_runner.runner.dispatcher import (
@@ -414,6 +415,8 @@ class TestResumeAttemptCounting:
     def _dispatch(
         task: Task, queue_dir: Path, state: TaskState, plan: SpawnPlan
     ) -> DispatchOutcome:
+        # A dispatch is handed the state on disk, and starts only while it is still there.
+        write_state_atomic(state, state_path_for(queue_dir, task.id))
         return dispatch(
             backend=ClaudeBackend(),
             task=task,

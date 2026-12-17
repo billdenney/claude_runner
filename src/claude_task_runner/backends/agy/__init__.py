@@ -44,7 +44,12 @@ from claude_task_runner.backends.agy.root import (
     state_root,
     verify_account,
 )
-from claude_task_runner.backends.agy.settings import AgyModelRow, AgySettings, agy_settings
+from claude_task_runner.backends.agy.settings import (
+    AgyModelRow,
+    AgySettings,
+    agy_settings,
+    workspace_for,
+)
 from claude_task_runner.backends.agy.stream import parse_lines as parse_agy_lines
 from claude_task_runner.backends.agy.usage import AgyUsageSource
 from claude_task_runner.backends.agy.workspace import workspace_problem
@@ -153,6 +158,14 @@ class AgyBackend:
     def pools(self, table: Mapping[str, Any]) -> list[str]:
         """The pools the model rows draw on, sorted: one account is made per pool."""
         return sorted({row.pool for row in agy_settings(table).model_table().values()})
+
+    def workspace(self, task: Task, settings: Settings) -> Path | None:
+        """``[backends.agy].workspace_template`` for ``task``, or ``None`` when it is
+        empty and the worker runs in the task's own ``working_dir``."""
+        try:
+            return workspace_for(self._cfg(settings).workspace_template, task.id)
+        except ValueError as exc:
+            raise BackendUnavailable(str(exc)) from exc
 
     def check_task(self, task: Task) -> Refusal | None:
         """``allowed_tools`` names Claude Code tools and has no meaning for ``agy``."""

@@ -149,7 +149,13 @@ class TokenUsage(_StrictBase):
 class RunRecord(_StrictBase):
     """A single dispatch attempt's outcome."""
 
-    OMIT_AT_DEFAULT: ClassVar[tuple[str, ...]] = ("tier", "backend", "model", "effort")
+    OMIT_AT_DEFAULT: ClassVar[tuple[str, ...]] = (
+        "tier",
+        "backend",
+        "model",
+        "effort",
+        "workspace",
+    )
 
     schema_version: Literal[3] = STATE_SCHEMA_VERSION
     """Read from 2 or 3 (:data:`READABLE_STATE_SCHEMA_VERSIONS`), written as 3."""
@@ -222,6 +228,10 @@ class RunRecord(_StrictBase):
     row's ``effort`` table when it has one. A backend's own mapping
     (``[backends.agy.models.<name>].effort_map``) is named in the dispatch log.
     ``None`` on run records written before this field existed."""
+    workspace: str | None = None
+    """The directory the worker ran in when its backend gave the task one of its own
+    (:meth:`backends.base.Backend.workspace`) in place of the task's ``working_dir``;
+    ``None`` when it ran in the task's own."""
 
 
 class ReadinessRequirement(_StrictBase):
@@ -488,6 +498,7 @@ class TaskState(_StrictBase):
         "session_backend",
         "session_model",
         "session_effort",
+        "workspace",
     )
 
     schema_version: Literal[3] = STATE_SCHEMA_VERSION
@@ -536,6 +547,11 @@ class TaskState(_StrictBase):
     effort: str | None = None
     """The effort the runner asked the backend for when the task's worker was last
     started (:attr:`RunRecord.effort`)."""
+    workspace: str | None = None
+    """The directory the task's worker was last started in, when its backend gave the
+    task one of its own in place of ``working_dir`` (:attr:`RunRecord.workspace`). A
+    resume of its session, and a supervisor that adopts or finalizes its worker, use
+    this one, not the task's ``working_dir``."""
     session_backend: str | None = None
     """The backend of the run that made ``session_id`` (ADR-0046 section 4). Written
     and cleared with ``session_account``."""
@@ -672,6 +688,13 @@ class TaskState(_StrictBase):
     )
     """The fields that record the session a task resumes: its id, the account that
     hosts it, and the backend, model and effort that made it."""
+
+    def in_its_workspace(self, task: Task) -> Task:
+        """``task`` as its worker was last started: with :attr:`workspace` as its
+        ``working_dir`` when the backend gave it one, else unchanged."""
+        if self.workspace is None:
+            return task
+        return task.model_copy(update={"working_dir": Path(self.workspace)})
 
     def without_session(self) -> TaskState:
         """This state with no session to resume: every :attr:`SESSION_FIELDS` field

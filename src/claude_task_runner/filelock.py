@@ -39,18 +39,43 @@ def flock_exclusive(
     this loop exclude each other. The lock belongs to the open file, so a
     holder must not take it again inside the block; it is released when the
     file is closed, which the block's exit does.
+
+    A holder may remove the file inside the block. A waiter that opened it
+    before then finds, once it has the lock, that ``path`` no longer names
+    the file it locked, and locks the file at ``path`` instead (creating it),
+    within the same wait; so every holder holds the one file ``path`` names.
     """
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o664)
-    try:
-        deadline = time.monotonic() + wait_s
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    deadline = time.monotonic() + wait_s
+    while True:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o664)
+        try:
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise LockTimeout(f"{Path(path)} still held after {wait_s:g}s") from None
+                    time.sleep(poll_s)
+            if _names(path, fd):
                 break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise LockTimeout(f"{Path(path)} still held after {wait_s:g}s") from None
-                time.sleep(poll_s)
+            if time.monotonic() >= deadline:
+                raise LockTimeout(f"{Path(path)} removed while waited for, past {wait_s:g}s")
+        except BaseException:
+            os.close(fd)
+            raise
+        os.close(fd)
+    try:
         yield
     finally:
         os.close(fd)
+
+
+def _names(path: str | os.PathLike[str], fd: int) -> bool:
+    """Whether ``path`` still names the file open at ``fd``."""
+    try:
+        at_path = os.stat(path)
+    except FileNotFoundError:
+        return False
+    held = os.fstat(fd)
+    return (at_path.st_dev, at_path.st_ino) == (held.st_dev, held.st_ino)

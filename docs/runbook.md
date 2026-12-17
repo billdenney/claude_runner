@@ -692,6 +692,31 @@ supervisor):
    (and `--x` on each directory above them, which lets it reach those paths without
    listing the rest), and list your repositories in `[backends.agy].operator_repos`
    so the doctor checks the user cannot write their `.git`.
+
+   **A queue whose tasks name worktrees of your repository** (`queue add`'s
+   `[queue].working_dir_template`, `<repo>/.claude/worktrees/<id>`) sets
+   `[backends.agy].workspace_template`, for example `"/srv/agy-work/{task_id}"`. A task
+   dispatched to an `agy` account then runs there, not in its `working_dir`. The hooks get
+   that path as `TASK_WORKING_DIR`, and it is the worker's directory, where the git
+   checks and the output gate look. The task's `working_dir`, used by `claude`
+   accounts, is unchanged. The path is recorded on the task's state, and a resume of
+   the session runs there again. The template takes `{task_id}` only and must name an
+   absolute path, or the settings do not load.
+
+   Both pool accounts of the block (`work-agy.3p` and `work-agy.gemini`) run a task in
+   the same workspace. That is safe because the block has one `linux_user`, which owns
+   the clone for both. It also means that work one pool's attempt left uncommitted is
+   still in the directory when the other pool's attempt runs there.
+
+   **Nothing removes these clones yet.** `worktree reclaim` looks only at a task's own
+   `working_dir`, which an `agy` attempt never used. Remove the clone of a finished
+   task by hand, as the user, once its branch is pushed and merged:
+   `sudo -u agy-worker git -C /srv/agy-work/<id> status` to check it is clean, then
+   `sudo -u agy-worker rm -rf /srv/agy-work/<id>`.
+
+   **Rolling back** to a runner from before `workspace_template` fails on every task
+   whose state records a workspace (a task an `agy` account ran with the template).
+   That runner does not know the `workspace` key, so it cannot read the state.
 7. **Switch the backend on and declare the account** in the queue's `claude_runner.toml`.
    The block stands for **two accounts**, `work-agy.3p` (the Claude and GPT models'
    quota pool) and `work-agy.gemini` (the Gemini pool), each with its own throttle,
@@ -705,6 +730,7 @@ supervisor):
    git_guard = "~/src/claude-setup/bin/git-guard.sh"
    state_dir = "/var/lib/claude_task_runner/agy"
    operator_repos = ["~/src/my-repo"]
+   workspace_template = "/srv/agy-work/{task_id}"   # when tasks name worktrees of yours
 
    [[accounts]]
    name = "work-agy"
@@ -722,8 +748,10 @@ supervisor):
 
 8. **Change the queue's pre-dispatch hook** to make a clone, not a worktree, for an `agy`
    task. The runner gives the hook the environment `TASK_ID`, `TASK_WORKING_DIR` (where
-   it expects the workspace), `TASK_BACKEND` (`claude` or `agy`), `TASK_ACCOUNT` and
-   `TASK_LINUX_USER` (empty for your own user). A sketch, to adapt, that borrows
+   it expects the workspace: `workspace_template`'s path when it is set),
+   `TASK_SOURCE_WORKING_DIR` (the task's own `working_dir`, the same as
+   `TASK_WORKING_DIR` when there is no template), `TASK_BACKEND` (`claude` or `agy`),
+   `TASK_ACCOUNT` and `TASK_LINUX_USER` (empty for your own user). A sketch, to adapt, that borrows
    objects from a mirror the user can read and never write, and pushes with the user's
    credentials:
 
@@ -838,7 +866,9 @@ default_data_rule = "licensed-pdf"
 group the earliest row with an account that can take the task now wins, and among the
 accounts of one row the least utilised. So the `strong` task above runs Opus on a native
 account while one can, then Opus through `agy`, then Neon. Reorder the rows to trade
-quality against throughput. A row's `effort` table maps the task's effort (`high` runs
+quality against throughput, or give the tier `order = "utilisation"` (next to its
+`rows`) to send each task to the least-used account that serves any row, within the
+`backend_order` group. A row's `effort` table maps the task's effort (`high` runs
 Hydrogen at `xhigh`); the backend still refuses an effort it does not serve.
 
 **What a task asks for**, the first that applies: `model` with `pin_model: true`; `tier`;
@@ -991,7 +1021,12 @@ task that does not run.
      so on, up to `deferral_recheck_max_cooldown_s` (by default a day, or
      the cooldown when that is longer). A worker that starts for the task
      resets it. `queue force-dispatch <id>` runs the hook at once when you
-     know the wait is over.
+     know the wait is over. When the task's state changes while the hook
+     runs (a hook that writes its own task's state does that), the start is
+     refused and the supervisor files the request again, up to
+     `[dispatch].force_dispatch_max_refiles` times in a row (3 by default);
+     then the log says `request dropped` and you force it again once the
+     cause is fixed.
    - `input hold:` — the pre-dispatch hook exited 66: the task is blocked on
      the files the reason lists (ADR-0042), missing or present but bad. The
      supervisor skips the task without running the hook or taking a slot,
