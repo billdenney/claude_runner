@@ -949,10 +949,22 @@ def test_adopted_finalize_looks_in_the_workspace_the_attempt_ran_in(
     pre_sha = git(worktree, "rev-parse", "HEAD")
     _commit_and_push(worktree, "model.R")
     task = _worktree_task(tmp_path / "operator-worktree", deliverable=False)
+    seen = tmp_path / "seen"
+    hooks = _SETTINGS.hooks.model_copy(
+        update={
+            "post_dispatch_command": (
+                f'shell:printf "%s|%s" "$TASK_WORKING_DIR" "$TASK_SOURCE_WORKING_DIR" > {seen}'
+            )
+        }
+    )
 
-    outcome = _finalize(queue_dir, task, pre_sha=pre_sha, entry=entry, workspace=worktree)
+    outcome = _finalize(
+        queue_dir, task, pre_sha=pre_sha, entry=entry, workspace=worktree, settings_hooks=hooks
+    )
 
     assert (outcome.new_state.status, outcome.run_record.stop_reason) == ("completed", "end_turn")
+    # The post-dispatch hook runs in the workspace and is told the task's own dir.
+    assert seen.read_text() == f"{worktree}|{tmp_path / 'operator-worktree'}"
 
 
 @pytest.mark.parametrize(

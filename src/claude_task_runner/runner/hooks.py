@@ -31,7 +31,11 @@ Behaviour:
 Environment variables exposed to the hook:
 
 * ``$TASK_ID`` — the task's id
-* ``$TASK_WORKING_DIR`` — :attr:`Task.working_dir`, or empty string
+* ``$TASK_WORKING_DIR`` — where the attempt runs: :attr:`Task.working_dir`, or the
+  backend's own workspace for the task (``[backends.agy].workspace_template``), or
+  empty string
+* ``$TASK_SOURCE_WORKING_DIR`` — :attr:`Task.working_dir` as the task names it, or
+  empty string; the same as ``$TASK_WORKING_DIR`` unless the backend has its own
 * ``$TASK_MODEL`` — the model the attempt runs: the task's own, or the tier row
   that serves it (ADR-0046)
 * ``$ATTEMPT`` — the current attempt number (string, ``"1"``, ``"2"``, …)
@@ -228,6 +232,7 @@ def _build_env(
     account: str | None = None,
     linux_user: str | None = None,
     model: str | None = None,
+    source_working_dir: Path | None = None,
 ) -> dict[str, str]:
     """The environment a hook runs with.
 
@@ -240,10 +245,15 @@ def _build_env(
     (``sudo -n -u "$TASK_LINUX_USER" env HOME=... git -C "$TASK_WORKING_DIR" ...``): the
     workspace's ``.git/config`` is the user's to write, and git runs commands that
     config names (``core.fsmonitor``, hooks), which must not run as the operator.
+
+    ``source_working_dir`` is the task's own ``working_dir`` when ``task`` carries the
+    backend's workspace in its place (``TASK_SOURCE_WORKING_DIR``); ``None``: the same.
     """
     env = os.environ.copy()
     env["TASK_ID"] = task.id
     env["TASK_WORKING_DIR"] = str(task.working_dir) if task.working_dir else ""
+    source = source_working_dir if source_working_dir is not None else task.working_dir
+    env["TASK_SOURCE_WORKING_DIR"] = str(source) if source else ""
     env["TASK_MODEL"] = model or task.model or DEFAULT_MODEL
     env["ATTEMPT"] = str(attempt)
     env["SESSION_ID"] = session_id or ""
@@ -328,6 +338,7 @@ def run_pre_dispatch(
     account: str | None = None,
     linux_user: str | None = None,
     model: str | None = None,
+    source_working_dir: Path | None = None,
 ) -> HookResult | None:
     """Run the pre-dispatch hook, if configured.
 
@@ -344,6 +355,7 @@ def run_pre_dispatch(
         account=account,
         linux_user=linux_user,
         model=model,
+        source_working_dir=source_working_dir,
     )
     return _run_command(
         settings.pre_dispatch_command,
@@ -364,6 +376,7 @@ def run_post_dispatch(
     account: str | None = None,
     linux_user: str | None = None,
     model: str | None = None,
+    source_working_dir: Path | None = None,
 ) -> HookResult | None:
     """Run the post-dispatch hook, if configured.
 
@@ -379,6 +392,7 @@ def run_post_dispatch(
         account=account,
         linux_user=linux_user,
         model=model,
+        source_working_dir=source_working_dir,
     )
     return _run_command(
         settings.post_dispatch_command,

@@ -2098,6 +2098,7 @@ def _run_post_dispatch_hook(
     account: str | None,
     linux_user: str | None,
     model: str | None,
+    source_working_dir: Path | None,
 ) -> None:
     """Run the post-dispatch hook, best-effort: log a failure, never raise.
 
@@ -2116,6 +2117,7 @@ def _run_post_dispatch_hook(
             account=account,
             linux_user=linux_user,
             model=model,
+            source_working_dir=source_working_dir,
         )
     except (hooks_mod.HookError, OSError, ValueError) as exc:
         logger.warning("post-dispatch hook for %s could not run: %s", task.id, exc)
@@ -2489,6 +2491,7 @@ def dispatch(
         workspace = attempt_workspace(task, state, plan, backend, backend_settings, account)
     except Exception as exc:
         return _defer_unstartable(unstartable, exc)
+    source_working_dir = task.working_dir
     if workspace is not None:
         task = task.model_copy(update={"working_dir": workspace})
     # The account's checks run before the pre-dispatch hook, so an account
@@ -2520,6 +2523,7 @@ def dispatch(
         account=account,
         linux_user=linux_user,
         model=ask_model,
+        source_working_dir=source_working_dir,
     )
     # The hook's exit code says what it asks for (runner.hooks, ADR-0026 and
     # ADR-0042). A wait, an input hold and a review hold park the task
@@ -3063,6 +3067,7 @@ def dispatch(
             account=account,
             linux_user=linux_user,
             model=ask_model,
+            source_working_dir=source_working_dir,
         )
 
         return DispatchOutcome(
@@ -3152,7 +3157,6 @@ def adopt_worker(
     after its loop failed, with its ``why``, so the supervisor reports it
     as it reports its other parks.
     """
-    task = state.in_its_workspace(task)
     started_at = state.last_started_at if state.last_started_at is not None else clock.now()
     log_path = Path(state.log_path) if state.log_path is not None else None
     pid = state.pid
@@ -3379,7 +3383,6 @@ def finalize_exited_worker(
     signals or waits on a process. It applies no cap itself: a caller that
     stopped the worker at its cap passes ``cap_violation``.
     """
-    task = state.in_its_workspace(task)
     log_path = Path(state.log_path) if state.log_path is not None else None
     summary = (
         _reparse_stdout_file(log_path, backend.parse_lines)
@@ -3613,7 +3616,12 @@ def _finalize_adopted(
     record (ADR-0025 concurrency note). A task parked by
     :func:`park_live_worker` for this same worker is the exception: the
     park only waited for the worker to exit, so its run is recorded.
+
+    The gates look where the attempt ran: the workspace the state records, when its
+    backend had one (:meth:`queue.schema.TaskState.in_its_workspace`).
     """
+    source_working_dir = task.working_dir
+    task = prior.in_its_workspace(task)
     # No terminal result ⇒ infer a crash via a non-zero synthetic exit
     # code so _build_run_record records ``process_exit_nonzero``. A present result
     # event makes the exit code irrelevant (it branches on final_result).
@@ -3720,6 +3728,7 @@ def _finalize_adopted(
         account=account,
         linux_user=linux_user,
         model=prior.model,
+        source_working_dir=source_working_dir,
     )
 
     return DispatchOutcome(
