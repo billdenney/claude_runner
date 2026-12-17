@@ -991,6 +991,7 @@ def run_worktree_reclaim(
     in_flight_task_ids: set[str],
     notify_callback: Callable[[str, str], None] | None = None,
     event_callback: Callable[[str, dict[str, object]], None] | None = None,
+    clones: reclaim_mod.CloneScope | None = None,
 ) -> reclaim_mod.ReclaimReport:
     """Run one periodic reclaim pass, bounded by ``max_per_pass`` removals.
 
@@ -998,7 +999,8 @@ def run_worktree_reclaim(
     one warning notification; a failed probe or removal is a warning plus a
     ``worktree_reclaim_failed`` event. Worktrees that are merely kept (not
     completed, not merged, dirty...) are logged at DEBUG only: on a live
-    queue most worktrees are kept on most passes.
+    queue most worktrees are kept on most passes. ``clones`` says which
+    workspace clones the pass may remove (:func:`reclaim_mod.clone_scope`).
     """
     report = reclaim_mod.reclaim_worktrees(
         queue_dir,
@@ -1006,6 +1008,7 @@ def run_worktree_reclaim(
         apply=True,
         in_flight_task_ids=in_flight_task_ids,
         limit=settings.max_per_pass,
+        clones=clones,
     )
     for error in report.errors:
         logger.warning("worktree reclaim: %s", error)
@@ -1808,6 +1811,7 @@ def start_daemon(
                             in_flight_task_ids=set(in_flight_slots.keys()),
                             notify_callback=notify_callback,
                             event_callback=event_callback,
+                            clones=reclaim_mod.clone_scope(settings),
                         )
                     except Exception:
                         tick_failures.worktree_reclaim_total += 1

@@ -196,8 +196,10 @@ on its own, since the state file is only data:
   workspace (`requires_linux_user`), named by an enabled account, puts this
   task's workspace now (`Backend.workspace`, the rendered template). A path
   anywhere else, including a clone left at a template's old location, is kept
-  as `not_a_clone`. A pass given no settings for this (`clones=None`) removes
-  no clone.
+  as `not_a_clone`. The CLI and the periodic pass both build this scope from
+  the queue's settings (`clone_scope`); with no such account, or one whose
+  backend gives tasks no workspace (an empty template), there is none, and no
+  clone is removed.
 - **Nothing nested.** A clone that holds, or sits inside, a directory another
   entry names (a task's `working_dir` or workspace) is kept as
   `shared_working_dir`: `rm -rf` of the outer one would take the inner.

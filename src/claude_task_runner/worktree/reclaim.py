@@ -593,8 +593,15 @@ class CloneScope:
         return frozenset(found)
 
 
-def clone_scope(settings: Settings) -> CloneScope:
-    """The :class:`CloneScope` of the queue whose settings are ``settings``."""
+_SCOPE_PROBE = Task(id="reclaim-scope-probe", title="probe", prompt="probe")
+"""A task that only asks a backend whether it gives tasks a workspace at all."""
+
+
+def clone_scope(settings: Settings) -> CloneScope | None:
+    """The :class:`CloneScope` of the queue whose settings are ``settings``, or
+    ``None`` when no clone may be removed: no enabled account of a backend whose
+    workers own their workspace has a ``linux_user``, or none of those backends
+    gives a task a workspace of its own (an empty ``workspace_template``)."""
     backends: dict[str, Backend] = {}
     owners: set[str] = set()
     for account in settings.accounts:
@@ -604,9 +611,10 @@ def clone_scope(settings: Settings) -> CloneScope:
         if backend.requires_linux_user and account.linux_user:
             backends[backend.name] = backend
             owners.add(account.linux_user)
-    return CloneScope(
+    scope = CloneScope(
         settings=settings, backends=tuple(backends.values()), owners=frozenset(owners)
     )
+    return scope if scope.expected(_SCOPE_PROBE) else None
 
 
 def _recorded_workspaces(queue_dir: Path, task_id: str) -> list[Path]:

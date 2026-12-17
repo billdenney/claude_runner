@@ -1740,29 +1740,27 @@ def _lstat_uid(monkeypatch: pytest.MonkeyPatch, which: Any, uid: int) -> None:
     monkeypatch.setattr(os, "lstat", lstat)
 
 
+def _agy_settings(template: str, *, linux_user: str | None = "agyworker") -> Settings:
+    data = load_defaults()
+    data["backends"] = {"agy": {"enabled": True, "workspace_template": template}}
+    agy: dict[str, Any] = {"name": "work-agy", "backend": "agy", "config_dir": "/home/agyworker"}
+    if linux_user is not None:
+        agy["linux_user"] = linux_user
+    data["accounts"] = [{"name": "mine", "config_dir": "/home/me/.claude"}, agy]
+    return Settings.model_validate(data)
+
+
 class TestCloneScope:
     def test_the_scope_is_the_agy_accounts_template_and_users(self, tmp_path: Path) -> None:
-        data = load_defaults()
-        data["backends"] = {
-            "agy": {"enabled": True, "workspace_template": str(tmp_path / "w" / "{task_id}")}
-        }
-        data["accounts"] = [
-            {"name": "mine", "config_dir": str(tmp_path / "c")},
-            {
-                "name": "work-agy",
-                "backend": "agy",
-                "config_dir": str(tmp_path / "h"),
-                "linux_user": "agyworker",
-            },
-        ]
-        scope = reclaim_mod.clone_scope(Settings.model_validate(data))
+        scope = reclaim_mod.clone_scope(_agy_settings(str(tmp_path / "w" / "{task_id}")))
+        assert scope is not None
         assert [b.name for b in scope.backends] == ["agy"]
         assert scope.owners == frozenset({"agyworker"})
         task = Task(id="t1", title="t", prompt="p")
         assert scope.expected(task) == frozenset({real(tmp_path / "w" / "t1")})
 
-    def test_a_queue_with_no_agy_account_has_an_empty_scope(self) -> None:
-        scope = reclaim_mod.clone_scope(Settings.model_validate(load_defaults()))
-        assert scope.backends == ()
-        assert scope.owners == frozenset()
-        assert scope.expected(Task(id="t1", title="t", prompt="p")) == frozenset()
+    def test_a_queue_with_no_agy_account_has_no_scope(self) -> None:
+        assert reclaim_mod.clone_scope(Settings.model_validate(load_defaults())) is None
+
+    def test_an_agy_account_with_no_template_has_no_scope(self) -> None:
+        assert reclaim_mod.clone_scope(_agy_settings("")) is None
