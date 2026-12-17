@@ -9,6 +9,8 @@ codes (0 clean, 1 something failed, 2 could not run).
 from __future__ import annotations
 
 import json
+import os
+import pwd
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -20,6 +22,7 @@ from claude_task_runner.queue.store import todo_dir
 from claude_task_runner.runner import git_as as git_as_mod
 from claude_task_runner.supervisor import persistence as persist_mod
 from claude_task_runner.supervisor.states import InFlightRecord
+from claude_task_runner.worktree import reclaim as reclaim_mod
 
 from . import _fake_sudo as fake_sudo
 from ._git_world import World, git
@@ -105,6 +108,10 @@ class TestModes:
     ) -> None:
         sudo = fake_sudo.install(monkeypatch)
         monkeypatch.setattr(git_as_mod, "run_as_user", sudo)
+        owner = pwd.getpwuid(os.getuid()).pw_name
+        monkeypatch.setattr(
+            reclaim_mod, "clone_scope", lambda settings: world.clone_scope((owner,))
+        )
         clone = world.add_clone("t-agy")
         (clone / "tests" / "testthat" / "_problems").mkdir()
         (clone / "tests" / "testthat" / "_problems" / "x.md").write_text("snapshot\n")

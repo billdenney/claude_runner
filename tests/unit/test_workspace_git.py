@@ -129,6 +129,20 @@ class TestTheCommand:
         assert kwargs["cwd"] == str(WORKSPACE)
         assert "env" not in kwargs
 
+    def test_with_no_ok_codes_every_exit_status_comes_back(self) -> None:
+        """A caller that judges git's answer itself (the worktree reclaim) gets it."""
+        fake = FakeRun((1, "", "not an ancestor"))
+        with _run(fake):
+            done = run_git(WORKSPACE, ["merge-base"], timeout=5, git_user=USER, ok_codes=None)
+        assert (done.returncode, done.stderr) == (1, "not an ancestor")
+
+    def test_with_no_ok_codes_a_git_that_cannot_run_is_still_an_error(self) -> None:
+        with (
+            _run(FakeRun(subprocess.TimeoutExpired("sudo", 5))),
+            pytest.raises(WorkspaceGitError, match="could not run"),
+        ):
+            run_git(WORKSPACE, ["status"], timeout=5, git_user=USER, ok_codes=None)
+
 
 class TestEveryCallRunsAsTheUser:
     """No helper reaches the operator-side branch when it is given a user."""

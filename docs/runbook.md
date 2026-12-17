@@ -710,18 +710,23 @@ supervisor):
 
    **`worktree reclaim` removes these clones** (ADR-0034, and "Task worktrees filling
    the disk" below). Besides a task's `working_dir`, it looks at every workspace the
-   task's state records, on the state and on each run, and judges each as a clone: all
-   its git calls, and the `rm -rf` that removes it, run as the user that owns it (`sudo
-   -n -u agy-worker`), never as you. A clone goes when the task is `completed` and no
-   dispatch holds it, `git status` is clean (apart from
-   `[worktree_reclaim].discardable_untracked`), it has no stash, and every commit on
-   `HEAD` and on its local branches is on a remote-tracking ref, which a `git push`
-   updates. It need not be merged: the branch lives on the remote. Its `keep` line
-   says why one stays: `unpushed` (a commit on no remote ref), `dirty`, or
-   `not_a_clone` (it is not a plain directory with a `.git` directory, both owned by
-   one user other than root and you). A clone left over from before this, or whose
-   task YAML is gone, is still yours to remove by hand, as the user:
-   `sudo -u agy-worker rm -rf /srv/agy-work/<id>`.
+   task's state records, on the state and on each run. It considers one only where
+   `workspace_template` puts that task's now, when no other task's directory is inside
+   it or around it, and when it is a plain directory with its own `.git` directory,
+   both owned by an `agy` account's `linux_user`. All its git calls, and the `rm -rf`
+   that removes it, run as that user (`sudo -n -u agy-worker`), never as you. A clone
+   goes when the task is `completed` and no dispatch holds it, `git status` is clean
+   (apart from `[worktree_reclaim].discardable_untracked`), it has no stash, and every
+   branch, tag and worktree `HEAD` in it is on a remote-tracking ref. It need not be
+   merged. Those refs are read without a fetch, as the last `git push` left them, so
+   a branch deleted on the remote after it was pushed still counts as pushed: delete
+   a task branch on the remote only once it is merged. Its `keep` line says why one
+   stays: `unpushed` (a commit on no remote ref), `dirty`, or `not_a_clone` (it is
+   not where the template puts it, or not such a clone). A `partial` line is a
+   workspace with no `.git`, which is what a removal cut short leaves: look at it and
+   remove it by hand. Change the template and the clones at the old paths are kept
+   as `not_a_clone`; those, and any whose task YAML is gone, are yours to remove by
+   hand, as the user: `sudo -u agy-worker rm -rf /srv/agy-work/<id>`.
 
    **Rolling back** to a runner from before `workspace_template` fails on every task
    whose state records a workspace (a task an `agy` account ran with the template).
@@ -1530,8 +1535,11 @@ On 2026-09-25 the nlmixr2lib queue had 305 of them, holding 36 GB.
    - `in_flight`: a dispatch thread still holds the task; try again later.
    - `unpushed`: an `agy` workspace clone holds a commit no remote ref
      has. Push it as the clone's user, or look at it there.
-   - `not_a_clone`: a recorded workspace is not a clone a worker's own user
-     owns (see "Adding an `agy` account", step 6); remove it by hand.
+   - `not_a_clone`: a recorded workspace is not where `workspace_template`
+     puts the task's, or not a clone an `agy` account's user owns (see
+     "Adding an `agy` account", step 6); remove it by hand.
+   - `partial`: a workspace with no `.git`, what a removal cut short leaves.
+     The command exits 1 while one is there; remove it by hand.
 3. Apply, optionally in batches:
 
    ```sh

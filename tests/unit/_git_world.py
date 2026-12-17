@@ -29,6 +29,9 @@ from typing import Any
 
 import pytest
 
+from claude_task_runner.backends.agy import AgyBackend
+from claude_task_runner.config.loader import load_defaults
+from claude_task_runner.config.schema import Settings
 from claude_task_runner.queue.schema import RunRecord, Task, TaskState
 from claude_task_runner.queue.store import (
     queue_runtime_dir,
@@ -38,6 +41,7 @@ from claude_task_runner.queue.store import (
     write_state_atomic,
     write_task_atomic,
 )
+from claude_task_runner.worktree.reclaim import CloneScope
 
 _GITCONFIG = """\
 [user]
@@ -181,6 +185,19 @@ class World:
             task_id, status, [clone] if in_run else [], clone if in_state else None
         )
         return clone
+
+    def clone_scope(self, owners: tuple[str, ...]) -> CloneScope:
+        """The agy backend, putting each task's clone at ``<root>/agy-work/<id>`` (where
+        :meth:`add_clone` makes it), with ``owners`` as its accounts' linux_user."""
+        data = load_defaults()
+        data["backends"] = {
+            "agy": {"workspace_template": str(self.root / "agy-work" / "{task_id}")}
+        }
+        return CloneScope(
+            settings=Settings.model_validate(data),
+            backends=(AgyBackend(),),
+            owners=frozenset(owners),
+        )
 
     def write_clone_state(
         self, task_id: str, status: str, run_workspaces: list[Path], workspace: Path | None

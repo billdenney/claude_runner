@@ -147,6 +147,7 @@ def reclaim(
             apply=apply,
             in_flight_task_ids=in_flight,
             limit=limit,
+            clones=reclaim_mod.clone_scope(settings),
         )
     except reclaim_mod.ReclaimError as exc:
         raise _fail(str(exc), json=json) from exc

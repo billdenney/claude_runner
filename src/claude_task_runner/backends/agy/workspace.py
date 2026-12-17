@@ -104,13 +104,8 @@ def workspace_problem(
         )
     except (OSError, ValueError) as exc:  # ValueError: a path with a NUL byte
         return f"the workspace {workspace} cannot be checked: {exc}"
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-        return f"the workspace {workspace} is not a plain directory"
-    if info.st_uid != uid:
-        return (
-            f"the workspace {workspace} is owned by uid {info.st_uid}, not by {linux_user} "
-            f"(uid {uid}): an agy worker works in a clone its own user owns"
-        )
+    if problem := owned_directory_problem(workspace, info, linux_user, uid):
+        return problem
     real = Path(os.path.realpath(workspace))
     if placement := _placement_problem(str(real), linux_user, [listed_home, *homes], state_dir):
         return placement
@@ -122,11 +117,45 @@ def workspace_problem(
             continue
         except OSError as exc:
             return f"{git} cannot be checked: {exc}"
-        return _git_problem(workspace, git, git_info, linux_user, uid)
+        return git_dir_problem(workspace, git, git_info, linux_user, uid)
     return None
 
 
-def _git_problem(
+def owned_directory_problem(
+    workspace: Path, info: os.stat_result, linux_user: str, uid: int
+) -> str | None:
+    """Why ``workspace``, whose ``lstat`` is ``info``, is not a plain directory (not a
+    symlink) that ``linux_user`` (``uid``) owns, or ``None``."""
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        return f"the workspace {workspace} is not a plain directory"
+    if info.st_uid != uid:
+        return (
+            f"the workspace {workspace} is owned by uid {info.st_uid}, not by {linux_user} "
+            f"(uid {uid}): an agy worker works in a clone its own user owns"
+        )
+    return None
+
+
+def clone_problem(workspace: Path, linux_user: str, uid: int) -> str | None:
+    """Why ``workspace`` is not a clone that ``linux_user`` (``uid``) owns, or ``None``.
+
+    A clone here is a plain directory holding a ``.git`` directory of its own (not a
+    gitfile, which makes it a linked worktree, and not a symlink), both owned by that user.
+    Unlike :func:`workspace_problem` the ``.git`` must be the workspace's own, not an
+    enclosing tree's: this is the check for a directory that is about to be removed whole.
+    Raises :class:`OSError` when the workspace or its ``.git`` cannot be looked at.
+    """
+    if problem := owned_directory_problem(workspace, os.lstat(workspace), linux_user, uid):
+        return problem
+    git = workspace / ".git"
+    try:
+        git_info = os.lstat(git)
+    except FileNotFoundError:
+        return f"the workspace {workspace} has no .git: it is not a clone"
+    return git_dir_problem(workspace, git, git_info, linux_user, uid)
+
+
+def git_dir_problem(
     workspace: Path, git: Path, git_info: os.stat_result, linux_user: str, uid: int
 ) -> str | None:
     """Why the ``.git`` of the tree holding ``workspace`` is not one ``linux_user`` owns."""
