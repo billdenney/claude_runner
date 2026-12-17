@@ -336,7 +336,9 @@ def account_refusal(
 
 
 def _row_refusal(ask: Ask, settings: Settings) -> Refusal | None:
-    """Why no configured account of the row's backend serves ``ask``, or ``None``."""
+    """Why no configured account of the row's backend serves ``ask``, or ``None``: the
+    backend has no account, refuses the (model, effort), or serves it on a quota pool
+    none of its accounts draws on (:func:`_pair_refusals`)."""
     assert ask.backend is not None
     if not any(a.backend == ask.backend for a in settings.accounts):
         return Refusal(RefusalCode.NO_ACCOUNT_SERVES, f"no account uses the {ask.backend} backend")
@@ -544,8 +546,8 @@ def data_rule_notices(settings: Settings) -> list[str]:
         except BackendLoadError:
             continue
         by_provider.setdefault(provider, []).append(account.name)
-    default = getattr(settings.queue, "default_data_rule", None)
-    rules = getattr(settings, "data_rules", {})
+    default = settings.queue.default_data_rule
+    rules = settings.data_rules
     if default is None:
         allowed = set(DEFAULT_PROVIDERS)
         why = "[queue].default_data_rule is unset, so a task with no data rule may go to anthropic only"

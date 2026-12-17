@@ -3998,12 +3998,7 @@ def _finalize_state(
     # (cold start that failed before SystemInitEvent), session_account
     # stays None — there's no session to be affined to.
     if new_session_id is None:
-        session_fields: dict[str, object] = {
-            "session_account": None,
-            "session_backend": None,
-            "session_model": None,
-            "session_effort": None,
-        }
+        session_fields: dict[str, object] = dict.fromkeys(TaskState.SESSION_FIELDS)
     elif summary.session_id and summary.session_id != prior.session_id:
         session_fields = _new_session_fields(prior, new_session_id, run.account)
         del session_fields["session_id"]
@@ -4014,6 +4009,18 @@ def _finalize_state(
             "session_model": prior.session_model,
             "session_effort": prior.session_effort,
         }
+        if (
+            prior.session_model is None
+            and summary.session_id is not None
+            and summary.session_id == prior.session_id
+        ):
+            # The worker resumed a session made before the runner recorded what made
+            # it; the run that resumed it ran on the same model, so record that.
+            session_fields.update(
+                session_backend=prior.backend or "claude",
+                session_model=prior.model,
+                session_effort=prior.effort,
+            )
 
     new_state = prior.model_copy(
         update={

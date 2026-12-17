@@ -93,7 +93,7 @@ from claude_task_runner.supervisor.states import InFlightRecord, SupervisorState
 
 if TYPE_CHECKING:
     from claude_task_runner.clock import Clock
-    from claude_task_runner.config.schema import AccountSettings, ResolvedAccount, Settings
+    from claude_task_runner.config.schema import ResolvedAccount, Settings
     from claude_task_runner.supervisor.states import (
         AccountState,
         InFlightRecord,
@@ -1119,17 +1119,7 @@ def _clear_session_for_fresh_dispatch(queue_dir: Path, task_id: str) -> bool:
             return False
         try:
             state = load_state(sp)
-            new_state = state.model_copy(
-                update={
-                    "session_id": None,
-                    "session_account": None,
-                    "session_backend": None,
-                    "session_model": None,
-                    "session_effort": None,
-                    "resume_attempts": 0,
-                }
-            )
-            write_state_atomic(new_state, sp)
+            write_state_atomic(state.without_session(), sp)
         except Exception as write_exc:
             logger.warning(
                 "task %s: could not clear its expired session (%s); it stays on its "
@@ -2353,8 +2343,7 @@ def _monitored_task_ids(queue_dir: Path, in_flight: Sequence[InFlightRecord]) ->
 def _account_pool(settings: Settings, account: str | None) -> str | None:
     """The quota pool of the configured account named ``account``; ``None`` for no
     account, one no longer configured, and one of a backend with one quota."""
-    accounts: list[AccountSettings] = getattr(settings, "accounts", [])
-    for declared in accounts:
+    for declared in settings.accounts:
         if declared.name == account:
             return declared.pool
     return None

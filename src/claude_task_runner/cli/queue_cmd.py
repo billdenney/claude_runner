@@ -39,7 +39,11 @@ import typer
 from pydantic import ValidationError
 from rich.console import Console
 
-from claude_task_runner.backends.routing import describe_request_refusal, request_refusal
+from claude_task_runner.backends.routing import (
+    describe_request_refusal,
+    is_effort_refusal,
+    request_refusal,
+)
 from claude_task_runner.cli._helpers import (
     CWD_DEFAULT_LABEL,
     cli_console,
@@ -165,8 +169,9 @@ def _effort_error(task: Task, settings: Settings) -> str | None:
     refusal = request_refusal(task, settings)
     if refusal is None:
         return None
-    text = describe_request_refusal(refusal)
-    return text.removeprefix("invalid effort: ")
+    if is_effort_refusal(refusal):
+        return refusal.detail
+    return describe_request_refusal(refusal)
 
 
 def _asked_text(task: Mapping[str, object]) -> str:
@@ -1368,17 +1373,7 @@ def restart_fresh(
 
         prior_session = state.session_id
         prior_account = state.session_account
-        new_state = state.model_copy(
-            update={
-                "session_id": None,
-                "session_account": None,
-                "session_backend": None,
-                "session_model": None,
-                "session_effort": None,
-                "resume_attempts": 0,
-            }
-        )
-        write_state_atomic(new_state, state_path)
+        write_state_atomic(state.without_session(), state_path)
     if json:
         print(
             _json.dumps(

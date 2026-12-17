@@ -60,31 +60,26 @@ class Request:
         return self.asks[0] if self.tier is None else None
 
 
-def _queue(settings: Settings) -> object:
-    return getattr(settings, "queue", None)
-
-
 def resolve_request(task: Task, settings: Settings) -> Request | Refusal:
     """What ``task`` asks for, the first that applies winning (ADR-0046 section 2):
     a pinned ``model``; ``tier``; ``model`` mapped by ``[queue].model_as_tier``, else
-    as written; ``[queue].default_tier``; :data:`queue.schema.DEFAULT_MODEL`.
+    as written; ``[queue].default_tier``; :data:`queue.schema.DEFAULT_MODEL`, mapped
+    by ``[queue].model_as_tier`` like a model the task names, else as written.
 
     A tier the settings do not define is a :attr:`RefusalCode.TIER_UNDEFINED` refusal.
     """
-    queue = _queue(settings)
+    queue = settings.queue
     if task.pin_model and task.model is not None:
         return _exact(task.model, task)
     if task.tier is not None:
         return _tier(task.tier, "the task's tier", task, settings)
-    if task.model is not None:
-        mapped = getattr(queue, "model_as_tier", {}).get(task.model)
-        if mapped is None:
-            return _exact(task.model, task)
-        return _tier(mapped, f"[queue].model_as_tier for model {task.model!r}", task, settings)
-    default_tier = getattr(queue, "default_tier", None)
-    if default_tier is not None:
-        return _tier(default_tier, "[queue].default_tier", task, settings)
-    return _exact(DEFAULT_MODEL, task)
+    if task.model is None and queue.default_tier is not None:
+        return _tier(queue.default_tier, "[queue].default_tier", task, settings)
+    model = task.model if task.model is not None else DEFAULT_MODEL
+    mapped = queue.model_as_tier.get(model)
+    if mapped is None:
+        return _exact(model, task)
+    return _tier(mapped, f"[queue].model_as_tier for model {model!r}", task, settings)
 
 
 def _exact(model: str, task: Task) -> Request:
@@ -92,7 +87,7 @@ def _exact(model: str, task: Task) -> Request:
 
 
 def _tier(name: str, source: str, task: Task, settings: Settings) -> Request | Refusal:
-    tiers = getattr(settings, "model_tiers", {})
+    tiers = settings.model_tiers
     spec = tiers.get(name)
     if spec is None:
         return Refusal(
@@ -119,7 +114,7 @@ def task_data_rules(task: Task, settings: Settings) -> list[str]:
     ``[queue].default_data_rule``, else none (and :data:`DEFAULT_PROVIDERS` apply)."""
     if task.data_rules:
         return list(task.data_rules)
-    default = getattr(_queue(settings), "default_data_rule", None)
+    default = settings.queue.default_data_rule
     return [default] if default is not None else []
 
 
@@ -127,7 +122,7 @@ def undefined_data_rule(task: Task, settings: Settings) -> Refusal | None:
     """A :attr:`RefusalCode.DATA_RULE_REFUSED` refusal naming the first data rule of
     ``task`` that no ``[data_rules.<name>]`` defines, or ``None``. An undefined rule
     allows no provider."""
-    rules = getattr(settings, "data_rules", {})
+    rules = settings.data_rules
     for name in task_data_rules(task, settings):
         if name not in rules:
             return Refusal(
@@ -155,7 +150,7 @@ def data_rule_refusal(task: Task, provider: str, settings: Settings) -> Refusal 
     undefined = undefined_data_rule(task, settings)
     if undefined is not None:
         return undefined
-    rules = getattr(settings, "data_rules", {})
+    rules = settings.data_rules
     for name in names:
         allowed = rules[name].providers
         if provider not in allowed:
