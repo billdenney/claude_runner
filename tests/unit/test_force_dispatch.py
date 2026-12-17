@@ -66,7 +66,7 @@ def _make_settings(*, initial: int = 1, max_c: int = 2) -> Any:
         failure_classifier=None,
         backends={},
         claude=SimpleNamespace(executable="claude", config_dir=""),
-        dispatch=SimpleNamespace(auto_detect_paths_in_prompt=False),
+        dispatch=SimpleNamespace(auto_detect_paths_in_prompt=False, force_dispatch_max_refiles=3),
         accounts=[AccountSettings(name="default", config_dir="")],
     )
 
@@ -297,7 +297,11 @@ class TestTickConsume:
         assert n == 1
         assert fd_mod.list_requests(queue_dir) == [
             fd_mod.ForceDispatchRequest(
-                task_id="t1", requested_at=asked, allow_over_limit=True, allow_live_worker=True
+                task_id="t1",
+                requested_at=asked,
+                allow_over_limit=True,
+                allow_live_worker=True,
+                refiles=1,
             )
         ]
 
@@ -333,11 +337,90 @@ class TestTickConsume:
 
         monkeypatch.setattr(fd_mod, "write_request", refuse)
         with caplog.at_level(logging.ERROR):
-            fd_mod._refile(queue_dir, req)
+            fd_mod._refile(queue_dir, req, threading.Event(), 3)
         assert [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR] == [
             "force-dispatch t1: its start was refused and its request could not be filed "
             "again ([Errno 13] denied); run queue force-dispatch again"
         ]
+
+    def test_a_refile_leaves_a_newer_operator_request_as_it_is(self, queue_dir: Path) -> None:
+        """The operator forced the task again between the consume and the re-file:
+        their request, with its own flags, wins."""
+        newer = datetime(2026, 5, 2, tzinfo=UTC)
+        fd_mod.write_request(queue_dir, "t1", allow_over_limit=True, requested_at=newer)
+        refused = fd_mod.ForceDispatchRequest(
+            task_id="t1", requested_at=datetime(2026, 5, 1, tzinfo=UTC), allow_live_worker=True
+        )
+        refiled = threading.Event()
+        fd_mod._refile(queue_dir, refused, refiled, 3)
+        assert fd_mod.list_requests(queue_dir) == [
+            fd_mod.ForceDispatchRequest(task_id="t1", requested_at=newer, allow_over_limit=True)
+        ]
+        assert refiled.is_set()
+        assert list(fd_mod.force_dispatch_dir(queue_dir).iterdir()) == [
+            fd_mod.request_path(queue_dir, "t1")
+        ]
+
+    def test_a_refile_counts_and_marks_its_slot(self, queue_dir: Path) -> None:
+        req = fd_mod.ForceDispatchRequest(
+            task_id="t1", requested_at=datetime(2026, 5, 1, tzinfo=UTC), refiles=2
+        )
+        refiled = threading.Event()
+        fd_mod._refile(queue_dir, req, refiled, 3)
+        assert fd_mod.list_requests(queue_dir) == [
+            fd_mod.ForceDispatchRequest(
+                task_id="t1", requested_at=datetime(2026, 5, 1, tzinfo=UTC), refiles=3
+            )
+        ]
+        assert refiled.is_set()
+
+    def test_a_request_refused_past_its_refiles_is_dropped_with_an_error(
+        self, queue_dir: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A hook that writes its own task's state refuses every start; without a
+        cap the request would run the hook every tick for ever."""
+        req = fd_mod.ForceDispatchRequest(
+            task_id="t1", requested_at=datetime(2026, 5, 1, tzinfo=UTC), refiles=3
+        )
+        refiled = threading.Event()
+        with caplog.at_level(logging.ERROR):
+            fd_mod._refile(queue_dir, req, refiled, 3)
+        assert fd_mod.list_requests(queue_dir) == []
+        assert not refiled.is_set()
+        assert [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR] == [
+            "force-dispatch t1: its start was refused 4 time(s) in a row, as its state "
+            "changed under each dispatch (a pre-dispatch hook that writes its own task's "
+            "state does that); request dropped, run queue force-dispatch again once that "
+            "is fixed"
+        ]
+
+    def test_a_request_refiled_by_a_dispatch_that_still_runs_is_kept(self, queue_dir: Path) -> None:
+        """The thread re-filed it and has not returned yet: the request is not that
+        dispatch's, so it must not be dropped as already in flight."""
+        _make_task(queue_dir, "t1")
+        fd_mod.write_request(queue_dir, "t1", refiles=1)
+        stop = threading.Event()
+        running = threading.Thread(target=lambda: stop.wait(timeout=5), daemon=True)
+        running.start()
+        slot = _slot("t1", running)
+        slot.refiled.set()
+        try:
+            with patch(
+                "claude_task_runner.runner.orchestrator.dispatcher_mod.dispatch",
+                return_value=None,
+            ) as mock_dispatch:
+                n = fd_mod.tick_consume(
+                    queue_dir=queue_dir,
+                    settings=_make_settings(),
+                    clock=RealClock(),
+                    in_flight_slots={"t1": slot},
+                )
+        finally:
+            stop.set()
+            running.join(timeout=5)
+        assert n == 0
+        mock_dispatch.assert_not_called()
+        assert fd_mod.request_path(queue_dir, "t1").exists()
 
     def test_a_request_waits_while_the_slot_of_an_ended_dispatch_is_not_yet_freed(
         self, queue_dir: Path
@@ -542,7 +625,7 @@ def _make_multi_account_settings(queue_dir: Path, *, max_c: int = 2) -> Any:
         failure_classifier=None,
         backends={},
         claude=SimpleNamespace(executable="claude", config_dir=""),
-        dispatch=SimpleNamespace(auto_detect_paths_in_prompt=False),
+        dispatch=SimpleNamespace(auto_detect_paths_in_prompt=False, force_dispatch_max_refiles=3),
         accounts=[
             AccountSettings(name="personal", config_dir=str(queue_dir.parent / ".claude_personal")),
             AccountSettings(name="work", config_dir=str(queue_dir.parent / ".claude_work")),

@@ -410,3 +410,8 @@ auto_detect_paths_in_prompt = false
 # tick, so the freed slot is reused at once instead of a poll interval
 # later. 0 waits for the next tick.
 refill_passes_per_tick = 5
+# ADR-0025: a forced dispatch whose start is refused, because the task's
+# state changed while its pre-dispatch hook ran, has its request filed again,
+# at most this many times in a row; then it is dropped with an ERROR. A hook
+# that writes its own task's state refuses every start. 0 never files it again.
+force_dispatch_max_refiles = 3

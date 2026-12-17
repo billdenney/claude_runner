@@ -197,11 +197,22 @@ work.
   >   `StartRefused`, writes nothing, starts no worker, and the next tick
   >   decides from the state on disk. Without the lock, or when the file
   >   cannot be read, it does the same, since nothing has run yet. A file
-  >   that does not parse is replaced by the start, as before. A forced
-  >   dispatch's request, consumed when its thread was spawned, is filed
-  >   again, in its place in the order. A pre-dispatch hook that changes
-  >   its own task's state file makes the start refuse too, and that is
-  >   intended: the start never overwrites what another writer put there.
+  >   that does not parse is replaced by the start, as before. A
+  >   pre-dispatch hook that changes its own task's state file makes the
+  >   start refuse too, and that is intended: the start never overwrites
+  >   what another writer put there.
+  > - A forced dispatch's request is consumed when its thread is spawned.
+  >   When the start is refused, the thread files it again, in its place
+  >   in the order, unless the operator filed a newer one meanwhile, which
+  >   stands. It marks its slot first (`DispatchSlot.refiled`), so a
+  >   force-dispatch pass that finds the request while the thread still
+  >   runs keeps it. The request counts its re-files, and past
+  >   `[dispatch].force_dispatch_max_refiles` in a row (3) it is dropped
+  >   with an ERROR, so a hook that refuses every start does not run every
+  >   tick for ever. A request for a task whose last dispatch has ended but
+  >   whose slot is not yet freed (the thread dead, the reap later in the
+  >   tick) now waits a tick and is then judged on the task's status then;
+  >   before, it was dropped as already in flight.
   > - The records of an attempt that started no worker, `_record_deferral`
   >   (the hook's deferral or hold, or a worker that could not start) and
   >   `_record_pre_dispatch_failure`, read the state again under the lock
