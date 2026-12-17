@@ -74,7 +74,7 @@ class TestStatusParser:
         _adr(repo, PLANNED)
         assert planned_adrs(repo) == {
             "docs/decisions/0900-widget.md": PlannedAdr(
-                "docs/decisions/0900-widget.md", date(2027, 3, 31)
+                "docs/decisions/0900-widget.md", date(2027, 3, 31), NOT_YET_IMPLEMENTED
             )
         }
 
@@ -90,7 +90,6 @@ class TestStatusParser:
         "status",
         [
             "proposed",
-            "proposed; see the thread",
             "Proposed (revisit by 2027-03-31)",
             "accepted",
             "superseded by ADR-0003",
@@ -120,6 +119,9 @@ class TestStatusParser:
             f"{NOT_YET_IMPLEMENTED}; phase 2 (revisit by 2027-03-31)",
             f"{NOT_YET_IMPLEMENTED} (revisit by 2027-03-31) and more",
             f"{PROPOSED} (revisit soon)",
+            f"{PROPOSED}(revisit by 2027-03-31)",
+            f"{PROPOSED}  (revisit by 2027-03-31)",
+            f"{PROPOSED}; see the thread",
             f"{PROPOSED} (revisit by 2027-3-31)",
             f"{PROPOSED} (revisit by 2027-03-31) and more",
         ],
@@ -223,7 +225,9 @@ class TestGatesApplyTheRule:
 class TestRevisitDate:
     def test_a_planned_adr_is_overdue_only_after_its_date(self, repo: Path) -> None:
         _adr(repo, PLANNED)
-        expected = PlannedAdr("docs/decisions/0900-widget.md", date(2027, 3, 31))
+        expected = PlannedAdr(
+            "docs/decisions/0900-widget.md", date(2027, 3, 31), NOT_YET_IMPLEMENTED
+        )
         assert overdue(date(2027, 3, 30), repo) == []
         assert overdue(date(2027, 3, 31), repo) == []
         assert overdue(date(2027, 4, 1), repo) == [expected]

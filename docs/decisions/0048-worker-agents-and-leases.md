@@ -72,47 +72,64 @@ agent's free slots only bound what it asks for.
 
 The supervisor grants a task to one agent as a **lease**: the task, its attempt, a
 **token** unique to the grant, the account, and a TTL. The lease table is part of
-the supervisor's persisted state, written under the per-task state lock.
+the supervisor's persisted state, and every change to a lease (grant, renewal,
+restart, expiry, release) is made under the per-task state lock.
 
 - **Renewal.** The agent renews every lease it holds every `renew_interval_s`
-  (default 30), in one message per agent, for as long as the worker process exists.
-  The supervisor acknowledges each renewal.
+  (default 30), in one request per agent, from the grant until the lease's result
+  and push are reported (§6), not only while the worker process exists. The
+  supervisor acknowledges each renewal.
 - **Time on each side.** Neither side compares the other's clock. The supervisor
   times a lease from its own receipt of the last renewal: it expires
-  `lease_ttl_s` (default 900, fifteen minutes) later. The agent times from a monotonic clock started
-  when it sent the last renewal the supervisor acknowledged, and **kills the worker
-  at `lease_ttl_s - kill_margin_s`** (default margin 60) if no later renewal has
-  been acknowledged. Since the agent sent that renewal before the supervisor
-  received it, the agent's deadline always falls before the supervisor's.
-- **Regrant only after a grace.** An expired lease is not granted again until
-  `regrant_grace_s` later (default 60, at least `kill_margin_s` plus the longest
-  stop the backend needs; ADR-0025 notes up to about 7 s, longer through `sudo`).
-  The agent reports `worker_stopped` when it has stopped a worker. A worker it
-  could not stop (`TerminateFailed`) is reported, and the task is held, not
-  granted again, until the agent reports it gone or the operator releases it.
+  `lease_ttl_s` (default 900, fifteen minutes) later. The agent's deadline is
+  `lease_ttl_s - kill_margin_s` (default margin 60) after it sent the last renewal
+  the supervisor acknowledged, measured on the host's monotonic clock. Since the
+  agent sent that renewal before the supervisor received it, the agent's deadline
+  always falls before the supervisor's expiry.
+- **The deadline is enforced without the agent.** The worker's systemd scope
+  carries the deadline itself (`RuntimeMaxSec`, moved forward by the agent at each
+  acknowledged renewal), and the agent's journal records the time of the last
+  acknowledged renewal. So a worker is stopped at its deadline even when its agent
+  has crashed or been stopped and has not come back. At the deadline the agent,
+  or systemd in its place, stops the worker, and the agent pushes nothing after
+  it (§6).
+- **Regrant after a grace.** An expired lease is not granted again until
+  `regrant_grace_s` after expiry (default 60). The worker was stopped at least
+  `kill_margin_s` before expiry, so the grace covers a stop that took longer than
+  the margin (ADR-0025 notes up to about 7 s, longer through `sudo`). A lost host's
+  tasks are therefore granted again about sixteen minutes (TTL plus grace) after
+  its last renewal. A worker the agent could not stop (`TerminateFailed`) is
+  reported, and the task is held, not granted again, until the agent reports it
+  gone or the operator releases it.
 - **The fencing token.** The supervisor accepts a renewal, an event, a result or a
-  push report only with the current token of the task's current attempt, and
-  rejects anything else (`stale_lease`), logging what it rejected. This is
-  ADR-0025's attempt matching applied to every message.
+  push report only with the lease's current token, and rejects anything else
+  (`stale_lease`), logging what it rejected. This is ADR-0025's attempt matching
+  applied to every message. An agent that gets `stale_lease` for a lease, on a
+  renewal or on `hello`, stops that lease's worker if it still runs and removes
+  the workspace.
 - **Caps.** Renewal keeps a lease alive, not a task. At a duration or token cap
   (`[task_caps]`, `max_duration_s_override`, `max_tokens_override`) the supervisor
-  refuses the next renewal with `cap_reached`, and the agent stops the worker.
+  refuses the next renewal with `cap_reached`, and the agent stops the worker. A
+  restart (§7) keeps the attempt, so the caps count the attempt's time and tokens
+  across restarts.
 
 **Why fifteen minutes.** The TTL is how long work in progress outlives a gap in
 the link, and the gaps that matter are restarts: of the supervisor, of the agent,
 and of a worker host. Fifteen minutes covers a host's reboot (§7), so the work is
 still the agent's when it comes back. The cost is the other side of the same
-number: a host that never comes back holds its tasks for about sixteen minutes
-(TTL plus grace) before they are granted elsewhere. It is a setting.
+number: a host that never comes back holds its tasks for about sixteen minutes. It
+is a setting.
 
 **A supervisor restart or outage.** No renewal is acknowledged while the
-supervisor is unreachable, and the agent stops its workers at `lease_ttl_s`
-minus the margin. A supervisor that comes back sooner loses nothing: it reloads
-the lease table and, before granting anything, gives every unexpired lease a fresh
-TTL from its restart, since nothing could have been granted again while it was
-down. Today's `KillMode=process` (ADR-0025) lets workers outlive an outage of any
-length; under leases an outage longer than the TTL loses the work in progress,
-which is retried.
+supervisor is unreachable, and each worker stops at its deadline. A supervisor
+that comes back within `lease_ttl_s - kill_margin_s` (fourteen minutes by default)
+loses nothing: it reloads the lease table and, before granting anything, gives
+every unexpired lease a fresh TTL from its restart, since nothing could have been
+granted again while it was down. A worker that reached its deadline meanwhile is
+reported on the agent's next `hello`, and its lease is restarted (§7) or
+released. Today's `KillMode=process` (ADR-0025) lets workers outlive an outage of
+any length; under leases a longer outage stops them, and their tasks are
+restarted or retried.
 
 ### 3. Signs of life and progress
 
@@ -137,35 +154,41 @@ happen.
 
 The agent is always the client, so it works from any host that can reach the
 supervisor, behind NAT included, and the supervisor opens no connection to a
-host. One transport serves every agent, on the supervisor's host and off it.
+host. One transport serves every agent: an agent on the supervisor's host uses
+the same HTTPS listener, through the loopback address.
 
 - **Requests.** The protocol is a small versioned HTTP API (`/v1/...`, JSON
   bodies): `hello`, `lease` (ask for work; a long poll that returns a grant or
   nothing after about 30 s), `renew` (all of an agent's leases, with the events
-  since the last call), `result`, `push`, and artifact and report transfers. What
-  the supervisor has to say to an agent (a sidecar answer, `cap_reached`, a task
-  cancelled by the operator) rides on the response to the next `renew`, so it
-  arrives within one renewal interval.
+  since the last call), `restart` (§7), `result`, `push`, and artifact and report
+  transfers. What the supervisor has to say to an agent (a sidecar answer,
+  `cap_reached`, a task cancelled by the operator) rides on the response to the
+  next `renew`, so it arrives within one renewal interval.
 - **TLS.** The supervisor serves HTTPS on a configured address and port with its
-  own certificate, which may be self-signed. Each agent pins it (the certificate
-  file or its SHA-256 fingerprint in the agent's configuration), so the agent
-  never sends its key to anything else.
-- **The preshared key.** Each agent has its own random key, at least 256 bits,
-  sent as `Authorization: Bearer` on every request. On the agent's host it is a
-  file readable only by the agent user; worker users cannot read it. On the
-  supervisor, `[[agents]]` names the file holding each agent's key, readable only
-  by the operator, so no key is in the settings TOML. An entry may list two keys,
-  so a key is rotated by adding the new one, moving the agent to it, and removing
-  the old one. A request with no valid key gets `401` and nothing else.
+  own certificate, which may be self-signed. Each agent pins it by SHA-256
+  fingerprint and may hold two pins, so the certificate is rotated by adding the
+  new pin to every agent, switching the certificate, and removing the old pin. An
+  agent never sends its key to a server it has not pinned.
+- **The preshared key.** Each agent has its own random key of 256 bits, sent as
+  `Authorization: Bearer` on every request. On the agent's host it is a file
+  readable only by the agent user, which worker users cannot read. The supervisor
+  stores only each key's SHA-256 in its `[[agents]]` entry (a random 256-bit key
+  needs no slow hash), so nothing the supervisor holds is a credential: a worker
+  running as the operator can read the settings and still cannot act as an agent.
+  An entry may list two digests, so a key is rotated by adding the new one, moving
+  the agent to it, and removing the old one. A request with no valid key gets
+  `401` and nothing else.
 - **What a key allows.** A key authenticates an agent, and the agent's
   `[[agents]]` entry says which accounts it serves. **An account belongs to exactly
   one agent**: two entries that list one account are refused when the settings
-  load. An agent can ask for work, renew, and report only for its own accounts and
-  leases, and every lease message still carries the lease's token (§2).
+  load. An agent can ask for work, renew, restart, and report only for its own
+  accounts and leases, and every lease message still carries the lease's token
+  (§2).
 
-`claude-task-runner agent-key new <agent>` writes a new key to both files when the
-agent is on the supervisor's host, and prints it once for copying to another host
-otherwise.
+`claude-task-runner agent-key new <agent>` prints a new key once and its digest
+for the `[[agents]]` entry. The operator installs the key file on the agent's host
+as that host's root or the agent user; the supervisor writes no file outside its
+own user.
 
 ### 5. Artifacts, outputs, usage and sessions travel over the link
 
@@ -188,6 +211,9 @@ supervisor could then count that commit as a later attempt's evidence. So the
 worker commits, and the **agent pushes**: the worker user holds no push
 credentials; the agent user does. After the worker exits, the agent renews the
 lease, pushes the branch, and reports the pushed commit with the lease's token.
+The agent starts a push only on a renewal acknowledged within the last
+`renew_interval_s`, and never after its deadline (§2), so a push cannot move the
+branch under an attempt granted after this one.
 The supervisor accepts the push only on the current token and checks the remote
 (ADR-0047 §6): the branch head is the reported commit, and the commit is a
 descendant of the commit the attempt started from (recorded at the grant). A
@@ -199,41 +225,60 @@ unpushed work as the push's outcome, not the worker's.
 
 ### 7. Restarts: the agent gets its work back
 
-Each agent keeps a journal on its host, on persistent storage (under
-`/var/lib`, never a tmpfs `/tmp`): the leases it holds, and for each, the token,
-the workspace, the session id and the worker's PID and start time. Workers run in
-their own systemd scope, so stopping or upgrading the agent does not stop them.
+Each agent keeps a journal on its host, on persistent storage (under `/var/lib`,
+never a tmpfs `/tmp`): for each lease it holds, the token, the workspace, the
+session id, the worker's systemd scope, and the time of the last acknowledged
+renewal. A worker's scope is named after its lease, so the agent can find the
+worker from the lease alone. Workers run in their own scopes, so stopping or
+upgrading the agent does not stop them.
 
-- **An agent restart.** The agent reads its journal and checks each PID against
-  its start time. A worker still running is kept: the agent presents its lease on
-  `hello` and goes on renewing it. This is ADR-0025's adoption, done on the host
-  that owns the processes instead of across users and hosts.
-- **A host reboot.** The workers are gone, but their leases are not, for up to the
-  TTL. On `hello` the agent presents each journal lease whose worker is gone and
-  asks to **restart** it. The supervisor, if the lease is still current, keeps the
-  task with this agent: it issues a new token (so anything still in flight under
-  the old one is rejected), records the restart as an interrupted run, not a
-  failure, and the agent starts a worker on the same workspace. The worker resumes
-  the session (ADR-0005) when its transcript survived on the host, and otherwise
-  starts fresh on the workspace as the last run left it.
-- **An agent that lost its journal.** On `hello` the supervisor lists the leases it
-  holds for this agent. The agent restarts each one it can (the workspace is still
-  on disk) and releases the rest, which go back to the queue at once instead of
-  waiting for the TTL.
-- **A lease that expired meanwhile.** It is gone; the agent's restart request gets
-  `stale_lease`, and the agent removes the workspace. The task was retried
-  elsewhere after the grace.
+**`hello` settles an agent's leases before it gets new work.** On `hello` the
+supervisor answers with every lease it holds for this agent's accounts, with each
+lease's token, workspace and session id from the run record, so an agent that
+lost its journal learns them too. The agent answers each with what it finds on
+its host, and the supervisor refuses `lease` (new work) to that agent until every
+listed lease is settled:
 
-So a worker host that reboots within the TTL gets its own work back before it is
-given anything new: on `hello`, its current leases are settled first, and only
-then does `lease` grant new work.
+- **The worker is running** (its scope exists): the agent keeps renewing it. This
+  is ADR-0025's adoption, done on the host that owns the processes.
+- **The worker is gone and the workspace is usable**: the agent asks to
+  `restart` the lease.
+- **The workspace is missing or unusable**: the agent releases the lease, and the
+  task goes back to the queue at once instead of waiting for the TTL.
+- **A lease the agent journaled that the supervisor no longer lists** is stale: the
+  agent stops its worker if one runs and removes the workspace.
+
+**A restart.** The supervisor accepts `restart` only while the lease is current by
+its own clock (before expiry; a lease past expiry is never restarted, even inside
+the grace), and only when a grant would be allowed now: the account is not paused
+or throttled, and the caps are not reached (ADR-0035, §2). Under the per-task state
+lock it issues a new token for the same attempt, so anything still in flight under
+the old token is rejected and the §6 check against the attempt's start commit
+still holds. The restart is recorded as an interrupted run, not a failure. A
+`restart` carries the old token and a request id; a retry of the same request
+gets the same new token, so a lost response costs nothing. An attempt restarts at
+most `max_restarts` times (default 3); after that the restart is refused and the
+lease released, so a host that crashes in a loop cannot hold a task.
+
+Before the worker starts again, the agent makes the workspace usable after an
+unclean stop: it removes a stale `.git/index.lock`, and it tells the worker, in
+the resume prompt, that the previous run was interrupted and the tree may hold
+uncommitted or partial work. The worker resumes the session (ADR-0005) when its
+transcript survived on the host, and otherwise starts fresh on the workspace as
+the last run left it. A worker that cannot start reports a failed restart, which
+releases the lease at once.
+
+A task whose lease expired while its host was down is granted again after the
+grace, to any eligible agent. Session affinity (ADR-0024) cannot follow it to
+another host, so that run starts fresh, without the transcript.
 
 ## Consequences
 
 - The supervisor needs no `sudo` and no longer checks, kills or adopts processes.
-- A task never has two live workers: the agent stops a worker before the
-  supervisor's deadline, the supervisor waits a grace before granting again, every
-  message is fenced, and only the agent pushes.
+- A task never has two live workers: a worker stops at a deadline before the
+  supervisor's expiry, enforced by systemd even without its agent; the supervisor
+  waits a grace before granting again; every message is fenced; and only the
+  agent pushes, never after its deadline.
 - Workers can run on any host that can reach the supervisor's HTTPS port,
   including behind NAT. Adding a host is an agent install, a key and an
   `[[agents]]` entry; no SSH setup.
@@ -270,6 +315,8 @@ then does `lease` grant new work.
   agent's key and push credentials, which undoes ADR-0045 §8's isolation.
 - **No kill at expiry; the supervisor only ignores late results.** Two workers
   could run the same task and push to the same branch.
+- **The supervisor stores the agents' keys.** Simpler to check, but then a worker
+  running as the operator could read every agent's key.
 
 ## Rollout
 

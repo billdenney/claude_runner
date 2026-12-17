@@ -180,6 +180,9 @@ providers = ["anthropic", "google", "on-premises"]
 [data_rules.licensed-pdf]
 providers = ["anthropic", "google", "on-premises"]
 
+# The three rules above allow the same providers today; they are separate so
+# that one can change without touching the others.
+
 [data_rules.confidential]      # for example, a sponsor's unpublished report
 providers = ["on-premises"]
 ```

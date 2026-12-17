@@ -16,8 +16,9 @@ An ADR in ``docs/decisions/`` whose Status line reads::
     - **Status:** accepted; not yet implemented (revisit by YYYY-MM-DD)
     - **Status:** proposed (revisit by YYYY-MM-DD)
 
-is exempt from both gates, and only that ADR is. A plain ``proposed``, with no
-date, exempts nothing, so an older proposal stays checked in full. Every other document, the
+is exempt from both gates, and only that ADR is. An exact ``proposed``, with
+no date, exempts nothing, so an older proposal stays checked in full; any other
+``proposed`` Status must be the dated form. Every other document, the
 runbook, the cheatsheet and the skills included, is still checked in full, so an
 operator is never told to run a command that is not there. The exemption has
 three ends built in:
@@ -43,14 +44,15 @@ REPO_ROOT = Path(__file__).parent.parent.parent
 
 NOT_YET_IMPLEMENTED = "accepted; not yet implemented"
 """The Status that exempts an ADR. The Status line carries it as
-``<this> (revisit by YYYY-MM-DD)``, and the decisions index shows it as is."""
+``<this> (revisit by YYYY-MM-DD)``, and the decisions index shows that whole line."""
 
 _DECISIONS = "docs/decisions"
 _ADR_GLOB = "[0-9][0-9][0-9][0-9]-*.md"
 _STATUS_LINE = re.compile(r"^- \*\*Status:\*\*\s*(.*?)\s*$")
+
 PROPOSED = "proposed"
-"""The Status of a design under review. Only ``proposed (revisit by YYYY-MM-DD)``
-exempts an ADR; a plain ``proposed`` does not."""
+"""The Status of a design under review. ``proposed (revisit by YYYY-MM-DD)``
+exempts an ADR; an exact ``proposed`` does not."""
 
 MARKERS = (NOT_YET_IMPLEMENTED, PROPOSED)
 """The Statuses that, with a revisit date, exempt an ADR from the docs gates."""
@@ -68,8 +70,13 @@ class PlannedAdr:
     rel: str
     """Repo-relative path, ``docs/decisions/NNNN-<slug>.md``."""
     revisit_by: date
-    marker: str = NOT_YET_IMPLEMENTED
+    marker: str
     """Which of :data:`MARKERS` the Status carries."""
+
+    @property
+    def status(self) -> str:
+        """The Status line's text, as the decisions index must show it."""
+        return f"{self.marker} (revisit by {self.revisit_by.isoformat()})"
 
 
 def _status(adr: Path) -> str | None:
@@ -123,10 +130,15 @@ def planned_adrs(root: Path = REPO_ROOT) -> dict[str, PlannedAdr]:
 
 
 def _marker_of(status: str) -> str | None:
-    """The marker ``status`` claims, or ``None``: a plain ``proposed`` claims none."""
+    """The marker ``status`` claims, or ``None``.
+
+    An exact ``proposed`` claims none; ``proposed`` followed by anything claims
+    the marker, so a near miss (``proposed(revisit ...``, ``proposed; ...``) fails
+    loud instead of quietly ending the exemption.
+    """
     if status.startswith(NOT_YET_IMPLEMENTED):
         return NOT_YET_IMPLEMENTED
-    if status.startswith(f"{PROPOSED} ("):
+    if status.startswith(PROPOSED) and status != PROPOSED:
         return PROPOSED
     return None
 
