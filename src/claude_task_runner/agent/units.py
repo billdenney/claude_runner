@@ -9,18 +9,23 @@ that user's own service manager (``systemctl --user``, which needs the user to l
   directory, and a small ``sh`` wrapper writes its exit status beside them;
 * its **deadline** is a transient timer of the same manager that stops the service.
   ``systemd`` does not let ``RuntimeMaxSec`` of a running unit be changed, so each
-  acknowledged renewal starts a new timer and then stops the one before. The deadline
-  holds while the agent is down: the timer belongs to the worker user's manager.
+  acknowledged renewal arms a new timer (:meth:`WorkerUnits.arm_deadline`) and then
+  stops the one before (:meth:`WorkerUnits.clear_deadline`). The deadline holds while
+  the agent is down: the timer belongs to the worker user's manager.
+
+A question this module cannot answer (``sudo`` refused, no user manager, no
+``systemctl``) is :class:`UnitError`, never "inactive".
 """
 
 from __future__ import annotations
 
 import re
 import subprocess
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 
-from claude_task_runner.as_user import AsUserError, Runner, run_as_user
+from claude_task_runner.agent.worker_files import read_worker_file
+from claude_task_runner.as_user import AS_USER_TIMEOUT_S, AsUserError, Runner, run_as_user_ok
 from claude_task_runner.config.linux_user import ENV_PAIR_NAMES
 
 STOP_TIMEOUT_S = 15
@@ -39,7 +44,12 @@ _USER_MANAGER = 'XDG_RUNTIME_DIR=/run/user/$(id -u); export XDG_RUNTIME_DIR; exe
 
 _WRAPPER = 'rc=0; "$@" || rc=$?; printf "%s\\n" "$rc" > "$CTR_EXIT_FILE"; exit "$rc"'
 
-_UNIT_CHARS = re.compile(r"[^A-Za-z0-9_.-]")
+_UNSAFE = re.compile(r"[^A-Za-z0-9_-]")
+
+_ACTIVE = frozenset({"active", "activating", "deactivating", "reloading", "refreshing"})
+_INACTIVE = frozenset({"inactive", "failed"})
+"""What ``systemctl is-active`` prints for a unit that runs, and for one that does not
+(a unit not loaded is ``inactive``)."""
 
 
 class UnitError(RuntimeError):
@@ -50,10 +60,16 @@ class TerminateFailed(UnitError):
     """A worker's unit is still active after it was stopped."""
 
 
+def safe_name(task_id: str) -> str:
+    """``task_id`` with every character but letters, digits, ``_`` and ``-`` spelled
+    ``_xx`` (``.`` too, which git and paths give meaning to): safe in a unit name, a git
+    ref and a file name."""
+    return _UNSAFE.sub(lambda m: f"_{ord(m.group()):02x}", task_id)
+
+
 def unit_name(task_id: str, attempt: int, restarts: int) -> str:
     """The worker unit of a lease (without ``.service``): its task, attempt and restart."""
-    safe = _UNIT_CHARS.sub(lambda m: f"_{ord(m.group()):02x}", task_id)
-    return f"ctr-worker-{safe}-a{attempt}-r{restarts}"
+    return f"ctr-worker-{safe_name(task_id)}-a{attempt}-r{restarts}"
 
 
 def deadline_unit(unit: str, stamp: int) -> str:
@@ -70,23 +86,24 @@ class WorkerUnits:
         self._run = run
 
     def _as_worker(
-        self, argv: Sequence[str], *, ok: Sequence[int] = (0,)
+        self,
+        argv: Sequence[str],
+        *,
+        ok: Collection[int] = (0,),
+        timeout: float = AS_USER_TIMEOUT_S,
     ) -> subprocess.CompletedProcess[str]:
         try:
-            done = run_as_user(
+            return run_as_user_ok(
                 self._user,
                 ["sh", "-c", _USER_MANAGER, "sh", *argv],
+                ok=ok,
+                what=" ".join(argv[:2]),
                 set_home=True,
+                timeout=timeout,
                 run=self._run,
             )
         except AsUserError as exc:
             raise UnitError(str(exc)) from exc
-        if done.returncode not in ok:
-            raise UnitError(
-                f"{' '.join(argv[:2])} as {self._user!r} exited {done.returncode}: "
-                f"{done.stderr.strip() or '(no message)'}"
-            )
-        return done
 
     def start(
         self,
@@ -135,20 +152,35 @@ class WorkerUnits:
         )
 
     def is_active(self, unit: str) -> bool:
-        """Whether the worker unit runs (or is starting or stopping)."""
+        """Whether the worker unit runs (or is starting or stopping). ``systemctl`` exits
+        non-zero for a unit that does not run, as it does when it cannot ask, so only
+        its words are read; anything else is :class:`UnitError`."""
         done = self._as_worker(
             ["systemctl", "--user", "is-active", f"{unit}.service"], ok=range(0, 256)
         )
-        return done.stdout.strip() in ("active", "activating", "deactivating", "reloading")
+        word = done.stdout.strip()
+        if word in _ACTIVE:
+            return True
+        if word in _INACTIVE:
+            return False
+        raise UnitError(
+            f"systemctl is-active {unit} as {self._user!r} exited {done.returncode} "
+            f"with {word or 'no answer'!r}: {done.stderr.strip() or '(no message)'}"
+        )
 
     def stop(self, unit: str) -> None:
-        """Stop the worker unit and confirm it is gone; :class:`TerminateFailed` if not."""
-        self._as_worker(["systemctl", "--user", "stop", f"{unit}.service"], ok=(0, 5))
+        """Stop the worker unit and confirm it is gone; :class:`TerminateFailed` if not.
+        The stop may take systemd's whole ``TimeoutStopSec`` before its SIGKILL."""
+        self._as_worker(
+            ["systemctl", "--user", "stop", f"{unit}.service"],
+            ok=(0, 5),
+            timeout=STOP_TIMEOUT_S + AS_USER_TIMEOUT_S,
+        )
         if self.is_active(unit):
             raise TerminateFailed(f"worker unit {unit} is still active after it was stopped")
 
-    def set_deadline(self, unit: str, seconds: float, *, timer: str, previous: str | None) -> None:
-        """Stop ``unit`` in ``seconds`` with the new timer ``timer``, then stop ``previous``."""
+    def arm_deadline(self, unit: str, seconds: float, *, timer: str) -> None:
+        """Stop ``unit`` in ``seconds`` with the new timer ``timer``."""
         self._as_worker(
             [
                 "systemd-run",
@@ -164,18 +196,18 @@ class WorkerUnits:
                 f"{unit}.service",
             ]
         )
-        if previous is not None and previous != timer:
-            self.clear_deadline(previous)
 
     def clear_deadline(self, timer: str) -> None:
         """Stop a deadline timer; one that is not loaded is already gone."""
         self._as_worker(["systemctl", "--user", "stop", f"{timer}.timer"], ok=(0, 5))
 
     @staticmethod
-    def exit_code(run_dir: Path) -> int | None:
-        """The worker's exit status, or ``None`` when it was stopped before writing one."""
-        try:
-            text = (run_dir / EXIT_FILE).read_text(encoding="ascii").strip()
-        except OSError:
+    def exit_code(run_dir: Path, *, owner_uid: int) -> int | None:
+        """The worker's exit status, or ``None`` when it was stopped before writing one.
+        Read as :func:`agent.worker_files.read_worker_file` reads, which raises
+        :class:`agent.worker_files.WorkerFileError` for a file not the worker's."""
+        data = read_worker_file(run_dir, EXIT_FILE, owner_uid=owner_uid, limit=64)
+        if data is None:
             return None
+        text = data.decode("ascii", errors="replace").strip()
         return int(text) if text.lstrip("-").isdigit() else None

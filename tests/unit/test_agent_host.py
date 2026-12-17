@@ -4,6 +4,7 @@ systemd, sudo or git."""
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -12,14 +13,26 @@ import pytest
 
 from claude_task_runner import as_user as as_user_mod
 from claude_task_runner.agent.config import AgentConfigError, PushSettings, load_agent_config
-from claude_task_runner.agent.journal import Journal, JournalEntry
+from claude_task_runner.agent.journal import (
+    Journal,
+    JournalEntry,
+    JournalError,
+    check_persistent,
+    filesystem_type,
+)
 from claude_task_runner.agent.push import BUNDLE_FILE, mirror_path, push_workspace
 from claude_task_runner.agent.units import (
     EXIT_FILE,
+    STOP_TIMEOUT_S,
     TerminateFailed,
     UnitError,
     WorkerUnits,
     unit_name,
+)
+from claude_task_runner.agent.worker_files import (
+    WorkerFileError,
+    copy_worker_file,
+    read_worker_file,
 )
 
 
@@ -118,25 +131,110 @@ def test_a_systemctl_that_fails_is_an_error_not_an_answer() -> None:
         WorkerUnits("w", run=run).stop("u")
 
 
-def test_a_new_deadline_timer_replaces_the_previous_one() -> None:
+@pytest.mark.parametrize(
+    ("code", "out"),
+    [
+        pytest.param(1, "", id="sudo-refused"),
+        pytest.param(1, "Failed to connect to bus\n", id="no-user-manager"),
+        pytest.param(127, "", id="no-systemctl"),
+        pytest.param(3, "maybe\n", id="unknown-word"),
+    ],
+)
+def test_is_active_that_cannot_be_answered_is_an_error_not_inactive(code: int, out: str) -> None:
+    run = Recorder({"systemctl --user is-active": (code, out)})
+    with pytest.raises(UnitError, match="is-active"):
+        WorkerUnits("w", run=run).is_active("u")
+
+
+def test_stop_waits_past_systemds_stop_timeout() -> None:
+    seen: list[float] = []
+
+    def run(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        seen.append(kw["timeout"])
+        return subprocess.CompletedProcess(argv, 0, "inactive\n", "")
+
+    WorkerUnits("w", run=run).stop("u")
+    assert seen[0] > STOP_TIMEOUT_S
+
+
+def test_a_deadline_timer_is_armed_and_cleared_apart() -> None:
     run = Recorder()
-    WorkerUnits("w", run=run).set_deadline(
-        "u", 839.6, timer="u-deadline-2", previous="u-deadline-1"
-    )
-    start, stop = run.commands
+    units = WorkerUnits("w", run=run)
+    units.arm_deadline("u", 839.6, timer="u-deadline-2")
+    (start,) = run.commands
     assert start[:2] == ["systemd-run", "--user"]
     assert "--unit=u-deadline-2" in start
     assert "--on-active=839s" in start
     assert start[-4:] == ["systemctl", "--user", "stop", "u.service"]
-    assert stop == ["systemctl", "--user", "stop", "u-deadline-1.timer"]
+    units.clear_deadline("u-deadline-1")
+    assert run.commands[-1] == ["systemctl", "--user", "stop", "u-deadline-1.timer"]
+
+
+UID = os.getuid()
 
 
 def test_the_exit_code_is_read_from_the_run_directory(tmp_path: Path) -> None:
-    assert WorkerUnits.exit_code(tmp_path) is None
+    assert WorkerUnits.exit_code(tmp_path, owner_uid=UID) is None
     (tmp_path / EXIT_FILE).write_text("137\n")
-    assert WorkerUnits.exit_code(tmp_path) == 137
+    assert WorkerUnits.exit_code(tmp_path, owner_uid=UID) == 137
     (tmp_path / EXIT_FILE).write_text("junk")
-    assert WorkerUnits.exit_code(tmp_path) is None
+    assert WorkerUnits.exit_code(tmp_path, owner_uid=UID) is None
+    assert WorkerUnits.exit_code(tmp_path / "gone", owner_uid=UID) is None
+
+
+# -- the worker's files ----------------------------------------------------------------
+
+
+def _secret(tmp_path: Path) -> Path:
+    secret = tmp_path / "agent.key"
+    secret.write_text("the agent's key\n")
+    return secret
+
+
+def test_a_link_in_the_run_directory_is_never_read(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "stdout.jsonl").symlink_to(_secret(tmp_path))
+    with pytest.raises(WorkerFileError, match="link"):
+        read_worker_file(run_dir, "stdout.jsonl", owner_uid=UID)
+
+
+def test_a_linked_run_directory_is_never_read(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "stdout.jsonl").write_text("x\n")
+    (tmp_path / "run").symlink_to(real)
+    with pytest.raises(WorkerFileError, match="not a directory"):
+        read_worker_file(tmp_path / "run", "stdout.jsonl", owner_uid=UID)
+
+
+def test_a_fifo_in_the_run_directory_does_not_block(tmp_path: Path) -> None:
+    os.mkfifo(tmp_path / "exit-code")
+    with pytest.raises(WorkerFileError, match="not a regular file"):
+        read_worker_file(tmp_path, "exit-code", owner_uid=UID)
+    with pytest.raises(WorkerFileError):
+        WorkerUnits.exit_code(tmp_path, owner_uid=UID)
+
+
+def test_a_file_of_another_user_is_never_read(tmp_path: Path) -> None:
+    (tmp_path / "stderr").write_text("x")
+    with pytest.raises(WorkerFileError, match="not the worker's"):
+        read_worker_file(tmp_path, "stderr", owner_uid=UID + 1)
+
+
+def test_a_read_starts_at_its_offset_and_stops_at_its_limit(tmp_path: Path) -> None:
+    (tmp_path / "f").write_bytes(b"0123456789")
+    assert read_worker_file(tmp_path, "f", owner_uid=UID, offset=2, limit=3) == b"234"
+    assert read_worker_file(tmp_path, "missing", owner_uid=UID) is None
+
+
+def test_a_copy_stops_past_its_size_cap(tmp_path: Path) -> None:
+    (tmp_path / "b").write_bytes(b"x" * 10)
+    with pytest.raises(WorkerFileError, match="larger than 4 bytes"):
+        copy_worker_file(tmp_path, "b", tmp_path / "copy", owner_uid=UID, max_bytes=4)
+    copy_worker_file(tmp_path, "b", tmp_path / "copy2", owner_uid=UID)
+    assert (tmp_path / "copy2").read_bytes() == b"x" * 10
+    assert (tmp_path / "copy2").stat().st_mode & 0o777 == 0o600
 
 
 # -- push ------------------------------------------------------------------------------
@@ -166,7 +264,8 @@ def _push(tmp_path: Path, worker: Recorder, agent: Recorder, **kw: Any) -> Any:
         "settings": PushSettings(remotes=[REMOTE]),
         "task_id": "t1",
         "start_sha": "c0",
-        "may_push": lambda: True,
+        "time_left": lambda: 600.0,
+        "worker_uid": UID,
         "run_worker": worker,
         "run_agent": agent,
     }
@@ -184,7 +283,7 @@ def test_a_push_goes_through_a_bundle_and_the_agents_mirror(tmp_path: Path) -> N
     assert all(c[0] == "git" for c in worker.commands)
     assert worker.commands[-1][:5] == ["git", "-C", "/srv/w/t1", "bundle", "create"]
     mirror = str(mirror_path(tmp_path / "mirrors", REMOTE))
-    pushed = agent.commands[-1]
+    pushed = agent.commands[-2]
     assert pushed == ["git", "-C", mirror, "push", "--quiet", REMOTE, "c1:refs/heads/claude/t1"]
     assert not any("--force" in w or w.startswith("+") for w in pushed)
     assert not any("/srv/w/t1" in " ".join(c) for c in agent.commands), (
@@ -215,18 +314,88 @@ def test_an_origin_outside_the_remotes_is_not_pushed(tmp_path: Path) -> None:
 
 def test_past_the_deadline_nothing_is_pushed(tmp_path: Path) -> None:
     agent = Recorder()
-    outcome = _push(tmp_path, _worker_git(tmp_path), agent, may_push=lambda: False)
+    worker = _worker_git(tmp_path)
+    outcome = _push(tmp_path, worker, agent, time_left=lambda: 0.0)
     assert outcome.status == "skipped"
-    assert agent.commands == []
+    assert agent.commands == [] and worker.commands == []
 
 
 def test_the_deadline_is_checked_again_right_before_the_push(tmp_path: Path) -> None:
-    answers = iter([True, False])
+    calls = {"n": 0}
+
+    def time_left() -> float:
+        calls["n"] += 1
+        return 0.0 if any("merge-base" in c for c in agent.commands) else 600.0
+
     agent = Recorder({"git rev-parse refs/ctr/t1": (0, "c1\n")})
     (tmp_path / "mirrors").mkdir()
-    outcome = _push(tmp_path, _worker_git(tmp_path), agent, may_push=lambda: next(answers))
+    outcome = _push(tmp_path, _worker_git(tmp_path), agent, time_left=time_left)
     assert outcome.status == "skipped"
     assert not any("push" in c for c in agent.commands)
+
+
+def test_no_git_command_runs_past_the_deadline(tmp_path: Path) -> None:
+    timeouts: list[float] = []
+    agent = Recorder({"git rev-parse refs/ctr/t1": (0, "c1\n")})
+
+    def recording(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        timeouts.append(kw["timeout"])
+        return agent(argv, **kw)
+
+    (tmp_path / "mirrors").mkdir()
+    outcome = _push(tmp_path, _worker_git(tmp_path), recording, time_left=lambda: 42.0)
+    assert outcome.status == "pushed"
+    # The last command removes the mirror's ref: local, and run after the push.
+    assert timeouts[:-1] and set(timeouts[:-1]) == {42.0}
+
+
+def test_the_fetch_checks_every_object_and_the_ref_is_removed_after(tmp_path: Path) -> None:
+    agent = Recorder({"git rev-parse refs/ctr/t1": (0, "c1\n")})
+    (tmp_path / "mirrors").mkdir()
+    assert _push(tmp_path, _worker_git(tmp_path), agent).status == "pushed"
+    (fetch,) = [c for c in agent.commands if "fetch" in c]
+    assert "transfer.fsckObjects=true" in fetch and "fetch.fsckObjects=true" in fetch
+    assert agent.commands[-1][-3:] == ["update-ref", "-d", "refs/ctr/t1"]
+
+
+def test_a_commit_that_does_not_descend_from_the_start_is_not_pushed(tmp_path: Path) -> None:
+    agent = Recorder(
+        {"git rev-parse refs/ctr/t1": (0, "c1\n"), "git merge-base --is-ancestor": (1, "")}
+    )
+    (tmp_path / "mirrors").mkdir()
+    outcome = _push(tmp_path, _worker_git(tmp_path), agent)
+    assert outcome.status == "failed"
+    assert "does not descend from the attempt's start c0" in outcome.detail
+    assert not any(c[-3:-2] == ["push"] or "push" in c[:5] for c in agent.commands)
+
+
+def test_the_task_id_is_made_safe_in_the_ref(tmp_path: Path) -> None:
+    agent = Recorder({"git rev-parse refs/ctr/a_2fb_2e_2e": (0, "c1\n")})
+    (tmp_path / "mirrors").mkdir()
+    assert _push(tmp_path, _worker_git(tmp_path), agent, task_id="a/b..").status == "pushed"
+    assert any(w.endswith(":refs/ctr/a_2fb_2e_2e") for c in agent.commands for w in c)
+
+
+def test_agent_git_never_asks_for_a_password(tmp_path: Path) -> None:
+    envs: list[dict[str, str]] = []
+    agent = Recorder({"git rev-parse refs/ctr/t1": (0, "c1\n")})
+
+    def recording(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        envs.append(kw["env"])
+        return agent(argv, **kw)
+
+    (tmp_path / "mirrors").mkdir()
+    _push(tmp_path, _worker_git(tmp_path), recording)
+    assert all(env["GIT_TERMINAL_PROMPT"] == "0" for env in envs)
+    assert all("BatchMode=yes" in env["GIT_SSH_COMMAND"] for env in envs)
+
+
+def test_a_bundle_of_another_user_is_refused(tmp_path: Path) -> None:
+    agent = Recorder()
+    (tmp_path / "mirrors").mkdir()
+    outcome = _push(tmp_path, _worker_git(tmp_path), agent, worker_uid=UID + 1)
+    assert outcome.status == "failed"
+    assert "not the worker's" in outcome.detail
 
 
 def test_a_bundle_the_worker_swapped_for_a_link_is_refused(tmp_path: Path) -> None:
@@ -353,3 +522,31 @@ def test_a_missing_or_broken_settings_file_is_named(tmp_path: Path) -> None:
     (tmp_path / "bad.toml").write_text("x = [")
     with pytest.raises(AgentConfigError, match="invalid TOML"):
         load_agent_config(tmp_path / "bad.toml")
+
+
+MOUNTS = """\
+/dev/sda1 / ext4 rw 0 0
+tmpfs /run tmpfs rw 0 0
+/dev/sdb1 /var/lib ext4 rw 0 0
+tmpfs /var/lib/scratch tmpfs rw 0 0
+"""
+
+
+def test_the_journal_directory_must_survive_a_reboot() -> None:
+    assert filesystem_type(Path("/var/lib/agent"), MOUNTS) == "ext4"
+    assert filesystem_type(Path("/var/lib/scratch/j"), MOUNTS) == "tmpfs"
+    assert filesystem_type(Path("/var/libx"), MOUNTS) == "ext4", "a prefix is not a parent"
+    check_persistent(Path("/var/lib/agent"), MOUNTS)
+    with pytest.raises(JournalError, match="tmpfs"):
+        check_persistent(Path("/run/agent"), MOUNTS)
+
+
+def test_a_journal_entry_keeps_its_timers_and_push_and_a_safe_name(tmp_path: Path) -> None:
+    journal = Journal(tmp_path)
+    journal.ensure()
+    entry = _entry(
+        task_id="a/b", stale_timers=("u-deadline-1",), push={"status": "pushed", "commit": "c1"}
+    )
+    journal.write(entry)
+    assert journal.path("a/b").name == "a_2fb.json"
+    assert journal.entries() == [entry]

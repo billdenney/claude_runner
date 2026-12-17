@@ -17,7 +17,7 @@ from __future__ import annotations
 import logging
 import os
 import subprocess
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from typing import Any
 
 from claude_task_runner.config.linux_user import SudoUnavailable, sudo_command
@@ -74,6 +74,28 @@ def run_as_user(
         )
     except (SudoUnavailable, ConfigDirError, OSError, subprocess.SubprocessError) as exc:
         raise AsUserError(f"{' '.join(argv[:3])} as {linux_user!r} could not run: {exc}") from exc
+
+
+def run_as_user_ok(
+    linux_user: str,
+    argv: list[str],
+    *,
+    ok: Collection[int] = (0,),
+    what: str | None = None,
+    set_home: bool = False,
+    timeout: float = AS_USER_TIMEOUT_S,
+    run: Runner | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """:func:`run_as_user`, and :class:`AsUserError` too when the command exits with a
+    status not in ``ok``, naming the command (``what``, else its first two words), the
+    user and the command's message."""
+    done = run_as_user(linux_user, argv, set_home=set_home, timeout=timeout, run=run)
+    if done.returncode not in ok:
+        raise AsUserError(
+            f"{what or ' '.join(argv[:2])} as {linux_user!r} exited {done.returncode}: "
+            f"{(done.stderr or '').strip() or '(no message)'}"
+        )
+    return done
 
 
 def ask(linux_user: str, script: str, *args: str, run: Runner | None = None) -> bool | None:

@@ -6,7 +6,9 @@
   are units of the worker user's own service manager, so stopping the agent leaves
   them running; the agent takes them back when it starts again.
 
-Exit codes: 0 when stopped; 78 when the settings file or the key file cannot be used.
+Exit codes: 0 when stopped; 78 when the settings file or the key file cannot be used,
+the journal directory is on a tmpfs, the worker user does not exist, or the host's
+boot id cannot be read.
 """
 
 from __future__ import annotations
@@ -18,10 +20,10 @@ from types import FrameType
 
 import typer
 
-from claude_task_runner.agent.agent import Agent, run_agent
+from claude_task_runner.agent.agent import Agent, AgentStartError, run_agent
 from claude_task_runner.agent.client import AgentClient
 from claude_task_runner.agent.config import AgentConfigError, load_agent_config
-from claude_task_runner.agent.journal import Journal
+from claude_task_runner.agent.journal import Journal, JournalError, check_persistent
 from claude_task_runner.agent.keys import AgentKeyError, read_key_file
 from claude_task_runner.agent.units import WorkerUnits
 
@@ -38,13 +40,14 @@ def run(
     try:
         settings = load_agent_config(config)
         key = read_key_file(settings.key_file)
-    except (AgentConfigError, AgentKeyError) as exc:
+        check_persistent(settings.journal_dir)
+        client = AgentClient(settings.host, settings.port, pins=settings.pins, key=key)
+        agent = Agent(
+            settings, client, WorkerUnits(settings.worker_user), Journal(settings.journal_dir)
+        )
+    except (AgentConfigError, AgentKeyError, JournalError, AgentStartError) as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(EX_CONFIG) from exc
-    client = AgentClient(settings.host, settings.port, pins=settings.pins, key=key)
-    agent = Agent(
-        settings, client, WorkerUnits(settings.worker_user), Journal(settings.journal_dir)
-    )
     stop = threading.Event()
 
     def _on_signal(_signum: int, _frame: FrameType | None) -> None:
