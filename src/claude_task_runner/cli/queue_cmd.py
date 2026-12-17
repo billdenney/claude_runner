@@ -31,14 +31,15 @@ import json as _json
 import re
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from datetime import datetime
 from pathlib import Path
 
 import typer
+from pydantic import ValidationError
 from rich.console import Console
 
-from claude_task_runner.backends.routing import model_refusal
+from claude_task_runner.backends.routing import describe_request_refusal, request_refusal
 from claude_task_runner.cli._helpers import (
     CWD_DEFAULT_LABEL,
     literal,
@@ -49,7 +50,7 @@ from claude_task_runner.cli._helpers import (
 )
 from claude_task_runner.clock import RealClock
 from claude_task_runner.config.schema import Settings
-from claude_task_runner.queue.schema import Task, TaskHold, TaskState
+from claude_task_runner.queue.schema import DEFAULT_MODEL, Task, TaskHold, TaskState
 from claude_task_runner.queue.store import (
     QueueIOError,
     QueueSchemaError,
@@ -151,15 +152,35 @@ def template(
 
 
 def _effort_error(task: Task, settings: Settings) -> str | None:
-    """Why no account's backend serves ``task``'s (model, effort) pair, or ``None``.
+    """Why no account's backend serves what ``task`` asks for, or ``None``.
 
-    The task schema cannot check the pair, since what a backend accepts lives
-    in the settings (for ``claude``, ``[effort_levels]``, ADR-0010). The
-    supervisor parks a task that fails this as ``deferred`` instead of
-    dispatching it.
+    The task schema cannot check it, since what a backend accepts lives in the
+    settings (for ``claude``, ``[effort_levels]``, ADR-0010), as do the tiers
+    (ADR-0046). The supervisor parks a task that fails this as ``deferred``
+    instead of dispatching it. A model no backend serves at the effort gives the
+    backends' own text, as before tiers; a tier or data rule gives the typed refusal.
     """
-    refusal = model_refusal(task.model, task.effort, settings)
-    return None if refusal is None else refusal.detail
+    refusal = request_refusal(task, settings)
+    if refusal is None:
+        return None
+    text = describe_request_refusal(refusal)
+    return text.removeprefix("invalid effort: ")
+
+
+def _asked_text(task: Mapping[str, object]) -> str:
+    """What a task row asks for: ``model: <id>``, ``tier: <name>`` or both, or the
+    default model when it names neither."""
+    parts = [f"{key}: {task[key]}" for key in ("model", "tier") if task.get(key) is not None]
+    return "  ".join(parts) or f"model: {DEFAULT_MODEL} (default)"
+
+
+def _asked_short(task: Mapping[str, object]) -> str:
+    """What a task row asks for, for ``queue list``: its model, ``tier <name>``, both,
+    or the default model when it names neither."""
+    model, tier = task.get("model"), task.get("tier")
+    if tier is None:
+        return str(model if model is not None else DEFAULT_MODEL)
+    return f"tier {tier}" if model is None else f"{model}, tier {tier}"
 
 
 @app.command("list")
@@ -238,6 +259,7 @@ def list_tasks(
                     "id": task.id,
                     "title": task.title,
                     "model": task.model,
+                    "tier": task.tier,
                     "effort": task.effort,
                     "priority": task.priority,
                     "dispatch_rank": rank,
@@ -273,6 +295,7 @@ def list_tasks(
                     "id": task.id,
                     "title": task.title,
                     "model": task.model,
+                    "tier": task.tier,
                     "effort": task.effort,
                     "priority": task.priority,
                     "weekly_critical": task.weekly_critical,
@@ -303,7 +326,9 @@ def list_tasks(
                 rank_part,
                 styled(item["id"], "bold"),
                 "  ",
-                styled(f"({item['model']}, {item['effort']}, priority={item['priority']})", "dim"),
+                styled(
+                    f"({_asked_short(item)}, {item['effort']}, priority={item['priority']})", "dim"
+                ),
             )
         )
         console.print(literal("  ", item["title"]))
@@ -866,7 +891,7 @@ def show_task(
     if isinstance(task_payload, dict):
         console.print(literal("  title: ", task_payload.get("title")))
         console.print(
-            literal(f"  model: {task_payload.get('model')}  effort: {task_payload.get('effort')}")
+            literal(f"  {_asked_text(task_payload)}  effort: {task_payload.get('effort')}")
         )
     if "task_error" in payload:
         console.print(literal("  ", styled("task error:", "red"), " ", payload["task_error"]))
@@ -909,7 +934,33 @@ def add_task(
         "--prompt",
         help="Inline prompt (use --prompt-file for long content).",
     ),
-    model: str = typer.Option("claude-opus-5-5", "--model", help="Model identifier."),
+    model: str | None = typer.Option(
+        None,
+        "--model",
+        help=(
+            "Model identifier. Left out, the task's --tier, else [queue].default_tier, "
+            "else claude-opus-5-5 decides; [queue].model_as_tier may map a model to a "
+            "tier unless --pin-model is given."
+        ),
+    ),
+    tier: str | None = typer.Option(
+        None,
+        "--tier",
+        help="Level of model to ask for: a [model_tiers.<name>] of the queue (ADR-0046).",
+    ),
+    pin_model: bool = typer.Option(
+        False,
+        "--pin-model",
+        help="Run exactly --model, never a tier's row in its place.",
+    ),
+    data_rule: list[str] = typer.Option(
+        [],
+        "--data-rule",
+        help=(
+            "A [data_rules.<name>] that governs the prompt (repeat for several). "
+            "Left out: [queue].default_data_rule, else anthropic only."
+        ),
+    ),
     effort: str = typer.Option("medium", "--effort", help="Effort level (validated per model)."),
     priority: str = typer.Option("normal", "--priority", help="low | normal | high"),
     allowed_tools: list[str] = typer.Option(
@@ -990,18 +1041,8 @@ def add_task(
             console.print(literal(styled("read failed:", "bold red"), " ", exc))
             raise typer.Exit(code=2) from exc
 
-    refusal = model_refusal(model, effort, settings)
-    if refusal is not None:
-        # No markup: Rich would swallow the "[effort_levels]" in the message
-        # as a style tag.
-        console.print(
-            f"invalid effort: {refusal.detail}",
-            style="bold red",
-            markup=False,
-            emoji=False,
-            highlight=False,
-            soft_wrap=True,
-        )
+    if pin_model and model is None:
+        console.print("[bold red]--pin-model needs --model[/]")
         raise typer.Exit(code=2)
 
     target = task_path_for(qd, task_id)
@@ -1048,19 +1089,40 @@ def add_task(
             console.print(literal(exc, style="bold red"))
             raise typer.Exit(code=2) from exc
 
-    task = Task(
-        id=task_id,
-        title=title,
-        prompt=prompt_text or "",
-        working_dir=resolved_working_dir,
-        model=model,
-        effort=effort,
-        priority=priority,
-        allowed_tools=list(allowed_tools),
-        tags=list(tag),
-        weekly_critical=weekly_critical,
-        additional_dirs=list(add_dir),
-    )
+    try:
+        task = Task(
+            id=task_id,
+            title=title,
+            prompt=prompt_text or "",
+            working_dir=resolved_working_dir,
+            model=model,
+            tier=tier,
+            pin_model=pin_model,
+            data_rules=list(data_rule),
+            effort=effort,
+            priority=priority,
+            allowed_tools=list(allowed_tools),
+            tags=list(tag),
+            weekly_critical=weekly_critical,
+            additional_dirs=list(add_dir),
+        )
+    except ValidationError as exc:
+        console.print(literal(styled("invalid task:", "bold red"), " ", exc))
+        raise typer.Exit(code=2) from exc
+
+    refusal = request_refusal(task, settings)
+    if refusal is not None:
+        # No markup: Rich would swallow the "[effort_levels]" in the message
+        # as a style tag.
+        console.print(
+            describe_request_refusal(refusal),
+            style="bold red",
+            markup=False,
+            emoji=False,
+            highlight=False,
+            soft_wrap=True,
+        )
+        raise typer.Exit(code=2)
 
     try:
         write_task_atomic(task, target)
@@ -1295,6 +1357,9 @@ def restart_fresh(
         update={
             "session_id": None,
             "session_account": None,
+            "session_backend": None,
+            "session_model": None,
+            "session_effort": None,
             "resume_attempts": 0,
         }
     )

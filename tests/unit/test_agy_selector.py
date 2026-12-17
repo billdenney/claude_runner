@@ -35,7 +35,14 @@ class TestSelectorCheck:
     def test_a_claude_only_queue_keeps_its_effort_table_as_the_whole_check(self) -> None:
         data = load_defaults()
         data["accounts"] = [{"name": "a", "config_dir": ""}]
-        assert _servable_by(Settings.model_validate(data), queue_dir=Path(), now=NOW) is None
+        settings = Settings.model_validate(data)
+        reason = _servable_by(settings, queue_dir=Path(), now=NOW)
+        assert reason is not None
+        assert reason(_task(model="claude-opus-5-5", effort="high")) is None
+        assert reason(_task(model="claude-opus-5-5", effort="nope")) == (
+            "invalid effort: effort 'nope' not in accepted set for model 'claude-opus-5-5': "
+            f"{sorted(settings.effort_levels['claude-opus-5-5'])}"
+        )
 
     def test_a_task_some_backend_serves_is_admitted(self, tmp_path: Path) -> None:
         reason = _servable_by(_settings(tmp_path), queue_dir=tmp_path, now=NOW)

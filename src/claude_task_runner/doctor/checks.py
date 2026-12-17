@@ -23,7 +23,7 @@ from pathlib import Path
 
 from claude_task_runner import path_stat
 from claude_task_runner.as_user import AsUserError, run_as_user
-from claude_task_runner.backends.routing import model_refusal
+from claude_task_runner.backends.routing import describe_request_refusal, request_refusal
 from claude_task_runner.config.linux_user import current_username
 from claude_task_runner.config.loader import (
     ConfigError,
@@ -889,9 +889,9 @@ def check_task_yamls(settings: Settings, queue_dir: Path) -> CheckResult:
         except (QueueIOError, QueueSchemaError) as exc:
             bad.append(f"{path.name}: {exc}")
             continue
-        refusal = model_refusal(task.model, task.effort, settings)
+        refusal = request_refusal(task, settings)
         if refusal is not None:
-            bad.append(f"{path.name}: invalid effort: {refusal.detail}")
+            bad.append(f"{path.name}: {describe_request_refusal(refusal)}")
     if bad:
         return CheckResult(
             name="task_yamls",

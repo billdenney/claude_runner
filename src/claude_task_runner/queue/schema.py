@@ -31,6 +31,10 @@ from claude_task_runner.process_signals import PID_T_MAX
 
 CURRENT_SCHEMA_VERSION = 2
 
+DEFAULT_MODEL = "claude-opus-5-5"
+"""The model a task runs when it names no model and no tier and the queue sets no
+``[queue].default_tier`` (ADR-0046 section 2, step 5)."""
+
 ReadinessKind = Literal["file", "sidecar_response"]
 """The mechanical predicate a :class:`ReadinessRequirement` checks. Extend
 this Literal (and :mod:`claude_task_runner.runner.readiness`'s evaluator) to
@@ -176,6 +180,21 @@ class RunRecord(_StrictBase):
     an event type it does not recognize. Non-zero can mean the stream format
     has drifted; the dispatcher also logs a warning naming the unknown types.
     ``0`` on run records written before this field existed."""
+    tier: str | None = None
+    """The tier the task asked for when this attempt was dispatched
+    (``[model_tiers.<name>]``, ADR-0046); ``None`` for a task that asked for a
+    model, and on run records written before tiers existed."""
+    backend: str | None = None
+    """The backend that ran the attempt (``claude``, ``agy``); ``None`` on run records
+    written before this field existed."""
+    model: str | None = None
+    """The model the runner asked the backend for: the tier row's model, or the
+    task's own. ``None`` on run records written before this field existed."""
+    effort: str | None = None
+    """The effort the runner asked the backend for: the task's, mapped by the tier
+    row's ``effort`` table when it has one. A backend's own mapping
+    (``[backends.agy.models.<name>].effort_map``) is named in the dispatch log.
+    ``None`` on run records written before this field existed."""
 
 
 class ReadinessRequirement(_StrictBase):
@@ -281,7 +300,13 @@ class Task(_StrictBase):
     validated then so authoring errors surface fast.
     """
 
-    OMIT_AT_DEFAULT: ClassVar[tuple[str, ...]] = ("needs_capabilities",)
+    OMIT_AT_DEFAULT: ClassVar[tuple[str, ...]] = (
+        "needs_capabilities",
+        "model",
+        "tier",
+        "pin_model",
+        "data_rules",
+    )
 
     schema_version: int = CURRENT_SCHEMA_VERSION
     """Queue schema version; always ``2``."""
@@ -297,13 +322,33 @@ class Task(_StrictBase):
     """Absolute cwd the dispatched agent runs in (exported to the pre-dispatch
     hook as ``$TASK_WORKING_DIR``). ``null`` lets the per-queue
     ``[queue].working_dir_template`` fill it, or means no worktree."""
-    model: str = "claude-opus-5-5"
-    """Model id to dispatch with; must have an entry in ``[effort_levels]``."""
+    model: str | None = Field(default=None, min_length=1)
+    """Model id to dispatch with. With ``pin_model: true`` exactly this model runs,
+    on any backend that serves it. Without the pin, ``[queue].model_as_tier`` may map
+    it to a tier, whose rows then serve the task; a model the map does not name runs
+    as written. Left out: the task's ``tier``, else ``[queue].default_tier``, else
+    ``claude-opus-5-5`` (ADR-0046). A ``claude`` account serves a model listed in
+    ``[effort_levels]``."""
+    tier: str | None = Field(default=None, min_length=1)
+    """The level of model the task asks for: a ``[model_tiers.<name>]`` of the
+    queue's settings, whose rows say which (backend, model, effort) may serve it, in
+    the operator's order of preference (ADR-0046). Ignored when ``pin_model`` is
+    set. A tier the settings do not define parks the task ``deferred``."""
+    pin_model: bool = False
+    """Run exactly ``model``, never a tier's row in its place, even when
+    ``[queue].model_as_tier`` maps it. Needs ``model``."""
     effort: Effort = "medium"
     """Reasoning-effort level, passed to ``claude`` as ``--effort``; must be in
     the model's ``[effort_levels]`` set (``low`` / ``medium`` / ``high``, and
-    ``xhigh`` / ``max`` where the model has them). The supervisor parks a
-    task whose pair is not as ``deferred`` instead of dispatching it."""
+    ``xhigh`` / ``max`` where the model has them). A tier row may map it to
+    another (``effort = { high = "xhigh" }``). The supervisor parks a task whose
+    pair no backend serves as ``deferred`` instead of dispatching it."""
+    data_rules: list[str] = Field(default_factory=list)
+    """The ``[data_rules.<name>]`` that govern the task's prompt: an account may
+    take the task only when every rule named allows the account's provider
+    (``anthropic`` for ``claude``, ``google`` for ``agy``). Empty: the queue's
+    ``[queue].default_data_rule``, or, with none set, ``anthropic`` only
+    (ADR-0047 section 4)."""
     priority: Priority = "normal"
     """Dispatch ordering within the eligible set: ``low`` | ``normal`` | ``high``."""
     depends_on: list[str] = Field(default_factory=list)
@@ -377,6 +422,19 @@ class Task(_StrictBase):
     and defers. Backward compatible with v2 task YAMLs that pre-date
     this field."""
 
+    @model_validator(mode="after")
+    def _pin_needs_a_model(self) -> Task:
+        if self.pin_model and self.model is None:
+            raise ValueError("pin_model: true needs a model to pin")
+        return self
+
+    @field_validator("data_rules")
+    @classmethod
+    def _check_data_rule_names(cls, value: list[str]) -> list[str]:
+        if any(not name for name in value):
+            raise ValueError("a data rule name is empty")
+        return value
+
     @field_validator("needs_capabilities", mode="before")
     @classmethod
     def _check_capability_names(cls, value: object) -> object:
@@ -395,7 +453,15 @@ class TaskState(_StrictBase):
     temp-file-rename guard against torn reads (see ``queue.store``).
     """
 
-    OMIT_AT_DEFAULT: ClassVar[tuple[str, ...]] = ("backend",)
+    OMIT_AT_DEFAULT: ClassVar[tuple[str, ...]] = (
+        "backend",
+        "tier",
+        "model",
+        "effort",
+        "session_backend",
+        "session_model",
+        "session_effort",
+    )
 
     schema_version: int = CURRENT_SCHEMA_VERSION
     task_id: str = Field(min_length=1)
@@ -427,6 +493,27 @@ class TaskState(_StrictBase):
     Cleared together with ``session_id`` when an operator runs
     ``queue restart-fresh <task_id>`` to abandon a session whose
     affined account is stuck (throttled / paused / removed)."""
+    tier: str | None = None
+    """The tier the task asked for when its worker was last started (ADR-0046);
+    ``None`` when it asked for a model. Copied into that attempt's run record."""
+    model: str | None = None
+    """The model the runner asked the backend for when the task's worker was last
+    started (:attr:`RunRecord.model`). ``None`` before a worker started and on state
+    YAMLs written before this field existed."""
+    effort: str | None = None
+    """The effort the runner asked the backend for when the task's worker was last
+    started (:attr:`RunRecord.effort`)."""
+    session_backend: str | None = None
+    """The backend of the run that made ``session_id`` (ADR-0046 section 4). Written
+    and cleared with ``session_account``."""
+    session_model: str | None = None
+    """The model of the run that made ``session_id``. A task that asks for a tier
+    resumes its session only on ``session_account`` and only with this model and
+    ``session_effort``, never with another row of its tier (ADR-0046 section 4).
+    ``None`` for a session made before this field existed, which resumes with
+    whichever row that account serves first."""
+    session_effort: str | None = None
+    """The effort of the run that made ``session_id``; see ``session_model``."""
     attempts: int = Field(ge=0, default=0)
     resume_attempts: int = Field(ge=0, default=0)
     """Counter capped by ``[session].max_resume_attempts``; beyond cap,

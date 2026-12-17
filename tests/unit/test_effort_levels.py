@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from claude_task_runner.queue.schema import Task
+from claude_task_runner.queue.schema import DEFAULT_MODEL, Task
 from claude_task_runner.runner import readiness
 from claude_task_runner.runner.effort_levels import (
     HOLD_REASON_PREFIX,
@@ -86,10 +86,11 @@ class TestValidateEffort:
 
     def test_task_defaults_are_accepted_by_the_package_defaults(self, default_settings) -> None:
         """A task YAML that leaves model and effort out must validate, or the
-        supervisor would park every such task. Changing ``Task.model``'s
-        default without an [effort_levels] entry for it fails here first."""
+        supervisor would park every such task. Changing ``DEFAULT_MODEL``
+        without an [effort_levels] entry for it fails here first."""
         task = Task(id="t", title="t", prompt="p")
-        validate_effort(task.model, task.effort, default_settings.effort_levels)
+        assert task.model is None
+        validate_effort(DEFAULT_MODEL, task.effort, default_settings.effort_levels)
 
 
 class TestHoldReason:

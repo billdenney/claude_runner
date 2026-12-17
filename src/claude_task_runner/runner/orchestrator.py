@@ -48,16 +48,20 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
-from claude_task_runner.backends.base import Refusal
+from claude_task_runner.backends.base import Refusal, RefusalCode
 from claude_task_runner.backends.registry import BackendLoadError
 from claude_task_runner.backends.routing import (
+    SessionRun,
     account_filters,
+    all_claude,
     backend_of,
-    capability_refusal,
+    backend_serving,
     hold_reason,
+    is_plain,
 )
+from claude_task_runner.backends.tiers import resolve_request
 from claude_task_runner.once import first_time
-from claude_task_runner.queue.schema import RunRecord, Task, TaskHold, TaskState
+from claude_task_runner.queue.schema import DEFAULT_MODEL, RunRecord, Task, TaskHold, TaskState
 from claude_task_runner.queue.sidecar import list_open_sidecars
 from claude_task_runner.queue.store import (
     QueueIOError,
@@ -88,7 +92,7 @@ from claude_task_runner.supervisor.states import InFlightRecord, SupervisorState
 
 if TYPE_CHECKING:
     from claude_task_runner.clock import Clock
-    from claude_task_runner.config.schema import ResolvedAccount, Settings
+    from claude_task_runner.config.schema import AccountSettings, ResolvedAccount, Settings
     from claude_task_runner.supervisor.states import (
         AccountState,
         InFlightRecord,
@@ -632,8 +636,9 @@ def _route(
     a caller that only wants to know where the task would go
     (:func:`preview_selection`).
     """
-    affined = _affined_account_for_task(queue_dir, task.id)
-    serves, rank = account_filters(task, settings)
+    session = _session_run_for_task(queue_dir, task.id)
+    affined = session.account if session is not None else None
+    serves, rank = account_filters(task, settings, session=session)
     choice = account_dispatch_mod.choose_account(
         task=task,
         accounts=accounts_by_name,
@@ -649,6 +654,7 @@ def _route(
         if _session_affinity_expired(queue_dir, task.id, now=now, ttl_seconds=ttl):
             if not read_only:
                 _clear_session_for_fresh_dispatch(queue_dir, task.id)
+            serves, rank = account_filters(task, settings)
             choice = account_dispatch_mod.choose_account(
                 task=task,
                 accounts=accounts_by_name,
@@ -1039,6 +1045,19 @@ def _affined_account_for_task(queue_dir: Path, task_id: str) -> str | None:
     return state.session_host_account()
 
 
+def _session_run_for_task(queue_dir: Path, task_id: str) -> SessionRun | None:
+    """The account and (model, effort) of the run that made ``task_id``'s session, or
+    ``None`` on the same terms as :func:`_affined_account_for_task`."""
+    sp = state_file_path(queue_dir, task_id)
+    if not sp.exists():
+        return None
+    try:
+        state = load_state(sp)
+    except Exception:
+        return None
+    return SessionRun.of(state)
+
+
 def _session_affinity_expired(
     queue_dir: Path,
     task_id: str,
@@ -1089,6 +1108,9 @@ def _clear_session_for_fresh_dispatch(queue_dir: Path, task_id: str) -> None:
             update={
                 "session_id": None,
                 "session_account": None,
+                "session_backend": None,
+                "session_model": None,
+                "session_effort": None,
                 "resume_attempts": 0,
             }
         )
@@ -1210,29 +1232,43 @@ def _servable_by(
     broken: Collection[str] = (),
 ) -> Callable[[Task], str | None] | None:
     """The selector's check that some account may take a task, as the ``deferred_reason``
-    to park it with (:func:`backends.routing.hold_reason`), or ``None`` for a queue whose
-    accounts all use ``claude``: its ``[effort_levels]`` check is then the whole check.
+    to park it with (:func:`backends.routing.hold_reason`).
+
+    On a queue whose accounts all use ``claude``, a task that asks for one model and may
+    go to ``anthropic`` (:func:`backends.routing.is_plain`) is checked against
+    ``[effort_levels]`` alone, as before tiers.
 
     A session's host account counts while its affinity has not expired, as in routing
     (:func:`_route`); ``broken`` are the accounts that take no tasks.
     """
-    if all(a.backend == "claude" for a in settings.accounts):
-        return None
     ttl = _affinity_ttl_s(settings)
+    claude_only = all_claude(settings)
 
     def reason(task: Task) -> str | None:
-        affined = _affined_account_for_task(queue_dir, task.id)
-        if affined is not None and _session_affinity_expired(
+        if claude_only and is_plain(task, settings):
+            request = resolve_request(task, settings)
+            assert not isinstance(request, Refusal) and request.exact is not None
+            exact = request.exact
+            return _pair_hold_reason(exact.model, exact.effort, settings.effort_levels)
+        session = _session_run_for_task(queue_dir, task.id)
+        if session is not None and _session_affinity_expired(
             queue_dir, task.id, now=now, ttl_seconds=ttl
         ):
-            affined = None
-        return hold_reason(task, settings, broken=broken, affined=affined)
+            session = None
+        return hold_reason(
+            task,
+            settings,
+            broken=broken,
+            affined=session.account if session is not None else None,
+            session=session,
+        )
 
     return reason
 
 
-def _effort_hold_reason(task: Task, effort_levels: dict[str, list[str]]) -> str | None:
-    """The ``deferred_reason`` to park ``task`` with, or ``None`` if its pair is accepted.
+def _pair_hold_reason(model: str, effort: str, effort_levels: dict[str, list[str]]) -> str | None:
+    """The ``deferred_reason`` to park a task with whose (model, effort) pair
+    ``[effort_levels]`` rejects, or ``None`` if it accepts the pair.
 
     See ADR-0010. The task schema cannot check ``(model, effort)`` because
     the accepted sets live in the merged settings, so the selector and the
@@ -1240,10 +1276,19 @@ def _effort_hold_reason(task: Task, effort_levels: dict[str, list[str]]) -> str 
     is running with.
     """
     try:
-        effort_levels_mod.validate_effort(task.model, task.effort, effort_levels)
+        effort_levels_mod.validate_effort(model, effort, effort_levels)
     except effort_levels_mod.UnknownEffortLevel as exc:
         return effort_levels_mod.hold_reason(exc)
     return None
+
+
+def _effort_hold_reason(task: Task, effort_levels: dict[str, list[str]]) -> str | None:
+    """:func:`_pair_hold_reason` for a selector given ``[effort_levels]`` and no settings:
+    the task's own model, or :data:`queue.schema.DEFAULT_MODEL`. A task that asks for a
+    tier is checked by its rows (:func:`backends.routing.hold_reason`), not here."""
+    if task.tier is not None and not task.pin_model:
+        return None
+    return _pair_hold_reason(task.model or DEFAULT_MODEL, task.effort, effort_levels)
 
 
 _MISSING_DEPENDENCY_PREFIX = "missing dependency: "
@@ -2157,6 +2202,31 @@ def _monitored_task_ids(queue_dir: Path, in_flight: Sequence[InFlightRecord]) ->
     return ids
 
 
+def _account_pool(settings: Settings, account: str | None) -> str | None:
+    """The quota pool of the configured account named ``account``; ``None`` for no
+    account, one no longer configured, and one of a backend with one quota."""
+    accounts: list[AccountSettings] = getattr(settings, "accounts", [])
+    for declared in accounts:
+        if declared.name == account:
+            return declared.pool
+    return None
+
+
+def _backstop_hold_reason(task: Task, settings: Settings, refusal: Refusal) -> str:
+    """The ``deferred_reason`` the dispatch backstop parks ``task`` with: the
+    ``invalid effort:`` hold of ADR-0010 for a model the backend does not serve at the
+    effort the task asks itself, else :data:`runner.effort_levels.NO_BACKEND_HOLD_PREFIX`
+    with the typed refusal."""
+    request = resolve_request(task, settings)
+    if (
+        not isinstance(request, Refusal)
+        and request.exact is not None
+        and refusal.code in (RefusalCode.MODEL_UNSUPPORTED, RefusalCode.EFFORT_UNSUPPORTED)
+    ):
+        return effort_levels_mod.HOLD_REASON_PREFIX + refusal.detail
+    return effort_levels_mod.NO_BACKEND_HOLD_PREFIX + str(refusal)
+
+
 def _dispatch_one_safely(
     task: Task,
     queue_dir: Path,
@@ -2235,19 +2305,21 @@ def _dispatch_one_safely(
         # The caller's executable is ``[claude].executable`` (or a test's shim);
         # another backend is started from its own settings.
         claude_executable = backend.default_executable(settings)
-    # The account's own backend answers for the task's (model, effort) pair: the
-    # selector's check is the queue-wide one, and this backstop holds for every
-    # path that spawns this function.
-    served = backend.resolve_model(task.model, task.effort, settings)
+    # The account's own backend answers for what the task asks (its model, or the
+    # tier row it serves) and for the capabilities it needs: the selector's check is
+    # the queue-wide one, and this backstop holds for every path that spawns this
+    # function. A tiered task's session resumes on its own model (ADR-0046 section 4).
+    session = SessionRun.of(state)
+    served = backend_serving(
+        task,
+        backend,
+        settings,
+        pool=_account_pool(settings, account),
+        config_dir=claude_config_dir,
+        session=session if session is not None and session.account == account else None,
+    )
     if isinstance(served, Refusal):
-        effort_reason = effort_levels_mod.HOLD_REASON_PREFIX + served.detail
-        logger.warning("refusing to dispatch task %s: %s", task.id, effort_reason)
-        _park_deferred(queue_dir, task.id, state, effort_reason)
-        return
-
-    refusal = capability_refusal(backend, task, claude_config_dir, settings)
-    if refusal is not None:
-        reason = effort_levels_mod.NO_BACKEND_HOLD_PREFIX + str(refusal)
+        reason = _backstop_hold_reason(task, settings, served)
         logger.warning("refusing to dispatch task %s: %s", task.id, reason)
         _park_deferred(queue_dir, task.id, state, reason)
         return
@@ -2298,7 +2370,8 @@ def _dispatch_one_safely(
             on_park=on_park,
             backend=backend,
             backend_settings=settings,
-            resolution=served,
+            resolution=served.resolution,
+            asked=served,
         )
     except SessionLookupError as exc:
         # Not a crash and not "no session": the task keeps its session and is looked for again
