@@ -826,12 +826,12 @@ rows = [{ backend = "claude", model = "claude-opus-5-5" },
 rows = [{ backend = "claude", model = "claude-sonnet-5-5" },
         { backend = "agy",    model = "gemini-4-hydrogen", effort = { high = "xhigh" } }]
 
-[data_rules.licensed_pdf]
+[data_rules.licensed-pdf]
 providers = ["anthropic", "google"]
 
 [queue]
 model_as_tier = { "claude-opus-5-5" = "strong", "claude-sonnet-5-5" = "standard" }
-default_data_rule = "licensed_pdf"
+default_data_rule = "licensed-pdf"
 ```
 
 **Which row serves.** Accounts are grouped by `[dispatch].backend_order`; within a
@@ -880,6 +880,13 @@ default_data_rule = "cloud"
 `queue add` refuses the first two and an undefined rule. `[queue].model_as_tier`,
 `default_tier` and `default_data_rule` must name defined tiers and rules, or the settings
 do not load.
+
+**No rollback past tiers.** A runner with tiers writes each task's state file at
+`schema_version: 3`, since the state records the model and effort every attempt ran
+with. A runner from before tiers reads version 2 only. It refuses each such file with
+`schema_version=3 does not match supported version 2`, and so it does not run those
+tasks. Once a queue has run under tiers, keep the runner at tiers or later. The task
+files are not affected: one that names no tier, `pin_model` or data rule reads as before.
 
 ## A run failed with `guard_tampered`
 

@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated, ClassVar, Literal
+from typing import Annotated, ClassVar, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -30,6 +30,25 @@ from claude_task_runner.capabilities import DEFAULT_CAPABILITIES, Capability, pa
 from claude_task_runner.process_signals import PID_T_MAX
 
 CURRENT_SCHEMA_VERSION = 2
+
+STATE_SCHEMA_VERSION: Final = 3
+"""The ``schema_version`` a :class:`TaskState` and its :class:`RunRecord` entries are
+written with. Version 3 added the tier, model, effort and session fields of
+ADR-0046; a runner that predates them refuses a version-3 file by its version,
+instead of by the first key it does not know."""
+
+READABLE_STATE_SCHEMA_VERSIONS = (CURRENT_SCHEMA_VERSION, STATE_SCHEMA_VERSION)
+"""The state versions this runner reads. A version-2 file is a version-3 one with
+none of the new fields set, and is written back as version 3."""
+
+
+def _as_state_schema_version(value: object) -> object:
+    """Read a readable state ``schema_version`` as :data:`STATE_SCHEMA_VERSION`, so
+    a version-2 state or run record is written back as version 3."""
+    if value in READABLE_STATE_SCHEMA_VERSIONS and not isinstance(value, bool):
+        return STATE_SCHEMA_VERSION
+    return value
+
 
 DEFAULT_MODEL = "claude-opus-5-5"
 """The model a task runs when it names no model and no tier and the queue sets no
@@ -130,7 +149,15 @@ class TokenUsage(_StrictBase):
 class RunRecord(_StrictBase):
     """A single dispatch attempt's outcome."""
 
-    schema_version: int = CURRENT_SCHEMA_VERSION
+    OMIT_AT_DEFAULT: ClassVar[tuple[str, ...]] = ("tier", "backend", "model", "effort")
+
+    schema_version: Literal[3] = STATE_SCHEMA_VERSION
+    """Read from 2 or 3 (:data:`READABLE_STATE_SCHEMA_VERSIONS`), written as 3."""
+
+    _read_schema_version = field_validator("schema_version", mode="before")(
+        _as_state_schema_version
+    )
+
     attempt: int = Field(ge=1)
     started_at: datetime
     finished_at: datetime
@@ -463,7 +490,13 @@ class TaskState(_StrictBase):
         "session_effort",
     )
 
-    schema_version: int = CURRENT_SCHEMA_VERSION
+    schema_version: Literal[3] = STATE_SCHEMA_VERSION
+    """Read from 2 or 3 (:data:`READABLE_STATE_SCHEMA_VERSIONS`), written as 3."""
+
+    _read_schema_version = field_validator("schema_version", mode="before")(
+        _as_state_schema_version
+    )
+
     task_id: str = Field(min_length=1)
     status: TaskStatus = "pending"
     session_id: str | None = None
@@ -629,6 +662,21 @@ class TaskState(_StrictBase):
     kind of deferral or hold it is, or a selector gate's reason. Cleared by
     the ``running`` write. ``None`` when not parked."""
     runs: list[RunRecord] = Field(default_factory=list)
+
+    SESSION_FIELDS: ClassVar[tuple[str, ...]] = (
+        "session_id",
+        "session_account",
+        "session_backend",
+        "session_model",
+        "session_effort",
+    )
+    """The fields that record the session a task resumes: its id, the account that
+    hosts it, and the backend, model and effort that made it."""
+
+    def without_session(self) -> TaskState:
+        """This state with no session to resume: every :attr:`SESSION_FIELDS` field
+        cleared and ``resume_attempts`` back to 0, so the next attempt starts fresh."""
+        return self.model_copy(update={**dict.fromkeys(self.SESSION_FIELDS), "resume_attempts": 0})
 
     def session_host_account(self) -> str | None:
         """Resolve which account currently hosts the task's session.
