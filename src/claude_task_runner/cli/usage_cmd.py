@@ -29,9 +29,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import typer
-from rich.console import Console
 
-from claude_task_runner.cli._helpers import literal, load_settings_or_exit, styled
+from claude_task_runner.cli._helpers import cli_console, literal, load_settings_or_exit, styled
 from claude_task_runner.clock import RealClock
 from claude_task_runner.config.schema import AccountSettings, Settings
 from claude_task_runner.usage import capture as capture_mod
@@ -147,7 +146,7 @@ def _root(
 
     With no subcommand, runs ``render``.
     """
-    settings = load_settings_or_exit(config, Console())
+    settings = load_settings_or_exit(config, cli_console())
     if account is not None:
         _named_account(settings, account)
     ctx.ensure_object(dict)
@@ -167,7 +166,7 @@ def render(ctx: typer.Context) -> None:
     account = _account(ctx)
     config_dir = account.config_dir
     captures_dir: Path = ctx.obj["captures_dir"]
-    console = Console()
+    console = cli_console()
     clock = RealClock()
     try:
         raw, _path = capture_mod.capture(
@@ -286,7 +285,7 @@ def healthcheck(ctx: typer.Context) -> None:
     account = _account(ctx)
     config_dir = account.config_dir
     captures_dir: Path = ctx.obj["captures_dir"]
-    console = Console()
+    console = cli_console()
     clock = RealClock()
     try:
         raw, _path = capture_mod.capture(
@@ -390,7 +389,7 @@ def whoami(
     config_dir = account.config_dir
     linux_user = account.linux_user
     captures_dir: Path = ctx.obj["captures_dir"]
-    console = Console()
+    console = cli_console()
 
     if quick:
         snap = whoami_mod.from_credentials_only(config_dir, linux_user)
@@ -471,7 +470,7 @@ def refresh(ctx: typer.Context) -> None:
     """
     settings = ctx.obj["settings"]
     captures_dir: Path = ctx.obj["captures_dir"]
-    console = Console()
+    console = cli_console()
     clock = RealClock()
 
     if not settings.accounts:
