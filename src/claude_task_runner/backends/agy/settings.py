@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import shutil
+from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -139,9 +140,7 @@ class AgySettings(_Strict):
         """A template with another placeholder, or one that does not name an absolute
         path, is refused when the settings load, not at its first dispatch."""
         try:
-            rendered = render_task_template(value, "t", "[backends.agy].workspace_template")
-            if rendered is not None:
-                rendered = expand_task_path(rendered, "[backends.agy].workspace_template")
+            rendered = workspace_for(value, "t")
         except ValueError as exc:
             raise ValueError(f"workspace_template: {exc}") from exc
         if rendered is not None and not rendered.is_absolute():
@@ -229,6 +228,17 @@ class AgySettings(_Strict):
     def model_table(self) -> dict[str, AgyModelRow]:
         """The models a task may name: the defaults, then this table's rows."""
         return {**DEFAULT_MODELS, **self.models}
+
+
+def workspace_for(template: str, task_id: str) -> Path | None:
+    """``[backends.agy].workspace_template`` ``template`` for the task ``task_id``, with
+    a leading ``~`` expanded; ``None`` for an empty template. Raises
+    :class:`~claude_task_runner.config.paths.TaskTemplateError` or
+    :class:`~claude_task_runner.config.paths.TaskPathError` (both ``ValueError``)."""
+    rendered = render_task_template(template, task_id, "[backends.agy].workspace_template")
+    if rendered is None:
+        return None
+    return expand_task_path(rendered, "[backends.agy].workspace_template")
 
 
 def agy_settings(table: Any) -> AgySettings:

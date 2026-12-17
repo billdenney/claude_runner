@@ -44,7 +44,12 @@ from claude_task_runner.backends.agy.root import (
     state_root,
     verify_account,
 )
-from claude_task_runner.backends.agy.settings import AgyModelRow, AgySettings, agy_settings
+from claude_task_runner.backends.agy.settings import (
+    AgyModelRow,
+    AgySettings,
+    agy_settings,
+    workspace_for,
+)
 from claude_task_runner.backends.agy.stream import parse_lines as parse_agy_lines
 from claude_task_runner.backends.agy.usage import AgyUsageSource
 from claude_task_runner.backends.agy.workspace import workspace_problem
@@ -66,7 +71,6 @@ from claude_task_runner.config.paths import (
     TaskPathError,
     expand_config_dir,
     expand_task_path,
-    render_task_template,
 )
 from claude_task_runner.runner.session import ResumeStrategy
 from claude_task_runner.runner.stream import StreamSummary
@@ -158,12 +162,8 @@ class AgyBackend:
     def workspace(self, task: Task, settings: Settings) -> Path | None:
         """``[backends.agy].workspace_template`` for ``task``, or ``None`` when it is
         empty and the worker runs in the task's own ``working_dir``."""
-        template = self._cfg(settings).workspace_template
         try:
-            rendered = render_task_template(template, task.id, "[backends.agy].workspace_template")
-            if rendered is None:
-                return None
-            return expand_task_path(rendered, "[backends.agy].workspace_template")
+            return workspace_for(self._cfg(settings).workspace_template, task.id)
         except ValueError as exc:
             raise BackendUnavailable(str(exc)) from exc
 
