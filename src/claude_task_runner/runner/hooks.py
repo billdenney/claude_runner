@@ -32,7 +32,8 @@ Environment variables exposed to the hook:
 
 * ``$TASK_ID`` — the task's id
 * ``$TASK_WORKING_DIR`` — :attr:`Task.working_dir`, or empty string
-* ``$TASK_MODEL`` — :attr:`Task.model`
+* ``$TASK_MODEL`` — the model the attempt runs: the task's own, or the tier row
+  that serves it (ADR-0046)
 * ``$ATTEMPT`` — the current attempt number (string, ``"1"``, ``"2"``, …)
 * ``$SESSION_ID`` — current session id, or empty string
 
@@ -56,7 +57,7 @@ from pathlib import Path
 from typing import Literal
 
 from claude_task_runner.config.schema import HookSettings
-from claude_task_runner.queue.schema import Task
+from claude_task_runner.queue.schema import DEFAULT_MODEL, Task
 
 logger = logging.getLogger(__name__)
 
@@ -226,6 +227,7 @@ def _build_env(
     backend: str | None = None,
     account: str | None = None,
     linux_user: str | None = None,
+    model: str | None = None,
 ) -> dict[str, str]:
     """The environment a hook runs with.
 
@@ -242,7 +244,7 @@ def _build_env(
     env = os.environ.copy()
     env["TASK_ID"] = task.id
     env["TASK_WORKING_DIR"] = str(task.working_dir) if task.working_dir else ""
-    env["TASK_MODEL"] = task.model
+    env["TASK_MODEL"] = model or task.model or DEFAULT_MODEL
     env["ATTEMPT"] = str(attempt)
     env["SESSION_ID"] = session_id or ""
     if backend is not None:
@@ -325,6 +327,7 @@ def run_pre_dispatch(
     backend: str | None = None,
     account: str | None = None,
     linux_user: str | None = None,
+    model: str | None = None,
 ) -> HookResult | None:
     """Run the pre-dispatch hook, if configured.
 
@@ -340,6 +343,7 @@ def run_pre_dispatch(
         backend=backend,
         account=account,
         linux_user=linux_user,
+        model=model,
     )
     return _run_command(
         settings.pre_dispatch_command,
@@ -359,6 +363,7 @@ def run_post_dispatch(
     backend: str | None = None,
     account: str | None = None,
     linux_user: str | None = None,
+    model: str | None = None,
 ) -> HookResult | None:
     """Run the post-dispatch hook, if configured.
 
@@ -373,6 +378,7 @@ def run_post_dispatch(
         backend=backend,
         account=account,
         linux_user=linux_user,
+        model=model,
     )
     return _run_command(
         settings.post_dispatch_command,

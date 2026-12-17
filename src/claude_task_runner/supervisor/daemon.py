@@ -42,6 +42,7 @@ from pathlib import Path
 from types import FrameType
 from typing import cast
 
+from claude_task_runner.backends.routing import data_rule_notices
 from claude_task_runner.clock import Clock, RealClock
 from claude_task_runner.config.linux_user import needs_sudo
 from claude_task_runner.config.loader import (
@@ -1190,6 +1191,9 @@ def start_daemon(
     clk = clock if clock is not None else RealClock()
 
     state_path = persist_mod.supervisor_state_path(queue_dir, settings.supervisor.state_file)
+    # A change in where tasks may go is never silent (ADR-0047 section 4).
+    for notice in data_rule_notices(settings):
+        logger.warning("data rules: %s", notice)
     pid_path = queue_dir / ".claude_task_runner" / "supervisor.pid"
     tick_failures = TickFailureCounters()
     handle = DaemonHandle(

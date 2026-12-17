@@ -43,6 +43,7 @@ from claude_task_runner.runner.orchestrator import (
 )
 from claude_task_runner.supervisor.states import SupervisorSnapshot, SupervisorState
 
+from ._routing_settings import ROUTING
 from ._worker_probe_stubs import fake_proc
 
 
@@ -120,6 +121,7 @@ def _make_settings(*, initial: int = 1, max_c: int = 5):
         task_caps=SimpleNamespace(),
         session=SimpleNamespace(),
         effort_levels=load_defaults()["effort_levels"],
+        **ROUTING,
         hooks=SimpleNamespace(),
         failure_classifier=None,
         dispatch=SimpleNamespace(auto_detect_paths_in_prompt=False),
