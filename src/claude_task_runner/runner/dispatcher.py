@@ -101,6 +101,7 @@ from claude_task_runner.queue.schema import (
 )
 from claude_task_runner.queue.sidecar import list_open_sidecars
 from claude_task_runner.queue.store import (
+    QueueIOError,
     load_state,
     state_path_for,
     try_state_write_lock,
@@ -140,6 +141,12 @@ _HEARTBEAT_PERSIST_FAIL_ESCALATE_AFTER = 5
 
 class DispatchError(RuntimeError):
     """Dispatcher could not produce a usable RunRecord."""
+
+
+class StartRefused(DispatchError):
+    """The attempt was not started, and nothing was written: the task's state
+    changed on disk after the dispatch read it, or its lock could not be had
+    (:func:`_write_start_state`). The task is looked at again on a later tick."""
 
 
 WORKSPACE_GIT_STOP_REASON = "workspace_git_failed"
@@ -2378,7 +2385,9 @@ def dispatch(
 
     Side effects (when ``persist_state=True``, the default):
 
-    * Writes pre-run state with ``status="running"``.
+    * Writes pre-run state with ``status="running"``, unless the state on
+      disk is no longer ``state``: then :class:`StartRefused` is raised, with
+      nothing written and no worker started (:func:`_write_start_state`).
     * Writes the session id and its host account into the running state
       as soon as claude reports a new one, so a re-dispatch after a
       supervisor that died mid-run resumes the session.
@@ -2582,7 +2591,7 @@ def dispatch(
         }
     )
     if persist_state:
-        _write_dispatch_state(new_state, state_path_for(queue_dir, task.id), "its start")
+        _write_start_state(state, new_state, state_path_for(queue_dir, task.id))
 
     logger.info(
         "[dispatch] task_id=%s model=%s effort=%s attempt=%d add_dirs=%s",
@@ -3448,7 +3457,7 @@ def _write_dispatch_state(state: TaskState, state_path: Path, what: str) -> None
     """Write ``state``, which the dispatch built from the state it was
     handed, under the state file's lock (:func:`queue.store.state_write_lock`),
     so no other writer's read and write straddle it. These writes record
-    ``what`` happened to the attempt (its start, its worker's pid, a deferral,
+    ``what`` happened to the attempt (its worker's pid, a deferral,
     a failure before the worker started), and nothing else records it, so a
     refused lock writes all the same, with an ERROR naming ``what``. An error
     from the write itself propagates as before."""
@@ -3461,6 +3470,54 @@ def _write_dispatch_state(state: TaskState, state_path: Path, what: str) -> None
                 what,
             )
         write_state_atomic(state, state_path)
+
+
+def _write_start_state(seen: TaskState, new_state: TaskState, state_path: Path) -> None:
+    """Write the attempt's start, ``new_state``, built from ``seen``, the state
+    the dispatch was handed, only when the file still holds ``seen``.
+
+    Between the read and this write the pre-dispatch hook runs, and an
+    operator's ``queue release`` or ``queue restart-fresh``, or another
+    writer's park, can land; ``new_state`` would overwrite it. So the file is
+    read again under its lock (:func:`queue.store.state_write_lock`), and a
+    state other than ``seen``, or a file gone that ``seen`` came from, raises
+    :class:`StartRefused` with nothing written and no worker started. A
+    missing file is ``seen`` when ``seen`` is a new task's empty state. A file
+    that does not load is replaced, as the start always replaced it: there is
+    nothing in it to keep. A lock that cannot be had, or a file that cannot
+    be read, refuses the start too, since nothing has run yet and a later
+    tick starts it.
+    """
+    with try_state_write_lock(state_path) as exc:
+        if exc is not None:
+            raise StartRefused(
+                f"task {seen.task_id}: could not lock its state ({exc}); not started, "
+                "it is tried again on a later tick"
+            )
+        try:
+            current: TaskState | None = load_state(state_path)
+        except QueueIOError as load_exc:
+            if not isinstance(load_exc.__cause__, FileNotFoundError):
+                raise StartRefused(
+                    f"task {seen.task_id}: could not read its state again ({load_exc}); "
+                    "not started, it is tried again on a later tick"
+                ) from load_exc
+            current = None
+        except Exception as load_exc:
+            logger.warning(
+                "task %s: its state does not load (%s); its start replaces it",
+                seen.task_id,
+                load_exc,
+            )
+            current = seen
+        if current is None and seen == TaskState(task_id=seen.task_id):
+            current = seen
+        if current != seen:
+            raise StartRefused(
+                f"task {seen.task_id}: its state changed after the dispatch read it; "
+                "not started, and the state is left as it is now"
+            )
+        write_state_atomic(new_state, state_path)
 
 
 def _recheck_and_write(

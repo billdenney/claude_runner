@@ -189,11 +189,20 @@ work.
   >   file it found unparseable again under the lock and deals with it there,
   >   leaving a state another writer put in its place. Without the lock the
   >   file stays for the next scan, with an ERROR.
-  > - `runner.dispatcher.dispatch`'s start-of-run and pid writes,
-  >   `_record_deferral` and `_record_pre_dispatch_failure` write from the
-  >   state the dispatch was handed, under the lock, and without it write
-  >   all the same with an ERROR (`_write_dispatch_state`): each is the only
-  >   record of what happened to the attempt.
+  > - `runner.dispatcher.dispatch`'s start-of-run write reads the state
+  >   again under the lock and starts the attempt only while it is still the
+  >   state the dispatch was handed (`_write_start_state`). An operator's
+  >   `queue release` or `queue restart-fresh`, or another writer's park,
+  >   made while the pre-dispatch hook ran, stands: the dispatch raises
+  >   `StartRefused`, writes nothing, starts no worker, and the next tick
+  >   decides from the state on disk. Without the lock, or when the file
+  >   cannot be read, it does the same, since nothing has run yet. A file
+  >   that does not parse is replaced by the start, as before.
+  > - The dispatch's pid write, `_record_deferral` and
+  >   `_record_pre_dispatch_failure` write from the state the dispatch was
+  >   handed, under the lock, and without it write all the same with an
+  >   ERROR (`_write_dispatch_state`): each is the only record of what
+  >   happened to the attempt.
   > - `queue restart-fresh` and `queue release` read, check and write under
   >   the lock, and without it exit 2 with the lock's message, having
   >   changed nothing.

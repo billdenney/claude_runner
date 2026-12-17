@@ -2468,6 +2468,11 @@ def _dispatch_one_safely(
         # on the next tick, once the operator has made the account's home searchable.
         logger.error("task %s is not dispatched: %s", task.id, exc)
         return
+    except dispatcher_mod.StartRefused as exc:
+        # Another writer changed the state after it was read above; the next tick
+        # selects the task, or not, from what is on disk now.
+        logger.warning("%s", exc)
+        return
     except Exception:
         logger.exception("dispatch failed for task %s", task.id)
         return

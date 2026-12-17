@@ -9,6 +9,7 @@ long as we mock ``dispatcher_mod.dispatch``.
 
 from __future__ import annotations
 
+import logging
 import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1053,6 +1054,26 @@ def test_dispatch_one_safely_handles_unparseable_state(queue_dir: Path) -> None:
 
     # Unparseable state ⇒ fresh fallback.
     assert captured["state"].attempts == 0
+
+
+def test_dispatch_one_safely_logs_a_refused_start_as_a_warning(
+    queue_dir: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The state changed under the dispatch: not a crash, so no traceback."""
+    task = _make_task(queue_dir, "t1")
+    settings = _make_settings()
+    refusal = "task t1: its state changed after the dispatch read it; not started"
+    with (
+        caplog.at_level(logging.WARNING),
+        patch(
+            "claude_task_runner.runner.orchestrator.dispatcher_mod.dispatch",
+            side_effect=dispatcher_mod.StartRefused(refusal),
+        ),
+    ):
+        _dispatch_one_safely(task, queue_dir, settings, RealClock(), "claude", "", None, "default")
+    assert [(r.levelno, r.getMessage(), r.exc_info) for r in caplog.records] == [
+        (logging.WARNING, refusal, None)
+    ]
 
 
 def test_dispatch_one_safely_logs_exceptions(queue_dir: Path) -> None:

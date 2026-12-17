@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import subprocess
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager
 from datetime import UTC, datetime, timedelta
@@ -41,6 +42,7 @@ from claude_task_runner.queue.store import (
     write_state_atomic,
 )
 from claude_task_runner.runner import dispatcher as dispatcher_mod
+from claude_task_runner.runner import hooks as hooks_mod
 from claude_task_runner.runner import orchestrator as orch_mod
 from claude_task_runner.runner.holds import input_hold, released, review_hold
 from claude_task_runner.runner.hooks import HookResult
@@ -661,17 +663,12 @@ def test_a_pre_dispatch_failure_is_written_under_the_lock(
     assert load_state(sp) == got
 
 
-def test_every_write_of_a_dispatch_is_made_under_the_lock(
-    queue_dir: Path, sp: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Six for this run: its start, its worker's pid, the alive monitor's
-    first tick, the two running-state writes the stream's session and
-    heartbeat bring, and its record."""
-    seen = _spy(monkeypatch, dispatcher_mod, sp, "write_state_atomic")
+def _dispatch(queue_dir: Path, state: TaskState) -> TaskState:
+    """One run of the shim, with no hook and no timed monitor tick."""
     task = Task(id=_T, title="t", prompt="p", model="claude-opus-5-5")
-    got = dispatcher_mod.dispatch(
+    return dispatcher_mod.dispatch(
         task=task,
-        state=TaskState(task_id=_T),
+        state=state,
         plan=SpawnPlan(ResumeStrategy.FRESH, None, task.prompt, []),
         queue_dir=queue_dir,
         clock=FakeClock(datetime.now(UTC)),
@@ -693,9 +690,138 @@ def test_every_write_of_a_dispatch_is_made_under_the_lock(
         account="a",
         backend=RecordingBackend(),
     ).new_state
+
+
+def test_every_write_of_a_dispatch_is_made_under_the_lock(
+    queue_dir: Path, sp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Six for this run: its start, its worker's pid, the alive monitor's
+    first tick, the two running-state writes the stream's session and
+    heartbeat bring, and its record."""
+    seen = _spy(monkeypatch, dispatcher_mod, sp, "write_state_atomic", "load_state")
+    got = _dispatch(queue_dir, TaskState(task_id=_T))
     assert got.status == "completed"
-    assert seen == [("write_state_atomic", True)] * 6
+    assert seen[0] == ("load_state", True)  # the start's recheck
+    assert [s for s in seen if s[0] == "write_state_atomic"] == [("write_state_atomic", True)] * 6
     assert load_state(sp) == got
+
+
+# The start of a run (dispatcher._write_start_state)
+
+
+def _start_of(seen: TaskState) -> TaskState:
+    return seen.model_copy(update={"status": "running", "attempts": seen.attempts + 1})
+
+
+def _refused(caplog: pytest.LogCaptureFixture) -> None:
+    """Nothing about a refused start is logged by the dispatch itself; its caller says it."""
+    assert _messages(caplog, logging.WARNING) == []
+    assert _messages(caplog, logging.ERROR) == []
+
+
+def test_a_start_reads_the_state_again_and_writes_under_the_lock(
+    sp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen_state = _write(sp, TaskState(task_id=_T, status="failed", attempts=1))
+    seen = _spy(monkeypatch, dispatcher_mod, sp, "load_state", "write_state_atomic")
+    dispatcher_mod._write_start_state(seen_state, _start_of(seen_state), sp)
+    assert seen == [("load_state", True), ("write_state_atomic", True)]
+    assert load_state(sp) == _start_of(seen_state)
+
+
+def test_the_start_of_a_new_task_is_written_where_no_state_is(sp: Path) -> None:
+    fresh = TaskState(task_id=_T)
+    dispatcher_mod._write_start_state(fresh, _start_of(fresh), sp)
+    assert load_state(sp) == _start_of(fresh)
+
+
+def test_a_release_made_after_the_dispatch_read_the_state_stands(
+    sp: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The operator's ``queue release`` (or ``restart-fresh``, or a park)
+    landed while the hook ran: the start would put the old state back."""
+    held = TaskState(task_id=_T, status="deferred", hold=review_hold("dup", NOW))
+    _write(sp, released(held))
+    with caplog.at_level(logging.WARNING), pytest.raises(dispatcher_mod.StartRefused) as refused:
+        dispatcher_mod._write_start_state(held, _start_of(held), sp)
+    assert str(refused.value) == (
+        f"task {_T}: its state changed after the dispatch read it; not started, "
+        "and the state is left as it is now"
+    )
+    assert load_state(sp) == released(held)
+    _refused(caplog)
+
+
+def test_a_start_whose_state_was_removed_since_it_was_read_is_refused(sp: Path) -> None:
+    seen_state = TaskState(task_id=_T, status="failed", attempts=1)
+    with pytest.raises(dispatcher_mod.StartRefused, match="its state changed"):
+        dispatcher_mod._write_start_state(seen_state, _start_of(seen_state), sp)
+    assert not sp.exists()
+
+
+def test_a_start_replaces_a_state_that_does_not_load(
+    sp: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    sp.write_text("status: [unterminated\n", encoding="utf-8")
+    seen_state = TaskState(task_id=_T)
+    with caplog.at_level(logging.WARNING):
+        dispatcher_mod._write_start_state(seen_state, _start_of(seen_state), sp)
+    assert load_state(sp) == _start_of(seen_state)
+    (line,) = _messages(caplog, logging.WARNING)
+    assert line.startswith(f"task {_T}: its state does not load (")
+    assert line.endswith("); its start replaces it")
+
+
+def test_a_start_without_the_lock_is_refused_and_writes_nothing(
+    sp: Path, held_elsewhere: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    seen_state = _write(sp, TaskState(task_id=_T, status="failed", attempts=1))
+    with caplog.at_level(logging.WARNING), pytest.raises(dispatcher_mod.StartRefused) as refused:
+        dispatcher_mod._write_start_state(seen_state, _start_of(seen_state), sp)
+    assert str(refused.value) == (
+        f"task {_T}: could not lock its state ({state_lock_path(sp)} still held after "
+        "0.05s); not started, it is tried again on a later tick"
+    )
+    assert load_state(sp) == seen_state
+    _refused(caplog)
+
+
+def test_a_start_whose_state_cannot_be_read_again_is_refused(
+    sp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen_state = _write(sp, TaskState(task_id=_T, status="failed", attempts=1))
+
+    def denied(path: Path) -> TaskState:
+        raise store.QueueIOError(f"failed to read {path}: denied") from PermissionError(
+            13, "denied"
+        )
+
+    monkeypatch.setattr(dispatcher_mod, "load_state", denied)
+    with pytest.raises(dispatcher_mod.StartRefused) as refused:
+        dispatcher_mod._write_start_state(seen_state, _start_of(seen_state), sp)
+    assert str(refused.value) == (
+        f"task {_T}: could not read its state again (failed to read {sp}: denied); "
+        "not started, it is tried again on a later tick"
+    )
+    assert load_state(sp) == seen_state
+
+
+def test_a_dispatch_whose_state_changes_during_its_hook_starts_no_worker(
+    queue_dir: Path, sp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    held = _write(sp, TaskState(task_id=_T, status="deferred", hold=review_hold("dup", NOW)))
+
+    def hook_while_released(*_args: Any, **_kwargs: Any) -> None:
+        write_state_atomic(released(held), sp)
+
+    def no_worker(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("a worker was started")
+
+    monkeypatch.setattr(hooks_mod, "run_pre_dispatch", hook_while_released)
+    monkeypatch.setattr(subprocess, "Popen", no_worker)
+    with pytest.raises(dispatcher_mod.StartRefused, match="its state changed"):
+        _dispatch(queue_dir, held)
+    assert load_state(sp) == released(held)
 
 
 # ---------------------------------------------------------------------------
