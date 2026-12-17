@@ -1202,3 +1202,20 @@ def test_a_record_of_another_task_loads_nothing(clock: FakeClock, tmp_path: Path
     with pytest.raises(LeaseFileError, match="is for task c1"):
         reloaded.load()
     assert reloaded.held() == []
+
+
+def test_a_stop_survives_a_supervisor_restart(clock: FakeClock, tmp_path: Path) -> None:
+    """The stop asked for is recorded: after a restart, the renewal still answers it,
+    and a restart of the worker is refused for it."""
+    (tmp_path / "state").mkdir()
+    table = _table(clock, queue_dir=tmp_path)
+    _hello(table)
+    token = _granted(table)
+    table.request_stop("t1", RenewStatus.STOP, "cancelled")
+
+    reloaded = _table(clock, queue_dir=tmp_path)
+    assert reloaded.load() == ["t1"]
+    _hello(reloaded)
+    assert _renew(reloaded, token) is RenewStatus.STOP
+    with pytest.raises(LeaseError, match="asked for the worker to stop"):
+        _restart(reloaded, token)
