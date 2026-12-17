@@ -146,8 +146,9 @@ def test_file_backed_success_matches_pipe(
 
     pipe = _dispatch(queue_dir, task, fresh_plan, adopt=False)
 
-    # Fresh queue dir for the file-backed run so the second dispatch
-    # starts from a clean state (attempt counts, etc.).
+    # The file-backed run starts from a clean state (attempt counts, etc.), so
+    # the pipe run's state goes first: a dispatch starts only from the state on disk.
+    state_path_for(queue_dir, task.id).unlink()
     files = _dispatch(queue_dir, task, fresh_plan, adopt=True)
 
     assert pipe.new_state.status == files.new_state.status == "completed"  # type: ignore[attr-defined]

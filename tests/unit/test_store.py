@@ -828,6 +828,7 @@ class TestNeverCreatesTheQueue:
             "list_pending_tasks",
             "list_state_files",
             "queue_runtime_dir",
+            "remove_orphan_state_locks",
             "require_queue_dir",
             "runtime_path",
             "state_dir",
