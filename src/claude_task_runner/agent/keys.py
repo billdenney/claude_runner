@@ -70,7 +70,8 @@ def read_key_file(path: Path) -> str:
     """The key in ``path``, which must be a regular file no group or other user can read.
 
     Raises :class:`AgentKeyError` naming the file (never its content) when it is
-    missing, is not a regular file, can be read by another user, is larger than
+    missing, is not a regular file, is not this user's, can be read by another user, is
+    larger than
     :data:`MAX_KEY_FILE_BYTES`, or holds no key.
     """
     try:
@@ -81,6 +82,11 @@ def read_key_file(path: Path) -> str:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise AgentKeyError(f"agent key file {path} is not a regular file")
+        if st.st_uid != os.getuid():
+            raise AgentKeyError(
+                f"agent key file {path} is owned by uid {st.st_uid}, not by this user "
+                f"(uid {os.getuid()})"
+            )
         if st.st_mode & 0o077:
             raise AgentKeyError(
                 f"agent key file {path} has mode {stat.S_IMODE(st.st_mode):04o}: "

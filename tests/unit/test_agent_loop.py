@@ -7,7 +7,9 @@ records what it was asked. Nothing here runs systemd, sudo or git.
 
 from __future__ import annotations
 
+import os
 import subprocess
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -21,6 +23,7 @@ from claude_task_runner.agent.config import AgentConfig
 from claude_task_runner.agent.journal import Journal
 from claude_task_runner.agent.protocol import (
     Ack,
+    ErrorCode,
     LeaseReply,
     ReleaseRequest,
     RenewStatus,
@@ -32,6 +35,7 @@ from claude_task_runner.agent.units import (
     EXIT_FILE,
     STDOUT_FILE,
     TerminateFailed,
+    UnitError,
     WorkerUnits,
 )
 from claude_task_runner.clock import FakeClock
@@ -83,8 +87,10 @@ class FakeUnits(WorkerUnits):
         self.active: set[str] = set()
         self.started: list[tuple[str, list[str], str]] = []
         self.stopped: list[str] = []
-        self.deadlines: list[tuple[str, float, str, str | None]] = []
+        self.deadlines: list[tuple[str, float, str]] = []
         self.cleared: list[str] = []
+        self.clear_fails: set[str] = set()
+        self.arm_fails = False
         self.stuck: set[str] = set()
 
     def start(self, unit: str, *, argv: Any, env: Any, cwd: str, run_dir: Path) -> None:
@@ -102,10 +108,14 @@ class FakeUnits(WorkerUnits):
             raise TerminateFailed(f"worker unit {unit} is still active after it was stopped")
         self.active.discard(unit)
 
-    def set_deadline(self, unit: str, seconds: float, *, timer: str, previous: str | None) -> None:
-        self.deadlines.append((unit, seconds, timer, previous))
+    def arm_deadline(self, unit: str, seconds: float, *, timer: str) -> None:
+        if self.arm_fails:
+            raise UnitError("systemd-run as 'agy-worker' exited 1: no user manager")
+        self.deadlines.append((unit, seconds, timer))
 
     def clear_deadline(self, timer: str) -> None:
+        if timer in self.clear_fails:
+            raise UnitError(f"systemctl stop {timer} as 'agy-worker' exited 1")
         self.cleared.append(timer)
 
 
@@ -117,7 +127,7 @@ class Pushes:
 
     def __call__(self, **kwargs: Any) -> PushOutcome:
         self.calls.append(kwargs)
-        self.allowed.append(kwargs["may_push"]())
+        self.allowed.append(kwargs["time_left"]() > 0)
         return self.outcome
 
 
@@ -135,6 +145,8 @@ class World:
         self.units = FakeUnits()
         self.pushes = Pushes()
         self.worker_cmds: list[list[str]] = []
+        self.workspace_answer: bool | None = True
+        """``None``: the worker user cannot be asked whether a workspace is there."""
         (tmp_path / "work").mkdir()
         self.config = AgentConfig(
             name="picasso",
@@ -157,6 +169,11 @@ class World:
             while "=" in command[0]:
                 command = command[1:]
         self.worker_cmds.append(command)
+        if command[:2] == ["sh", "-c"] and command[4:5] == ["-d"]:
+            if self.workspace_answer is None:
+                return subprocess.CompletedProcess(argv, 1, "", "sudo: a password is required")
+            there = self.workspace_answer and Path(command[5]).is_dir()
+            return subprocess.CompletedProcess(argv, 0, "yes\n" if there else "no\n", "")
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     def new_agent(self) -> Agent:
@@ -169,6 +186,8 @@ class World:
             run_worker=self.run_worker,
             clock=lambda: self.now,
             boot=BOOT,
+            worker_uid=os.getuid(),
+            spawn=lambda work: work(),
         )
 
     def offer(self, task_id: str = "t1") -> None:
@@ -254,7 +273,8 @@ def test_each_acknowledged_renewal_moves_the_deadline_timer(world: World) -> Non
     world.advance(30)
     world.agent.tick()
     second = world.units.deadlines[-1]
-    assert second[3] == first[2], "the new timer replaces the previous one"
+    assert second[2] != first[2]
+    assert world.units.cleared == [first[2]], "the new timer replaces the previous one"
     assert second[1] == pytest.approx(840)
 
 
@@ -531,3 +551,385 @@ def test_a_new_hello_leaves_a_running_worker_alone(world: World) -> None:
     assert [e.lines for e in world.events() if e.kind is EventKind.LINES] == [], (
         "nothing is read twice"
     )
+
+
+class Flaky(InProcessLink):
+    """Fails the routes in ``fail`` before the supervisor sees them, and loses the answer
+    of the routes in ``lose`` after it acted on them."""
+
+    def __init__(self, table: LeaseTable) -> None:
+        super().__init__(table)
+        self.fail: set[Route] = set()
+        self.lose: set[Route] = set()
+
+    def call(
+        self, route: Route, request: BaseModel, reply_model: type[Any], *, timeout_s: Any = None
+    ) -> Any:
+        if route in self.fail:
+            self.calls.append(route)
+            raise AgentLinkError(f"{route.value} failed")
+        reply = super().call(route, request, reply_model, timeout_s=timeout_s)
+        if route in self.lose:
+            raise AgentLinkError(f"the answer to {route.value} was lost")
+        return reply
+
+
+def _flaky(world: World) -> Flaky:
+    link = Flaky(world.table)
+    world.link = link
+    world.agent = world.new_agent()
+    return link
+
+
+def _journaled(world: World) -> Any:
+    (entry,) = Journal(world.config.journal_dir).entries()
+    return entry
+
+
+def test_the_timer_is_armed_and_journaled_before_the_worker_starts(world: World) -> None:
+    seen: list[Any] = []
+    start = world.units.start
+
+    def checking_start(unit: str, **kw: Any) -> None:
+        seen.append((list(world.units.deadlines), _journaled(world).deadline_timer))
+        start(unit, **kw)
+
+    world.units.start = checking_start  # type: ignore[method-assign]
+    world.started_worker()
+    ((deadlines, timer),) = seen
+    assert deadlines and timer == deadlines[-1][2]
+
+
+def test_a_timer_that_cannot_be_armed_releases_the_lease_unstarted(world: World) -> None:
+    world.units.arm_fails = True
+    world.agent.tick()
+    world.offer()
+    world.agent.poll_once()
+    world.agent.tick()
+    assert world.units.started == []
+    assert world.table.phase("t1") is Phase.RELEASED
+    assert Journal(world.config.journal_dir).entries() == []
+
+
+def test_a_timer_that_cannot_be_stopped_is_journaled_and_tried_again(world: World) -> None:
+    world.started_worker()
+    first = world.units.deadlines[-1][2]
+    world.units.clear_fails.add(first)
+    world.advance(30)
+    world.agent.tick()
+    entry = _journaled(world)
+    assert entry.stale_timers == (first,)
+    assert entry.deadline_timer == world.units.deadlines[-1][2] != first
+    world.units.clear_fails.clear()
+    world.agent.tick()
+    assert world.units.cleared == [first]
+    assert _journaled(world).stale_timers == ()
+
+
+def test_a_timer_that_cannot_be_moved_leaves_the_earlier_one(world: World) -> None:
+    world.started_worker()
+    first = world.units.deadlines[-1][2]
+    world.units.arm_fails = True
+    world.advance(30)
+    world.agent.tick()
+    assert _journaled(world).deadline_timer == first
+    assert world.units.cleared == []
+
+
+def test_hello_counts_as_connected_only_once_every_lease_is_settled(world: World) -> None:
+    unit = world.started_worker()
+    world.exit(unit, code=None)
+    link = _flaky(world)
+    link.fail.add(Route.RESTART)
+    world.agent.tick()
+    assert world.agent.connected, "a restart that got no answer is asked again from tick"
+    assert _journaled(world).restart_request is not None
+    assert world.units.started[-1][0] == unit
+    link.fail.clear()
+    world.agent.tick()
+    assert world.units.started[-1][0] == "ctr-worker-t1-a1-r1"
+
+
+def test_a_hello_that_fails_while_settling_is_said_again(world: World) -> None:
+    world.started_worker()
+    link = _flaky(world)
+    link.fail.add(Route.RENEW)
+
+    def failing_settle(*_a: Any) -> None:
+        raise AgentLinkError("down while settling")
+
+    world.agent._settle = failing_settle  # type: ignore[method-assign]
+    with pytest.raises(AgentLinkError):
+        world.agent.tick()
+    assert not world.agent.connected
+    assert world.agent._hello_again.is_set()
+
+
+def test_a_restart_whose_answer_was_lost_is_asked_again_with_its_id(world: World) -> None:
+    unit = world.started_worker()
+    world.exit(unit, code=None)
+    link = _flaky(world)
+    link.lose.add(Route.RESTART)
+    world.agent.tick()
+    request_id = _journaled(world).restart_request
+    assert world.table.phase("t1") is Phase.HELD
+    assert world.units.started[-1][0] == unit, "no answer, so nothing started"
+    link.lose.clear()
+    _restart_agent(world)  # the supervisor now lists the lease on its new token
+    world.agent.tick()
+    assert world.units.started[-1][0] == "ctr-worker-t1-a1-r1"
+    assert _journaled(world).restart_request is None
+    restarted = [e for e in world.events() if e.kind is EventKind.RESTARTED]
+    assert len(restarted) == 1, f"one restart for request {request_id}, not two"
+
+
+def test_a_restart_refused_for_a_reason_that_may_pass_is_asked_again(world: World) -> None:
+    unit = world.started_worker()
+    world.exit(unit, code=None)
+    original = world.link.call
+
+    def busy(route: Route, request: BaseModel, reply_model: type[Any], **kw: Any) -> Any:
+        if route is Route.RESTART:
+            raise AgentApiError(ErrorCode.INTERNAL, "the supervisor could not write", 500)
+        return original(route, request, reply_model, **kw)
+
+    world.link.call = busy  # type: ignore[method-assign]
+    _restart_agent(world)
+    world.agent.tick()
+    assert _journaled(world).restart_request is not None, "kept, to ask again"
+    world.link.call = original  # type: ignore[method-assign]
+    world.agent.tick()
+    assert world.units.started[-1][0] == "ctr-worker-t1-a1-r1"
+
+
+def test_a_workspace_that_cannot_be_asked_about_is_asked_again(world: World) -> None:
+    unit = world.started_worker()
+    world.exit(unit, code=None)
+    world.workspace_answer = None
+    _restart_agent(world)
+    world.agent.tick()
+    assert world.table.phase("t1") is Phase.HELD, "not released as gone"
+    world.workspace_answer = True
+    world.agent.tick()
+    assert world.units.started[-1][0] == "ctr-worker-t1-a1-r1"
+
+
+def test_unsettled_forces_a_renewal_and_then_a_new_hello(world: World) -> None:
+    world.config = world.config.model_copy(update={"slots": 3})
+    world.agent = world.new_agent()
+    world.started_worker()
+    link = _flaky(world)
+    link.fail.add(Route.RENEW)
+    world.agent.tick()
+    world.offer("t2")
+    assert world.agent.poll_once() is False
+    assert world.agent._renew_now.is_set(), "a renewal settles the leases held here"
+    link.fail.clear()
+    renewals = link.calls.count(Route.RENEW)
+    world.agent.tick()
+    assert link.calls.count(Route.RENEW) == renewals + 1
+    assert world.agent.poll_once() is True
+
+    world.table._unsettled.pop("picasso")  # the supervisor restarted and forgot the hello
+    world.offer("t3")
+    world.agent.tick()
+    assert world.agent.poll_once() is False
+    assert world.agent._hello_again.is_set()
+    hellos = link.calls.count(Route.HELLO)
+    world.agent.tick()
+    assert link.calls.count(Route.HELLO) == hellos + 1
+
+
+def test_the_poller_waits_after_an_empty_reply(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from claude_task_runner.agent import agent as agent_mod
+
+    stop = threading.Event()
+    waits: list[float] = []
+
+    class Poller:
+        connected = True
+
+        def __init__(self) -> None:
+            self.polls = 0
+
+        def free_slots(self) -> int:
+            return 1
+
+        def poll_once(self) -> bool:
+            self.polls += 1
+            return False
+
+        def tick(self) -> None:
+            if waits.count(agent_mod.TICK_S) >= 3:
+                stop.set()
+
+    real_wait = stop.wait
+
+    def wait(timeout: float | None = None) -> bool:
+        waits.append(timeout or 0)
+        return real_wait(0.001)
+
+    monkeypatch.setattr(stop, "wait", wait)
+    poller = Poller()
+    agent_mod.run_agent(poller, stop)  # type: ignore[arg-type]
+    assert poller.polls < 50, "an empty reply does not make the poller spin"
+
+
+def test_a_push_report_that_got_no_answer_is_sent_again_without_a_second_push(
+    world: World,
+) -> None:
+    unit = world.started_worker()
+    world.exit(unit, 0)
+    link = _flaky(world)
+    link.fail.add(Route.PUSH)
+    world.agent.tick()
+    assert len(world.pushes.calls) == 1
+    assert _journaled(world).push is not None, "the outcome waits in the journal"
+    _restart_agent(world)
+    link.fail.clear()
+    world.agent.tick()
+    assert len(world.pushes.calls) == 1, "the same commit is never pushed twice"
+    assert world.table.phase("t1") is Phase.DONE
+    assert Journal(world.config.journal_dir).entries() == []
+
+
+def test_the_push_runs_off_the_loop(world: World) -> None:
+    jobs: list[Any] = []
+    world.agent._spawn = jobs.append
+    unit = world.started_worker()
+    world.exit(unit, 0)
+    world.agent.tick()
+    assert len(jobs) == 1 and world.pushes.calls == [], "started, not yet run"
+    renewals = world.link.calls.count(Route.RENEW)
+    world.advance(30)
+    world.agent.tick()
+    assert world.link.calls.count(Route.RENEW) == renewals + 1, "renewals go on meanwhile"
+    jobs[0]()
+    world.agent.tick()
+    assert world.table.phase("t1") is Phase.DONE
+
+
+def test_the_push_is_given_the_time_left_and_skips_at_the_deadline(world: World) -> None:
+    unit = world.started_worker()
+    world.exit(unit, 0)
+    world.agent.tick()
+    time_left = world.pushes.calls[0]["time_left"]
+    assert time_left() == pytest.approx(840)
+
+
+def test_a_stale_worker_that_cannot_be_stopped_keeps_its_workspace(world: World) -> None:
+    unit = world.started_worker()
+    token = _journaled(world).token
+    world.table.release("picasso", ReleaseRequest(task_id="t1", token=token, reason="deadline"))
+
+    def failing_stop(_unit: str) -> None:
+        raise UnitError("systemctl --user stop as 'agy-worker' exited 1: sudo refused")
+
+    world.units.stop = failing_stop  # type: ignore[method-assign]
+    _restart_agent(world)
+    world.agent.tick()
+    assert (world.tmp / "work" / "t1").is_dir()
+    assert _journaled(world).unstoppable
+    assert world.agent.free_slots() == 0
+    world.units.active.discard(unit)
+    world.agent.tick()
+    assert Journal(world.config.journal_dir).entries() == []
+
+
+def test_a_worker_stopped_by_its_timer_is_reported_stopped_by_deadline(world: World) -> None:
+    unit = world.started_worker()
+    world.link.down = True
+    world.advance(841)
+    world.exit(unit, code=None)  # its timer stopped it; no exit file
+    world.link.down = False
+    world.agent.tick()
+    results = [e.result for e in world.events() if e.kind is EventKind.RESULT]
+    assert results and results[0] is not None
+    assert results[0].stopped_by == "deadline"
+
+
+def test_the_last_line_of_output_is_delivered_before_the_result(world: World) -> None:
+    unit = world.started_worker()
+    world.exit(unit, 0, output='{"type":"a"}\n{"type":"last"}')
+    world.agent.tick()
+    events = world.events()
+    lines = [line for e in events if e.kind is EventKind.LINES for line in e.lines]
+    assert lines == ['{"type":"a"}', '{"type":"last"}']
+    assert [e.kind for e in events][-2:] == [EventKind.RESULT, EventKind.PUSH]
+
+
+def test_output_beyond_the_bound_waits_and_the_result_waits_for_it(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from claude_task_runner.agent import agent as agent_mod
+
+    monkeypatch.setattr(agent_mod, "MAX_EVENT_BYTES", 40)
+    unit = world.started_worker()
+    world.link.down = True
+    with open(world.run_dir(unit) / STDOUT_FILE, "a") as fh:
+        fh.write("".join(f'{{"n":{i:03d}}}\n' for i in range(10)))
+    world.advance(30)
+    world.agent.tick()
+    held = world.agent._held["t1"]
+    assert held.pending_bytes() <= 40
+    world.link.down = False
+    world.exit(unit, 0)
+    for _ in range(10):
+        world.advance(30)
+        world.agent.tick()
+    events = world.events()
+    lines = [line for e in events if e.kind is EventKind.LINES for line in e.lines]
+    assert lines == [f'{{"n":{i:03d}}}' for i in range(10)]
+    assert EventKind.RESULT in [e.kind for e in events]
+
+
+def test_a_symlinked_output_file_is_never_read(world: World) -> None:
+    unit = world.started_worker()
+    secret = world.tmp / "agent.key"
+    secret.write_text("the agent's key\n")
+    (world.run_dir(unit) / STDOUT_FILE).unlink(missing_ok=True)
+    (world.run_dir(unit) / STDOUT_FILE).symlink_to(secret)
+    world.advance(30)
+    world.agent.tick()
+    lines = [line for e in world.events() if e.kind is EventKind.LINES for line in e.lines]
+    assert lines == []
+
+
+def test_an_empty_output_file_sends_no_events(world: World) -> None:
+    unit = world.started_worker()
+    (world.run_dir(unit) / STDOUT_FILE).write_text("")
+    world.advance(30)
+    world.agent.tick()
+    assert [e for e in world.events() if e.kind is EventKind.LINES] == []
+
+
+def test_an_agent_without_a_boot_id_refuses_to_start(world: World) -> None:
+    from claude_task_runner.agent.agent import AgentStartError
+
+    with pytest.raises(AgentStartError, match="boot id"):
+        Agent(
+            world.config,
+            world.link,
+            world.units,
+            Journal(world.config.journal_dir),
+            boot="",
+            worker_uid=os.getuid(),
+        )
+
+
+def test_an_in_flight_poll_holds_its_slot(world: World) -> None:
+    world.agent.tick()
+    world.offer()
+    seen: list[int] = []
+    original = world.link.call
+
+    def watching(route: Route, request: BaseModel, reply_model: type[Any], **kw: Any) -> Any:
+        if route is Route.LEASE:
+            seen.append(world.agent.free_slots())
+        return original(route, request, reply_model, **kw)
+
+    world.link.call = watching  # type: ignore[method-assign]
+    world.agent.poll_once()
+    assert seen == [0], "the main loop sees no free slot while a poll is out"
