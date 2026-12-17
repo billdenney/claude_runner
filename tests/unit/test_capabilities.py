@@ -22,7 +22,7 @@ from claude_task_runner.capabilities import (
 )
 from claude_task_runner.clock import RealClock
 from claude_task_runner.config.loader import load_defaults
-from claude_task_runner.config.schema import SessionSettings
+from claude_task_runner.config.schema import QueueSettings, SessionSettings
 from claude_task_runner.queue.schema import Task
 from claude_task_runner.queue.store import (
     load_state,
@@ -165,7 +165,8 @@ def _settings(backend: str) -> Any:
         # The test backend's provider is "nobody"; a rule allowing it isolates the
         # capability check from the data-rule check that runs before it.
         data_rules={"open": SimpleNamespace(providers=["nobody"])},
-        queue=SimpleNamespace(default_data_rule="open"),
+        queue=QueueSettings(default_data_rule="open"),
+        model_tiers={},
     )
 
 

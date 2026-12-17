@@ -48,6 +48,8 @@ from claude_task_runner.supervisor.states import (
     SupervisorState,
 )
 
+from ._routing_settings import ROUTING
+
 
 @pytest.fixture
 def queue_dir(tmp_path: Path) -> Path:
@@ -85,6 +87,7 @@ def _settings(*, names: list[str], max_c: int = 5) -> Any:
         task_caps=SimpleNamespace(),
         session=SimpleNamespace(),
         effort_levels=load_defaults()["effort_levels"],
+        **ROUTING,
         hooks=SimpleNamespace(),
         failure_classifier=None,
         dispatch=SimpleNamespace(auto_detect_paths_in_prompt=False),
