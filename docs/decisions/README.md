@@ -76,6 +76,9 @@ rest, or move the date and give the reason in the commit message.
 | 0043 | The runner takes the queue's register lock to append to the block-list | accepted | 2026-12-10 |
 | 0044 | A triage step answers the sidecar questions the queue's written policies settle | accepted; not yet implemented | 2026-12-10 |
 | 0045 | The worker is a pluggable backend; `claude` and `agy` are its first two | accepted | 2026-12-12 |
+| 0046 | A task asks for a model tier; the queue maps each tier to a model per backend | proposed | 2026-12-17 |
+| 0047 | A task is a workload and its parameters; a workload is a template, a context bundle and an output contract | proposed | 2026-12-17 |
+| 0048 | Workers run under an agent on each host that pulls tasks on renewable leases | proposed | 2026-12-17 |
 
 ## Template
 
