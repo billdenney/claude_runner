@@ -145,8 +145,11 @@ class DispatchError(RuntimeError):
 
 class StartRefused(DispatchError):
     """The attempt was not started, and nothing was written: the task's state
-    changed on disk after the dispatch read it, or its lock could not be had
-    (:func:`_write_start_state`). The task is looked at again on a later tick."""
+    changed on disk after the dispatch read it, its lock could not be had, or
+    it could not be read again (:func:`_write_start_state`). The supervisor
+    looks at the task again on a later tick, and re-files a forced request
+    (:func:`runner.orchestrator._dispatch_one_safely`); ``queue
+    force-dispatch`` run with no supervisor reports it and changes nothing."""
 
 
 WORKSPACE_GIT_STOP_REASON = "workspace_git_failed"
@@ -3456,11 +3459,10 @@ def _write_unless_finalized(
 def _write_dispatch_state(state: TaskState, state_path: Path, what: str) -> None:
     """Write ``state``, which the dispatch built from the state it was
     handed, under the state file's lock (:func:`queue.store.state_write_lock`),
-    so no other writer's read and write straddle it. These writes record
-    ``what`` happened to the attempt (its worker's pid), and nothing else
-    records it, so a
-    refused lock writes all the same, with an ERROR naming ``what``. An error
-    from the write itself propagates as before."""
+    so no other writer's read and write straddle it. It records ``what``
+    happened to the attempt (its worker's pid), which nothing else records,
+    so a refused lock writes all the same, with an ERROR naming ``what``. An
+    error from the write itself propagates as before."""
     with try_state_write_lock(state_path) as exc:
         if exc is not None:
             logger.error(
@@ -3508,20 +3510,18 @@ def _write_start_state(seen: TaskState, new_state: TaskState, state_path: Path) 
     :func:`_changed_since`), and a state other than ``seen`` raises
     :class:`StartRefused` with nothing written and no worker started. A lock
     that cannot be had, or a file that cannot be read, refuses the start too,
-    since nothing has run yet and a later tick starts it.
+    since nothing has run yet.
     """
     with try_state_write_lock(state_path) as exc:
         if exc is not None:
             raise StartRefused(
-                f"task {seen.task_id}: could not lock its state ({exc}); not started, "
-                "it is tried again on a later tick"
+                f"task {seen.task_id}: could not lock its state ({exc}); not started"
             )
         try:
             changed = _changed_since(seen, state_path, "its start")
         except QueueIOError as load_exc:
             raise StartRefused(
-                f"task {seen.task_id}: could not read its state again ({load_exc}); "
-                "not started, it is tried again on a later tick"
+                f"task {seen.task_id}: could not read its state again ({load_exc}); not started"
             ) from load_exc
         if changed is not None:
             raise StartRefused(

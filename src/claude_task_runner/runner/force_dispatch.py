@@ -42,12 +42,13 @@ the request to evaporate on capacity-decline must remove it manually.
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import logging
 import os
 import tempfile
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -154,16 +155,19 @@ def write_request(
     allow_over_limit: bool = False,
     allow_live_worker: bool = False,
     clock: Clock | None = None,
+    requested_at: datetime | None = None,
 ) -> Path:
     """Atomically write a force-dispatch request file for ``task_id``.
 
     Overwrites any existing request for the same task id. Creates
     parent directories as needed. Returns the file path. The supervisor
     consumes the request on its next tick (see :func:`tick_consume`).
+    ``requested_at`` keeps a re-filed request's place in the order; the
+    clock's now when ``None``.
     """
     from claude_task_runner.clock import RealClock
 
-    now = (clock or RealClock()).now()
+    now = requested_at if requested_at is not None else (clock or RealClock()).now()
     fd_dir = force_dispatch_dir(queue_dir)
     fd_dir.mkdir(parents=True, exist_ok=True)
     target = request_path(queue_dir, task_id)
@@ -472,7 +476,18 @@ def tick_consume(
             consume_request(queue_dir, req.task_id)
             continue
 
-        if task.id in in_flight_slots:
+        slot = in_flight_slots.get(task.id)
+        if slot is not None and not slot.thread.is_alive():
+            # Its last dispatch ended (one whose start was refused files its
+            # request again) and this tick's reap frees the slot, so the
+            # request waits for the next tick instead of being dropped.
+            logger.info(
+                "force-dispatch %s: its last dispatch has ended; leaving request until its "
+                "slot is freed",
+                task.id,
+            )
+            continue
+        if slot is not None:
             logger.info(
                 "force-dispatch %s: already in-flight; consuming request",
                 task.id,
@@ -621,10 +636,35 @@ def tick_consume(
             spawn_gate=spawn_gate,
             allow_live_worker=req.allow_live_worker,
             on_park=on_park,
+            on_start_refused=functools.partial(_refile, queue_dir, req),
         )
         dispatched += 1
 
     return dispatched
+
+
+def _refile(queue_dir: Path, req: ForceDispatchRequest) -> None:
+    """File ``req`` again, in its place in the order, after its dispatch refused
+    to start (:class:`runner.dispatcher.StartRefused`): the request was consumed
+    when the dispatch thread was spawned, and the operator's force still
+    stands. A request that cannot be written is logged at ERROR."""
+    try:
+        write_request(
+            queue_dir,
+            req.task_id,
+            allow_over_limit=req.allow_over_limit,
+            allow_live_worker=req.allow_live_worker,
+            requested_at=req.requested_at,
+        )
+    except OSError as exc:
+        logger.error(
+            "force-dispatch %s: its start was refused and its request could not be filed "
+            "again (%s); run queue force-dispatch again",
+            req.task_id,
+            exc,
+        )
+        return
+    logger.info("force-dispatch %s: its start was refused; request filed again", req.task_id)
 
 
 def _spawn_dispatch_thread(
@@ -641,8 +681,11 @@ def _spawn_dispatch_thread(
     spawn_gate: SpawnGate | None = None,
     allow_live_worker: bool = False,
     on_park: ParkCallback | None = None,
+    on_start_refused: Callable[[], None] | None = None,
 ) -> None:
-    """Spawn the same shape of dispatch thread the orchestrator does."""
+    """Spawn the same shape of dispatch thread the orchestrator does.
+    ``on_start_refused`` goes to the thread
+    (:func:`runner.orchestrator._dispatch_one_safely`)."""
     # Local import to avoid a circular dependency at module-load time:
     # orchestrator imports nothing from force_dispatch, but we import
     # the orchestrator's private dispatch worker to keep the spawn /
@@ -665,6 +708,7 @@ def _spawn_dispatch_thread(
             "spawn_gate": spawn_gate,
             "allow_live_worker": allow_live_worker,
             "on_park": on_park,
+            "on_start_refused": on_start_refused,
         },
         name=f"force-dispatch-{task.id}",
         # ADR-0025: match the orchestrator's thread lifetime — daemon when

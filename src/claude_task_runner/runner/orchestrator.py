@@ -2318,6 +2318,7 @@ def _dispatch_one_safely(
     allow_live_worker: bool = False,
     on_park: ParkCallback | None = None,
     on_turned_back: Callable[[str], None] | None = None,
+    on_start_refused: Callable[[], None] | None = None,
 ) -> None:
     """Thread entrypoint — load state, plan spawn, call dispatch, log errors.
 
@@ -2354,6 +2355,10 @@ def _dispatch_one_safely(
     ``on_turned_back`` receives the task id when the pre-dispatch hook
     turns the dispatch back (:data:`runner.dispatcher.TURNED_BACK_STOP_REASONS`),
     so the supervisor can reuse the slot before its next tick (ADR-0042).
+
+    ``on_start_refused`` is called when the dispatch refused to start
+    (:class:`runner.dispatcher.StartRefused`); a forced dispatch files its
+    request again with it.
     """
     sp = state_path_for(queue_dir, task.id)
     seen: TaskState | None = None
@@ -2469,9 +2474,14 @@ def _dispatch_one_safely(
         logger.error("task %s is not dispatched: %s", task.id, exc)
         return
     except dispatcher_mod.StartRefused as exc:
-        # Another writer changed the state after it was read above; the next tick
-        # selects the task, or not, from what is on disk now.
+        # Another writer changed the state after it was read above, or its lock
+        # could not be had, or it could not be read again: nothing was written,
+        # so the next tick selects the task, or not, from what is on disk then.
+        # A forced dispatch's request, consumed when this thread was spawned, is
+        # filed again.
         logger.warning("%s", exc)
+        if on_start_refused is not None:
+            on_start_refused()
         return
     except Exception:
         logger.exception("dispatch failed for task %s", task.id)

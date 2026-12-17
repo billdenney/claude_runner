@@ -197,7 +197,11 @@ work.
   >   `StartRefused`, writes nothing, starts no worker, and the next tick
   >   decides from the state on disk. Without the lock, or when the file
   >   cannot be read, it does the same, since nothing has run yet. A file
-  >   that does not parse is replaced by the start, as before.
+  >   that does not parse is replaced by the start, as before. A forced
+  >   dispatch's request, consumed when its thread was spawned, is filed
+  >   again, in its place in the order. A pre-dispatch hook that changes
+  >   its own task's state file makes the start refuse too, and that is
+  >   intended: the start never overwrites what another writer put there.
   > - The records of an attempt that started no worker, `_record_deferral`
   >   (the hook's deferral or hold, or a worker that could not start) and
   >   `_record_pre_dispatch_failure`, read the state again under the lock

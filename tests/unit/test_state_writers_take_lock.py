@@ -780,7 +780,7 @@ def test_a_start_without_the_lock_is_refused_and_writes_nothing(
         dispatcher_mod._write_start_state(seen_state, _start_of(seen_state), sp)
     assert str(refused.value) == (
         f"task {_T}: could not lock its state ({state_lock_path(sp)} still held after "
-        "0.05s); not started, it is tried again on a later tick"
+        "0.05s); not started"
     )
     assert load_state(sp) == seen_state
     _refused(caplog)
@@ -800,8 +800,7 @@ def test_a_start_whose_state_cannot_be_read_again_is_refused(
     with pytest.raises(dispatcher_mod.StartRefused) as refused:
         dispatcher_mod._write_start_state(seen_state, _start_of(seen_state), sp)
     assert str(refused.value) == (
-        f"task {_T}: could not read its state again (failed to read {sp}: denied); "
-        "not started, it is tried again on a later tick"
+        f"task {_T}: could not read its state again (failed to read {sp}: denied); not started"
     )
     assert load_state(sp) == seen_state
 

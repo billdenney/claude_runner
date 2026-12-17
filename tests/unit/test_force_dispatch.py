@@ -272,6 +272,99 @@ class TestTickConsume:
         stop.set()
         ghost.join(timeout=2)
 
+    def test_a_request_whose_start_was_refused_is_filed_again_as_it_was(
+        self, queue_dir: Path
+    ) -> None:
+        """The request is consumed when its thread is spawned; a start refused
+        (the state changed meanwhile) must not lose the operator's force."""
+        _make_task(queue_dir, "t1")
+        asked = datetime(2026, 5, 1, 9, 0, tzinfo=UTC)
+        fd_mod.write_request(
+            queue_dir, "t1", allow_over_limit=True, allow_live_worker=True, requested_at=asked
+        )
+        in_flight: dict[str, DispatchSlot] = {}
+        with patch(
+            "claude_task_runner.runner.orchestrator.dispatcher_mod.dispatch",
+            side_effect=dispatcher_mod.StartRefused("task t1: its state changed"),
+        ):
+            n = fd_mod.tick_consume(
+                queue_dir=queue_dir,
+                settings=_make_settings(),
+                clock=RealClock(),
+                in_flight_slots=in_flight,
+            )
+            in_flight["t1"].thread.join(timeout=5)
+        assert n == 1
+        assert fd_mod.list_requests(queue_dir) == [
+            fd_mod.ForceDispatchRequest(
+                task_id="t1", requested_at=asked, allow_over_limit=True, allow_live_worker=True
+            )
+        ]
+
+    def test_a_request_is_not_filed_again_after_a_start(self, queue_dir: Path) -> None:
+        _make_task(queue_dir, "t1")
+        fd_mod.write_request(queue_dir, "t1")
+        in_flight: dict[str, DispatchSlot] = {}
+        with patch(
+            "claude_task_runner.runner.orchestrator.dispatcher_mod.dispatch",
+            side_effect=dispatcher_mod.DispatchError("the loop failed"),
+        ):
+            fd_mod.tick_consume(
+                queue_dir=queue_dir,
+                settings=_make_settings(),
+                clock=RealClock(),
+                in_flight_slots=in_flight,
+            )
+            in_flight["t1"].thread.join(timeout=5)
+        assert fd_mod.list_requests(queue_dir) == []
+
+    def test_a_request_that_cannot_be_filed_again_is_logged(
+        self,
+        queue_dir: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        req = fd_mod.ForceDispatchRequest(
+            task_id="t1", requested_at=datetime(2026, 5, 1, tzinfo=UTC)
+        )
+
+        def refuse(*_args: object, **_kwargs: object) -> Path:
+            raise PermissionError(13, "denied")
+
+        monkeypatch.setattr(fd_mod, "write_request", refuse)
+        with caplog.at_level(logging.ERROR):
+            fd_mod._refile(queue_dir, req)
+        assert [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR] == [
+            "force-dispatch t1: its start was refused and its request could not be filed "
+            "again ([Errno 13] denied); run queue force-dispatch again"
+        ]
+
+    def test_a_request_waits_while_the_slot_of_an_ended_dispatch_is_not_yet_freed(
+        self, queue_dir: Path
+    ) -> None:
+        """The thread ended (its start refused and its request filed again), and
+        the tick's reap, which runs after this, frees the slot: the request must
+        stay for the next tick, not be dropped as already in flight."""
+        _make_task(queue_dir, "t1")
+        fd_mod.write_request(queue_dir, "t1")
+        ended = threading.Thread(target=lambda: None)
+        ended.start()
+        ended.join(timeout=5)
+        in_flight = {"t1": _slot("t1", ended)}
+        with patch(
+            "claude_task_runner.runner.orchestrator.dispatcher_mod.dispatch",
+            return_value=None,
+        ) as mock_dispatch:
+            n = fd_mod.tick_consume(
+                queue_dir=queue_dir,
+                settings=_make_settings(),
+                clock=RealClock(),
+                in_flight_slots=in_flight,
+            )
+        assert n == 0
+        mock_dispatch.assert_not_called()
+        assert fd_mod.request_path(queue_dir, "t1").exists()
+
     def test_respects_max_concurrency_by_default(self, queue_dir: Path) -> None:
         _make_task(queue_dir, "t1")
         fd_mod.write_request(queue_dir, "t1", allow_over_limit=False)

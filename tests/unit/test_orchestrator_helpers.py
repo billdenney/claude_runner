@@ -1063,6 +1063,7 @@ def test_dispatch_one_safely_logs_a_refused_start_as_a_warning(
     task = _make_task(queue_dir, "t1")
     settings = _make_settings()
     refusal = "task t1: its state changed after the dispatch read it; not started"
+    refused: list[str] = []
     with (
         caplog.at_level(logging.WARNING),
         patch(
@@ -1070,10 +1071,21 @@ def test_dispatch_one_safely_logs_a_refused_start_as_a_warning(
             side_effect=dispatcher_mod.StartRefused(refusal),
         ),
     ):
-        _dispatch_one_safely(task, queue_dir, settings, RealClock(), "claude", "", None, "default")
+        _dispatch_one_safely(
+            task,
+            queue_dir,
+            settings,
+            RealClock(),
+            "claude",
+            "",
+            None,
+            "default",
+            on_start_refused=lambda: refused.append("called"),
+        )
     assert [(r.levelno, r.getMessage(), r.exc_info) for r in caplog.records] == [
         (logging.WARNING, refusal, None)
     ]
+    assert refused == ["called"]
 
 
 def test_dispatch_one_safely_logs_exceptions(queue_dir: Path) -> None:
