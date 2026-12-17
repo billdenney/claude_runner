@@ -415,6 +415,11 @@ Operators extend behavior without code changes:
   the runner builds per account: a deny-by-default `PreToolUse` guard that hands each
   shell command to the operator's `git-guard.sh`, and a copy of the skills (see the
   runbook's "Adding an `agy` account").
+- **Model tiers and data rules**: a task may ask for a tier, `[model_tiers.<name>]`,
+  whose rows each name a backend, a model and an optional effort map; routing takes the
+  earliest row an account can serve within a `backend_order` group (ADR-0046). A data
+  rule, `[data_rules.<name>]`, lists the providers that may see a task's prompt; with
+  none set (`[queue].default_data_rule`) a task may go to `anthropic` only (ADR-0047).
 - **Worktree reclamation**: `[worktree_reclaim]` sets the branch template,
   parent branch, disposable untracked paths, the hook's lock file, and the
   opt-in periodic supervisor pass (ADR-0034).

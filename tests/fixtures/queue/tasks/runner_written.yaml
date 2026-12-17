@@ -9,7 +9,11 @@ prompt: "Use the /extract-literature-model skill on the paper below.\n\n# Source
   - A long line: abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij\n"
 working_dir: /srv/queue/worktrees/042-smith_2021_examplumab
 model: claude-opus-5-5
+tier: deep
+pin_model: true
 effort: high
+data_rules:
+- licensed_pdf
 priority: high
 depends_on:
 - 041-smith_2020_examplumab

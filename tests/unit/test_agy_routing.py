@@ -21,6 +21,7 @@ from claude_task_runner.queue.schema import Task
 from claude_task_runner.runner.account_dispatch import DispatchChoice, choose_account
 from claude_task_runner.supervisor.states import AccountState, SupervisorState
 
+from ._open_data_rules import open_data_rules
 from .test_agy_guard import STUB_GUARD
 
 SINCE = datetime(2026, 12, 12, tzinfo=UTC)
@@ -55,6 +56,7 @@ def _settings(tmp_path: Path, *, order: list[str] | None = None, **agy: Any) -> 
             **agy,
         }
     }
+    open_data_rules(data)
     if order is not None:
         data["dispatch"] = {**data.get("dispatch", {}), "backend_order": order}
     return Settings.model_validate(data)

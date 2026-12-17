@@ -57,6 +57,8 @@ from claude_task_runner.runner.orchestrator import (
 )
 from claude_task_runner.supervisor.states import SupervisorSnapshot, SupervisorState
 
+from ._routing_settings import ROUTING
+
 NOT_TURNED_BACK = datetime.min.replace(tzinfo=UTC)
 """The third element of the sort key of a task the hook has not turned back."""
 
@@ -94,6 +96,7 @@ def _make_settings(*, initial: int = 1, max_c: int = 5) -> Any:
         task_caps=SimpleNamespace(),
         session=SimpleNamespace(),
         effort_levels=load_defaults()["effort_levels"],
+        **ROUTING,
         hooks=SimpleNamespace(),
         failure_classifier=None,
         dispatch=SimpleNamespace(auto_detect_paths_in_prompt=False),
