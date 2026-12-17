@@ -1,0 +1,762 @@
+"""Every write of a task's state takes the state file's lock.
+
+``queue.store.state_write_lock`` keeps one writer's read and write whole:
+no other writer's write lands between them and is then overwritten. It
+excludes only writers that take it, so each one must. For each writer
+these tests check that its read and its write both run with the lock held
+(a probe asks for the lock with no wait and must be refused), and what it
+does when the lock is held by someone else: the selector's bookkeeping
+skips the write until a later tick, the startup reconciliation and the
+dispatch's own records write all the same with an ERROR, the corrupt-state
+quarantine keeps the file for the next scan, and a queue command exits 2
+having changed nothing. The selector's writes are also made only while the
+state on disk is still the one they were decided from.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import pytest
+
+from claude_task_runner.clock import FakeClock
+from claude_task_runner.config.loader import load_defaults, resolve_accounts
+from claude_task_runner.config.schema import HookSettings, Settings, TaskCapsSettings
+from claude_task_runner.filelock import LockTimeout, flock_exclusive
+from claude_task_runner.queue import store
+from claude_task_runner.queue.schema import Task, TaskState
+from claude_task_runner.queue.store import (
+    load_state,
+    queue_runtime_dir,
+    state_lock_path,
+    state_path_for,
+    todo_dir,
+    write_state_atomic,
+)
+from claude_task_runner.runner import dispatcher as dispatcher_mod
+from claude_task_runner.runner import orchestrator as orch_mod
+from claude_task_runner.runner.holds import input_hold, released, review_hold
+from claude_task_runner.runner.hooks import HookResult
+from claude_task_runner.runner.session import ResumeStrategy, SpawnPlan
+from claude_task_runner.supervisor import reconcile as reconcile_mod
+from claude_task_runner.supervisor import reconcile_corrupt as corrupt_mod
+from claude_task_runner.supervisor.states import AccountState, SupervisorSnapshot, SupervisorState
+
+from ._concurrency_fixtures import invoke_cli
+from ._fake_backend import RecordingBackend
+
+NOW = datetime(2026, 12, 14, 12, 0, tzinfo=UTC)
+_T = "t-lock"
+SHIM = Path(__file__).parent.parent / "fixtures" / "claude_shim" / "claude"
+
+
+@pytest.fixture
+def queue_dir(tmp_path: Path) -> Path:
+    qd = tmp_path / "q"
+    qd.mkdir()
+    queue_runtime_dir(qd)
+    todo_dir(qd)
+    return qd
+
+
+@pytest.fixture
+def sp(queue_dir: Path) -> Path:
+    return state_path_for(queue_dir, _T)
+
+
+@pytest.fixture
+def held_elsewhere(sp: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """The lock held by another writer for the whole test, and waited for
+    briefly. ``flock`` belongs to the open file, so this holder excludes the
+    code under test as another process would."""
+    monkeypatch.setattr(store, "STATE_LOCK_WAIT_S", 0.05)
+    with store.state_write_lock(sp):
+        yield
+
+
+def _lock_held(sp: Path) -> bool:
+    """Whether someone holds ``sp``'s lock: a request with no wait is refused."""
+    try:
+        with flock_exclusive(state_lock_path(sp), 0.0):
+            return False
+    except LockTimeout:
+        return True
+
+
+def _spy(
+    monkeypatch: pytest.MonkeyPatch, module: ModuleType, sp: Path, *names: str
+) -> list[tuple[str, bool]]:
+    """Record, for each call of ``module``'s ``names`` on ``sp``, whether the
+    lock was held at that moment. A spy that lost the lock leaves ``False``."""
+    seen: list[tuple[str, bool]] = []
+    for name in names:
+        real: Callable[..., Any] = getattr(module, name)
+
+        def spy(*args: Any, _name: str = name, _real: Callable[..., Any] = real) -> Any:
+            if sp in args:
+                seen.append((_name, _lock_held(sp)))
+            return _real(*args)
+
+        monkeypatch.setattr(module, name, spy)
+    return seen
+
+
+def _write(sp: Path, state: TaskState) -> TaskState:
+    write_state_atomic(state, sp)
+    return state
+
+
+def _messages(caplog: pytest.LogCaptureFixture, level: int) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno == level]
+
+
+# ---------------------------------------------------------------------------
+# The selector's writes (runner.orchestrator)
+# ---------------------------------------------------------------------------
+
+
+def _with_session() -> TaskState:
+    return TaskState(
+        task_id=_T,
+        status="failed",
+        session_id="sess-1",
+        session_account="a",
+        resume_attempts=2,
+        last_finished_at=NOW - timedelta(days=1),
+    )
+
+
+def test_clearing_an_expired_session_reads_and_writes_under_the_lock(
+    queue_dir: Path, sp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write(sp, _with_session())
+    seen = _spy(monkeypatch, orch_mod, sp, "load_state", "write_state_atomic")
+    assert orch_mod._clear_session_for_fresh_dispatch(queue_dir, _T) is True
+    assert seen == [("load_state", True), ("write_state_atomic", True)]
+    assert load_state(sp).session_id is None
+
+
+def test_an_expired_session_is_not_cleared_without_the_lock(
+    queue_dir: Path, sp: Path, held_elsewhere: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    before = _write(sp, _with_session())
+    with caplog.at_level(logging.WARNING):
+        assert orch_mod._clear_session_for_fresh_dispatch(queue_dir, _T) is False
+    assert load_state(sp) == before
+    (line,) = _messages(caplog, logging.WARNING)
+    assert line.startswith(f"task {_T}: could not lock its state (")
+    assert line.endswith("); its expired session is cleared on a later tick")
+
+
+def test_an_expired_session_that_cannot_be_written_is_logged(
+    queue_dir: Path, sp: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A state that cannot be written keeps the task on its session's
+    account every tick; the WARNING is what says why."""
+    before = _write(sp, _with_session())
+
+    def refuse(_state: TaskState, _path: Path) -> None:
+        raise OSError(13, "Permission denied")
+
+    monkeypatch.setattr(orch_mod, "write_state_atomic", refuse)
+    with caplog.at_level(logging.WARNING):
+        assert orch_mod._clear_session_for_fresh_dispatch(queue_dir, _T) is False
+    assert load_state(sp) == before
+    assert _messages(caplog, logging.WARNING) == [
+        f"task {_T}: could not clear its expired session ([Errno 13] Permission denied); "
+        "it stays on its session's account"
+    ]
+
+
+def _two_accounts(tmp_path: Path) -> Settings:
+    for name in ("a", "b"):
+        (tmp_path / name).mkdir()
+    data = load_defaults()
+    data["accounts"] = [
+        {"name": "a", "config_dir": str(tmp_path / "a")},
+        {"name": "b", "config_dir": str(tmp_path / "b")},
+    ]
+    return Settings.model_validate(data)
+
+
+def _route(queue_dir: Path, settings: Settings) -> str | None:
+    """Where the task goes with its session's host, ``a``, paused."""
+    states = {
+        name: AccountState(state=SupervisorState.DISPATCHING, since=NOW, paused=name == "a")
+        for name in ("a", "b")
+    }
+    return orch_mod._route(
+        Task(id=_T, title="t", prompt="p"),
+        queue_dir=queue_dir,
+        settings=settings,
+        accounts_by_name={a.name: a for a in resolve_accounts(settings).accounts},
+        account_states=states,
+        in_flight=[],
+        broken=None,
+        now=NOW,
+        read_only=False,
+    ).account
+
+
+def test_a_session_past_its_ttl_is_cleared_and_the_task_goes_to_another_account(
+    queue_dir: Path, sp: Path, tmp_path: Path
+) -> None:
+    _write(sp, _with_session())
+    assert _route(queue_dir, _two_accounts(tmp_path)) == "b"
+    assert load_state(sp).session_id is None
+
+
+def test_a_session_that_cannot_be_cleared_keeps_the_task_off_another_account(
+    queue_dir: Path, sp: Path, tmp_path: Path, held_elsewhere: None
+) -> None:
+    """Dispatched elsewhere with the session still on record, the task would
+    resume a session that lives under the other account's config."""
+    before = _write(sp, _with_session())
+    assert _route(queue_dir, _two_accounts(tmp_path)) is None
+    assert load_state(sp) == before
+
+
+def _pending() -> TaskState:
+    return TaskState(task_id=_T, status="pending", attempts=1)
+
+
+def _operator_park() -> TaskState:
+    return TaskState(task_id=_T, status="deferred", deferred_reason="operator: wait", attempts=1)
+
+
+def test_a_gates_park_reads_and_writes_under_the_lock(
+    queue_dir: Path, sp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = _write(sp, _pending())
+    seen = _spy(monkeypatch, orch_mod, sp, "load_state", "write_state_atomic")
+    orch_mod._park_deferred(queue_dir, _T, state, "invalid effort: x")
+    assert seen == [("load_state", True), ("write_state_atomic", True)]
+    assert load_state(sp).deferred_reason == "invalid effort: x"
+
+
+def test_a_gates_park_of_a_task_with_no_state_is_written(queue_dir: Path, sp: Path) -> None:
+    orch_mod._park_deferred(queue_dir, _T, None, "invalid effort: x")
+    assert load_state(sp) == TaskState(
+        task_id=_T, status="deferred", deferred_reason="invalid effort: x"
+    )
+
+
+def test_a_gates_park_is_not_written_without_the_lock(
+    queue_dir: Path, sp: Path, held_elsewhere: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    state = _write(sp, _pending())
+    with caplog.at_level(logging.WARNING):
+        orch_mod._park_deferred(queue_dir, _T, state, "invalid effort: x")
+    assert load_state(sp) == state
+    (line,) = _messages(caplog, logging.WARNING)
+    assert line.endswith("); its park is not written this tick")
+
+
+def test_a_gates_park_leaves_a_state_written_since_it_was_read(
+    queue_dir: Path, sp: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    seen = _pending()
+    operator = _write(sp, _operator_park())
+    with caplog.at_level(logging.INFO):
+        orch_mod._park_deferred(queue_dir, _T, seen, "invalid effort: x")
+    assert load_state(sp) == operator
+    assert (
+        f"task {_T}: its state changed since it was read; its park is not written, and the "
+        "state is left as it is now" in _messages(caplog, logging.INFO)
+    )
+
+
+def _gate_park() -> TaskState:
+    return TaskState(task_id=_T, status="deferred", deferred_reason="invalid effort: x", attempts=1)
+
+
+def _is_gate_reason(reason: str | None) -> bool:
+    return reason == "invalid effort: x"
+
+
+def test_an_unpark_reads_and_writes_under_the_lock(
+    queue_dir: Path, sp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = _write(sp, _gate_park())
+    seen = _spy(monkeypatch, orch_mod, sp, "load_state", "write_state_atomic")
+    got = orch_mod._unpark(queue_dir, _T, state, _is_gate_reason)
+    assert seen == [("load_state", True), ("write_state_atomic", True)]
+    assert got == load_state(sp) == _pending()
+
+
+def test_an_unpark_without_the_lock_writes_nothing_and_returns_the_state_on_disk(
+    queue_dir: Path, sp: Path, held_elsewhere: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    state = _write(sp, _gate_park())
+    with caplog.at_level(logging.WARNING):
+        got = orch_mod._unpark(queue_dir, _T, state, _is_gate_reason)
+    assert got == load_state(sp) == state
+    (line,) = _messages(caplog, logging.WARNING)
+    assert line.endswith("); its un-park is not written this tick")
+
+
+def test_a_park_after_an_unpark_whose_write_failed_is_checked_against_the_disk(
+    queue_dir: Path, sp: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The next gate's park is decided from what the un-park returned. Had
+    it returned the un-parked state that was never written, the park would
+    find the disk changed and be dropped, with an INFO line that says so
+    wrongly."""
+    state = _write(sp, _gate_park())
+    real_write = orch_mod.write_state_atomic  # type: ignore[attr-defined]
+    calls: list[int] = []
+
+    def fail_first(new: TaskState, path: Path) -> None:
+        calls.append(1)
+        if len(calls) == 1:
+            raise OSError(28, "No space left on device")
+        real_write(new, path)
+
+    monkeypatch.setattr(orch_mod, "write_state_atomic", fail_first)
+    with caplog.at_level(logging.INFO):
+        got = orch_mod._unpark(queue_dir, _T, state, _is_gate_reason)
+        orch_mod._park_deferred(queue_dir, _T, got, "missing dependency: x")
+    assert got == state
+    assert load_state(sp).deferred_reason == "missing dependency: x"
+    assert not [m for m in _messages(caplog, logging.INFO) if "changed since it was read" in m]
+
+
+def test_an_unpark_returns_and_keeps_a_state_written_since_it_was_read(
+    queue_dir: Path, sp: Path
+) -> None:
+    seen = _gate_park()
+    operator = _write(sp, _operator_park())
+    assert orch_mod._unpark(queue_dir, _T, seen, _is_gate_reason) == operator
+    assert load_state(sp) == operator
+
+
+def _input_held() -> TaskState:
+    hold = input_hold(("/q/in.pdf",), "awaits the paper", NOW)
+    return TaskState(task_id=_T, status="deferred", hold=hold, deferred_reason="input hold: x")
+
+
+def test_a_hold_refresh_reads_and_writes_under_the_lock(
+    queue_dir: Path, sp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = _write(sp, _input_held())
+    refreshed = input_hold(("/q/in.pdf",), "awaits the paper", NOW + timedelta(hours=1))
+    seen = _spy(monkeypatch, orch_mod, sp, "load_state", "write_state_atomic")
+    orch_mod._write_hold_refresh(queue_dir, state, refreshed)
+    assert seen == [("load_state", True), ("write_state_atomic", True)]
+    assert load_state(sp).hold == refreshed
+
+
+def test_a_hold_refresh_is_not_written_without_the_lock(
+    queue_dir: Path, sp: Path, held_elsewhere: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    state = _write(sp, _input_held())
+    refreshed = input_hold(("/q/in.pdf",), "awaits the paper", NOW + timedelta(hours=1))
+    with caplog.at_level(logging.WARNING):
+        orch_mod._write_hold_refresh(queue_dir, state, refreshed)
+    assert load_state(sp) == state
+    (line,) = _messages(caplog, logging.WARNING)
+    assert line.endswith("); its input hold is not refreshed this tick")
+
+
+def test_an_input_hold_release_reads_and_writes_under_the_lock(
+    queue_dir: Path, sp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = _write(sp, _input_held())
+    seen = _spy(monkeypatch, orch_mod, sp, "load_state", "write_state_atomic")
+    got = orch_mod._release_input_hold(queue_dir, state, ["/q/in.pdf appeared"])
+    assert seen == [("load_state", True), ("write_state_atomic", True)]
+    assert got == load_state(sp) == released(state)
+
+
+def test_an_input_hold_stays_without_the_lock_until_a_later_tick(
+    queue_dir: Path, sp: Path, held_elsewhere: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    state = _write(sp, _input_held())
+    with caplog.at_level(logging.WARNING):
+        got = orch_mod._release_input_hold(queue_dir, state, ["/q/in.pdf appeared"])
+    assert got == state
+    assert load_state(sp) == state
+    (line,) = _messages(caplog, logging.WARNING)
+    assert line.endswith("); its input hold is released on a later tick")
+
+
+def _live() -> TaskState:
+    return TaskState(
+        task_id=_T,
+        status="failed",
+        attempts=1,
+        last_started_at=NOW,
+        pid=4242,
+        log_path="/q/logs/t-lock/attempt-1.stream.jsonl",
+    )
+
+
+def test_a_live_worker_park_reads_and_writes_under_the_lock(
+    queue_dir: Path, sp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = _write(sp, _live())
+    parks: list[str] = []
+    seen = _spy(monkeypatch, orch_mod, sp, "load_state", "write_state_atomic")
+    orch_mod._park_live_worker(queue_dir, state, state, "why", lambda _p, why: parks.append(why))
+    assert seen == [("load_state", True), ("write_state_atomic", True)]
+    assert load_state(sp) == dispatcher_mod.park_live_worker(state, why="why")
+    assert parks == ["why"]
+
+
+@pytest.mark.parametrize("cause", ["lock_held", "changed"])
+def test_a_live_worker_park_not_written_is_not_reported(
+    queue_dir: Path,
+    sp: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cause: str,
+) -> None:
+    """The task is still not dispatched (the caller returns either way); the
+    park is neither written nor reported, and the next tick looks again."""
+    seen = _live()
+    on_disk = _write(sp, seen if cause == "lock_held" else _operator_park())
+    parks: list[str] = []
+    if cause == "lock_held":
+        monkeypatch.setattr(store, "STATE_LOCK_WAIT_S", 0.05)
+        holder: AbstractContextManager[None] = store.state_write_lock(sp)
+    else:
+        holder = _no_lock()
+    with holder:
+        orch_mod._park_live_worker(queue_dir, seen, seen, "why", lambda _p, why: parks.append(why))
+    assert load_state(sp) == on_disk
+    assert parks == []
+
+
+class _no_lock(AbstractContextManager[None]):
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Startup reconciliation (supervisor.reconcile)
+# ---------------------------------------------------------------------------
+
+
+_SNAPSHOT = SupervisorSnapshot(state=SupervisorState.IDLE, since=NOW)
+
+
+def _orphan() -> TaskState:
+    return TaskState(task_id=_T, status="running", attempts=1, last_started_at=NOW)
+
+
+def test_reconciling_an_orphan_reads_and_writes_under_the_lock(
+    queue_dir: Path, sp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write(sp, _orphan())
+    seen = _spy(monkeypatch, reconcile_mod, sp, "load_state", "write_state_atomic")
+    _, demoted, parked = reconcile_mod.reconcile_orphans(queue_dir, _SNAPSHOT)
+    assert seen == [("load_state", True), ("write_state_atomic", True)]
+    assert (demoted, parked) == ([_T], [])
+    assert load_state(sp).status == "failed"
+
+
+def test_an_orphan_is_reconciled_without_the_lock_with_an_error(
+    queue_dir: Path, sp: Path, held_elsewhere: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    """It runs once, before any dispatch: an orphan left ``running`` would
+    hold its task until the silent-orphan reaper parked it."""
+    _write(sp, _orphan())
+    with caplog.at_level(logging.ERROR):
+        _, demoted, _ = reconcile_mod.reconcile_orphans(queue_dir, _SNAPSHOT)
+    assert demoted == [_T]
+    assert load_state(sp).status == "failed"
+    (line,) = _messages(caplog, logging.ERROR)
+    assert line.startswith(f"reconcile_orphans: could not lock {sp} (")
+    assert line.endswith("); reconciling it without the lock")
+
+
+# ---------------------------------------------------------------------------
+# The corrupt-state quarantine (supervisor.reconcile_corrupt)
+# ---------------------------------------------------------------------------
+
+_CORRUPT = f"task_id: {_T}\nstatus: completed\nruns:\n- [unterminated\n  ]: {{\n"
+
+
+@pytest.fixture(autouse=True)
+def _forget_stuck_files() -> Iterator[None]:
+    corrupt_mod._STUCK_LOGGED.clear()
+    yield
+    corrupt_mod._STUCK_LOGGED.clear()
+
+
+def test_a_corrupt_state_is_read_again_and_rebuilt_under_the_lock(
+    queue_dir: Path, sp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sp.write_text(_CORRUPT)
+    seen = _spy(monkeypatch, corrupt_mod, sp, "load_state", "write_state_atomic")
+    results = corrupt_mod.quarantine_corrupt_state_files(queue_dir, now=NOW)
+    # The first read finds it corrupt without the lock; the second, under it,
+    # decides, and the rebuilt state is written under it.
+    assert seen == [
+        ("load_state", False),
+        ("load_state", True),
+        ("write_state_atomic", True),
+    ]
+    assert [r.preserved_status for r in results] == ["completed"]
+
+
+def test_a_corrupt_state_is_kept_for_the_next_scan_without_the_lock(
+    queue_dir: Path, sp: Path, held_elsewhere: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    sp.write_text(_CORRUPT)
+    with caplog.at_level(logging.ERROR):
+        assert corrupt_mod.quarantine_corrupt_state_files(queue_dir, now=NOW) == []
+    assert sp.read_text() == _CORRUPT
+    assert not (sp.parent / corrupt_mod.CORRUPT_DIRNAME).exists()
+    (line,) = _messages(caplog, logging.ERROR)
+    assert line.startswith(f"corrupt-state quarantine: could not lock {sp} (")
+    assert line.endswith("); the file is kept and looked at again on the next scan")
+
+
+def test_a_state_written_over_a_corrupt_one_since_the_scan_read_it_is_left_alone(
+    queue_dir: Path, sp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sp.write_text(_CORRUPT)
+    good = TaskState(task_id=_T, status="running", attempts=2, last_started_at=NOW)
+    real_load = corrupt_mod.load_state  # type: ignore[attr-defined]
+
+    def load_then_rewrite(path: Path) -> TaskState:
+        try:
+            return real_load(path)
+        except Exception:
+            write_state_atomic(good, path)  # a dispatch's write, between the reads
+            raise
+
+    monkeypatch.setattr(corrupt_mod, "load_state", load_then_rewrite)
+    assert corrupt_mod.quarantine_corrupt_state_files(queue_dir, now=NOW) == []
+    assert load_state(sp) == good
+    assert not (sp.parent / corrupt_mod.CORRUPT_DIRNAME).exists()
+
+
+def _reread_fails_with(
+    monkeypatch: pytest.MonkeyPatch, sp: Path, failure: Callable[[], None]
+) -> None:
+    """The scan's first read finds ``sp`` corrupt; ``failure`` then happens
+    before the read under the lock."""
+    real_load = corrupt_mod.load_state  # type: ignore[attr-defined]
+
+    def load(path: Path) -> TaskState:
+        try:
+            return real_load(path)
+        except store.QueueSchemaError:
+            failure()
+            raise
+
+    monkeypatch.setattr(corrupt_mod, "load_state", load)
+
+
+def test_a_corrupt_state_gone_since_the_scan_read_it_is_skipped_quietly(
+    queue_dir: Path, sp: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    sp.write_text(_CORRUPT)
+    _reread_fails_with(monkeypatch, sp, sp.unlink)
+    with caplog.at_level(logging.WARNING):
+        assert corrupt_mod.quarantine_corrupt_state_files(queue_dir, now=NOW) == []
+    assert not sp.exists()
+    assert not (sp.parent / corrupt_mod.CORRUPT_DIRNAME).exists()
+    assert _messages(caplog, logging.ERROR) == []
+    assert str(sp) not in corrupt_mod._STUCK_LOGGED
+
+
+def test_a_corrupt_state_unreadable_under_the_lock_is_kept_and_logged(
+    queue_dir: Path, sp: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Not gone: what it holds cannot be looked at (it may name a running
+    worker), so it stays, and is logged as any other file kept."""
+    sp.write_text(_CORRUPT)
+    reads: list[int] = []
+    real_load = corrupt_mod.load_state  # type: ignore[attr-defined]
+
+    def load(path: Path) -> TaskState:
+        if reads:
+            raise store.QueueIOError(f"failed to read {path}: denied") from PermissionError(
+                13, "Permission denied"
+            )
+        try:
+            return real_load(path)
+        except store.QueueSchemaError:
+            reads.append(1)  # the read under the lock is refused
+            raise
+
+    monkeypatch.setattr(corrupt_mod, "load_state", load)
+    with caplog.at_level(logging.ERROR):
+        assert corrupt_mod.quarantine_corrupt_state_files(queue_dir, now=NOW) == []
+    assert sp.read_text() == _CORRUPT
+    assert not (sp.parent / corrupt_mod.CORRUPT_DIRNAME).exists()
+    assert _messages(caplog, logging.ERROR) == [
+        f"corrupt-state quarantine: could not read {sp} again (failed to read {sp}: denied); "
+        "the file is kept and looked at again on the next scan"
+    ]
+    assert corrupt_mod._STUCK_LOGGED[str(sp)][0] == ("read", "PermissionError", 13)
+
+
+# ---------------------------------------------------------------------------
+# The dispatch's own records (runner.dispatcher)
+# ---------------------------------------------------------------------------
+
+
+def test_a_dispatch_state_written_without_the_lock_is_written_with_an_error(
+    sp: Path, held_elsewhere: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Each records what happened to an attempt, which nothing else records."""
+    state = TaskState(task_id=_T, status="running", attempts=1, last_started_at=NOW)
+    with caplog.at_level(logging.ERROR):
+        dispatcher_mod._write_dispatch_state(state, sp, "its start")
+    assert load_state(sp) == state
+    (line,) = _messages(caplog, logging.ERROR)
+    assert line.startswith(f"task {_T}: could not lock its state (")
+    assert line.endswith("); recording its start without the lock")
+
+
+_PLAN = SpawnPlan(ResumeStrategy.FRESH, None, "p", [])
+
+
+def test_a_deferral_is_written_under_the_lock(
+    queue_dir: Path, sp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = _spy(monkeypatch, dispatcher_mod, sp, "write_state_atomic")
+    got = dispatcher_mod._record_deferral(
+        task=Task(id=_T, title="t", prompt="p"),
+        state=TaskState(task_id=_T),
+        plan=_PLAN,
+        queue_dir=queue_dir,
+        reason="no slot",
+        stop_reason="deferred",
+        clock=FakeClock(NOW),
+        persist_state=True,
+        cooldown_s=60.0,
+        account="a",
+    ).new_state
+    assert seen == [("write_state_atomic", True)]
+    assert load_state(sp) == got
+
+
+def test_a_pre_dispatch_failure_is_written_under_the_lock(
+    queue_dir: Path, sp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = _spy(monkeypatch, dispatcher_mod, sp, "write_state_atomic")
+    got = dispatcher_mod._record_pre_dispatch_failure(
+        task=Task(id=_T, title="t", prompt="p"),
+        state=TaskState(task_id=_T),
+        plan=_PLAN,
+        queue_dir=queue_dir,
+        hook_result=HookResult(
+            command="hook", exit_code=2, stdout="", stderr="bad", duration_s=0.0, timed_out=False
+        ),
+        clock=FakeClock(NOW),
+        persist_state=True,
+    ).new_state
+    assert seen == [("write_state_atomic", True)]
+    assert load_state(sp) == got
+
+
+def test_every_write_of_a_dispatch_is_made_under_the_lock(
+    queue_dir: Path, sp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Six for this run: its start, its worker's pid, the alive monitor's
+    first tick, the two running-state writes the stream's session and
+    heartbeat bring, and its record."""
+    seen = _spy(monkeypatch, dispatcher_mod, sp, "write_state_atomic")
+    task = Task(id=_T, title="t", prompt="p", model="claude-opus-5-5")
+    got = dispatcher_mod.dispatch(
+        task=task,
+        state=TaskState(task_id=_T),
+        plan=SpawnPlan(ResumeStrategy.FRESH, None, task.prompt, []),
+        queue_dir=queue_dir,
+        clock=FakeClock(datetime.now(UTC)),
+        settings_caps=TaskCapsSettings(
+            max_tokens_per_task=0,
+            max_duration_s_per_task=0,
+            heartbeat_silence_alert_s=7200.0,
+            heartbeat_silence_kill_s=0,
+            # No timed monitor tick within the run, so the count of writes is the run's.
+            dispatcher_alive_write_interval_s=3600.0,
+        ),
+        settings_hooks=HookSettings(
+            pre_dispatch_command="",
+            pre_dispatch_timeout_s=10,
+            post_dispatch_command="",
+            post_dispatch_timeout_s=10,
+        ),
+        claude_executable=str(SHIM),
+        account="a",
+        backend=RecordingBackend(),
+    ).new_state
+    assert got.status == "completed"
+    assert seen == [("write_state_atomic", True)] * 6
+    assert load_state(sp) == got
+
+
+# ---------------------------------------------------------------------------
+# Queue commands (cli.queue_cmd)
+# ---------------------------------------------------------------------------
+
+
+def _run(argv: list[str]) -> tuple[int, str]:
+    result = invoke_cli(argv)
+    return result.exit_code, result.stdout
+
+
+def test_restart_fresh_reads_and_writes_under_the_lock(
+    queue_dir: Path, sp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from claude_task_runner.cli import queue_cmd
+
+    _write(sp, _with_session())
+    seen = _spy(monkeypatch, queue_cmd, sp, "load_state", "write_state_atomic")
+    code, _ = _run(["queue", "restart-fresh", _T, "--queue", str(queue_dir)])
+    assert code == 0
+    assert seen == [("load_state", True), ("write_state_atomic", True)]
+    assert load_state(sp).session_id is None
+
+
+def test_release_reads_and_writes_under_the_lock(
+    queue_dir: Path, sp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from claude_task_runner.cli import queue_cmd
+
+    state = _write(sp, TaskState(task_id=_T, status="deferred", hold=review_hold("dup", NOW)))
+    seen = _spy(monkeypatch, queue_cmd, sp, "load_state", "write_state_atomic")
+    code, _ = _run(["queue", "release", _T, "--queue", str(queue_dir)])
+    assert code == 0
+    assert seen == [("load_state", True), ("write_state_atomic", True)]
+    assert load_state(sp) == released(state)
+
+
+@pytest.mark.parametrize("as_json", [False, True], ids=["text", "json"])
+@pytest.mark.parametrize("command", ["restart-fresh", "release"])
+def test_a_queue_command_exits_2_and_changes_nothing_without_the_lock(
+    queue_dir: Path, sp: Path, held_elsewhere: None, command: str, as_json: bool
+) -> None:
+    state = (
+        _with_session()
+        if command == "restart-fresh"
+        else TaskState(task_id=_T, status="deferred", hold=review_hold("dup", NOW))
+    )
+    _write(sp, state)
+    code, out = _run(
+        ["queue", command, _T, "--queue", str(queue_dir), *(["--json"] if as_json else [])]
+    )
+    assert code == 2
+    lock_message = f"{state_lock_path(sp)} still held after 0.05s"
+    expected = (
+        f"cannot lock the state of task {_T!r}: {lock_message}. Another writer (the "
+        "supervisor, or another queue command) holds it; nothing was changed. Run the "
+        "command again."
+    )
+    if as_json:
+        assert json.loads(out) == {"ok": False, "error": expected}
+    else:
+        assert " ".join(out.split()) == expected
+    assert load_state(sp) == state

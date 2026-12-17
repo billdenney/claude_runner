@@ -167,17 +167,36 @@ work.
   > skips the task until its next pass (`lock_failed`, ERROR), and the
   > startup reaper writes with an ERROR.
   >
-  > The other writers of a state file do not take the lock yet, and can
-  > still land between another's read and write:
-  > `runner.orchestrator` (`_clear_session_for_fresh_dispatch`,
-  > `_park_deferred`, `_unpark`, `_write_hold_refresh`,
-  > `_release_input_hold`, and `_park_live_worker`, which can race the
-  > per-tick reaper on a live worker), `supervisor.reconcile`
-  > (`reconcile_orphans`, `_park_unadopted`),
-  > `supervisor.reconcile_corrupt.quarantine_corrupt_state_files`,
-  > `runner.dispatcher.dispatch`'s start-of-run and pid writes,
-  > `_record_deferral` and `_record_pre_dispatch_failure`, and the CLI's
-  > `queue restart-fresh` and `queue release`.
+  > Every other write of a state file takes the lock too, through
+  > `queue.store.try_state_write_lock`, so no writer's write lands between
+  > another's read and write. Each decides what a lock it cannot have
+  > means:
+  >
+  > - The selector's bookkeeping in `runner.orchestrator` (a gate's park and
+  >   un-park, an input hold's refresh and release, the park of a task whose
+  >   worker still runs, and clearing a session past its affinity TTL) reads
+  >   the state again under the lock and writes only while it is still the
+  >   state it decided from (`_write_if_unchanged`, or the hold's own
+  >   recheck), so a change another writer made meanwhile stands. Without
+  >   the lock it writes nothing, with a WARNING, and the next tick decides
+  >   again: an input hold stays until then, and a task whose session could
+  >   not be cleared is not routed to another account with that session
+  >   still on record.
+  > - `supervisor.reconcile.reconcile_orphans` reads and writes each state
+  >   under its lock, and without it goes ahead with an ERROR: it runs once,
+  >   before any dispatch.
+  > - `supervisor.reconcile_corrupt.quarantine_corrupt_state_files` reads a
+  >   file it found unparseable again under the lock and deals with it there,
+  >   leaving a state another writer put in its place. Without the lock the
+  >   file stays for the next scan, with an ERROR.
+  > - `runner.dispatcher.dispatch`'s start-of-run and pid writes,
+  >   `_record_deferral` and `_record_pre_dispatch_failure` write from the
+  >   state the dispatch was handed, under the lock, and without it write
+  >   all the same with an ERROR (`_write_dispatch_state`): each is the only
+  >   record of what happened to the attempt.
+  > - `queue restart-fresh` and `queue release` read, check and write under
+  >   the lock, and without it exit 2 with the lock's message, having
+  >   changed nothing.
   >
   > A per-tick kill (`heartbeat_silence_kill_s`, or a stuck sleep loop)
   > signals the worker before it takes the lock to record the kill: held
