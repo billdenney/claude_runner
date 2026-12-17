@@ -171,6 +171,32 @@ class TestWhatATaskAsksFor:
         got = self._request(_tiered(tmp_path))
         assert got == Request(tier=None, asks=(Ask(DEFAULT_MODEL, "medium"),))
 
+    def test_with_no_default_tier_the_default_model_is_mapped_like_a_named_one(
+        self, tmp_path: Path
+    ) -> None:
+        settings = _tiered(tmp_path, queue={"model_as_tier": {DEFAULT_MODEL: "strong"}})
+        assert self._request(settings).tier == "strong"
+        assert self._request(settings, model=DEFAULT_MODEL).tier == "strong"
+
+    def test_the_default_tier_wins_over_the_default_model_s_mapping(self, tmp_path: Path) -> None:
+        settings = _tiered(
+            tmp_path,
+            queue={"model_as_tier": {DEFAULT_MODEL: "strong"}, "default_tier": "standard"},
+        )
+        assert self._request(settings).tier == "standard"
+
+    @pytest.mark.parametrize(
+        ("fields", "match"),
+        [
+            ({"model": ""}, "model"),
+            ({"tier": ""}, "tier"),
+            ({"data_rules": [""]}, "data_rules"),
+        ],
+    )
+    def test_an_empty_name_is_refused(self, fields: dict[str, Any], match: str) -> None:
+        with pytest.raises(ValidationError, match=match):
+            _task(**fields)
+
     def test_a_row_maps_the_effort_it_names_and_passes_the_rest(self, tmp_path: Path) -> None:
         settings = _tiered(tmp_path)
         high = self._request(settings, tier="standard", effort="high")
@@ -474,20 +500,20 @@ class TestHoldsAndChecks:
 
     def test_a_tier_no_row_of_which_is_served_is_held_naming_each_row(self, tmp_path: Path) -> None:
         tiers = {
-            "fable": {
+            "rare": {
                 "rows": [
-                    {"backend": "claude", "model": "claude-fable-5-2"},
-                    {"backend": "agy", "model": "claude-fable-5-2"},
+                    {"backend": "claude", "model": "claude-unknown-1"},
+                    {"backend": "agy", "model": "claude-unknown-1"},
                 ]
             }
         }
-        reason = hold_reason(_task(tier="fable"), _tiered(tmp_path, tiers=tiers))
+        reason = hold_reason(_task(tier="rare"), _tiered(tmp_path, tiers=tiers))
         assert reason is not None
         assert reason.startswith(
-            "no backend can serve this task: tier_unserved: no row of tier 'fable' is served: "
-            "row 1 ('claude-fable-5-2' at effort 'medium' on claude): "
+            "no backend can serve this task: tier_unserved: no row of tier 'rare' is served: "
+            "row 1 ('claude-unknown-1' at effort 'medium' on claude): "
         )
-        assert "row 2 ('claude-fable-5-2' at effort 'medium' on agy): " in reason
+        assert "row 2 ('claude-unknown-1' at effort 'medium' on agy): " in reason
 
     def test_a_row_of_a_backend_no_account_uses_is_unserved(self) -> None:
         data = load_defaults()
@@ -498,6 +524,20 @@ class TestHoldsAndChecks:
         assert refused.detail == (
             "no row of tier 'g' is served: row 1 ('gemini-4-neon' at effort 'medium' on agy): "
             "no_account_serves: no account uses the agy backend"
+        )
+
+    def test_a_row_served_on_a_pool_no_account_draws_on_is_unserved(self, tmp_path: Path) -> None:
+        settings = _tiered(
+            tmp_path, tiers={"g": {"rows": [{"backend": "agy", "model": "gemini-4-neon"}]}}
+        )
+        only_3p = [a for a in settings.accounts if a.name != "ag.gemini"]
+        settings = settings.model_copy(update={"accounts": only_3p})
+        refused = request_refusal(_task(tier="g"), settings)
+        assert refused is not None and refused.code is RefusalCode.TIER_UNSERVED
+        assert refused.detail.startswith(
+            "no row of tier 'g' is served: row 1 ('gemini-4-neon' at effort 'medium' on agy): "
+            "no_account_serves: model 'gemini-4-neon' draws on quota pool 'gemini', which no "
+            "agy account draws on"
         )
 
     def test_a_served_tier_is_admitted(self, tmp_path: Path) -> None:
@@ -575,6 +615,16 @@ class TestTheSelector:
         reason = load_state(state_path_for(queue_dir, "t1")).deferred_reason
         assert reason is not None
         assert reason.startswith("no backend can serve this task: tier_unserved: ")
+
+    def test_an_unserved_tier_is_released_once_a_row_is_served(self, queue_dir: Path) -> None:
+        _queued(queue_dir, tier="standard")
+        unserved = {"standard": {"rows": [{"backend": "agy", "model": "gemini-4-neon"}]}}
+        assert _tick(queue_dir, _claude_queue(model_tiers=unserved)) == []
+        assert load_state(state_path_for(queue_dir, "t1")).status == "deferred"
+
+        assert _tick(queue_dir, _claude_queue(model_tiers=CLAUDE_TIERS)) == ["t1"]
+        released = load_state(state_path_for(queue_dir, "t1"))
+        assert (released.status, released.deferred_reason) == ("pending", None)
 
     def test_a_rule_that_refuses_anthropic_parks_on_a_claude_queue(self, queue_dir: Path) -> None:
         _queued(queue_dir, data_rules=["confidential"])
@@ -728,4 +778,138 @@ class TestTheDefaultRuleIsNeverSilent:
         assert hold_reason(_task(data_rules=["confidential"]), settings) == (
             "no backend can serve this task: a: data rule 'confidential' on the prompt of "
             "task t does not allow provider 'anthropic' (it allows: on-premises)"
+        )
+
+
+class TestStateFilesAcrossTheUpgrade:
+    """State and run records gained fields with ADR-0046; a file from before reads as
+    before, and one written now carries a version an older runner refuses by name."""
+
+    _V2 = (
+        "schema_version: 2\n"
+        "task_id: t\n"
+        "status: failed\n"
+        "session_id: s\n"
+        "session_account: a\n"
+        "attempts: 1\n"
+        "runs:\n"
+        "- schema_version: 2\n"
+        "  attempt: 1\n"
+        "  started_at: '2026-12-01T00:00:00Z'\n"
+        "  finished_at: '2026-12-01T00:01:00Z'\n"
+        "  stop_reason: error\n"
+        "  duration_s: 60.0\n"
+        "  account: a\n"
+    )
+
+    def test_a_file_without_the_new_keys_reads_with_none_set(self, tmp_path: Path) -> None:
+        path = tmp_path / "t.yaml"
+        path.write_text(self._V2)
+        state = load_state(path)
+        assert (state.tier, state.model, state.effort) == (None, None, None)
+        assert (state.session_backend, state.session_model, state.session_effort) == (
+            None,
+            None,
+            None,
+        )
+        (run,) = state.runs
+        assert (run.tier, run.backend, run.model, run.effort) == (None, None, None, None)
+
+    def test_it_is_written_back_as_version_3_without_the_unset_keys(self, tmp_path: Path) -> None:
+        import yaml
+
+        path = tmp_path / "t.yaml"
+        path.write_text(self._V2)
+        write_state_atomic(load_state(path), path)
+        written = yaml.safe_load(path.read_text())
+        assert written["schema_version"] == 3
+        assert written["runs"][0]["schema_version"] == 3
+        new_keys = {"tier", "model", "effort", "session_backend", "session_model"}
+        assert new_keys.isdisjoint(written)
+        assert {"tier", "backend", "model", "effort"}.isdisjoint(written["runs"][0])
+
+    def test_a_file_from_a_newer_runner_is_refused_by_its_version(self, tmp_path: Path) -> None:
+        from claude_task_runner.queue.store import QueueSchemaError
+
+        path = tmp_path / "t.yaml"
+        path.write_text("schema_version: 4\ntask_id: t\n")
+        with pytest.raises(
+            QueueSchemaError, match="schema_version=4 was written by a newer runner"
+        ):
+            load_state(path)
+
+    def test_without_session_clears_every_session_field(self) -> None:
+        state = TaskState(
+            task_id="t",
+            session_id="s",
+            session_account="a",
+            session_backend="claude",
+            session_model="m",
+            session_effort="high",
+            resume_attempts=2,
+            model="m",
+        )
+        cleared = state.without_session()
+        assert [getattr(cleared, f) for f in TaskState.SESSION_FIELDS] == [None] * 5
+        assert cleared.resume_attempts == 0
+        assert cleared.model == "m"
+
+
+class TestASessionFromBeforeTheUpgrade:
+    """A session made before the runner recorded its model learns it on its first
+    resume, so a tiered task then stays on that model (ADR-0046 section 4)."""
+
+    def _finalize(self, prior: TaskState, session_id: str | None) -> TaskState:
+        from claude_task_runner.queue.schema import RunRecord
+        from claude_task_runner.runner.dispatcher import _finalize_state
+        from claude_task_runner.runner.session import ResumeStrategy, SpawnPlan
+        from claude_task_runner.runner.stream import StreamSummary
+
+        run = RunRecord(
+            attempt=2,
+            started_at=NOW,
+            finished_at=NOW,
+            stop_reason="end_turn",
+            duration_s=1.0,
+            account="a",
+            pid=4242,
+        )
+        plan = SpawnPlan(
+            strategy=ResumeStrategy.RESUME, session_id="s", prompt="go on", extra_args=[]
+        )
+        state, _ = _finalize_state(
+            prior=prior,
+            plan=plan,
+            run=run,
+            summary=StreamSummary(session_id=session_id),
+            cap_violation=None,
+        )
+        return state
+
+    def _prior(self) -> TaskState:
+        return TaskState(
+            task_id="t",
+            status="running",
+            session_id="s",
+            session_account="a",
+            backend="claude",
+            tier="standard",
+            model="claude-sonnet-5",
+            effort="high",
+        )
+
+    def test_its_first_resume_records_the_model_that_resumed_it(self) -> None:
+        state = self._finalize(self._prior(), "s")
+        assert (state.session_backend, state.session_model, state.session_effort) == (
+            "claude",
+            "claude-sonnet-5",
+            "high",
+        )
+
+    def test_a_run_that_did_not_resume_it_records_nothing(self) -> None:
+        state = self._finalize(self._prior(), None)
+        assert (state.session_backend, state.session_model, state.session_effort) == (
+            None,
+            None,
+            None,
         )
