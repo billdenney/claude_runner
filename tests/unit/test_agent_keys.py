@@ -107,3 +107,11 @@ def test_a_directory_is_not_a_key_file(tmp_path: Path) -> None:
     path.mkdir(mode=0o700)
     with pytest.raises(AgentKeyError, match="not a regular file"):
         read_key_file(path)
+
+
+def test_a_key_file_too_large_is_refused_unread(tmp_path: Path) -> None:
+    path = tmp_path / "agent.key"
+    path.write_text(new_key() + "\n" + " " * 5000)
+    path.chmod(0o600)
+    with pytest.raises(AgentKeyError, match="too large"):
+        read_key_file(path)

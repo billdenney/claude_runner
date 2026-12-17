@@ -85,8 +85,8 @@ VULTURE_ALLOWLIST: dict[tuple[str, str], str] = {
     ("supervisor/agent_api.py", "daemon_threads"): "ThreadingHTTPServer reads it per request",
     ("supervisor/agent_api.py", "protocol_version"): "BaseHTTPRequestHandler reads it",
     ("supervisor/agent_api.py", "close_connection"): "BaseHTTPRequestHandler reads it",
-    ("supervisor/agent_api.py", "do_GET"): "BaseHTTPRequestHandler dispatches GET to it",
     ("supervisor/agent_api.py", "do_POST"): "BaseHTTPRequestHandler dispatches POST to it",
+    ("supervisor/agent_api.py", "handle_error"): "socketserver calls it when a request fails",
     ("supervisor/agent_api.py", "log_message"): "overrides BaseHTTPRequestHandler's logging",
     ("supervisor/agent_api.py", "version_string"): "overrides the Server header's value",
     # --- Dead; each names what removes it or decides its fate --------------

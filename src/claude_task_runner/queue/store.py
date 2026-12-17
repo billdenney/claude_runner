@@ -419,7 +419,8 @@ def write_state_atomic(state: TaskState, path: Path) -> None:
 
 def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
     """Write ``payload`` as JSON via tempfile + ``os.replace``, as
-    :func:`write_state_atomic` writes YAML. ``path``'s parent must exist."""
+    :func:`write_state_atomic` writes YAML, then fsync the directory so the rename
+    survives a crash. ``path``'s parent must exist."""
     parent = path.parent
     if not parent.exists():
         raise QueueIOError(f"parent dir does not exist: {parent}")
@@ -436,6 +437,11 @@ def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
         os.fsync(tmp.fileno())
         tmp_path = Path(tmp.name)
     os.replace(tmp_path, path)
+    dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
 
 
 def write_task_atomic(task: Task, path: Path) -> None:

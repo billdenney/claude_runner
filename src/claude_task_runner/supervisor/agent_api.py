@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import ssl
+import sys
 import threading
 from collections.abc import Callable, Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -45,7 +46,7 @@ from claude_task_runner.agent.protocol import (
 )
 from claude_task_runner.clock import Clock
 from claude_task_runner.config.schema import AgentApiSettings, AgentEntry, Settings
-from claude_task_runner.supervisor.leases import LeaseError, LeaseTable
+from claude_task_runner.supervisor.leases import LeaseError, LeaseTable, LeaseWriteError
 
 logger = logging.getLogger(__name__)
 
@@ -118,7 +119,7 @@ class AgentApiServer:
         context.load_cert_chain(self._settings.cert_file, self._settings.key_file)
         handler = _make_handler(self._authenticate, self._routes)
         bind = (self._settings.listen, self._settings.port if port is None else port)
-        server = ThreadingHTTPServer(bind, handler, bind_and_activate=False)
+        server = _Server(bind, handler, bind_and_activate=False)
         server.daemon_threads = True
         try:
             server.allow_reuse_address = True
@@ -159,6 +160,18 @@ class AgentApiServer:
         return None
 
 
+class _Server(ThreadingHTTPServer):
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        """A client that fails the handshake or drops the connection is logged in a
+        line (:meth:`Handler.setup` names it), not with socketserver's traceback; any
+        other error is a bug and keeps its traceback."""
+        exc = sys.exc_info()[1]
+        if isinstance(exc, OSError):
+            logger.debug("agent API: connection from %s failed: %s", client_address, exc)
+            return
+        logger.exception("agent API: request from %s failed", client_address)
+
+
 def _make_handler(
     authenticate: Callable[[str | None], str | None],
     routes: dict[str, tuple[type[BaseModel], RouteWork]],
@@ -179,6 +192,7 @@ def _make_handler(
             except (OSError, ssl.SSLError) as exc:
                 logger.info("agent API: TLS handshake with %s failed: %s", self.client_address, exc)
                 conn.close()
+                # The server's handle_error ends the connection without a traceback.
                 raise
             conn.settimeout(READ_TIMEOUT_S)
             super().setup()
@@ -204,7 +218,11 @@ def _make_handler(
                 return
             model, run = route
             length = self.headers.get("Content-Length")
-            if length is None or not length.isdigit() or int(length) > MAX_BODY_BYTES:
+            if (
+                length is None
+                or not (length.isascii() and length.isdecimal())
+                or int(length) > MAX_BODY_BYTES
+            ):
                 self._error(
                     ErrorCode.BAD_REQUEST,
                     f"a body of at most {MAX_BODY_BYTES} bytes with a Content-Length",
@@ -220,17 +238,29 @@ def _make_handler(
             except LeaseError as exc:
                 self._error(exc.code, exc.detail)
                 return
+            except LeaseWriteError as exc:
+                logger.error("agent API: %s from agent %s failed: %s", name, agent, exc)
+                self._error(ErrorCode.INTERNAL, "the lease could not be recorded")
+                return
             except Exception:
                 logger.exception("agent API: %s from agent %s failed", name, agent)
-                self._send(500, ErrorReply(error=ErrorCode.REFUSED, detail="internal error"))
+                self._error(ErrorCode.INTERNAL, "internal error")
                 return
             self._send(200, reply)
 
-        def do_GET(self) -> None:
+        def _not_post(self) -> None:
             if authenticate(self.headers.get("Authorization")) is None:
                 self._error(ErrorCode.UNAUTHORIZED, "")
                 return
             self._error(ErrorCode.NOT_FOUND, "every route is POST")
+
+        def __getattr__(self, name: str) -> Callable[[], None]:
+            # BaseHTTPRequestHandler runs do_<METHOD>, and answers 501 for a method with
+            # none, before any check of the key. Every method but POST goes through the
+            # key first, as an unknown path does.
+            if name.startswith("do_"):
+                return self._not_post
+            raise AttributeError(name)
 
         def _error(self, code: ErrorCode, detail: str) -> None:
             self._send(code.http_status, ErrorReply(error=code, detail=detail))
@@ -272,6 +302,8 @@ def start_agent_api(
 
     ``None`` when it is off. The table answers which agent serves an account from the
     ``[[agents]]`` entries; ``admit`` is as :class:`supervisor.leases.LeaseTable` takes it.
+    Raises :class:`supervisor.leases.LeaseFileError`, starting nothing, when a lease
+    record cannot be read.
     """
     api = settings.agent_api
     if not api.enabled:
@@ -284,7 +316,7 @@ def start_agent_api(
     table = LeaseTable(api, settings.agents, account_agent, clock, queue_dir=queue_dir, admit=admit)
     loaded = table.load()
     if loaded:
-        logger.info("reloaded %d lease(s) with a fresh TTL: %s", len(loaded), ", ".join(loaded))
+        logger.info("reloaded %d lease(s): %s", len(loaded), ", ".join(loaded))
     server = AgentApiServer(api, settings.agents, table)
     server.start()
     return table, server
