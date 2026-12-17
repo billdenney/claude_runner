@@ -1512,8 +1512,8 @@ def test_a_backend_s_workspace_replaces_the_working_dir_for_the_attempt(
     reset_shim_env: None,
     adopt: bool,
 ) -> None:
-    """The hooks get the workspace as TASK_WORKING_DIR (the pre-dispatch hook makes it),
-    the worker starts in it, and the running state and the run record name it; the
+    """The hooks get the workspace as TASK_WORKING_DIR (the pre-dispatch hook makes it)
+    and the task's own working_dir as TASK_SOURCE_WORKING_DIR, the worker starts in it, and the running state and the run record name it; the
     task's own working_dir, a worktree of the operator's here, is never used."""
     task = Task(id="002-ws", title="t", prompt="p", working_dir=tmp_path / "operator-wt")
     seen = tmp_path / "seen"
@@ -1524,9 +1524,9 @@ def test_a_backend_s_workspace_replaces_the_working_dir_for_the_attempt(
         update={
             # The hooks run without a shell (``shlex.split``), so the redirections need one.
             "pre_dispatch_command": (
-                f"""sh -c 'mkdir -p "$TASK_WORKING_DIR" && echo "pre $TASK_WORKING_DIR" >> {seen}'"""
+                f"""sh -c 'mkdir -p "$TASK_WORKING_DIR" && echo "pre $TASK_WORKING_DIR $TASK_SOURCE_WORKING_DIR" >> {seen}'"""
             ),
-            "post_dispatch_command": f"""sh -c 'echo "post $TASK_WORKING_DIR" >> {seen}'""",
+            "post_dispatch_command": f"""sh -c 'echo "post $TASK_WORKING_DIR $TASK_SOURCE_WORKING_DIR" >> {seen}'""",
         }
     )
     real_write = dispatcher_mod.write_state_atomic
@@ -1555,7 +1555,8 @@ def test_a_backend_s_workspace_replaces_the_working_dir_for_the_attempt(
     )
     assert isinstance(outcome, DispatchOutcome)
 
-    assert seen.read_text().splitlines() == [f"pre {workspace}", f"post {workspace}"]
+    own = tmp_path / "operator-wt"
+    assert seen.read_text().splitlines() == [f"pre {workspace} {own}", f"post {workspace} {own}"]
     assert (tmp_path / "cwd").read_text().strip() == str(workspace)
     assert set(running) == {str(workspace)}
     [run] = load_state(state_path_for(queue_dir, task.id)).runs
@@ -1571,3 +1572,90 @@ def test_a_backend_with_no_workspace_runs_in_the_task_s_own(
     reloaded = load_state(state_path_for(queue_dir, task.id))
     assert reloaded.workspace is None
     assert [run.workspace for run in reloaded.runs] == [None]
+
+
+@pytest.mark.parametrize("adopt", [True, False], ids=["file-backed", "pipe"])
+def test_an_attempt_on_another_backend_replaces_every_field_of_the_last_one(
+    queue_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reset_shim_env: None,
+    adopt: bool,
+) -> None:
+    """The state still holds what an agy attempt in its own workspace recorded: its
+    backend, tier, model, effort, workspace and session. A fresh attempt on a claude
+    account records its own, clears what it does not have, and runs in the task's own
+    working_dir, not in the agy workspace."""
+    monkeypatch.setenv("SHIM_SESSION_ID", "sess-claude")
+    own = tmp_path / "own-wt"
+    own.mkdir()
+    task = Task(
+        id="003-move",
+        title="t",
+        prompt="p",
+        working_dir=own,
+        model="claude-opus-5-5",
+        effort="high",
+    )
+    prior = TaskState(
+        task_id=task.id,
+        backend="agy",
+        tier="strong",
+        model="gemini-4-neon",
+        effort="xhigh",
+        workspace=str(tmp_path / "agy-work" / task.id),
+        session_id="sess-agy",
+        session_account="ag.gemini",
+        session_backend="agy",
+        session_model="gemini-4-neon",
+        session_effort="xhigh",
+    )
+    write_state_atomic(prior, state_path_for(queue_dir, task.id))
+    worker = tmp_path / "worker"
+    worker.write_text(f'#!/bin/sh\npwd > "{tmp_path}/cwd"\nexec "{SHIM_PATH}" "$@"\n')
+    worker.chmod(0o755)
+    real_write = dispatcher_mod.write_state_atomic
+    running: list[tuple[object, ...]] = []
+
+    def _spy(state: TaskState, path: Path) -> None:
+        if state.status == "running":
+            running.append((state.backend, state.tier, state.model, state.effort, state.workspace))
+        real_write(state, path)
+
+    monkeypatch.setattr(dispatcher_mod, "write_state_atomic", _spy)
+
+    outcome = dispatch(
+        backend=ClaudeBackend(),
+        backend_settings=load_settings(None),
+        task=task,
+        state=prior,
+        plan=SpawnPlan(ResumeStrategy.FRESH, None, task.prompt, []),
+        queue_dir=queue_dir,
+        clock=RealClock(),
+        settings_caps=_caps(),
+        settings_hooks=_hooks(),
+        claude_executable=str(worker),
+        adopt_workers=adopt,
+        account="personal",
+    )
+    assert isinstance(outcome, DispatchOutcome)
+
+    assert set(running) == {(None, None, "claude-opus-5-5", "high", None)}
+    assert (tmp_path / "cwd").read_text().strip() == str(own)
+    reloaded = load_state(state_path_for(queue_dir, task.id))
+    assert (reloaded.backend, reloaded.tier, reloaded.workspace) == (None, None, None)
+    assert (
+        reloaded.session_id,
+        reloaded.session_account,
+        reloaded.session_backend,
+        reloaded.session_model,
+        reloaded.session_effort,
+    ) == ("sess-claude", "personal", "claude", "claude-opus-5-5", "high")
+    [run] = reloaded.runs
+    assert (run.backend, run.tier, run.model, run.effort, run.workspace) == (
+        "claude",
+        None,
+        "claude-opus-5-5",
+        "high",
+        None,
+    )
