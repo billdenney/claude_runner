@@ -31,6 +31,7 @@ from claude_task_runner.runner import force_dispatch as fd_mod
 from claude_task_runner.runner.in_flight import DispatchSlot
 
 from ._digit_limit import PAST_DIGIT_LIMIT, digit_limit_error
+from ._routing_settings import ROUTING
 
 
 @pytest.fixture
@@ -62,6 +63,7 @@ def _make_settings(*, initial: int = 1, max_c: int = 2) -> Any:
         task_caps=SimpleNamespace(),
         session=SimpleNamespace(),
         effort_levels=load_defaults()["effort_levels"],
+        **ROUTING,
         hooks=SimpleNamespace(),
         failure_classifier=None,
         backends={},
@@ -621,6 +623,7 @@ def _make_multi_account_settings(queue_dir: Path, *, max_c: int = 2) -> Any:
         task_caps=SimpleNamespace(),
         session=SimpleNamespace(),
         effort_levels=load_defaults()["effort_levels"],
+        **ROUTING,
         hooks=SimpleNamespace(),
         failure_classifier=None,
         backends={},

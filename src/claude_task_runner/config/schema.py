@@ -465,6 +465,54 @@ class QueueSettings(_StrictModel):
     add`` writes ``working_dir: null`` and operators populate the field
     manually. See ADR-0023."""
 
+    model_as_tier: dict[str, str] = Field(default_factory=dict)
+    """Read a task's ``model`` as a tier (ADR-0046 section 2, step 3): ``{
+    "claude-opus-5-5" = "strong" }`` lets every row of ``[model_tiers.strong]`` serve
+    a task that names ``claude-opus-5-5`` and does not set ``pin_model``. A model the
+    map does not name runs as written. Each tier named must be defined."""
+
+    default_tier: str | None = Field(default=None, min_length=1)
+    """The tier of a task that names neither a model nor a tier. Unset: such a task
+    runs ``claude-opus-5-5``. Must name a defined tier."""
+
+    default_data_rule: str | None = Field(default=None, min_length=1)
+    """The ``[data_rules.<name>]`` for a task that names none (ADR-0047 section 4).
+    Unset: such a task may go to ``anthropic`` only, where every task went before
+    other backends existed, so nothing reaches a new provider until a rule says it
+    may. Must name a defined rule."""
+
+
+class ModelTierRow(_StrictModel):
+    """One (backend, model, effort) that may serve a tier (ADR-0046 section 1)."""
+
+    backend: str = Field(min_length=1)
+    """The backend whose accounts serve this row: ``claude``, ``agy``."""
+    model: str = Field(min_length=1)
+    """The model id the backend is asked for, as a task would name it."""
+    effort: dict[str, str] = Field(default_factory=dict)
+    """The task's effort mapped to the effort this row runs at: ``{ high = "xhigh" }``
+    runs a task that asks for ``high`` at ``xhigh``. An effort the map does not name
+    runs as the task asks. The backend still checks the result; one it does not
+    serve is refused, never lowered."""
+
+
+class ModelTier(_StrictModel):
+    """``[model_tiers.<name>]``: the rows that may serve a task asking for the tier."""
+
+    rows: list[ModelTierRow] = Field(min_length=1)
+    """In the operator's order of preference: within a ``[dispatch].backend_order``
+    group, the earliest row an account can take now serves the task, and the
+    accounts of one row are ordered by utilisation, as without tiers."""
+
+
+class DataRule(_StrictModel):
+    """``[data_rules.<name>]``: who may receive the inputs the rule governs."""
+
+    providers: list[str] = Field(default_factory=list)
+    """The providers allowed: ``anthropic`` (the ``claude`` backend), ``google``
+    (``agy``, whatever model it serves). An account whose backend's provider is not
+    listed may not take a task the rule governs."""
+
 
 _GIT_NAME_RE = re.compile(r"^(?!-)(?!.*\.\.)(?!.*//)(?!.*/$)(?!.*\.lock$)[A-Za-z0-9._/-]+$")
 """Conservative shape for a remote or branch name passed to ``git``.
@@ -1188,6 +1236,12 @@ class Settings(_StrictModel):
     tables until the backend validates its own. ``claude`` keeps the top-level
     ``[claude]`` table; any other backend an account names must be switched on
     with ``enabled = true`` here."""
+    model_tiers: dict[str, ModelTier] = Field(default_factory=dict)
+    """``[model_tiers.<name>]``: the levels of model a task may ask for, each with
+    the rows that may serve it (ADR-0046). The runner ships none."""
+    data_rules: dict[str, DataRule] = Field(default_factory=dict)
+    """``[data_rules.<name>]``: which providers may see the inputs a rule governs
+    (ADR-0047 section 4)."""
     accounts: list[AccountSettings] = Field(default_factory=list)
     """One or more Claude accounts the supervisor may dispatch through.
 
@@ -1410,6 +1464,46 @@ class Settings(_StrictModel):
                 f"directory of {acct.linux_user!r}, where its login lives. "
                 "See docs/runbook.md, 'Adding an agy account'."
             )
+
+    @model_validator(mode="after")
+    def _validate_tiers_and_data_rules(self) -> Settings:
+        """Every tier row names a registered backend, and every tier and data rule the
+        ``[queue]`` table names is defined (ADR-0046, ADR-0047 section 4).
+
+        A tier a *task* names is checked where the settings are in hand (``queue add``,
+        the selector), since loading a task does not read them.
+        """
+        from claude_task_runner.backends.registry import backend_names
+
+        known = backend_names()
+        for tier, spec in self.model_tiers.items():
+            for i, row in enumerate(spec.rows, start=1):
+                if row.backend not in known:
+                    raise ValueError(
+                        f"[model_tiers.{tier}] row {i}: backend {row.backend!r} is not "
+                        f"registered; the backends are: {', '.join(known)}"
+                    )
+        tiers = ", ".join(sorted(self.model_tiers)) or "none"
+        for model, tier in self.queue.model_as_tier.items():
+            if tier not in self.model_tiers:
+                raise ValueError(
+                    f"[queue].model_as_tier maps {model!r} to tier {tier!r}, which no "
+                    f"[model_tiers.<name>] defines (the tiers: {tiers})"
+                )
+        default_tier = self.queue.default_tier
+        if default_tier is not None and default_tier not in self.model_tiers:
+            raise ValueError(
+                f"[queue].default_tier = {default_tier!r} names no [model_tiers.<name>] "
+                f"(the tiers: {tiers})"
+            )
+        rule = self.queue.default_data_rule
+        if rule is not None and rule not in self.data_rules:
+            rules = ", ".join(sorted(self.data_rules)) or "none"
+            raise ValueError(
+                f"[queue].default_data_rule = {rule!r} names no [data_rules.<name>] "
+                f"(the rules: {rules})"
+            )
+        return self
 
     @model_validator(mode="after")
     def _validate_the_capture_source_is_not_for_another_users_account(self) -> Settings:

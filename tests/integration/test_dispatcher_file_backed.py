@@ -30,14 +30,17 @@ from typing import Any
 
 import pytest
 
+from claude_task_runner.backends.base import ModelResolution
 from claude_task_runner.backends.claude import ClaudeBackend
+from claude_task_runner.backends.routing import Serving
+from claude_task_runner.backends.tiers import Ask
 from claude_task_runner.clock import RealClock
 from claude_task_runner.config.loader import load_settings
 from claude_task_runner.config.schema import (
     HookSettings,
     TaskCapsSettings,
 )
-from claude_task_runner.queue.schema import Task, TaskState
+from claude_task_runner.queue.schema import DEFAULT_MODEL, Task, TaskState
 from claude_task_runner.queue.store import (
     load_state,
     queue_runtime_dir,
@@ -1408,3 +1411,83 @@ def test_a_worker_silent_past_the_kill_threshold_is_stopped(
     assert run.error is not None
     assert re.fullmatch(r"duration cap exceeded: \d+ > 1", run.error), run.error
     assert reloaded.session_id == "sess-silent"
+
+
+@pytest.mark.parametrize("adopt", [True, False], ids=["file-backed", "pipe"])
+def test_a_tier_row_is_recorded_on_the_run_and_the_session(
+    queue_dir: Path,
+    task: Task,
+    fresh_plan: SpawnPlan,
+    monkeypatch: pytest.MonkeyPatch,
+    reset_shim_env: None,
+    adopt: bool,
+) -> None:
+    """ADR-0046 section 4: the running state names the tier, model and effort the
+    attempt asked for, the session records the backend, model and effort that made it,
+    and the run record names all four."""
+    monkeypatch.setenv("SHIM_SESSION_ID", "sess-tier")
+    real_write = dispatcher_mod.write_state_atomic
+    running: list[tuple[str | None, str | None, str | None]] = []
+
+    def _spy(state: TaskState, path: Path) -> None:
+        if state.status == "running":
+            running.append((state.tier, state.model, state.effort))
+        real_write(state, path)
+
+    monkeypatch.setattr(dispatcher_mod, "write_state_atomic", _spy)
+    asked = Serving(
+        tier="standard",
+        ask=Ask(model="claude-sonnet-5-5", effort="high", backend="claude", row=0),
+        resolution=ModelResolution(model="claude-sonnet-5-5", effort="high"),
+        backend="claude",
+    )
+
+    outcome = dispatch(
+        backend=ClaudeBackend(),
+        task=task,
+        state=TaskState(task_id=task.id),
+        plan=fresh_plan,
+        queue_dir=queue_dir,
+        clock=RealClock(),
+        settings_caps=_caps(),
+        settings_hooks=_hooks(),
+        claude_executable=str(SHIM_PATH),
+        adopt_workers=adopt,
+        account="personal",
+        resolution=asked.resolution,
+        asked=asked,
+    )
+    assert isinstance(outcome, DispatchOutcome)
+
+    assert set(running) == {("standard", "claude-sonnet-5-5", "high")}
+    reloaded = load_state(state_path_for(queue_dir, task.id))
+    assert (
+        reloaded.session_id,
+        reloaded.session_account,
+        reloaded.session_backend,
+        reloaded.session_model,
+        reloaded.session_effort,
+    ) == ("sess-tier", "personal", "claude", "claude-sonnet-5-5", "high")
+    [run] = reloaded.runs
+    assert (run.tier, run.backend, run.model, run.effort) == (
+        "standard",
+        "claude",
+        "claude-sonnet-5-5",
+        "high",
+    )
+
+
+def test_a_task_that_asks_for_no_model_runs_the_default_one(
+    queue_dir: Path, task: Task, fresh_plan: SpawnPlan, reset_shim_env: None
+) -> None:
+    """Without what routing served, the attempt asks for the task's own model, or the
+    default one when it names none, at its effort."""
+    outcome = _dispatch(queue_dir, task, fresh_plan, adopt=True)
+    assert isinstance(outcome, DispatchOutcome)
+    [run] = load_state(state_path_for(queue_dir, task.id)).runs
+    assert (run.tier, run.backend, run.model, run.effort) == (
+        None,
+        "claude",
+        DEFAULT_MODEL,
+        "medium",
+    )

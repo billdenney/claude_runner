@@ -23,7 +23,7 @@ from claude_task_runner.runner.dispatcher import _run_post_dispatch_hook
 _HOOKS = load_settings(None).hooks
 
 
-_AS_CLAUDE = {"backend": "claude", "account": None, "linux_user": None}
+_AS_CLAUDE = {"backend": "claude", "account": None, "linux_user": None, "model": None}
 
 
 def _task(working_dir: Path | None = None) -> Task:

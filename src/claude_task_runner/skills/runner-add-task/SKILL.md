@@ -46,7 +46,12 @@ all at once.
 4. **Model** — `AskUserQuestion` with the configured models from
    `claude-task-runner usage whoami` (or hardcoded common set if you
    can't read it: `claude-opus-5-5`, `claude-sonnet-5`,
-   `claude-haiku-4-5`). Default opus for substantive work.
+   `claude-haiku-4-5`). Default opus for substantive work. When the queue's
+   `claude_runner.toml` defines `[model_tiers.<name>]`, offer those tiers too and
+   pass the choice as `--tier <name>` instead of `--model`: any row of the tier
+   may then serve the task. `--pin-model` keeps a `--model` from being mapped to a
+   tier by `[queue].model_as_tier`. With neither, the task names no model and the
+   queue's default applies.
 
 5. **Effort** — `AskUserQuestion` with the per-model accepted set.
    Read `[effort_levels]` from the config: typically `low`, `medium`,

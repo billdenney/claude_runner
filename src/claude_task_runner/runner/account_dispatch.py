@@ -29,7 +29,10 @@ Selection rule
 3. Otherwise: filter to accounts that are dispatching-eligible
    (state in DISPATCHING / SLOWING_DOWN / IDLE, not paused, has
    capacity).
-4. All accounts are equal priority. Pick the one with the lowest
+4. Accounts that routing ranks alike are equal priority: the
+   ``[dispatch].backend_order`` group first, then the tier row an
+   account serves, the earliest first (ADR-0046 section 3). Among
+   equals, pick the one with the lowest
    ``last_5h_util_pct``. Tie-break by ``last_weekly_util_pct``, then
    account name (lexicographic, deterministic). An account whose last
    reading reported no 5-hour window (``last_5h_util_pct`` is ``None``,
@@ -120,7 +123,7 @@ def choose_account(
     affined_account: str | None = None,
     broken: Mapping[str, str] | None = None,
     serves: Callable[[ResolvedAccount], Refusal | None] | None = None,
-    rank: Callable[[ResolvedAccount], int] | None = None,
+    rank: Callable[[ResolvedAccount], tuple[int, int]] | None = None,
 ) -> DispatchChoice:
     """Pick the account ``task`` should be dispatched through.
 
@@ -129,7 +132,9 @@ def choose_account(
     account that may not is never picked, whatever its state, and a pin or an
     affinity that names one is declined with the reason. ``rank`` orders the
     accounts that may: a lower rank is tried first, and the usual order (lowest
-    five-hour utilisation, then weekly, then name) applies within a rank.
+    five-hour utilisation, then weekly, then name) applies within a rank. Routing
+    ranks by ``[dispatch].backend_order`` group, then by the tier row the account
+    serves (ADR-0046 section 3).
 
     Pure function: no I/O, no clock, deterministic per inputs.
 
@@ -283,7 +288,7 @@ def choose_account(
             )
         return DispatchChoice(account=pinned, reason=f"pinned to {pinned!r}")
 
-    candidates: list[tuple[tuple[int, tuple[int, int], int, str], str]] = []
+    candidates: list[tuple[tuple[tuple[int, int], tuple[int, int], int, str], str]] = []
     blocked_reasons = [f"{name}: takes no tasks until its error is fixed" for name in broken]
     for name, acct in accounts.items():
         if serves is not None and (why := serves(acct)) is not None:
@@ -305,7 +310,7 @@ def choose_account(
             )
             continue
         sort_key = (
-            rank(acct) if rank is not None else 0,
+            rank(acct) if rank is not None else (0, 0),
             _five_hour_rank(maybe_state.last_5h_util_pct),
             maybe_state.last_weekly_util_pct,
             name,

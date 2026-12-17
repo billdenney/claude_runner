@@ -48,6 +48,7 @@ from claude_task_runner.runner import effort_levels, readiness
 from claude_task_runner.runner import orchestrator as orchestrator_mod
 from claude_task_runner.runner.orchestrator import _dispatch_one_safely, _eligible_candidates
 
+from ._routing_settings import ROUTING
 from ._sidecar_files import write_request
 
 DEFAULT_LEVELS: dict[str, list[str]] = load_defaults()["effort_levels"]
@@ -560,6 +561,7 @@ def _settings(levels: dict[str, list[str]]) -> Any:
     """Just what ``_dispatch_one_safely`` reads before it calls dispatch."""
     return SimpleNamespace(
         effort_levels=levels,
+        **ROUTING,
         session=SimpleNamespace(),
         task_caps=SimpleNamespace(),
         hooks=SimpleNamespace(),
