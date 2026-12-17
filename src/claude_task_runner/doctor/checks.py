@@ -1637,6 +1637,31 @@ def _backends_in_use(settings: Settings) -> list[str]:
     return ordered
 
 
+def check_data_rules(settings: Settings) -> CheckResult:
+    """Every account's provider is allowed by the default data rule (ADR-0047 section 4).
+
+    WARNs naming each account whose provider ``[queue].default_data_rule`` (``anthropic``
+    only when unset) does not allow: it takes no task that names no data rule, and none
+    at all when no ``[data_rules.<name>]`` allows its provider. The remediation names the
+    keys to set.
+    """
+    from claude_task_runner.backends.routing import data_rule_notices
+
+    notices = data_rule_notices(settings)
+    if not notices:
+        return CheckResult(
+            name="data_rules",
+            status=CheckStatus.PASS,
+            detail="the default data rule allows every account's provider",
+        )
+    return CheckResult(
+        name="data_rules",
+        status=CheckStatus.WARN,
+        detail=f"{len(notices)} provider(s) the default data rule does not allow",
+        remediation="\n".join(notices),
+    )
+
+
 def check_backends(settings: Settings) -> CheckResult:
     """Every backend an account uses loads, and the built-ins are registered (ADR-0045).
 
@@ -1733,6 +1758,7 @@ def all_checks(
     checks: list[Callable[[], CheckResult]] = [
         *_backend_checks(settings),
         lambda: check_accounts(settings),
+        lambda: check_data_rules(settings),
         lambda: check_legacy_claude_config_dir(settings),
         lambda: check_account_policies(settings),
         lambda: check_dispatch_pct_legacy(settings, queue_dir),

@@ -8,6 +8,7 @@ code with the supervisor's account states.
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,7 @@ from claude_task_runner.backends.routing import (
     SessionRun,
     account_filters,
     account_serving,
+    data_rule_notices,
     describe_request_refusal,
     hold_reason,
     is_plain,
@@ -32,9 +34,10 @@ from claude_task_runner.backends.tiers import (
     data_rule_refusal,
     resolve_request,
 )
-from claude_task_runner.clock import RealClock
+from claude_task_runner.clock import FakeClock, RealClock
 from claude_task_runner.config.loader import load_defaults, resolve_accounts
 from claude_task_runner.config.schema import Settings
+from claude_task_runner.doctor.checks import CheckStatus, check_data_rules
 from claude_task_runner.queue.schema import DEFAULT_MODEL, Task, TaskState
 from claude_task_runner.queue.store import (
     load_state,
@@ -48,8 +51,11 @@ from claude_task_runner.queue.store import (
 from claude_task_runner.runner import dispatcher as dispatcher_mod
 from claude_task_runner.runner import orchestrator as orch_mod
 from claude_task_runner.runner.account_dispatch import DispatchChoice, choose_account
+from claude_task_runner.supervisor.daemon import start_daemon
 from claude_task_runner.supervisor.states import AccountState, SupervisorState
+from claude_task_runner.usage.source import FakeUsageSource
 
+from .test_account_pause import T0, _reading
 from .test_agy_routing import _settings as _agy_settings
 from .test_agy_routing import _state
 
@@ -575,7 +581,7 @@ class TestTheSelector:
         settings = _claude_queue(data_rules={"confidential": {"providers": ["on-premises"]}})
         assert _tick(queue_dir, settings) == []
         assert load_state(state_path_for(queue_dir, "t1")).deferred_reason == (
-            "no backend can serve this task: data rule 'confidential' on the prompt of task t1 "
+            "no backend can serve this task: a: data rule 'confidential' on the prompt of task t1 "
             "does not allow provider 'anthropic' (it allows: on-premises)"
         )
 
@@ -648,3 +654,78 @@ class TestTheSpawnUsesTheRow:
     ) -> None:
         asked = self._asked(queue_dir, monkeypatch, _queued(queue_dir))
         assert (asked.tier, asked.ask.model, asked.backend) == (None, DEFAULT_MODEL, "claude")
+
+
+class TestTheDefaultRuleIsNeverSilent:
+    """An account its provider's default keeps from tasks is reported by the doctor,
+    at supervisor start, and in the hold that names it."""
+
+    def test_with_no_default_every_agy_account_is_named_with_the_keys(self, tmp_path: Path) -> None:
+        settings = _tiered(tmp_path, rules={}, queue={"default_data_rule": None})
+        assert data_rule_notices(settings) == [
+            "account(s) ag.3p, ag.gemini (provider google) get no task at all, since no "
+            "[data_rules.<name>] allows it: [queue].default_data_rule is unset, so a task "
+            "with no data rule may go to anthropic only. To let them take tasks, add a "
+            "[data_rules.<name>] whose providers include 'google' and set "
+            '[queue].default_data_rule = "<name>"'
+        ]
+
+    def test_a_rule_that_allows_the_provider_is_named(self, tmp_path: Path) -> None:
+        settings = _tiered(tmp_path, queue={"default_data_rule": None})
+        [notice] = data_rule_notices(settings)
+        assert notice.startswith(
+            "account(s) ag.3p, ag.gemini (provider google) get only a task that names a data "
+            "rule allowing it (everywhere): [queue].default_data_rule is unset"
+        )
+
+    def test_a_default_that_allows_every_provider_has_nothing_to_say(self, tmp_path: Path) -> None:
+        settings = _tiered(tmp_path)
+        assert data_rule_notices(settings) == []
+        assert check_data_rules(settings).status is CheckStatus.PASS
+
+    def test_a_default_rule_that_leaves_a_provider_out_is_named(self, tmp_path: Path) -> None:
+        settings = _tiered(
+            tmp_path,
+            rules={"anthropic_only": {"providers": ["anthropic"]}},
+            queue={"default_data_rule": "anthropic_only"},
+        )
+        [notice] = data_rule_notices(settings)
+        assert "[queue].default_data_rule = 'anthropic_only' does not allow it" in notice
+
+    def test_the_doctor_warns_with_the_notice(self, tmp_path: Path) -> None:
+        settings = _tiered(tmp_path, rules={}, queue={"default_data_rule": None})
+        got = check_data_rules(settings)
+        assert (got.name, got.status) == ("data_rules", CheckStatus.WARN)
+        assert got.remediation == data_rule_notices(settings)[0]
+
+    def test_the_supervisor_logs_it_at_start(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        private_global_lock: Path,
+    ) -> None:
+        settings = _tiered(tmp_path, rules={}, queue={"default_data_rule": None})
+        qd = tmp_path / "q"
+        qd.mkdir()
+        queue_runtime_dir(qd)
+        todo_dir(qd)
+        with caplog.at_level(logging.WARNING, logger="claude_task_runner.supervisor.daemon"):
+            start_daemon(
+                queue_dir=qd,
+                settings=settings,
+                source=FakeUsageSource([_reading(T0)]),
+                pending_count_fn=lambda: 0,
+                in_flight_count_fn=lambda: 0,
+                clock=FakeClock(NOW),
+                install_signal_handlers=False,
+                max_ticks=0,
+            )
+        assert f"data rules: {data_rule_notices(settings)[0]}" in caplog.messages
+
+    def test_a_lone_account_a_rule_refuses_is_named_in_the_hold(self) -> None:
+        settings = _claude_queue(data_rules={"confidential": {"providers": ["on-premises"]}})
+        assert hold_reason(_task(data_rules=["confidential"]), settings) == (
+            "no backend can serve this task: a: data rule 'confidential' on the prompt of "
+            "task t does not allow provider 'anthropic' (it allows: on-premises)"
+        )

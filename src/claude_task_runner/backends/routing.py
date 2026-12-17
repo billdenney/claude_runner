@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, NamedTuple
 from claude_task_runner.backends.base import Backend, ModelResolution, Refusal, RefusalCode
 from claude_task_runner.backends.registry import BackendLoadError, backend_enabled, load_backend
 from claude_task_runner.backends.tiers import (
+    DEFAULT_PROVIDERS,
     Ask,
     data_rule_refusal,
     resolve_request,
@@ -455,6 +456,10 @@ def hold_reason(
         if why is None:
             return None
         refusals.append((name, why))
+    if len(refusals) == 1 and refusals[0][1].code is RefusalCode.DATA_RULE_REFUSED:
+        # The account a data rule keeps the task from is named, as several are by combine().
+        name, why = refusals[0]
+        return effort_levels_mod.NO_BACKEND_HOLD_PREFIX + f"{name}: {why.detail}"
     return effort_levels_mod.NO_BACKEND_HOLD_PREFIX + combine(refusals).detail
 
 
@@ -520,3 +525,46 @@ def account_filters(
         return (backend_rank(settings, account), row)
 
     return serves, rank
+
+
+def data_rule_notices(settings: Settings) -> list[str]:
+    """For each provider that the default data rule does not allow, a line naming the
+    accounts of that provider, saying they take no task that names no data rule, and
+    naming the settings that would let them (ADR-0047 section 4).
+
+    The default is ``[queue].default_data_rule``, or ``anthropic`` only when it is unset.
+    A provider that no ``[data_rules.<name>]`` allows takes no task at all. Empty when the
+    default allows every configured account's provider. A backend that does not load is
+    reported by the doctor's ``backends`` check and left out here.
+    """
+    by_provider: dict[str, list[str]] = {}
+    for account in settings.accounts:
+        try:
+            provider = usable_backend(settings, account.backend).data_egress
+        except BackendLoadError:
+            continue
+        by_provider.setdefault(provider, []).append(account.name)
+    default = getattr(settings.queue, "default_data_rule", None)
+    rules = getattr(settings, "data_rules", {})
+    if default is None:
+        allowed = set(DEFAULT_PROVIDERS)
+        why = "[queue].default_data_rule is unset, so a task with no data rule may go to anthropic only"
+    else:
+        allowed = set(rules[default].providers) if default in rules else set()
+        why = f"[queue].default_data_rule = {default!r} does not allow it"
+    notices: list[str] = []
+    for provider, names in sorted(by_provider.items()):
+        if provider in allowed:
+            continue
+        others = sorted(n for n, r in rules.items() if provider in r.providers)
+        reach = (
+            f"only a task that names a data rule allowing it ({', '.join(others)})"
+            if others
+            else "no task at all, since no [data_rules.<name>] allows it"
+        )
+        notices.append(
+            f"account(s) {', '.join(names)} (provider {provider}) get {reach}: {why}. To let "
+            f"them take tasks, add a [data_rules.<name>] whose providers include "
+            f'{provider!r} and set [queue].default_data_rule = "<name>"'
+        )
+    return notices

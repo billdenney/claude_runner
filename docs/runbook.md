@@ -864,6 +864,19 @@ supervisor after editing `claude_runner.toml`):
 | `tier_unserved` | No row of the tier names a backend of a configured account that serves the row's model and effort on one of its pools; each row's reason is named. | Add an account or a row, or fix the row. |
 | `data_rule_refused` | No account's provider is allowed by every rule on the task, or a rule it names is not defined. | Define the rule, or add an account of an allowed provider. |
 
+**An account no default reaches.** With no `[queue].default_data_rule` a task may go to
+`anthropic` only, so every `agy` account takes no task that names no data rule. The
+doctor's `data_rules` check warns naming each such account, and the supervisor logs the
+same at start. To let `agy` take the queue's tasks:
+
+```toml
+[data_rules.cloud]
+providers = ["anthropic", "google"]
+
+[queue]
+default_data_rule = "cloud"
+```
+
 `queue add` refuses the first two and an undefined rule. `[queue].model_as_tier`,
 `default_tier` and `default_data_rule` must name defined tiers and rules, or the settings
 do not load.
