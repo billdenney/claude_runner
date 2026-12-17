@@ -12,6 +12,7 @@ import contextlib
 import socket
 import ssl
 import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -44,6 +45,7 @@ from claude_task_runner.agent.protocol import (
 )
 from claude_task_runner.clock import RealClock
 from claude_task_runner.config.schema import AgentApiSettings, AgentEntry, Settings
+from claude_task_runner.queue.store import state_path_for, state_write_lock
 from claude_task_runner.supervisor.agent_api import AgentApiServer, start_agent_api
 from claude_task_runner.supervisor.leases import (
     EventKind,
@@ -420,3 +422,94 @@ def test_a_failed_handshake_prints_no_traceback(
     client = _client(server)
     _hello(client)  # the server goes on, and has finished with the plain connection
     assert "Traceback" not in capfd.readouterr().err
+
+
+def test_a_content_length_too_long_to_be_a_size_is_refused(server: AgentApiServer) -> None:
+    answer = _raw(
+        server,
+        f"POST /v1/hello HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {KEY}\r\n"
+        f"Content-Length: {'9' * 5000}\r\n\r\n".encode(),
+    )
+    assert answer.startswith("HTTP/1.1 400"), answer[:200]
+    assert '"error":"bad_request"' in answer
+
+
+def test_connections_past_the_cap_are_closed(
+    server: AgentApiServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each connection holds a thread; past MAX_HANDLERS at once, one is closed
+    unanswered, and a slot is free again once a connection ends."""
+    assert server._server is not None
+    monkeypatch.setattr(server._server, "_handlers", threading.BoundedSemaphore(1))
+    host, port = server.address
+    with socket.create_connection((host, port), timeout=5):
+        time.sleep(0.2)  # the first connection's thread waits in its handshake
+        with pytest.raises((ssl.SSLError, ConnectionError, OSError)):
+            _raw(server, b"POST /v1/hello HTTP/1.1\r\nContent-Length: 0\r\n\r\n")
+    time.sleep(0.2)
+    answer = _raw(server, b"POST /v1/hello HTTP/1.1\r\nContent-Length: 0\r\n\r\n")
+    assert answer.startswith("HTTP/1.1 401")
+
+
+def test_stop_ends_a_waiting_long_poll(table: LeaseTable) -> None:
+    agents = [AgentEntry(name="picasso", key_sha256=[key_digest(KEY)], accounts=["agy1"])]
+    settings = _settings().model_copy(update={"lease_poll_s": 30.0})
+    api = AgentApiServer(settings, agents, table)
+    api.start(port=0)
+    try:
+        client = _client(api)
+        _hello(client)
+        got: list[object] = []
+        poll = threading.Thread(
+            target=lambda: got.append(
+                client.call(Route.LEASE, LeaseRequest(free_slots=1), LeaseReply).grant
+            )
+        )
+        poll.start()
+        time.sleep(0.3)
+    finally:
+        started = time.monotonic()
+        api.stop()
+    poll.join(10)
+    assert got == [None]
+    assert time.monotonic() - started < 5
+
+
+def test_a_renewal_is_answered_before_it_is_written(tmp_path: Path) -> None:
+    """The renewal's write waits for the task's state lock; the agent's answer does not."""
+    (tmp_path / "state").mkdir()
+    agents = [AgentEntry(name="picasso", key_sha256=[key_digest(KEY)], accounts=["agy1"])]
+    table = LeaseTable(
+        _settings(), agents, {"agy1.3p": "picasso"}.get, RealClock(), queue_dir=tmp_path
+    )
+    api = AgentApiServer(_settings(), agents, table)
+    api.start(port=0)
+    held = threading.Event()
+    release = threading.Event()
+
+    def hold_lock() -> None:
+        with state_write_lock(state_path_for(tmp_path, "t1")):
+            held.set()
+            release.wait(10)
+
+    holder = threading.Thread(target=hold_lock)
+    try:
+        client = _client(api)
+        _hello(client)
+        table.offer(_offer())
+        grant = client.call(Route.LEASE, LeaseRequest(free_slots=1), LeaseReply).grant
+        assert grant is not None
+        holder.start()
+        assert held.wait(5)
+        started = time.monotonic()
+        reply = client.call(
+            Route.RENEW,
+            RenewRequest(leases=[RenewItem(task_id="t1", token=grant.token, worker="running")]),
+            RenewReply,
+        )
+        assert reply.leases["t1"].status is RenewStatus.OK
+        assert time.monotonic() - started < 2
+    finally:
+        release.set()
+        holder.join(10)
+        api.stop()
