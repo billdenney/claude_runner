@@ -958,3 +958,101 @@ def test_an_in_flight_poll_holds_its_slot(world: World) -> None:
     world.link.call = watching  # type: ignore[method-assign]
     world.agent.poll_once()
     assert seen == [0], "the main loop sees no free slot while a poll is out"
+
+
+def test_a_queued_grant_starts_once_when_a_hello_lists_it(world: World) -> None:
+    """The poller queued a grant, and a later poll got no answer: the next hello lists
+    the grant. It is started from the queue before the hello, so settling it neither
+    restarts it nor starts a second worker on its workspace."""
+    world.agent.tick()
+    world.offer()
+    assert world.agent.poll_once()
+    world.agent._hello_again.set()
+    world.agent.tick()
+    assert [u for u, _a, _c in world.units.started] == ["ctr-worker-t1-a1-r0"]
+    assert Route.RESTART not in world.link.calls
+    assert world.table.phase("t1") is Phase.HELD
+
+
+def test_a_push_of_a_dropped_lease_has_no_time_left(world: World) -> None:
+    jobs: list[Any] = []
+    world.agent._spawn = jobs.append  # type: ignore[assignment]
+    unit = world.started_worker()
+    world.exit(unit, 0)
+    world.agent.tick()
+    assert len(jobs) == 1, "the push waits on its thread"
+    world.sup_clock.advance(1000)  # the supervisor lets the lease expire
+    world.advance(30)
+    world.agent.tick()
+    assert Journal(world.config.journal_dir).entries() == [], "dropped as stale"
+    jobs[0]()
+    assert world.pushes.allowed == [False]
+
+
+def test_a_result_refused_for_good_is_not_sent_again(world: World) -> None:
+    unit = world.started_worker()
+    world.exit(unit, 0)
+    original = world.link.call
+
+    def refusing(route: Route, request: BaseModel, reply_model: type[Any], **kw: Any) -> Any:
+        if route is Route.RESULT:
+            world.link.calls.append(route)
+            raise AgentApiError(ErrorCode.REFUSED, "the result is already in", 409)
+        return original(route, request, reply_model, **kw)
+
+    world.link.call = refusing  # type: ignore[method-assign]
+    world.agent.tick()
+    assert Journal(world.config.journal_dir).entries() == []
+    assert world.agent.free_slots() == 1
+    sent = world.link.calls.count(Route.RESULT)
+    world.advance(2)
+    world.agent.tick()
+    assert world.link.calls.count(Route.RESULT) == sent == 1
+
+
+def test_a_worker_the_agent_stopped_before_it_went_down_is_reported(world: World) -> None:
+    """The agent stopped the worker at the supervisor's request and went down before it
+    reported the result: the agent after it reports the stop, and asks no restart (one
+    the supervisor would refuse for the stop it asked for)."""
+    world.started_worker()
+    world.table.request_stop("t1", RenewStatus.STOP, "cancelled")
+    world.advance(30)
+    world.agent.tick()
+    assert _journaled(world).stopped_by == "stop"
+    assert world.table.phase("t1") is Phase.HELD, "its result is not reported yet"
+    _restart_agent(world)
+    world.agent.tick()
+    results = [e.result for e in world.events() if e.kind is EventKind.RESULT]
+    assert len(results) == 1 and results[0] is not None
+    assert results[0].stopped_by == "stop"
+    assert Route.RESTART not in world.link.calls
+
+
+def test_the_deadline_counts_from_when_the_grant_arrived(world: World) -> None:
+    """A long poll answers when it grants: the supervisor times the lease from then,
+    so the agent's deadline does not lose the time the poll waited."""
+    world.agent.tick()
+    world.offer()
+    original = world.link.call
+
+    def waiting(route: Route, request: BaseModel, reply_model: type[Any], **kw: Any) -> Any:
+        if route is Route.LEASE:
+            world.now += 100
+        return original(route, request, reply_model, **kw)
+
+    world.link.call = waiting  # type: ignore[method-assign]
+    assert world.agent.poll_once()
+    world.agent.tick()
+    assert world.units.deadlines[-1][1] == pytest.approx(840)
+
+
+def test_a_restart_carries_the_old_workers_timer_on_to_be_stopped(world: World) -> None:
+    unit = world.started_worker()
+    old_timer = world.units.deadlines[-1][2]
+    world.exit(unit, code=None)
+    world.advance(60)
+    _restart_agent(world)
+    world.agent.tick()
+    assert world.units.started[-1][0] == "ctr-worker-t1-a1-r1"
+    assert old_timer in world.units.cleared
+    assert _journaled(world).stale_timers == ()

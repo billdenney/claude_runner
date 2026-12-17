@@ -1268,6 +1268,12 @@ class AgentApiSettings(_StrictModel):
                 f"lease_ttl_s - kill_margin_s ({self.lease_ttl_s - self.kill_margin_s:g}), "
                 "or a worker is stopped between two renewals"
             )
+        if self.lease_poll_s >= self.lease_ttl_s - self.kill_margin_s:
+            raise ValueError(
+                f"[agent_api] lease_poll_s ({self.lease_poll_s:g}) must be less than "
+                f"lease_ttl_s - kill_margin_s ({self.lease_ttl_s - self.kill_margin_s:g}): "
+                "a grant must reach its agent before its worker's deadline"
+            )
         if self.enabled and not (self.cert_file and self.key_file):
             raise ValueError("[agent_api] enabled = true needs cert_file and key_file")
         return self

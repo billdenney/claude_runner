@@ -66,14 +66,6 @@ def check_persistent(journal_dir: Path, mounts: str | None = None) -> None:
         )
 
 
-def boot_id() -> str:
-    """This boot's id, from the kernel; empty when it cannot be read."""
-    try:
-        return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
-    except OSError:
-        return ""
-
-
 def boot_clock() -> float:
     """Seconds on the clock that counts from boot and through suspend."""
     return time.clock_gettime(time.CLOCK_BOOTTIME)
@@ -155,6 +147,7 @@ class Journal:
                     raise ValueError("unknown journal version")
                 data["stale_timers"] = tuple(data.get("stale_timers", ()))
                 found.append(JournalEntry(**data))
-            except (OSError, ValueError, TypeError) as exc:
+            except (OSError, ValueError, TypeError, AttributeError) as exc:
+                # AttributeError: a JSON file that holds no object.
                 logger.error("journal file %s cannot be read (%s); it is ignored", path, exc)
         return found
