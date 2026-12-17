@@ -38,6 +38,7 @@ from rich.prompt import Confirm
 
 from claude_task_runner.cli._helpers import (
     CWD_DEFAULT_LABEL,
+    cli_console,
     literal,
     load_settings_or_exit,
     require_queue_option,
@@ -359,7 +360,7 @@ def install_skills(
     if ctx.invoked_subcommand is not None:
         return
 
-    console = Console()
+    console = cli_console()
     targets, copy_only = _targets_or_exit(console, config, queue_dir)
 
     plan: list[tuple[str, Path]] = []
@@ -454,7 +455,7 @@ def uninstall_skills(
     removes the packaged names; never touches user skills that share a
     directory.
     """
-    console = Console()
+    console = cli_console()
     targets, _copy_only = _targets_or_exit(console, config, queue_dir)
     total = len(SKILL_NAMES) * len(targets)
 
@@ -542,7 +543,7 @@ def list_installed(
     queue_dir: Path = QUEUE_OPTION,
 ) -> None:
     """Show which task-runner skills are installed."""
-    console = Console()
+    console = cli_console()
     targets, _copy_only = _targets_or_exit(console, config, queue_dir)
     unchecked = 0
     for target in targets:

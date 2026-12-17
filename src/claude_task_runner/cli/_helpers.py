@@ -93,6 +93,20 @@ def resolve_per_queue_config(config: Path | None, queue_dir: Path) -> Path | Non
     return None
 
 
+def cli_console(*, stderr: bool = False) -> Console:
+    """The console every command prints its human-readable output on.
+
+    Rich wraps a printed line at the terminal's width, and at 80 columns
+    when output is not a terminal (a pipe, a log, a test). A wrapped line
+    splits a path, task id or error message over two lines, which a
+    reader copying it, or a tool reading the output line by line, gets
+    wrong. ``soft_wrap=True`` prints each line whole and leaves wrapping
+    to the terminal. ``tests/unit/test_cli_console_gate.py`` fails on a
+    ``Console(...)`` built anywhere else in the package.
+    """
+    return Console(stderr=stderr, soft_wrap=True)
+
+
 def literal(*parts: object, style: str = "") -> Text:
     """A line for ``Console.print`` that prints exactly as given.
 

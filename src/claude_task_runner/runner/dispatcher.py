@@ -92,7 +92,6 @@ from claude_task_runner.config.schema import (
     TaskCapsSettings,
 )
 from claude_task_runner.file_mtime import file_mtime_utc
-from claude_task_runner.filelock import LockTimeout
 from claude_task_runner.once import first_time
 from claude_task_runner.queue.schema import (
     RunRecord,
@@ -104,7 +103,7 @@ from claude_task_runner.queue.sidecar import list_open_sidecars
 from claude_task_runner.queue.store import (
     load_state,
     state_path_for,
-    state_write_lock,
+    try_state_write_lock,
     write_state_atomic,
 )
 from claude_task_runner.runner import add_dirs as add_dirs_mod
@@ -2818,7 +2817,7 @@ def dispatch(
     started_at = clock.now()
     new_state = _running_state(state, started_at=started_at, pre_sha=pre_sha, backend=backend)
     if persist_state:
-        write_state_atomic(new_state, state_path_for(queue_dir, task.id))
+        _write_dispatch_state(new_state, state_path_for(queue_dir, task.id), "its start")
 
     logger.info(
         "[dispatch] task_id=%s model=%s effort=%s attempt=%d add_dirs=%s",
@@ -2952,7 +2951,9 @@ def dispatch(
                 "log_path": str(stdout_log_path) if stdout_log_path is not None else None,
             }
             new_state = new_state.model_copy(update=pid_update)
-            write_state_atomic(new_state, state_path_for(queue_dir, task.id))
+            _write_dispatch_state(
+                new_state, state_path_for(queue_dir, task.id), f"its worker pid={process.pid}"
+            )
         except Exception as exc:
             logger.error(
                 "task %s: UNTRACKED-PID — failed to persist pid=%s for reap "
@@ -3595,10 +3596,8 @@ def _write_unless_finalized(
     """
     if record is None:
         record = worker_pid is not None
-    with contextlib.ExitStack() as held:
-        try:
-            held.enter_context(state_write_lock(state_path))
-        except (LockTimeout, OSError) as exc:
+    with try_state_write_lock(state_path) as exc:
+        if exc is not None:
             if not record:
                 logger.warning(
                     "task %s: could not lock its state (%s); skipping this write",
@@ -3612,6 +3611,25 @@ def _write_unless_finalized(
                 exc,
             )
         return _recheck_and_write(state, state_path, worker_pid=worker_pid)
+
+
+def _write_dispatch_state(state: TaskState, state_path: Path, what: str) -> None:
+    """Write ``state``, which the dispatch built from the state it was
+    handed, under the state file's lock (:func:`queue.store.state_write_lock`),
+    so no other writer's read and write straddle it. These writes record
+    ``what`` happened to the attempt (its start, its worker's pid, a deferral,
+    a failure before the worker started), and nothing else records it, so a
+    refused lock writes all the same, with an ERROR naming ``what``. An error
+    from the write itself propagates as before."""
+    with try_state_write_lock(state_path) as exc:
+        if exc is not None:
+            logger.error(
+                "task %s: could not lock its state (%s); recording %s without the lock",
+                state.task_id,
+                exc,
+                what,
+            )
+        write_state_atomic(state, state_path)
 
 
 def _recheck_and_write(
@@ -4509,7 +4527,7 @@ def _record_deferral(
     )
     if persist_state:
         os.makedirs(state_path_for(queue_dir, task.id).parent, exist_ok=True)
-        write_state_atomic(new_state, state_path_for(queue_dir, task.id))
+        _write_dispatch_state(new_state, state_path_for(queue_dir, task.id), "its deferral")
     return DispatchOutcome(
         run_record=run,
         new_state=new_state,
@@ -4686,7 +4704,9 @@ def _record_pre_dispatch_failure(
     )
     if persist_state:
         os.makedirs(state_path_for(queue_dir, task.id).parent, exist_ok=True)
-        write_state_atomic(new_state, state_path_for(queue_dir, task.id))
+        _write_dispatch_state(
+            new_state, state_path_for(queue_dir, task.id), "its pre-dispatch failure"
+        )
     return DispatchOutcome(
         run_record=run,
         new_state=new_state,

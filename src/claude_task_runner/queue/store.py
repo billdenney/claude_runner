@@ -37,7 +37,7 @@ from yaml.composer import ComposerError
 from yaml.nodes import Node
 from yaml.resolver import BaseResolver
 
-from claude_task_runner.filelock import flock_exclusive
+from claude_task_runner.filelock import LockTimeout, flock_exclusive
 from claude_task_runner.once import first_time
 from claude_task_runner.queue.schema import (
     CURRENT_SCHEMA_VERSION,
@@ -507,12 +507,31 @@ def state_write_lock(state_path: Path) -> contextlib.AbstractContextManager[None
     :data:`STATE_LOCK_WAIT_S` at most (:func:`filelock.flock_exclusive`,
     which raises :class:`filelock.LockTimeout` past it, and ``OSError`` when
     the lock file cannot be opened). ``flock`` belongs to the open file, so
-    two threads of one process exclude each other as two processes do. The
-    supervisor's writers that decide from what is on record take it: the
-    dispatch's (``runner.dispatcher._write_unless_finalized``) and the
-    silent-orphan reaper's (``supervisor.reconcile_silent``).
+    two threads of one process exclude each other as two processes do, and
+    a holder that takes it a second time waits for itself. Every write of a
+    task's state takes it, through :func:`try_state_write_lock`.
     """
     return flock_exclusive(state_lock_path(state_path), STATE_LOCK_WAIT_S)
+
+
+@contextlib.contextmanager
+def try_state_write_lock(state_path: Path) -> Iterator[LockTimeout | OSError | None]:
+    """Run the block under :func:`state_write_lock` when it can be had.
+
+    Yields ``None`` while the lock is held, or the error that refused it
+    (:class:`filelock.LockTimeout`, or the ``OSError`` of opening the lock
+    file, as when the state directory is missing), and then the block runs
+    without it. Each caller decides what a refusal means for its write: skip
+    it, or make it all the same, and logs which. An error the block raises
+    passes through untouched.
+    """
+    with contextlib.ExitStack() as held:
+        try:
+            held.enter_context(state_write_lock(state_path))
+        except (LockTimeout, OSError) as exc:
+            yield exc
+        else:
+            yield None
 
 
 def task_path_for(queue_dir: Path, task_id: str) -> Path:

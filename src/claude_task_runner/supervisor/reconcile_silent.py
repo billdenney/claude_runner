@@ -182,7 +182,6 @@ healthy.
 
 from __future__ import annotations
 
-import contextlib
 import functools
 import logging
 import os
@@ -199,15 +198,14 @@ from claude_task_runner import process_signals
 from claude_task_runner.clock import Clock, TimestampOutOfRange, utc_from_timestamp
 from claude_task_runner.config.schema import TaskCapsSettings
 from claude_task_runner.file_mtime import file_mtime_utc
-from claude_task_runner.filelock import LockTimeout
 from claude_task_runner.once import first_time
 from claude_task_runner.queue.schema import TaskState
 from claude_task_runner.queue.store import (
     list_state_files,
     load_state,
     load_task,
-    state_write_lock,
     task_path_for,
+    try_state_write_lock,
     write_state_atomic,
 )
 from claude_task_runner.runner import dispatcher as dispatcher_mod
@@ -1524,10 +1522,8 @@ def _demote_if_still_running(
     fault, and a failed write into one ambiguous ``False`` (the
     pre-audit shape). ``"demoted"`` is the only outcome that wrote.
     """
-    with contextlib.ExitStack() as held:
-        try:
-            held.enter_context(state_write_lock(state_path))
-        except (LockTimeout, OSError) as exc:
+    with try_state_write_lock(state_path) as exc:
+        if exc is not None:
             logger.error(
                 "silent-orphan reaper: could not lock the state of %s (%s); %s",
                 demoted.task_id,

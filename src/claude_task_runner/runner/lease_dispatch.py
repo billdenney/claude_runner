@@ -46,7 +46,7 @@ from claude_task_runner.config.schema import (
     TaskCapsSettings,
 )
 from claude_task_runner.queue.schema import Task, TaskState
-from claude_task_runner.queue.store import state_path_for, write_state_atomic
+from claude_task_runner.queue.store import state_path_for
 from claude_task_runner.runner import dispatcher as dispatcher_mod
 from claude_task_runner.runner.dispatcher import (
     _ADOPT_PLAN,
@@ -64,6 +64,7 @@ from claude_task_runner.runner.dispatcher import (
     _running_state,
     _RunningWrites,
     _stderr_path_for_stdout_log,
+    _write_dispatch_state,
 )
 from claude_task_runner.runner.session import SpawnPlan
 from claude_task_runner.runner.stream import StreamSummary
@@ -238,7 +239,7 @@ def dispatch_by_lease(
     stdout_log, _stderr_log = _attempt_log_paths(queue_dir, task.id, running.attempts)
     running = running.model_copy(update={"log_path": str(stdout_log)})
     state_path = state_path_for(queue_dir, task.id)
-    write_state_atomic(running, state_path)
+    _write_dispatch_state(running, state_path, "its start")
 
     writes = _RunningWrites(running, state_path, account=account)
     alive_monitor = _DispatcherAliveMonitor(

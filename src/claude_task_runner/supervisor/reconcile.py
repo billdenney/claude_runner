@@ -91,6 +91,7 @@ from claude_task_runner.queue.store import (
     list_state_files,
     load_state,
     state_path_for,
+    try_state_write_lock,
     write_state_atomic,
 )
 from claude_task_runner.runner import dispatcher as dispatcher_mod
@@ -165,7 +166,12 @@ def reconcile_orphans(
        WARNING, and the daemon notifies the operator.
 
     Writes are atomic per TaskState via
-    :func:`queue.store.write_state_atomic`. The snapshot is returned
+    :func:`queue.store.write_state_atomic`, and each state's read and write
+    run under its lock (:func:`queue.store.state_write_lock`). A lock that
+    cannot be had is logged at ERROR and the state is read and written
+    without it: this pass runs once, before any dispatch, and a running
+    orphan left as it is would hold its task until the silent-orphan reaper
+    parks it. The snapshot is returned
     not persisted — the caller persists it once on the next normal
     tick or sooner.
 
@@ -189,62 +195,18 @@ def reconcile_orphans(
     orphan_ids: list[str] = []
     parked: list[ParkedWorker] = []
     for state_path in list_state_files(queue_dir):
-        try:
-            state = load_state(state_path)
-        except Exception as exc:
-            logger.warning(
-                "reconcile_orphans: skipping unparseable state file %s: %s",
-                state_path,
-                exc,
-            )
-            continue
-        if state.status != "running":
-            continue
-        if state.task_id in shielded:
-            # Adopted by this supervisor — a live worker + monitor thread
-            # own it; demoting would orphan the worker and lose the work.
-            logger.info(
-                "reconcile_orphans: task %s is adopted (live worker); not demoting",
-                state.task_id,
-            )
-            continue
-        live = dispatcher_mod.live_worker_record(state, queue_dir)
-        if live is not None:
-            if _park_unadopted(live, state_path):
-                assert live.pid is not None  # live_worker_record records a pid
-                parked.append(ParkedWorker(live.task_id, live.pid, live.log_path, _UNADOPTED))
-            continue
-        demoted = state.model_copy(
-            update={
-                "status": "failed",
-                "stop_reason": ORPHAN_STOP_REASON,
-                # Leave error=None — this isn't a real failure; the
-                # task was working fine when the supervisor died. The
-                # next dispatch via session-resume continues from where
-                # the conversation left off.
-                # The worker is gone: drop its pid and log so the state
-                # does not point at it.
-                "pid": None,
-                "log_path": None,
-            }
-        )
-        try:
-            write_state_atomic(demoted, state_path)
-        except Exception as exc:
-            logger.error(
-                "reconcile_orphans: failed to demote orphan %s at %s: %s",
-                state.task_id,
-                state_path,
-                exc,
-            )
-            continue
-        orphan_ids.append(state.task_id)
-        logger.info(
-            "reconciled orphan task %s -> failed (session_id=%s, "
-            "will resume via plan_next_spawn on next dispatch)",
-            state.task_id,
-            state.session_id,
-        )
+        with try_state_write_lock(state_path) as lock_exc:
+            if lock_exc is not None:
+                logger.error(
+                    "reconcile_orphans: could not lock %s (%s); reconciling it without the lock",
+                    state_path,
+                    lock_exc,
+                )
+            outcome = _reconcile_one(queue_dir, state_path, shielded)
+        if isinstance(outcome, ParkedWorker):
+            parked.append(outcome)
+        elif outcome is not None:
+            orphan_ids.append(outcome)
 
     # Clear the stale in-flight list. The previous supervisor's view
     # of who-was-running-where doesn't apply to this process; our
@@ -260,6 +222,70 @@ def reconcile_orphans(
         }
     )
     return new_snapshot, orphan_ids, parked
+
+
+def _reconcile_one(
+    queue_dir: Path, state_path: Path, shielded: set[str]
+) -> ParkedWorker | str | None:
+    """:func:`reconcile_orphans` for one state file: the task id when it was
+    demoted, its :class:`ParkedWorker` when it was parked with its worker
+    still running, ``None`` when it was left as it is."""
+    try:
+        state = load_state(state_path)
+    except Exception as exc:
+        logger.warning(
+            "reconcile_orphans: skipping unparseable state file %s: %s",
+            state_path,
+            exc,
+        )
+        return None
+    if state.status != "running":
+        return None
+    if state.task_id in shielded:
+        # Adopted by this supervisor — a live worker + monitor thread
+        # own it; demoting would orphan the worker and lose the work.
+        logger.info(
+            "reconcile_orphans: task %s is adopted (live worker); not demoting",
+            state.task_id,
+        )
+        return None
+    live = dispatcher_mod.live_worker_record(state, queue_dir)
+    if live is not None:
+        if not _park_unadopted(live, state_path):
+            return None
+        assert live.pid is not None  # live_worker_record records a pid
+        return ParkedWorker(live.task_id, live.pid, live.log_path, _UNADOPTED)
+    demoted = state.model_copy(
+        update={
+            "status": "failed",
+            "stop_reason": ORPHAN_STOP_REASON,
+            # Leave error=None — this isn't a real failure; the
+            # task was working fine when the supervisor died. The
+            # next dispatch via session-resume continues from where
+            # the conversation left off.
+            # The worker is gone: drop its pid and log so the state
+            # does not point at it.
+            "pid": None,
+            "log_path": None,
+        }
+    )
+    try:
+        write_state_atomic(demoted, state_path)
+    except Exception as exc:
+        logger.error(
+            "reconcile_orphans: failed to demote orphan %s at %s: %s",
+            state.task_id,
+            state_path,
+            exc,
+        )
+        return None
+    logger.info(
+        "reconciled orphan task %s -> failed (session_id=%s, "
+        "will resume via plan_next_spawn on next dispatch)",
+        state.task_id,
+        state.session_id,
+    )
+    return state.task_id
 
 
 def _is_parked(queue_dir: Path, task_id: str) -> bool:

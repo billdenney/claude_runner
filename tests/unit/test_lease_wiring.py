@@ -23,6 +23,7 @@ from claude_task_runner.config.schema import (
     TaskCapsSettings,
 )
 from claude_task_runner.filelock import LockTimeout
+from claude_task_runner.queue import store as store_mod
 from claude_task_runner.queue.schema import TaskState
 from claude_task_runner.queue.store import (
     load_state,
@@ -295,7 +296,7 @@ def test_a_record_with_no_pid_is_written_without_the_lock_it_cannot_have(
     def no_lock(_path: Path) -> Any:
         raise LockTimeout("busy")
 
-    monkeypatch.setattr(dispatcher_mod, "state_write_lock", no_lock)
+    monkeypatch.setattr(store_mod, "state_write_lock", no_lock)
     final = running.model_copy(update={"status": "completed"})
 
     _state, wrote = _write_unless_finalized(final, path, worker_pid=None, record=True)
