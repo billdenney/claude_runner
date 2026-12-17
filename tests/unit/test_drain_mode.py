@@ -77,6 +77,7 @@ def _settings(names: list[str]) -> Any:
     return SimpleNamespace(
         concurrency=SimpleNamespace(initial_concurrency=5, max_concurrency=5),
         task_caps=SimpleNamespace(),
+        agent_of=lambda _account: None,
         session=SimpleNamespace(),
         effort_levels=load_defaults()["effort_levels"],
         hooks=SimpleNamespace(),

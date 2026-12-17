@@ -1573,15 +1573,7 @@ def start_daemon(
                     # A failed reload returns the config already in force.
                     if reloaded is not settings:
                         ceiling_watch.rearm()
-                        if (reloaded.agent_api, reloaded.agents) != (
-                            settings.agent_api,
-                            settings.agents,
-                        ):
-                            logger.warning(
-                                "[agent_api] and [[agents]] changes take effect at the "
-                                "supervisor's next start; the lease API keeps the settings "
-                                "it started with"
-                            )
+                        reloaded = keep_started_agents(settings, reloaded)
                     settings = reloaded
                     reload_flag["pending"] = False
 
@@ -1895,6 +1887,20 @@ def start_daemon(
             pidfile_mod.clear_pid_file(pid_path)
 
     return handle
+
+
+def keep_started_agents(current: Settings, reloaded: Settings) -> Settings:
+    """``reloaded`` with the ``[agent_api]`` and ``[[agents]]`` of ``current``, with a
+    WARNING when they differ: the lease API and its table keep the agents they started
+    with, and dispatch must route to the same ones. A change takes effect at the
+    supervisor's next start."""
+    if (reloaded.agent_api, reloaded.agents) == (current.agent_api, current.agents):
+        return reloaded
+    logger.warning(
+        "[agent_api] and [[agents]] changes take effect at the supervisor's next start; "
+        "until then the supervisor keeps the ones it started with"
+    )
+    return reloaded.model_copy(update={"agent_api": current.agent_api, "agents": current.agents})
 
 
 def _apply_sighup_reload(

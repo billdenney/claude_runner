@@ -12,7 +12,12 @@ from typing import Any
 
 import pytest
 
-from claude_task_runner.agent.protocol import HelloRequest, RenewStatus
+from claude_task_runner.agent.protocol import (
+    HelloRequest,
+    PushRequest,
+    RenewStatus,
+    ResultRequest,
+)
 from claude_task_runner.clock import FakeClock, RealClock
 from claude_task_runner.config.loader import load_settings
 from claude_task_runner.config.schema import (
@@ -66,10 +71,10 @@ def queue_dir(tmp_path: Path) -> Path:
     return qd
 
 
-def _lease_file(queue_dir: Path, task_id: str, phase: str) -> None:
+def _lease_file(queue_dir: Path, task_id: str, phase: str, attempt: int = 1) -> None:
     path = lease_path(queue_dir, task_id)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"phase": phase}))
+    path.write_text(json.dumps({"phase": phase, "attempt": attempt}))
 
 
 # -- the silent reaper ---------------------------------------------------------------
@@ -84,14 +89,28 @@ def _caps() -> TaskCapsSettings:
     )
 
 
-@pytest.mark.parametrize(("phase", "reaped"), [("held", False), ("expired", False), ("done", True)])
+@pytest.mark.parametrize(
+    ("phase", "attempt", "reaped"),
+    [
+        ("held", 1, False),
+        ("expired", 1, False),
+        ("done", 1, False),
+        ("released", 1, True),
+        pytest.param("expired", 0, True, id="expired-of-an-earlier-attempt"),
+    ],
+)
 def test_the_silent_reaper_leaves_a_task_with_a_live_lease_alone(
-    queue_dir: Path, phase: str, reaped: bool
+    queue_dir: Path, phase: str, attempt: int, reaped: bool
 ) -> None:
     now = datetime(2026, 6, 9, 12, 0, tzinfo=UTC)
-    state = TaskState(task_id="t1", status="running", last_started_at=now - timedelta(seconds=600))
+    state = TaskState(
+        task_id="t1",
+        status="running",
+        attempts=1,
+        last_started_at=now - timedelta(seconds=600),
+    )
     write_state_atomic(state, state_path_for(queue_dir, "t1"))
-    _lease_file(queue_dir, "t1", phase)
+    _lease_file(queue_dir, "t1", phase, attempt)
 
     results = reconcile_silent_orphans(
         queue_dir, settings=_caps(), clock=FakeClock(now), worker_probe_fn=probes(WorkerProbe.DEAD)
@@ -212,6 +231,50 @@ def test_a_restart_follows_each_lease_whose_task_runs_in_its_attempt(
         stop = stops[task_id]
         assert stop is not None and stop.status is RenewStatus.STOP, task_id
         assert why in stop.detail
+
+
+def test_a_lease_whose_task_cannot_be_loaded_is_left_to_the_table(
+    queue_dir: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    _held(queue_dir, "t1", 1)  # no Task YAML, no state
+    table = _table(queue_dir)
+    table.load()
+    slots: dict[str, DispatchSlot] = {}
+
+    ids = adoption_mod.follow_held_leases(
+        queue_dir, table=table, settings=_agent_settings(), clock=RealClock(), in_flight_slots=slots
+    )
+
+    assert ids == [] and slots == {}
+    assert "its state or Task cannot be loaded" in caplog.text
+    assert table._leases["t1"].stop is None, "not stopped on a read failure"
+    assert lease_path(queue_dir, "t1").exists()
+
+
+def test_an_ended_lease_no_run_follows_is_forgotten(queue_dir: Path) -> None:
+    _task_yaml(queue_dir, "t1")
+    table = _table(queue_dir)
+    table.offer(Offer("t1", 1, ACCOUNT, "agy-user", ["agy"], {}, "/w"))
+    table.hello("picasso", HelloRequest(agent="picasso", accounts=[ACCOUNT], slots=1))
+    grant = table.take("picasso", 0)
+    assert grant is not None
+    table.result("picasso", ResultRequest(task_id="t1", token=grant.token, exit_code=0))
+    table.push("picasso", PushRequest(task_id="t1", token=grant.token, status="nothing"))
+    write_state_atomic(
+        TaskState(task_id="t1", status="completed", attempts=1), state_path_for(queue_dir, "t1")
+    )
+
+    ids = adoption_mod.follow_held_leases(
+        queue_dir,
+        table=table,
+        settings=_agent_settings(),
+        clock=RealClock(),
+        in_flight_slots={},
+    )
+
+    assert ids == []
+    assert table.phase("t1") is None
+    assert not lease_path(queue_dir, "t1").exists()
 
 
 # -- routing in the dispatch thread ---------------------------------------------------
@@ -391,4 +454,27 @@ def test_an_unreadable_lease_record_leaves_the_api_unstarted(
         is None
     )
     assert "the agent API is not started" in caplog.text
-    assert lease_is_live(queue_dir, "t1"), "the reapers leave the task alone"
+    running = TaskState(task_id="t1", status="running", attempts=1)
+    assert lease_is_live(queue_dir, running), "the reapers leave the task alone"
+
+
+def test_a_reload_keeps_the_agents_the_supervisor_started_with(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from claude_task_runner.supervisor.daemon import keep_started_agents
+
+    started = _agent_settings()
+    changed = started.model_copy(
+        update={
+            "agents": [AgentEntry(name="other", key_sha256=["1" * 64], accounts=[ACCOUNT])],
+            "agent_api": started.agent_api.model_copy(update={"enabled": True}),
+            "task_caps": started.task_caps.model_copy(update={"max_tokens_per_task": 7}),
+        }
+    )
+
+    kept = keep_started_agents(started, changed)
+
+    assert (kept.agents, kept.agent_api) == (started.agents, started.agent_api)
+    assert kept.task_caps.max_tokens_per_task == 7, "the rest of the reload applies"
+    assert "take effect at the supervisor's next start" in caplog.text
+    assert keep_started_agents(started, started) is started

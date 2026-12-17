@@ -1152,7 +1152,7 @@ def _classify_and_act(
 
     if state.status != "running":
         return None
-    if lease_is_live(queue_dir, state.task_id):
+    if lease_is_live(queue_dir, state):
         # An agent runs this worker (ADR-0048): its lease, not its silence here, says
         # whether it lives, and its dispatch thread or follower records the run.
         return None

@@ -107,6 +107,7 @@ def _multi_account_settings(queue_dir: Path) -> Any:
     return SimpleNamespace(
         concurrency=SimpleNamespace(initial_concurrency=1, max_concurrency=2),
         task_caps=SimpleNamespace(),
+        agent_of=lambda _account: None,
         session=SimpleNamespace(),
         effort_levels=load_defaults()["effort_levels"],
         hooks=SimpleNamespace(),

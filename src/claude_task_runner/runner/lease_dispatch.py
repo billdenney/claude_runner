@@ -27,13 +27,14 @@ whose lease is live alone (:func:`supervisor.leases.lease_is_live`).
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import IO
+from typing import IO, Any
 
 from claude_task_runner.agent.protocol import PushRequest, RenewStatus, ResultRequest
 from claude_task_runner.backends.base import Backend, ModelResolution
@@ -64,6 +65,7 @@ from claude_task_runner.runner.dispatcher import (
     _running_state,
     _RunningWrites,
     _stderr_path_for_stdout_log,
+    _UnstartableContext,
     _write_dispatch_state,
 )
 from claude_task_runner.runner.session import SpawnPlan
@@ -110,12 +112,17 @@ class _LeaseLines:
     attempt's stdout log as they come; a ``None`` (a tick) when none came for
     :data:`runner.dispatcher._CAP_TICK_S`."""
 
-    def __init__(self, table: LeaseTable, task_id: str, log: IO[bytes], tick_s: float) -> None:
+    def __init__(
+        self, table: LeaseTable, task_id: str, log: IO[bytes] | None, tick_s: float
+    ) -> None:
+        """``log`` is ``None`` when the stdout log could not be opened: lines are then
+        counted and dropped."""
         self._table = table
         self._task_id = task_id
         self._log = log
         self._tick_s = tick_s
         self.ending = _Ending()
+        self.dropped = 0
 
     def stream(self) -> Iterator[str | None]:
         """Lines until the worker's result is in or the lease ends."""
@@ -152,6 +159,9 @@ class _LeaseLines:
         return []
 
     def _write(self, lines: tuple[str, ...]) -> None:
+        if self._log is None:
+            self.dropped += len(lines)
+            return
         data = "".join(line + "\n" for line in lines).encode("utf-8", errors="replace")
         self._log.write(data)
         self._log.flush()
@@ -196,11 +206,40 @@ def dispatch_by_lease(
 
     Writes the running state with the attempt's stdout log and no pid, offers the
     attempt, and follows its lease to the end (see the module docstring). The task is
-    deferred, with no attempt counted, when the attempt cannot be offered (an earlier
-    lease of the task still lives or is in its regrant grace, or no agent serves the
-    account) or when no agent takes it within ``[agent_api] offer_timeout_s``.
+    deferred, with no attempt counted, when the attempt cannot be offered (the account
+    has no ``linux_user``, the task no ``working_dir``, no agent serves the account or
+    its agent has not connected, which are checked before the pre-dispatch hook runs;
+    or an earlier lease of the task still lives or is in its regrant grace) or when no
+    agent takes it within ``[agent_api] offer_timeout_s``.
+
+    The running state is written before the offer, so a supervisor that stops while the
+    attempt is on offer leaves the task ``running`` with no lease on record (an offer is
+    not recorded, and one reloaded is dropped). The reapers then recover it as an attempt
+    whose worker never started, and that attempt counts.
     """
     resolution = resolution if resolution is not None else ModelResolution(task.model, task.effort)
+    early = (
+        f"account {account} has no linux_user: an agent runs its workers as that user"
+        if not linux_user
+        else "an agent runs a worker in the task's working_dir; it has none"
+        if task.working_dir is None
+        else table.unavailable(account)
+    )
+    if early is not None:
+        return _defer_unstartable(
+            _UnstartableContext(
+                task=task,
+                state=state,
+                plan=plan,
+                queue_dir=queue_dir,
+                clock=clock,
+                persist_state=True,
+                settings_failure_classifier=settings_failure_classifier,
+                account=account,
+            ),
+            early,
+        )
+    assert linux_user is not None and task.working_dir is not None
     prepared = _prepare_attempt(
         task=task,
         state=state,
@@ -222,15 +261,6 @@ def dispatch_by_lease(
     )
     if isinstance(prepared, DispatchOutcome):
         return prepared
-    if not linux_user:
-        return _defer_unstartable(
-            prepared.unstartable,
-            f"account {account} has no linux_user: an agent runs its workers as that user",
-        )
-    if task.working_dir is None:
-        return _defer_unstartable(
-            prepared.unstartable, "an agent runs a worker in the task's working_dir; it has none"
-        )
 
     started_at = clock.now()
     running = _running_state(
@@ -347,7 +377,23 @@ def follow_lease(
         else None
     )
     if state.log_path is None or state.last_started_at is None:
-        raise ValueError(f"task {task.id}'s running state names no log or start time")
+        # Not written by dispatch_by_lease, which names both before it offers; follow
+        # from the attempt's own log path and from now rather than leave the run
+        # unrecorded.
+        derived, _stderr = _attempt_log_paths(queue_dir, task.id, state.attempts)
+        logger.error(
+            "task %s: its running state names no %s; following its lease from %s",
+            task.id,
+            "stdout log" if state.log_path is None else "start time",
+            derived if state.log_path is None else "now",
+        )
+        state = state.model_copy(
+            update={
+                "log_path": state.log_path or str(derived),
+                "last_started_at": state.last_started_at or clock.now(),
+            }
+        )
+    assert state.log_path is not None and state.last_started_at is not None
     stdout_log = Path(state.log_path)
     backlog, _end = _log_backlog(stdout_log)
     attempt = _Attempt(
@@ -394,7 +440,37 @@ def follow_lease(
         alive_monitor.stop()
 
 
-def _follow(
+_LIVE_PHASES = (Phase.HELD, Phase.RESULTED)
+
+
+def _follow(*, table: LeaseTable, attempt: _Attempt, **rest: Any) -> DispatchOutcome:
+    """Follow the lease and record the run (:func:`_follow_attempt`). Whatever goes
+    wrong, the lease is not left behind: on a failure its agent is asked to stop the
+    worker, the lease is waited out (its TTL bounds the wait), and the failure is raised
+    for the dispatch thread to log; an ended lease is forgotten either way, so the
+    reapers can recover a run that was not recorded."""
+    task_id = attempt.task.id
+    try:
+        return _follow_attempt(table=table, attempt=attempt, **rest)
+    except Exception as exc:
+        logger.error("task %s: following its lease failed (%s); stopping its worker", task_id, exc)
+        table.request_stop(task_id, RenewStatus.STOP, f"the supervisor's follower failed: {exc}")
+        _wait_out(table, task_id)
+        raise
+    finally:
+        table.forget(task_id)
+
+
+def _wait_out(table: LeaseTable, task_id: str) -> None:
+    """Wait for ``task_id``'s lease to leave its live phases, its events discarded."""
+    try:
+        while table.phase(task_id) in _LIVE_PHASES:
+            table.next_event(task_id, dispatcher_mod._CAP_TICK_S)
+    except Exception:
+        logger.exception("task %s: waiting out its lease failed", task_id)
+
+
+def _follow_attempt(
     *,
     table: LeaseTable,
     attempt: _Attempt,
@@ -420,25 +496,38 @@ def _follow(
         detail = "a cap was reached" if violation is None else f"the {violation.which} cap"
         table.request_stop(task.id, RenewStatus.CAP_REACHED, detail)
 
-    with open(attempt.stdout_log, "ab") as log:
+    loop_error: Exception | None = None
+    try:
+        log: IO[bytes] | None = open(attempt.stdout_log, "ab")  # noqa: SIM115
+    except OSError as exc:
+        logger.error(
+            "task %s: its stdout log %s cannot be opened (%s); stopping its worker",
+            task.id,
+            attempt.stdout_log,
+            exc,
+        )
+        loop_error = exc
+        log = None
+        table.request_stop(task.id, RenewStatus.STOP, f"its stdout log cannot be opened: {exc}")
+    with log if log is not None else contextlib.nullcontext():
         lines = _LeaseLines(table, task.id, log, dispatcher_mod._CAP_TICK_S)
         lines.ending.ended = ended
-        loop_error: Exception | None = None
         try:
-            _dispatch_loop(
-                lines=lines.stream(),
-                terminate=_stop_for_cap,
-                settings_caps=settings_caps,
-                clock=clock,
-                task=task,
-                started_at=attempt.started_at,
-                heartbeat_persist_fn=writes.heartbeat,
-                summary=StreamSummary(),
-                cap_kill=cap_kill,
-                session_persist_fn=writes.session,
-                backlog=backlog,
-                parse=backend.parse_lines,
-            )
+            if log is not None:
+                _dispatch_loop(
+                    lines=lines.stream(),
+                    terminate=_stop_for_cap,
+                    settings_caps=settings_caps,
+                    clock=clock,
+                    task=task,
+                    started_at=attempt.started_at,
+                    heartbeat_persist_fn=writes.heartbeat,
+                    summary=StreamSummary(),
+                    cap_kill=cap_kill,
+                    session_persist_fn=writes.session,
+                    backlog=backlog,
+                    parse=backend.parse_lines,
+                )
         except Exception as exc:
             # The agent runs the worker, so nothing here can leave it unwatched: ask the
             # agent to stop it, and record the run when the lease ends.
@@ -450,6 +539,12 @@ def _follow(
         lines.drain()
     alive_monitor.worker_exited()
     ending = lines.ending
+    if lines.dropped:
+        logger.error(
+            "task %s: %d worker line(s) were dropped with no stdout log to keep them",
+            task.id,
+            lines.dropped,
+        )
 
     summary = _reparse_stdout_file(attempt.stdout_log, backend.parse_lines)
     result = ending.result
@@ -499,7 +594,6 @@ def _follow(
         pushed=pushed,
         lease_end=lease_end,
     )
-    table.forget(task.id)
     return outcome
 
 

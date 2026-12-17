@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -316,6 +317,7 @@ def test_an_offer_no_agent_takes_defers_the_task_and_counts_no_attempt(
     queue_dir: Path, workdir: Path, config_dir: Path
 ) -> None:
     table = _table(queue_dir, offer_timeout_s=0.2)
+    table.hello(AGENT, HelloRequest(agent=AGENT, accounts=[ACCOUNT], slots=1))
 
     outcome = _dispatch(table, queue_dir, workdir, config_dir)
 
@@ -631,6 +633,9 @@ def test_a_lease_that_expired_while_the_supervisor_was_down_is_recorded_at_once(
     assert table.phase("t1") is Phase.EXPIRED
 
 
+RUNNING = TaskState(task_id="t1", status="running", attempts=2)
+
+
 @pytest.mark.parametrize(
     ("phase", "live"),
     [
@@ -638,23 +643,242 @@ def test_a_lease_that_expired_while_the_supervisor_was_down_is_recorded_at_once(
         ("resulted", True),
         ("expired", True),
         ("unstoppable", True),
-        ("done", False),
+        ("done", True),
         ("released", False),
     ],
 )
 def test_lease_is_live_by_phase(queue_dir: Path, phase: str, live: bool) -> None:
     path = lease_path(queue_dir, "t1")
     path.parent.mkdir(parents=True)
-    path.write_text(json.dumps({"phase": phase}))
-    assert lease_is_live(queue_dir, "t1") is live
+    path.write_text(json.dumps({"phase": phase, "attempt": 2}))
+    assert lease_is_live(queue_dir, RUNNING) is live
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        pytest.param(RUNNING.model_copy(update={"attempts": 3}), id="a-later-attempt"),
+        pytest.param(RUNNING.model_copy(update={"pid": 4242}), id="a-local-worker"),
+        pytest.param(RUNNING.model_copy(update={"status": "failed"}), id="not-running"),
+    ],
+)
+def test_a_lease_file_of_another_run_exempts_nothing(queue_dir: Path, state: TaskState) -> None:
+    path = lease_path(queue_dir, "t1")
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"phase": "expired", "attempt": 2}))
+    assert lease_is_live(queue_dir, state) is False
 
 
 def test_lease_is_live_without_a_file_or_with_one_that_cannot_be_read(
     queue_dir: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    assert lease_is_live(queue_dir, "t1") is False
+    assert lease_is_live(queue_dir, RUNNING) is False
     path = lease_path(queue_dir, "t1")
     path.parent.mkdir(parents=True)
     path.write_text("{not json")
-    assert lease_is_live(queue_dir, "t1") is True
+    assert lease_is_live(queue_dir, RUNNING) is True
     assert "cannot be read" in caplog.text
+    path.write_text("[]")
+    assert lease_is_live(queue_dir, RUNNING) is True
+
+
+# -- a done lease across a restart -------------------------------------------------------
+
+
+def test_a_restart_between_the_push_and_its_record_replays_both(
+    queue_dir: Path, workdir: Path, config_dir: Path
+) -> None:
+    def finished(agent: ScriptedAgent) -> None:
+        agent.renew(_result())
+        agent.result(exit_code=0, stderr="tail")
+        agent.push("pushed", COMMIT)
+
+    table, _agent, state = _restarted(queue_dir, workdir, phase_after=finished)
+    assert table.phase("t1") is Phase.DONE, "kept on disk until the run was recorded"
+    Path(state.log_path or "").write_text(_init() + "\n" + _result() + "\n")
+
+    outcome = _follow(table, queue_dir, workdir, config_dir, state)
+
+    assert outcome.new_state.status == "completed"
+    assert outcome.run_record.stop_reason == "end_turn"
+    assert outcome.run_record.error is None
+    assert table.phase("t1") is None
+    assert not lease_path(queue_dir, "t1").exists()
+
+
+def test_a_follower_with_no_log_or_start_on_record_follows_the_attempts_own_log(
+    queue_dir: Path, workdir: Path, config_dir: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    def finished(agent: ScriptedAgent) -> None:
+        agent.result(exit_code=0)
+        agent.push("nothing")
+
+    table, _agent, state = _restarted(queue_dir, workdir, phase_after=finished)
+    bare = state.model_copy(update={"log_path": None, "last_started_at": None})
+    write_state_atomic(bare, state_path_for(queue_dir, "t1"))
+
+    outcome = _follow(table, queue_dir, workdir, config_dir, bare)
+
+    assert outcome.run_record.stop_reason == "no_result", "recorded, from an empty log"
+    assert "names no stdout log" in caplog.text
+    own_log = dispatcher_mod.task_logs_dir(queue_dir, "t1") / "attempt-1.stream.jsonl"
+    assert own_log.is_file(), "followed from the attempt's own log"
+    assert not lease_path(queue_dir, "t1").exists()
+
+
+# -- a follower that fails -------------------------------------------------------------
+
+
+def _stopping_agent(table: LeaseTable, agent: ScriptedAgent) -> threading.Thread:
+    """Renew until the supervisor says stop, then report the stop and the push."""
+
+    def run() -> None:
+        table.hello(AGENT, HelloRequest(agent=AGENT, accounts=[ACCOUNT], slots=1))
+        for _ in range(200):
+            if agent.renew() is RenewStatus.STOP:
+                break
+            time.sleep(0.02)
+        agent.result(exit_code=-1, stopped_by="stop")
+        agent.push("nothing")
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread
+
+
+def test_a_log_that_cannot_be_opened_stops_the_worker_and_records_the_run(
+    queue_dir: Path, workdir: Path, config_dir: Path
+) -> None:
+    table, agent, state = _restarted(queue_dir, workdir, phase_after=lambda agent: None)
+    agent.table = table
+    unopenable = state.model_copy(update={"log_path": str(queue_dir)})  # a directory
+    stopper = _stopping_agent(table, agent)
+
+    outcome = _follow(table, queue_dir, workdir, config_dir, unopenable)
+    stopper.join(timeout=10)
+
+    assert RenewStatus.STOP in agent.answers
+    assert outcome.new_state.status != "running"
+    assert table.phase("t1") is None
+    assert not lease_path(queue_dir, "t1").exists()
+
+
+def test_a_follower_that_crashes_stops_the_worker_and_forgets_the_lease(
+    queue_dir: Path, workdir: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from claude_task_runner.runner import lease_dispatch as lease_dispatch_mod
+
+    def crash(self: Any, *_a: Any) -> None:
+        raise RuntimeError("the follower broke")
+
+    monkeypatch.setattr(lease_dispatch_mod._LeaseLines, "__init__", crash)
+    table, agent, state = _restarted(queue_dir, workdir, phase_after=lambda agent: None)
+    agent.table = table
+    stopper = _stopping_agent(table, agent)
+
+    with pytest.raises(RuntimeError, match="the follower broke"):
+        _follow(table, queue_dir, workdir, config_dir, state)
+    stopper.join(timeout=10)
+
+    assert RenewStatus.STOP in agent.answers
+    assert table.phase("t1") is None, "waited out, then forgotten"
+    assert not lease_path(queue_dir, "t1").exists()
+    assert not lease_is_live(queue_dir, state), "the reapers may recover the run"
+
+
+# -- checks made before the pre-dispatch hook ------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("over", "hello", "why"),
+    [
+        pytest.param({"linux_user": None}, True, "has no linux_user", id="no-linux-user"),
+        pytest.param({"no_working_dir": True}, True, "it has none", id="no-working-dir"),
+        pytest.param({}, False, "has not connected", id="agent-not-connected"),
+        pytest.param({"account": "other"}, True, "no agent serves account 'other'", id="no-agent"),
+    ],
+)
+def test_an_attempt_no_agent_could_take_is_deferred_before_its_hook(
+    queue_dir: Path,
+    workdir: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    over: dict[str, Any],
+    hello: bool,
+    why: str,
+) -> None:
+    from claude_task_runner.runner import lease_dispatch as lease_dispatch_mod
+
+    def no_hook(**_kw: Any) -> None:
+        raise AssertionError("the attempt was prepared: its hook and HEAD snapshot ran")
+
+    monkeypatch.setattr(lease_dispatch_mod, "_prepare_attempt", no_hook)
+    table = _table(queue_dir)
+    if hello:
+        table.hello(AGENT, HelloRequest(agent=AGENT, accounts=[ACCOUNT], slots=1))
+    task = _task(workdir)
+    if over.get("no_working_dir"):
+        task = task.model_copy(update={"working_dir": None})
+
+    outcome = dispatch_by_lease(
+        table=table,
+        task=task,
+        state=TaskState(task_id="t1"),
+        plan=SpawnPlan(strategy=ResumeStrategy.FRESH, session_id=None, prompt="p", extra_args=[]),
+        queue_dir=queue_dir,
+        clock=RealClock(),
+        settings_caps=_caps(),
+        settings_hooks=_HOOKS,
+        settings_failure_classifier=_CLASSIFIER,
+        settings_dispatch=None,
+        claude_executable="claude",
+        claude_config_dir=str(config_dir),
+        linux_user=over.get("linux_user", USER),
+        account=over.get("account", ACCOUNT),
+        backend=_Backend(),
+        backend_settings=None,
+    )
+
+    assert outcome.new_state.status == "deferred"
+    assert outcome.new_state.attempts == 0
+    assert why in (outcome.run_record.error or "")
+    assert table.phase("t1") is None
+
+
+def test_a_push_report_that_never_comes_ends_the_drain_at_the_leases_expiry(
+    queue_dir: Path, workdir: Path, config_dir: Path
+) -> None:
+    table = _table(
+        queue_dir, lease_ttl_s=0.6, kill_margin_s=0.1, renew_interval_s=0.2, regrant_grace_s=0
+    )
+
+    def script(agent: ScriptedAgent, grant: Any) -> None:
+        agent.renew(_init(), _result())
+        agent.result(exit_code=0)  # and no push report: the agent is gone
+
+    agent = ScriptedAgent(table, script).start()
+    started = time.monotonic()
+    outcome = _dispatch(table, queue_dir, workdir, config_dir)
+    agent.join()
+
+    assert time.monotonic() - started < 60, "the TTL bounds the wait for the push"
+    assert outcome.run_record.stop_reason == "end_turn", "recorded from its result"
+    assert outcome.new_state.status != "running"
+    assert table.phase("t1") is Phase.EXPIRED
+
+
+def test_an_account_whose_backend_hands_its_worker_a_secret_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worker_env = {"HOME": "/home/agy-user", "TASK_ID": "t1", "AGY_TOKEN": "s3cret"}
+    monkeypatch.setattr(
+        dispatcher_mod, "_worker_env", lambda *_a: ({}, dict(worker_env), {"AGY_TOKEN"})
+    )
+    with pytest.raises(dispatcher_mod.DispatchError, match="AGY_TOKEN") as raised:
+        dispatcher_mod._agent_env(_Backend(), "/cfg", "t1")
+    assert "s3cret" not in str(raised.value), "the secret's value is never shown"
+
+    monkeypatch.setattr(dispatcher_mod, "_worker_env", lambda *_a: ({}, dict(worker_env), set()))
+    env, prefix, stdin = dispatcher_mod._agent_env(_Backend(), "/cfg", "t1")
+    assert "HOME" not in env, "the agent runs the worker as the user, with that user's HOME"
+    assert (env["TASK_ID"], prefix, stdin) == ("t1", [], None)

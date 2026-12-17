@@ -562,6 +562,7 @@ def _settings(levels: dict[str, list[str]]) -> Any:
         effort_levels=levels,
         session=SimpleNamespace(),
         task_caps=SimpleNamespace(),
+        agent_of=lambda _account: None,
         hooks=SimpleNamespace(),
         failure_classifier=None,
         dispatch=SimpleNamespace(auto_detect_paths_in_prompt=False),

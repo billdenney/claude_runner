@@ -771,9 +771,9 @@ def follow_held_leases(
     Mutates ``in_flight_slots`` in place: each such task gets a slot, on the lease's
     account, whose thread follows the lease to its end and records the run
     (:func:`runner.lease_dispatch.follow_lease`). The caller shields the ids from
-    ``reconcile_orphans``. A lease whose task is no longer running in that attempt is
-    answered ``stop`` at its next renewal; one whose state or Task YAML cannot be loaded
-    is left to the table.
+    ``reconcile_orphans``. A live lease whose task is no longer running in that attempt
+    is answered ``stop`` at its next renewal, and an ended one is forgotten; one whose
+    state or Task YAML cannot be loaded is left to the table.
     """
     followed: list[str] = []
     for task_id, _phase in table.held():
@@ -789,13 +789,15 @@ def follow_held_leases(
             )
             continue
         if state.status != "running" or state.attempts != offer.attempt:
-            # Nothing would record this worker's run: have its agent stop it.
+            # Nothing would record this worker's run: have its agent stop it, or drop an
+            # ended lease whose run is recorded.
             table.request_stop(
                 task_id,
                 RenewStatus.STOP,
                 f"no run follows this lease: the task is {state.status} "
                 f"in attempt {state.attempts}",
             )
+            table.forget(task_id)
             continue
         thread = threading.Thread(
             target=_follow_one_safely,

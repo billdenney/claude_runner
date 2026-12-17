@@ -575,8 +575,10 @@ def tick_dispatch(
             name=f"dispatch-{task.id}",
             # ADR-0025: daemon when adoption is on so a fast stop need not
             # join the worker thread; the file-backed worker survives as
-            # its own process and is adopted by the next supervisor.
-            daemon=adopt_on,
+            # its own process and is adopted by the next supervisor. A
+            # lease's worker runs on its agent, and the next supervisor
+            # follows the lease (ADR-0048), so its thread is a daemon too.
+            daemon=adopt_on or settings.agent_of(choice.account) is not None,
         )
         if turn_backs is not None:
             # Noted before the thread starts, so a turn-back it reports
@@ -2310,13 +2312,6 @@ def _monitored_task_ids(queue_dir: Path, in_flight: Sequence[InFlightRecord]) ->
     return ids
 
 
-def _served_by_agent(settings: Settings, account: str) -> bool:
-    """Whether an agent serves ``account`` (``[[agents]]``, ADR-0048). ``getattr``
-    tolerates the SimpleNamespace settings stubs of some tests, which have no agents."""
-    agent_of = getattr(settings, "agent_of", None)
-    return agent_of is not None and agent_of(account) is not None
-
-
 def _dispatch_one_safely(
     task: Task,
     queue_dir: Path,
@@ -2452,7 +2447,7 @@ def _dispatch_one_safely(
                 session_id, claude_config_dir, linux_user
             ),
         )
-        if _served_by_agent(settings, account):
+        if settings.agent_of(account) is not None:
             if lease_table is None:
                 logger.error(
                     "task %s is not dispatched: account %s is served by an agent, and "

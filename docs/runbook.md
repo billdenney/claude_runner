@@ -903,15 +903,25 @@ the worker cannot read.
    Restart=on-failure
    ```
 
-   It exits 78 when its settings or key cannot be used, and says why. The supervisor's
+   It exits 78, and says why, when its settings or key cannot be used (the key file
+   must be the agent user's own and readable by no one else), when `journal_dir` is on
+   a tmpfs (the journal must outlive a reboot), when `worker_user` does not exist, or
+   when the host's boot id cannot be read. The supervisor's
    log then has the agent's hello (`... said hello: 2 slot(s), 0 lease(s) to settle`),
    and a line for each attempt it is granted.
 
 **What changes for a task.** Its runs have no pid. Its stream log is written by the
 supervisor from what the agent sends, about every `renew_interval_s`, so `queue show`
 lags the worker by that much. A cap stops the worker at the next renewal. The lease file
-`<queue>/.claude_task_runner/leases/<id>.json` exists while an agent holds the task; the
-silent-orphan reaper and the restart recovery leave such a task to its lease.
+`<queue>/.claude_task_runner/leases/<id>.json` exists while an agent holds the task, and
+after the push until the run is recorded; the silent-orphan reaper and the restart
+recovery leave a `running` task to its lease when that file is of the task's current
+attempt. A supervisor that stops while an attempt is on offer, before an agent takes it,
+leaves the task `running` with no lease; the reaper recovers it as for any worker that
+did not start, and that attempt counts.
+
+**Changing `[agent_api]` or `[[agents]]`** takes a supervisor restart: a SIGHUP reload
+keeps the ones the supervisor started with, with a WARNING, and applies the rest.
 
 ## A run failed with `lease_ended`
 
@@ -927,6 +937,7 @@ error says why:
 | `the agent stopped the worker at its deadline` | The agent's deadline passed with no acknowledged renewal. |
 | `the agent stopped the worker: its lease was no longer current` | The supervisor answered a renewal with `stale_lease`. |
 | `its lease was expired at a restart` | The supervisor was down for longer than `lease_ttl_s - kill_margin_s` after the lease's last renewal, so the agent's deadline had stopped the worker. |
+| `the agent stopped the worker at the supervisor's request` | The supervisor asked for the stop: no run of this attempt was left for it to record after a restart, its stream log could not be opened, or its dispatch thread failed (the supervisor's log says which). |
 
 **Cause and steps:** the run counts toward the circuit breaker, and the task is
 dispatched again; an expired lease is not offered again for `regrant_grace_s`, and

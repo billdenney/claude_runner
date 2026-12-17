@@ -157,6 +157,7 @@ def _settings(backend: str) -> Any:
         effort_levels=load_defaults()["effort_levels"],
         session=SessionSettings(max_resume_attempts=3),
         task_caps=SimpleNamespace(),
+        agent_of=lambda _account: None,
         hooks=SimpleNamespace(),
         failure_classifier=None,
         dispatch=SimpleNamespace(),

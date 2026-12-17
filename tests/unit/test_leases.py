@@ -30,7 +30,8 @@ from claude_task_runner.agent.protocol import (
 )
 from claude_task_runner.clock import FakeClock, RealClock
 from claude_task_runner.config.schema import AgentApiSettings, AgentEntry
-from claude_task_runner.queue.store import state_path_for, state_write_lock
+from claude_task_runner.queue.schema import TaskState
+from claude_task_runner.queue.store import state_path_for, state_write_lock, write_state_atomic
 from claude_task_runner.supervisor import leases as leases_mod
 from claude_task_runner.supervisor.leases import (
     EventKind,
@@ -591,14 +592,70 @@ def test_an_unreadable_lease_record_stops_the_load(
     assert path.exists(), "the record stays for the operator to inspect"
 
 
-def test_the_records_of_ended_leases_are_removed_on_load(clock: FakeClock, tmp_path: Path) -> None:
+def test_released_and_untaken_records_are_removed_on_load(clock: FakeClock, tmp_path: Path) -> None:
     data = _record(tmp_path, clock)
-    for task_id, phase in (("t2", "done"), ("t3", "released"), ("t4", "offered")):
+    for task_id, phase in (("t3", "released"), ("t4", "offered")):
         lease_path(tmp_path, task_id).write_text(
             json.dumps({**data, "task_id": task_id, "phase": phase})
         )
     assert _table(clock, queue_dir=tmp_path).load() == ["t1"]
     assert sorted(p.stem for p in lease_path(tmp_path, "t1").parent.glob("*.json")) == ["t1"]
+
+
+def _state(tmp_path: Path, task_id: str, status: str, attempts: int) -> None:
+    write_state_atomic(
+        TaskState(task_id=task_id, status=status, attempts=attempts),  # type: ignore[arg-type]
+        state_path_for(tmp_path, task_id),
+    )
+
+
+def test_a_done_record_stays_until_its_run_is_recorded(
+    clock: FakeClock, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    data = _record(tmp_path, clock)
+    lease_path(tmp_path, "t1").unlink()
+    for task_id in ("t2", "t3", "t4", "t5"):
+        lease_path(tmp_path, task_id).write_text(
+            json.dumps({**data, "task_id": task_id, "phase": "done"})
+        )
+    _state(tmp_path, "t2", "running", 1)  # its follower never recorded the run
+    _state(tmp_path, "t3", "completed", 1)  # recorded
+    _state(tmp_path, "t4", "running", 2)  # a later attempt runs
+    # t5 has no state that can be read
+    assert _table(clock, queue_dir=tmp_path).load() == ["t2"]
+    on_disk = sorted(p.stem for p in lease_path(tmp_path, "t1").parent.glob("*.json"))
+    assert on_disk == ["t2", "t5"]
+    assert "t5: its lease is done, and its state cannot be read" in caplog.text
+
+
+def test_a_reloaded_done_lease_replays_its_result_and_push(
+    clock: FakeClock, tmp_path: Path
+) -> None:
+    (tmp_path / "state").mkdir(exist_ok=True)
+    table = _table(clock, queue_dir=tmp_path)
+    _hello(table)
+    token = _granted(table)
+    table.result(
+        "picasso", ResultRequest(task_id="t1", token=token, exit_code=0, events=['{"a":1}'])
+    )
+    table.push(
+        "picasso",
+        PushRequest(task_id="t1", token=token, status="pushed", branch="b", commit="c" * 40),
+    )
+    _state(tmp_path, "t1", "running", 1)
+
+    again = _table(clock, queue_dir=tmp_path)
+    assert again.load() == ["t1"]
+    assert again.phase("t1") is Phase.DONE
+    result = again.next_event("t1", 0)
+    push = again.next_event("t1", 0)
+    assert result is not None and result.kind is EventKind.RESULT
+    assert result.result is not None and result.result.exit_code == 0
+    assert result.result.events == [], "its lines are in the stdout log already"
+    assert push is not None and push.kind is EventKind.PUSH
+    assert push.push is not None and push.push.commit == "c" * 40
+    again.forget("t1")
+    assert not lease_path(tmp_path, "t1").exists()
 
 
 def test_a_long_poll_wakes_when_an_offer_arrives() -> None:

@@ -92,6 +92,7 @@ def _make_settings(*, initial: int = 1, max_c: int = 5) -> Any:
             max_concurrency=max_c,
         ),
         task_caps=SimpleNamespace(),
+        agent_of=lambda _account: None,
         session=SimpleNamespace(),
         effort_levels=load_defaults()["effort_levels"],
         hooks=SimpleNamespace(),
