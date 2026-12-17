@@ -308,6 +308,30 @@ class TestTickConsume:
             )
         ]
 
+    def test_the_thread_gets_the_lease_table_and_the_refile(self, queue_dir: Path) -> None:
+        """A forced task on an agent-served account runs on its lease (ADR-0048), and a
+        refused start files the request again: the thread is handed both."""
+        _make_task(queue_dir, "t1")
+        fd_mod.write_request(queue_dir, "t1")
+        table = object()
+        seen: dict[str, Any] = {}
+
+        def capture(*_args: Any, **kwargs: Any) -> None:
+            seen.update(kwargs)
+
+        in_flight: dict[str, DispatchSlot] = {}
+        with patch("claude_task_runner.runner.orchestrator._dispatch_one_safely", capture):
+            fd_mod.tick_consume(
+                queue_dir=queue_dir,
+                settings=_make_settings(),
+                clock=RealClock(),
+                in_flight_slots=in_flight,
+                lease_table=table,  # type: ignore[arg-type]
+            )
+            in_flight["t1"].thread.join(timeout=5)
+        assert seen["lease_table"] is table
+        assert callable(seen["on_start_refused"])
+
     def test_a_request_is_not_filed_again_after_a_start(self, queue_dir: Path) -> None:
         _make_task(queue_dir, "t1")
         fd_mod.write_request(queue_dir, "t1")

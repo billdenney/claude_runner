@@ -921,7 +921,11 @@ the worker cannot read.
    branches = ["claude/*"]
    ```
 
-   `accounts` names the pool accounts, as `account list` shows them.
+   `accounts` names the pool accounts, as `account list` shows them. The agent runs
+   each worker where the supervisor's dispatch puts it, `[backends.agy].workspace_template`
+   when it is set, so set that template under `workspace_root`
+   (`"/srv/agy-work/{task_id}"` here): the agent removes a finished task's workspace
+   only when it lies under `workspace_root`, and leaves any other in place with an ERROR.
 8. **Give the agent's user the push credentials** (a deploy key of its own, with write
    access to the branches `branches` allows). The agent pushes a worker's branch only
    to a remote in `remotes`, never with force, and only on a renewal the supervisor

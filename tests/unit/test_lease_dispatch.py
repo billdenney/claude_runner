@@ -1069,3 +1069,142 @@ def test_a_leased_run_that_leaves_work_uncommitted_fails_the_gate(
     assert outcome.new_state.status == "failed"
     assert outcome.run_record.stop_reason == "uncommitted_work_left"
     assert "notes.md" in (outcome.run_record.error or "")
+
+
+def test_the_agent_runs_the_worker_in_the_backends_workspace(
+    queue_dir: Path,
+    workdir: Path,
+    config_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A backend with a workspace of its own for the task (``agy``'s workspace_template)
+    has it in place of ``working_dir`` on the lease path too: the hooks'
+    TASK_WORKING_DIR, the agent's cwd, the running state, the gate and the run record;
+    the hooks are told the task's own directory as TASK_SOURCE_WORKING_DIR."""
+    from claude_task_runner.runner import hooks as hooks_mod
+
+    workspace = tmp_path / "agy-work" / "t1"
+    workspace.mkdir(parents=True)
+    (workspace / "REPORT.md").write_text("done\n")
+    monkeypatch.setattr(dispatcher_mod, "attempt_workspace", lambda *_a: workspace)
+    hooks: list[tuple[str, Path | None, Path | None]] = []
+
+    def pre(settings: Any, task: Task, **kw: Any) -> None:
+        hooks.append(("pre", task.working_dir, kw["source_working_dir"]))
+
+    def post(settings: Any, task: Task, **kw: Any) -> None:
+        hooks.append(("post", task.working_dir, kw["source_working_dir"]))
+
+    monkeypatch.setattr(hooks_mod, "run_pre_dispatch", pre)
+    monkeypatch.setattr(hooks_mod, "run_post_dispatch", post)
+    gated: list[Path | None] = []
+    real_gate = dispatcher_mod._verify_output_evidence
+
+    def gate(*, task: Task, **kw: Any) -> Any:
+        gated.append(task.working_dir)
+        return real_gate(task=task, **kw)
+
+    monkeypatch.setattr(dispatcher_mod, "_verify_output_evidence", gate)
+    table = _table(queue_dir)
+    seen: dict[str, Any] = {}
+
+    def script(agent: ScriptedAgent, grant: Any) -> None:
+        seen["cwd"] = grant.cwd
+        seen["running"] = load_state(state_path_for(queue_dir, "t1")).workspace
+        agent.renew(_init(), _result())
+        agent.result()
+        agent.push("nothing")
+
+    agent = ScriptedAgent(table, script).start()
+    outcome = _dispatch(table, queue_dir, workdir, config_dir)
+    agent.join()
+
+    assert seen == {"cwd": str(workspace), "running": str(workspace)}
+    assert hooks == [("pre", workspace, workdir), ("post", workspace, workdir)]
+    assert gated == [workspace]
+    assert outcome.new_state.status == "completed"
+    assert outcome.run_record.workspace == str(workspace)
+
+
+def test_a_follower_after_a_restart_looks_in_the_attempts_workspace(
+    queue_dir: Path,
+    workdir: Path,
+    config_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace = tmp_path / "agy-work" / "t1"
+    workspace.mkdir(parents=True)
+    gated: list[Path | None] = []
+
+    def gate(*, task: Task, **kw: Any) -> Any:
+        gated.append(task.working_dir)
+        return dispatcher_mod.OutputEvidence(
+            has_commit=False, has_sidecar=False, has_deliverable=True
+        )
+
+    monkeypatch.setattr(dispatcher_mod, "_verify_output_evidence", gate)
+
+    def phase_after(agent: ScriptedAgent) -> None:
+        return None
+
+    table, agent, state = _restarted(queue_dir, workdir, phase_after=phase_after)
+    state = state.model_copy(update={"workspace": str(workspace)})
+    write_state_atomic(state, state_path_for(queue_dir, "t1"))
+
+    def finish() -> None:
+        agent.table = table
+        agent.renew(_result())
+        agent.result()
+        agent.push("nothing")
+
+    thread = threading.Thread(target=finish, daemon=True)
+    thread.start()
+    outcome = _follow(table, queue_dir, workdir, config_dir, state)
+    thread.join(timeout=10)
+
+    assert gated == [workspace]
+    assert outcome.new_state.status == "completed"
+
+
+def test_a_state_changed_while_the_hook_ran_refuses_the_start_and_offers_nothing(
+    queue_dir: Path, workdir: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An operator's release made while the pre-dispatch hook ran stands: the lease
+    path's start goes through the same recheck as a local worker's."""
+    from claude_task_runner.runner import hooks as hooks_mod
+
+    released = TaskState(task_id="t1", status="pending", attempts=0, deferral_count=1)
+
+    def pre(settings: Any, task: Task, **kw: Any) -> None:
+        write_state_atomic(released, state_path_for(queue_dir, "t1"))
+
+    monkeypatch.setattr(hooks_mod, "run_pre_dispatch", pre)
+    table = _table(queue_dir)
+    table.hello(AGENT, HelloRequest(agent=AGENT, accounts=[ACCOUNT], slots=1))
+
+    with pytest.raises(dispatcher_mod.StartRefused):
+        _dispatch(table, queue_dir, workdir, config_dir)
+
+    assert load_state(state_path_for(queue_dir, "t1")) == released
+    assert table.phase("t1") is None
+
+
+def test_a_state_changed_while_on_offer_is_not_overwritten_by_the_deferral(
+    queue_dir: Path, workdir: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    table = _table(queue_dir, offer_timeout_s=0.2)
+    table.hello(AGENT, HelloRequest(agent=AGENT, accounts=[ACCOUNT], slots=1))
+    released = TaskState(task_id="t1", status="pending", attempts=1)
+
+    def untaken(task_id: str) -> bool:
+        write_state_atomic(released, state_path_for(queue_dir, "t1"))
+        return False
+
+    monkeypatch.setattr(table, "wait_taken", untaken)
+
+    outcome = _dispatch(table, queue_dir, workdir, config_dir)
+
+    assert load_state(state_path_for(queue_dir, "t1")) == released
+    assert outcome.new_state == released
