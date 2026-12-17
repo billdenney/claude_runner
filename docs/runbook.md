@@ -692,6 +692,16 @@ supervisor):
    (and `--x` on each directory above them, which lets it reach those paths without
    listing the rest), and list your repositories in `[backends.agy].operator_repos`
    so the doctor checks the user cannot write their `.git`.
+
+   **A queue whose tasks name worktrees of your repository** (`queue add`'s
+   `[queue].working_dir_template`, `<repo>/.claude/worktrees/<id>`) sets
+   `[backends.agy].workspace_template`, for example `"/srv/agy-work/{task_id}"`. A task
+   dispatched to an `agy` account then runs there, not in its `working_dir`. The hooks get
+   that path as `TASK_WORKING_DIR`, and it is the worker's directory, where the git
+   checks and the output gate look. The task's `working_dir`, used by `claude`
+   accounts, is unchanged. The path is recorded on the task's state, and a resume of
+   the session runs there again. The template takes `{task_id}` only and must name an
+   absolute path, or the settings do not load.
 7. **Switch the backend on and declare the account** in the queue's `claude_runner.toml`.
    The block stands for **two accounts**, `work-agy.3p` (the Claude and GPT models'
    quota pool) and `work-agy.gemini` (the Gemini pool), each with its own throttle,
@@ -705,6 +715,7 @@ supervisor):
    git_guard = "~/src/claude-setup/bin/git-guard.sh"
    state_dir = "/var/lib/claude_task_runner/agy"
    operator_repos = ["~/src/my-repo"]
+   workspace_template = "/srv/agy-work/{task_id}"   # when tasks name worktrees of yours
 
    [[accounts]]
    name = "work-agy"
@@ -838,7 +849,9 @@ default_data_rule = "licensed-pdf"
 group the earliest row with an account that can take the task now wins, and among the
 accounts of one row the least utilised. So the `strong` task above runs Opus on a native
 account while one can, then Opus through `agy`, then Neon. Reorder the rows to trade
-quality against throughput. A row's `effort` table maps the task's effort (`high` runs
+quality against throughput, or give the tier `order = "utilisation"` (next to its
+`rows`) to send each task to the least-used account that serves any row, within the
+`backend_order` group. A row's `effort` table maps the task's effort (`high` runs
 Hydrogen at `xhigh`); the backend still refuses an effort it does not serve.
 
 **What a task asks for**, the first that applies: `model` with `pin_model: true`; `tier`;
