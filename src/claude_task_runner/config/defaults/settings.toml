@@ -324,8 +324,14 @@ format = "text"
 # Model tiers and data rules (ADR-0046, ADR-0047 section 4): [queue].model_as_tier,
 # default_tier and default_data_rule name the [model_tiers.<name>] and
 # [data_rules.<name>] tables of a queue's claude_runner.toml. None is set here,
-# and with no data rule a task may go to anthropic only. See docs/runbook.md,
-# "Model tiers and data rules".
+# and with no data rule a task may go to anthropic only. A tier ranks its
+# accounts by row (order = "rows", the default) or by utilisation alone
+# (order = "utilisation"). See docs/runbook.md, "Model tiers and data rules".
+#
+# An agy worker may not run in a worktree of the operator's repository: a queue
+# whose working_dir_template names one sets [backends.agy].workspace_template
+# (for example "/srv/agy-work/{task_id}") to run agy tasks there instead. See
+# docs/runbook.md, "Adding an agy account", step 6.
 # ---------------------------------------------------------------------------
 [queue]
 working_dir_template = ""

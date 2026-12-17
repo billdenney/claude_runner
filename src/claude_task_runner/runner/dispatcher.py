@@ -126,6 +126,7 @@ from claude_task_runner.runner.stream import (
     StreamSummary,
     parse_lines,
 )
+from claude_task_runner.runner.workspace import attempt_workspace
 from claude_task_runner.supervisor import account_pause as account_pause_mod
 
 if TYPE_CHECKING:
@@ -2108,6 +2109,7 @@ def _run_post_dispatch_hook(
     account: str | None,
     linux_user: str | None,
     model: str | None,
+    source_working_dir: Path | None,
 ) -> None:
     """Run the post-dispatch hook, best-effort: log a failure, never raise.
 
@@ -2126,6 +2128,7 @@ def _run_post_dispatch_hook(
             account=account,
             linux_user=linux_user,
             model=model,
+            source_working_dir=source_working_dir,
         )
     except (hooks_mod.HookError, OSError, ValueError) as exc:
         logger.warning("post-dispatch hook for %s could not run: %s", task.id, exc)
@@ -2495,6 +2498,15 @@ def dispatch(
         return _defer_unstartable(
             unstartable, f"{backend.name} binary not found: {claude_executable}"
         )
+    # A backend that runs the task somewhere of its own (``agy``) has that directory in
+    # place of ``working_dir`` for the whole attempt: hooks, worker, git checks, gate.
+    try:
+        workspace = attempt_workspace(task, state, plan, backend, backend_settings, account)
+    except Exception as exc:
+        return _defer_unstartable(unstartable, exc)
+    source_working_dir = task.working_dir
+    if workspace is not None:
+        task = task.model_copy(update={"working_dir": workspace})
     # The account's checks run before the pre-dispatch hook, so an account
     # that cannot start a worker does not run the hook for every task.
     try:
@@ -2524,6 +2536,7 @@ def dispatch(
         account=account,
         linux_user=linux_user,
         model=ask_model,
+        source_working_dir=source_working_dir,
     )
     # The hook's exit code says what it asks for (runner.hooks, ADR-0026 and
     # ADR-0042). A wait, an input hold and a review hold park the task
@@ -2608,6 +2621,7 @@ def dispatch(
             "tier": ask_tier,
             "model": ask_model,
             "effort": ask_effort,
+            "workspace": None if workspace is None else str(workspace),
             # A state demoted at a restart keeps its old worker's pid and
             # log. Until this attempt's own are recorded below, the state
             # must not point at that worker.
@@ -3070,6 +3084,7 @@ def dispatch(
             account=account,
             linux_user=linux_user,
             model=ask_model,
+            source_working_dir=source_working_dir,
         )
 
         return DispatchOutcome(
@@ -3745,7 +3760,12 @@ def _finalize_adopted(
     record (ADR-0025 concurrency note). A task parked by
     :func:`park_live_worker` for this same worker is the exception: the
     park only waited for the worker to exit, so its run is recorded.
+
+    The gates look where the attempt ran: the workspace the state records, when its
+    backend had one (:meth:`queue.schema.TaskState.in_its_workspace`).
     """
+    source_working_dir = task.working_dir
+    task = prior.in_its_workspace(task)
     # No terminal result ⇒ infer a crash via a non-zero synthetic exit
     # code so _build_run_record records ``process_exit_nonzero``. A present result
     # event makes the exit code irrelevant (it branches on final_result).
@@ -3852,6 +3872,7 @@ def _finalize_adopted(
         account=account,
         linux_user=linux_user,
         model=prior.model,
+        source_working_dir=source_working_dir,
     )
 
     return DispatchOutcome(
@@ -4109,6 +4130,7 @@ def _finalize_state(
                 "backend": prior.backend or "claude",
                 "model": prior.model,
                 "effort": prior.effort,
+                "workspace": prior.workspace,
             }
         )
     new_runs = [*prior.runs, run]

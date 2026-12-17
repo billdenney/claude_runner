@@ -859,6 +859,7 @@ def _finalize(
     entry: str = "exited",
     refile_count: int = 0,
     settings_hooks: HookSettings = _SETTINGS.hooks,
+    workspace: Path | None = None,
 ) -> DispatchOutcome:
     """Finalize a running attempt of ``task`` whose dead worker's log ends in
     a success result, through ``entry``: ``finalize_exited_worker`` or
@@ -866,7 +867,11 @@ def _finalize(
     log = _attempt_log(queue_dir, task.id)
     _write_log(log, [_init_line(), _assistant_line(), _result_line("end_turn")])
     state = _seed_running(queue_dir, task, log_path=log, started_at=_STARTED).model_copy(
-        update={"pre_dispatch_sha": pre_sha, "sidecar_refile_count": refile_count}
+        update={
+            "pre_dispatch_sha": pre_sha,
+            "sidecar_refile_count": refile_count,
+            "workspace": None if workspace is None else str(workspace),
+        }
     )
     write_state_atomic(state, state_path_for(queue_dir, task.id))
     settings_dispatch: DispatchSettings = _SETTINGS.dispatch.model_copy(
@@ -932,6 +937,34 @@ def test_adopted_finalize_counts_a_commit_after_the_recorded_sha(
     assert reloaded.status == "completed"
     assert reloaded.pre_dispatch_sha is None
     assert _block_rows(queue_dir) == []
+
+
+@pytest.mark.parametrize("entry", ["exited", "adopted"])
+def test_adopted_finalize_looks_in_the_workspace_the_attempt_ran_in(
+    queue_dir: Path, worktree: Path, tmp_path: Path, dead_pid: None, entry: str
+) -> None:
+    """An attempt its backend ran in a workspace of its own (``agy``'s clone) is
+    finalized there: the commit is in the workspace, not in the task's
+    ``working_dir``, which here does not even exist."""
+    pre_sha = git(worktree, "rev-parse", "HEAD")
+    _commit_and_push(worktree, "model.R")
+    task = _worktree_task(tmp_path / "operator-worktree", deliverable=False)
+    seen = tmp_path / "seen"
+    hooks = _SETTINGS.hooks.model_copy(
+        update={
+            "post_dispatch_command": (
+                f'shell:printf "%s|%s" "$TASK_WORKING_DIR" "$TASK_SOURCE_WORKING_DIR" > {seen}'
+            )
+        }
+    )
+
+    outcome = _finalize(
+        queue_dir, task, pre_sha=pre_sha, entry=entry, workspace=worktree, settings_hooks=hooks
+    )
+
+    assert (outcome.new_state.status, outcome.run_record.stop_reason) == ("completed", "end_turn")
+    # The post-dispatch hook runs in the workspace and is told the task's own dir.
+    assert seen.read_text() == f"{worktree}|{tmp_path / 'operator-worktree'}"
 
 
 @pytest.mark.parametrize(

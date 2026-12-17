@@ -234,6 +234,14 @@ class Backend(Protocol):
         """What this backend can give a worker on the account at ``config_dir`` now."""
         ...
 
+    def workspace(self, task: Task, settings: Settings) -> Path | None:
+        """The directory a worker of this backend runs ``task`` in, when it is not the
+        task's ``working_dir``; ``None`` to run in the task's own. The dispatch puts it
+        in place of ``working_dir`` everywhere: the hooks' ``TASK_WORKING_DIR``, the
+        worker's directory, the git checks and the output gate. Raises
+        :class:`BackendUnavailable` when it cannot be named."""
+        ...
+
     def after_run(
         self, config_dir: str, account: str | None, settings: Settings | None
     ) -> str | None:

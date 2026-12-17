@@ -162,3 +162,31 @@ def test_the_dispatch_gives_the_pre_dispatch_hook_its_backend_account_and_user(
             backend=ClaudeBackend(),
         )
     assert (seen["backend"], seen["account"], seen["linux_user"]) == ("claude", "personal", "None")
+
+
+def _source_report(tmp_path: Path) -> str:
+    return (
+        'shell:printf "%s|%s" "$TASK_WORKING_DIR" "$TASK_SOURCE_WORKING_DIR" '
+        f"> {tmp_path / 'seen.txt'}"
+    )
+
+
+@pytest.mark.parametrize("hook", ["pre", "post"])
+def test_a_backend_s_workspace_comes_with_the_task_s_own_dir_as_the_source(
+    tmp_path: Path, hook: str
+) -> None:
+    run = hooks_mod.run_pre_dispatch if hook == "pre" else hooks_mod.run_post_dispatch
+    task = _task(tmp_path).model_copy(update={"working_dir": Path("/srv/agy-work/t1")})
+    run(
+        _settings(_source_report(tmp_path)),
+        task,
+        attempt=1,
+        session_id=None,
+        source_working_dir=tmp_path / "work",
+    )
+    assert (tmp_path / "seen.txt").read_text() == f"/srv/agy-work/t1|{tmp_path / 'work'}"
+
+
+def test_without_a_workspace_the_source_is_the_working_dir(tmp_path: Path) -> None:
+    hooks_mod.run_pre_dispatch(_settings(_source_report(tmp_path)), _task(tmp_path), attempt=1)
+    assert (tmp_path / "seen.txt").read_text() == f"{tmp_path / 'work'}|{tmp_path / 'work'}"
