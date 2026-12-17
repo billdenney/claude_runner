@@ -198,11 +198,17 @@ work.
   >   decides from the state on disk. Without the lock, or when the file
   >   cannot be read, it does the same, since nothing has run yet. A file
   >   that does not parse is replaced by the start, as before.
-  > - The dispatch's pid write, `_record_deferral` and
-  >   `_record_pre_dispatch_failure` write from the state the dispatch was
-  >   handed, under the lock, and without it write all the same with an
-  >   ERROR (`_write_dispatch_state`): each is the only record of what
-  >   happened to the attempt.
+  > - The records of an attempt that started no worker, `_record_deferral`
+  >   (the hook's deferral or hold, or a worker that could not start) and
+  >   `_record_pre_dispatch_failure`, read the state again under the lock
+  >   and write only while the file still holds what it held when the
+  >   dispatch decided: the state it was handed, or its own `running`
+  >   write once that was made (`_write_record_state`). A release made
+  >   while the hook ran stands, with a WARNING, and is the outcome's state.
+  >   Without the lock, or when the file cannot be read again, the record is
+  >   written all the same with an ERROR: nothing else records the attempt.
+  > - The dispatch's pid write writes under the lock, and without it writes
+  >   all the same with an ERROR (`_write_dispatch_state`).
   > - `queue restart-fresh` and `queue release` read, check and write under
   >   the lock, and without it exit 2 with the lock's message, having
   >   changed nothing.
