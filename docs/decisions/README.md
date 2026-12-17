@@ -3,7 +3,8 @@
 Append-only log of architectural decisions. Each decision has its own
 numbered file. ADRs are never edited after acceptance, except to mark
 `Status: superseded by ADR-NNNN` when a later ADR replaces them, and to end
-`accepted; not yet implemented` (below).
+`accepted; not yet implemented` (below). A proposal is edited until it is
+accepted or withdrawn.
 
 ## Statuses
 
@@ -20,6 +21,16 @@ Only that ADR is exempt from the two gates (the rule is in
 `tests/unit/_planned_adrs.py`). Every other document is still checked in full,
 so the runbook, the cheatsheet, the architecture notes, the skills and a later
 ADR may not name a command or key of the unbuilt interface until it exists.
+
+A design proposed for review takes
+
+    - **Status:** proposed (revisit by YYYY-MM-DD)
+
+and is exempt in the same way, with the same rule for its date: by then it is
+accepted (as `accepted; not yet implemented`, with a date, until it is built),
+withdrawn, or given a new date with the reason in the commit message. A plain
+`proposed`, with no date, is not exempt, so an older proposal stays checked; any
+other `proposed` Status must be the dated form exactly, or the gates fail.
 
 The exemption ends with the Status. The pull request that builds the last of the
 ADR's surface edits the line to `accepted`, in the ADR and in the index; an ADR
@@ -74,8 +85,11 @@ rest, or move the date and give the reason in the commit message.
 | 0041 | `early_pct = 0` confines an account to an end-of-week window | accepted | 2026-11-10 |
 | 0042 | Tasks the pre-dispatch hook turns back no longer starve ready work | accepted | 2026-12-07 |
 | 0043 | The runner takes the queue's register lock to append to the block-list | accepted | 2026-12-10 |
-| 0044 | A triage step answers the sidecar questions the queue's written policies settle | accepted; not yet implemented | 2026-12-10 |
+| 0044 | A triage step answers the sidecar questions the queue's written policies settle | accepted; not yet implemented (revisit by 2027-03-31) | 2026-12-10 |
 | 0045 | The worker is a pluggable backend; `claude` and `agy` are its first two | accepted | 2026-12-12 |
+| 0046 | A task asks for a model tier; the queue maps each tier to a model per backend | proposed (revisit by 2027-03-31) | 2026-12-17 |
+| 0047 | A task is a workload and its parameters; a workload is a template, a context bundle and an output contract | proposed (revisit by 2027-03-31) | 2026-12-17 |
+| 0048 | Workers run under an agent on each host that pulls tasks on renewable leases | proposed (revisit by 2027-03-31) | 2026-12-17 |
 
 ## Template
 
@@ -83,7 +97,7 @@ rest, or move the date and give the reason in the commit message.
 # ADR-NNNN: <short title>
 
 - **Date:** YYYY-MM-DD
-- **Status:** proposed | accepted | accepted; not yet implemented (revisit by YYYY-MM-DD) |
+- **Status:** proposed (revisit by YYYY-MM-DD) | accepted | accepted; not yet implemented (revisit by YYYY-MM-DD) |
   superseded by ADR-NNNN | deprecated
 
 ## Context

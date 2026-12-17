@@ -61,10 +61,10 @@ from datetime import datetime
 from pathlib import Path
 
 import typer
-from rich.console import Console
 
 from claude_task_runner.cli._helpers import (
     CWD_DEFAULT_LABEL,
+    cli_console,
     load_settings_or_exit,
     resolve_per_queue_config,
 )
@@ -458,7 +458,7 @@ def register(
     recorded = config.absolute() if config is not None else None
     load_settings_or_exit(
         resolve_per_queue_config(recorded, queue_dir.resolve()),
-        Console(stderr=True),
+        cli_console(stderr=True),
         lead="register failed",
     )
     try:

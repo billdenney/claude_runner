@@ -20,10 +20,10 @@ import json as _json
 from pathlib import Path
 
 import typer
-from rich.console import Console
 
 from claude_task_runner.cli._helpers import (
     CWD_DEFAULT_LABEL,
+    cli_console,
     load_settings_or_exit,
     resolve_per_queue_config,
 )
@@ -124,7 +124,7 @@ def reclaim(
     except reclaim_mod.ReclaimError as exc:
         raise _fail(str(exc), json=json) from exc
     settings = load_settings_or_exit(
-        resolve_per_queue_config(config, qd), Console(stderr=True), json=json
+        resolve_per_queue_config(config, qd), cli_console(stderr=True), json=json
     )
     try:
         in_flight = supervisor_in_flight(qd, settings)

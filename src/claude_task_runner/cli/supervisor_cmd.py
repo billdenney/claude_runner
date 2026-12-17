@@ -27,6 +27,7 @@ from claude_task_runner.backends.routing import backend_of, usable_backend
 from claude_task_runner.cli._helpers import (
     CWD_DEFAULT_LABEL,
     broken_accounts_message,
+    cli_console,
     literal,
     load_settings_or_exit,
     queue_ceiling_json,
@@ -201,7 +202,7 @@ def start(
     yet), which systemd retries. Once it runs, an account file that
     breaks disables only that account (ADR-0035).
     """
-    console = Console()
+    console = cli_console()
     queue_path = require_queue_option(queue_dir, console)
     settings = load_settings_or_exit(
         resolve_per_queue_config(config, queue_path), console, lead="supervisor not started"
@@ -436,7 +437,7 @@ def stop(
          rejected (permission)
     """
     _ = config  # accepted for ExecStop symmetry; stop needs no settings.
-    console = Console()
+    console = cli_console()
     queue_path = require_queue_option(queue_dir, console)
     pid = _pid_to_signal(queue_path, console)
     _send_signal(pid, signal.SIGTERM, console)
@@ -534,7 +535,7 @@ def drain(
       4  --wait timed out (the supervisor is still draining)
      78  the settings for the default --timeout have wrong content
     """
-    console = Console()
+    console = cli_console()
     queue_path = require_queue_option(queue_dir, console)
     pid = _pid_to_signal(queue_path, console)
     wait_s = timeout
@@ -560,7 +561,7 @@ def status(
     json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
 ) -> None:
     """Show the supervisor's current state and recent activity."""
-    console = Console()
+    console = cli_console()
     queue_path = require_queue_option(queue_dir, console, json=json)
     settings = load_settings_or_exit(
         resolve_per_queue_config(config, queue_path), console, json=json

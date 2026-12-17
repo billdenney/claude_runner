@@ -106,8 +106,8 @@ def _name(node: ast.expr) -> str | None:
 
 
 def _console_types(tree: ast.AST) -> set[str]:
-    """``Console``, and each name ``tree`` imports it as."""
-    out = {"Console"}
+    """``Console``, each name ``tree`` imports it as, and ``cli_console``, which builds one."""
+    out = {"Console", "cli_console"}
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module == "rich.console":
             out |= {a.asname for a in node.names if a.name == "Console" and a.asname}
@@ -345,6 +345,8 @@ def test_the_gate_flags_every_other_renderer() -> None:
         "cli/x.py:21: literal(msg) if ok else msg",
     ]
     assert findings("from rich import print\nprint(msg)\n", "cli/y.py") == ["cli/y.py:2: msg"]
+    built = "out = cli_console(stderr=True)\nout.log(msg)\nwith out.status(msg):\n    pass\n"
+    assert findings(built, "cli/z.py") == ["cli/z.py:2: msg", "cli/z.py:3: msg"]
     renamed = (
         "from rich.console import Console as C\n"
         "out = C()\n"
