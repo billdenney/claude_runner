@@ -14,11 +14,16 @@ a credential helper), which would run them as the agent with its key and credent
    checked (``fsckObjects``), and pushes the commit from there with its own
    configuration and credentials, never asking for a password.
 
-A push is made only to an ``origin`` in ``[push] remotes``, only of a branch that
-matches ``[push] branches``, only of a commit that descends from the attempt's start,
+A push is made only to an ``origin`` in ``[push] remotes``, only of a branch whose name
+git accepts (``check-ref-format --branch``) and that matches ``[push] branches``
+(:func:`fnmatch.fnmatchcase`, whose ``*`` matches ``/`` too), only of a commit that descends from the attempt's start,
 never forced, and only while ``time_left`` says the deadline has not passed (checked
 again right before the push itself). No git command may run past the deadline: each
 one's timeout is the time left.
+
+A push the remote rejects is reported pushed when the commit is already on the remote
+branch: an agent that went down between its push and its record of it pushes again, and
+by then the branch may have moved on.
 """
 
 from __future__ import annotations
@@ -160,6 +165,10 @@ def push_workspace(
         commit = worker(["rev-parse", "HEAD"])
         if start_sha is not None and commit == start_sha:
             return PushOutcome("nothing", branch, commit, "no commit since the attempt started")
+        try:
+            agent(["check-ref-format", "--branch", branch])
+        except _PushFailed as exc:
+            raise _PushFailed(f"{branch!r} is not a branch name git accepts: {exc}") from exc
         if not any(fnmatch.fnmatchcase(branch, pattern) for pattern in settings.branches):
             raise _PushFailed(f"branch {branch!r} matches no [push] branches pattern")
         remote = worker(["remote", "get-url", "origin"])
@@ -202,7 +211,14 @@ def push_workspace(
                     raise _PushFailed(
                         f"{commit} does not descend from the attempt's start {start_sha}: {exc}"
                     ) from exc
-            agent(["-C", str(mirror), "push", "--quiet", remote, f"{commit}:refs/heads/{branch}"])
+            try:
+                agent(
+                    ["-C", str(mirror), "push", "--quiet", remote, f"{commit}:refs/heads/{branch}"]
+                )
+            except _PushFailed:
+                if not _on_remote(agent, mirror, remote, branch, commit, task_id, run_agent):
+                    raise
+                logger.info("task %s: %s is already on %s of %s", task_id, commit, branch, remote)
         finally:
             if fetched_ref:
                 _drop_ref(mirror, ref, run_agent)
@@ -214,9 +230,53 @@ def push_workspace(
     return PushOutcome("pushed", branch, commit)
 
 
-def _drop_ref(mirror: Path, ref: str, run: Runner | None) -> None:
-    """Remove the task's ref from the mirror; the push no longer needs it."""
+def _on_remote(
+    agent: Callable[[Sequence[str]], str],
+    mirror: Path,
+    remote: str,
+    branch: str,
+    commit: str,
+    task_id: str,
+    run: Runner | None,
+) -> bool:
+    """Whether ``commit`` is on ``remote``'s ``branch`` already: the branch is fetched
+    into the mirror, objects checked, and asked whether it descends from ``commit``.
+    ``False`` when that cannot be told."""
+    ref = f"refs/ctr-remote/{safe_name(task_id)}"
     try:
-        _agent_git(["-C", str(mirror), "update-ref", "-d", ref], run, lambda: GIT_TIMEOUT_S)
+        agent(
+            [
+                "-C",
+                str(mirror),
+                "-c",
+                "transfer.fsckObjects=true",
+                "-c",
+                "fetch.fsckObjects=true",
+                "fetch",
+                "--quiet",
+                remote,
+                f"+refs/heads/{branch}:{ref}",
+            ]
+        )
     except (_PushFailed, _Late) as exc:
-        logger.warning("could not remove %s from %s: %s", ref, mirror, exc)
+        logger.warning("task %s: could not fetch %s of %s: %s", task_id, branch, remote, exc)
+        return False
+    try:
+        agent(["-C", str(mirror), "merge-base", "--is-ancestor", commit, ref])
+    except (_PushFailed, _Late):
+        return False
+    else:
+        return True
+    finally:
+        _drop_ref(mirror, ref, run)
+
+
+def _drop_ref(mirror: Path, ref: str, run: Runner | None) -> None:
+    """Remove the task's ref from the mirror, and let git collect what no ref holds any
+    more (``gc --auto``, which does nothing until enough has gathered)."""
+    for args in (["update-ref", "-d", ref], ["gc", "--auto", "--quiet"]):
+        try:
+            _agent_git(["-C", str(mirror), *args], run, lambda: GIT_TIMEOUT_S)
+        except (_PushFailed, _Late) as exc:
+            logger.warning("git %s in %s failed: %s", args[0], mirror, exc)
+            return

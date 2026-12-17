@@ -2,7 +2,12 @@
 
 One agent serves the accounts its settings name. :meth:`Agent.tick` makes one pass:
 
-1. **hello**, when not connected, and again after a ``lease`` call got no answer (a
+1. **grants** taken by the poller (:meth:`Agent.poll_once`, on its own thread) are
+   started as worker units, before any hello: a hello lists a grant the poller has
+   queued, and settling it would start its worker a second time. Each one's deadline
+   timer is armed and its journal entry written before the worker starts: a worker
+   never runs without a timer.
+2. **hello**, when not connected, and again after a ``lease`` call got no answer (a
    grant whose answer was lost is then listed) or after ``unsettled`` outlived a
    renewal: the supervisor lists every lease it holds for the agent's accounts, and
    each is settled before new work is asked for. A worker whose unit still runs is
@@ -13,10 +18,8 @@ One agent serves the accounts its settings name. :meth:`Agent.tick` makes one pa
    supervisor no longer lists is stale: its worker is stopped and its workspace
    removed. A lease already running here is left as it is. The agent counts as
    connected only once every listed lease is settled; a restart or a report that got
-   no answer is asked again on the next tick.
-2. **grants** taken by the poller (:meth:`Agent.poll_once`, on its own thread) are
-   started as worker units. Each one's deadline timer is armed and its journal entry
-   written before the worker starts: a worker never runs without a timer.
+   no answer is asked again on the next tick. A worker the agent stopped before it
+   went down has its result reported, not a restart asked for.
 3. **exits**: a worker whose unit is no longer active has its output read to the end
    and its result reported (its exit status and last output). Its branch is then pushed
    on a freshly acknowledged renewal, on a thread of its own so that renewals of the
@@ -61,7 +64,7 @@ from pydantic import BaseModel
 
 from claude_task_runner.agent.client import AgentApiError, AgentLinkError
 from claude_task_runner.agent.config import AgentConfig
-from claude_task_runner.agent.journal import Journal, JournalEntry, boot_clock, boot_id
+from claude_task_runner.agent.journal import Journal, JournalEntry, boot_clock
 from claude_task_runner.agent.protocol import (
     Ack,
     ErrorCode,
@@ -100,6 +103,7 @@ from claude_task_runner.agent.worker_files import (
     worker_file_size,
 )
 from claude_task_runner.as_user import AsUserError, Runner, can, run_as_user, run_as_user_ok
+from claude_task_runner.clock import boot_id
 
 logger = logging.getLogger(__name__)
 
@@ -112,7 +116,7 @@ for it; the rest waits in the worker's file."""
 STDERR_TAIL_BYTES = 500
 
 _FINAL_REFUSALS = frozenset({ErrorCode.STALE_LEASE, ErrorCode.REFUSED, ErrorCode.NOT_YOURS})
-"""Refusals of a restart that end the lease; any other is asked again."""
+"""Refusals of a restart or a result that end the lease; any other is asked again."""
 
 
 class AgentStartError(RuntimeError):
@@ -147,6 +151,8 @@ class _PushJob:
 
     done: threading.Event = field(default_factory=threading.Event)
     outcome: PushOutcome | None = None
+    cancelled: threading.Event = field(default_factory=threading.Event)
+    """Set when the lease is dropped or given back: the push has no time left."""
 
 
 @dataclass
@@ -203,7 +209,7 @@ class Agent:
         self._push = push
         self._run_worker = run_worker
         self._clock = clock
-        self._boot = boot if boot is not None else boot_id()
+        self._boot = boot if boot is not None else (boot_id() or "")
         if not self._boot:
             raise AgentStartError(
                 "this host's boot id (/proc/sys/kernel/random/boot_id) cannot be read"
@@ -212,7 +218,7 @@ class Agent:
         self._spawn = spawn
         self._held: dict[str, _Held] = {}
         self._grants: queue.Queue[tuple[Grant, float]] = queue.Queue()
-        """Grants the poller took, each with when its request was sent."""
+        """Grants the poller took, each with when its answer arrived."""
         self._lock = threading.Lock()
         self._polling = 0
         """``lease`` calls in flight, each counted against the slots until answered."""
@@ -247,7 +253,6 @@ class Agent:
             free = self._free_slots()
             self._polling += 1
         try:
-            sent_at = self._clock()
             try:
                 reply = self._link.call(
                     Route.LEASE,
@@ -267,7 +272,9 @@ class Agent:
                 raise
             if reply.grant is None:
                 return False
-            self._grants.put((reply.grant, sent_at))
+            # The supervisor timed the lease from its grant, at the end of the long
+            # poll, not from when the request was sent.
+            self._grants.put((reply.grant, self._clock()))
             return True
         finally:
             with self._lock:
@@ -284,6 +291,12 @@ class Agent:
 
     def tick(self) -> None:
         """One pass of the loop; see the module docstring."""
+        while True:
+            try:
+                grant, received_at = self._grants.get_nowait()
+            except queue.Empty:
+                break
+            self._start(grant, restarted=False, timed_from=received_at)
         if not self.connected or self._hello_again.is_set():
             self._hello_again.clear()
             try:
@@ -291,12 +304,6 @@ class Agent:
             except BaseException:
                 self._hello_again.set()
                 raise
-        while True:
-            try:
-                grant, sent_at = self._grants.get_nowait()
-            except queue.Empty:
-                break
-            self._start(grant, restarted=False, sent_at=sent_at)
         for held in list(self._held.values()):
             if held.resume:
                 self._resume(held)
@@ -393,8 +400,10 @@ class Agent:
         if active:
             logger.info("task %s: its worker still runs; renewing its lease", grant.task_id)
             return
-        if self._exit_code(entry) is not None:
-            return  # the exit check reports its result
+        if self._exit_code(entry) is not None or entry.stopped_by != "none":
+            # The exit check reports its result: it exited, or the agent stopped it (a
+            # restart would be refused for the stop the supervisor asked for).
+            return
         self._resume(held)
 
     def _entry_for(self, grant: Grant) -> JournalEntry:
@@ -414,6 +423,7 @@ class Agent:
 
     def _drop_stale(self, entry: JournalEntry, why: str) -> None:
         logger.warning("task %s: its lease is stale (%s); stopping its worker", entry.task_id, why)
+        self._cancel_push(entry.task_id)
         try:
             self._units.stop(entry.unit)
         except UnitError as exc:
@@ -450,22 +460,27 @@ class Agent:
 
     # -- starting and restarting ------------------------------------------------------
 
-    def _start(self, grant: Grant, *, restarted: bool, sent_at: float) -> None:
-        """Start the worker of ``grant``. The supervisor timed the lease from its receipt of
-        the request sent at ``sent_at``, so the deadline counts from then. The deadline
-        timer is armed and the journal written first: a timer that cannot be armed
-        releases the lease with its worker never started."""
+    def _start(self, grant: Grant, *, restarted: bool, timed_from: float) -> None:
+        """Start the worker of ``grant``, its deadline counted from ``timed_from``. The
+        supervisor timed the lease from the grant: a poll's answer arrives just after it
+        (the kill margin covers the time on the wire), and a restart is granted after its
+        request is sent. The deadline timer is armed and the journal written first: a
+        timer that cannot be armed releases the lease with its worker never started. A
+        restart carries the old worker's timers on, to be stopped."""
         entry = self._entry_for(grant)
         held = self._held.get(grant.task_id)
         if held is None or not restarted:
             held = _Held(entry=entry, env=dict(grant.env), argv=list(grant.argv))
         else:
+            old = held.entry
+            left = old.stale_timers + ((old.deadline_timer,) if old.deadline_timer else ())
+            entry = entry.with_(stale_timers=left)
             held.entry, held.env, held.argv = entry, dict(grant.env), list(grant.argv)
             held.resume = False
         held.offset = 0
         self._held[grant.task_id] = held
-        entry = entry.with_(acked_at=sent_at, acked_boot=self._boot)
-        timer = deadline_unit(entry.unit, int(sent_at * 1000))
+        entry = entry.with_(acked_at=timed_from, acked_boot=self._boot)
+        timer = deadline_unit(entry.unit, int(timed_from * 1000))
         try:
             self._as_worker(["mkdir", "-p", "-m", "2750", entry.run_dir])
             self._units.arm_deadline(entry.unit, self._left(entry), timer=timer)
@@ -535,6 +550,7 @@ class Agent:
                 logger.error("task %s: its restart failed; asking again: %s", entry.task_id, exc)
                 return
             logger.warning("task %s: restart refused: %s", entry.task_id, exc)
+            self._cancel_push(entry.task_id)
             self._journal.remove(entry.task_id)
             self._held.pop(entry.task_id, None)
             return
@@ -544,13 +560,14 @@ class Agent:
             self._as_worker(["rm", "-f", "--", str(Path(entry.cwd) / ".git" / "index.lock")])
         except AsUserError as exc:
             logger.warning("task %s: could not clear a stale index lock: %s", entry.task_id, exc)
-        self._start(reply.grant, restarted=True, sent_at=sent_at)
+        self._start(reply.grant, restarted=True, timed_from=sent_at)
 
     def _as_worker(self, argv: list[str]) -> None:
         run_as_user_ok(self._config.worker_user, argv, run=self._run_worker)
 
     def _release(self, held: _Held, reason: ReleaseReason, detail: str) -> None:
         entry = held.entry
+        self._cancel_push(entry.task_id)
         try:
             self._link.call(
                 Route.RELEASE,
@@ -564,6 +581,12 @@ class Agent:
         if reason != "terminate_failed":
             self._journal.remove(entry.task_id)
             self._held.pop(entry.task_id, None)
+
+    def _cancel_push(self, task_id: str) -> None:
+        """End the push of a lease the agent no longer holds: it has no time left."""
+        held = self._held.get(task_id)
+        if held is not None and held.push_job is not None:
+            held.push_job.cancelled.set()
 
     # -- timers -----------------------------------------------------------------------
 
@@ -778,8 +801,15 @@ class Agent:
         except AgentApiError as exc:
             if exc.code is ErrorCode.STALE_LEASE:
                 self._drop_stale(entry, exc.detail)
-            else:
+            elif exc.code in _FINAL_REFUSALS:
+                # Sent again it would be refused again: the lease is no longer this
+                # agent's to report. Its worker has exited; its workspace is left.
                 logger.error("task %s: its result was refused: %s", entry.task_id, exc)
+                self._clear_timers(held)
+                self._journal.remove(entry.task_id)
+                self._held.pop(entry.task_id, None)
+            else:
+                logger.error("task %s: its result failed; sending again: %s", entry.task_id, exc)
             return
         except AgentLinkError as exc:
             logger.warning("task %s: its result is not delivered yet: %s", entry.task_id, exc)
@@ -900,7 +930,7 @@ class Agent:
                     task_id=entry.task_id,
                     start_sha=entry.start_sha,
                     # The deadline moves on with each renewal while the push runs.
-                    time_left=lambda: self._left(held.entry),
+                    time_left=lambda: 0.0 if job.cancelled.is_set() else self._left(held.entry),
                     worker_uid=self._worker_uid,
                     run_worker=self._run_worker,
                 )

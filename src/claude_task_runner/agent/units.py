@@ -44,7 +44,7 @@ _USER_MANAGER = 'XDG_RUNTIME_DIR=/run/user/$(id -u); export XDG_RUNTIME_DIR; exe
 
 _WRAPPER = 'rc=0; "$@" || rc=$?; printf "%s\\n" "$rc" > "$CTR_EXIT_FILE"; exit "$rc"'
 
-_UNSAFE = re.compile(r"[^A-Za-z0-9_-]")
+_SAFE = re.compile(r"[A-Za-z0-9-]")
 
 _ACTIVE = frozenset({"active", "activating", "deactivating", "reloading", "refreshing"})
 _INACTIVE = frozenset({"inactive", "failed"})
@@ -61,10 +61,14 @@ class TerminateFailed(UnitError):
 
 
 def safe_name(task_id: str) -> str:
-    """``task_id`` with every character but letters, digits, ``_`` and ``-`` spelled
-    ``_xx`` (``.`` too, which git and paths give meaning to): safe in a unit name, a git
-    ref and a file name."""
-    return _UNSAFE.sub(lambda m: f"_{ord(m.group()):02x}", task_id)
+    """``task_id`` with every character but ASCII letters, digits and ``-`` spelled as
+    its UTF-8 bytes, each ``_xx`` (``_`` itself too, and ``.``, which git and paths give
+    meaning to): safe in a unit name, a git ref and a file name. Every ``_`` starts an
+    escape of exactly two hex digits, so no two task ids share a name."""
+    return "".join(
+        ch if _SAFE.fullmatch(ch) else "".join(f"_{byte:02x}" for byte in ch.encode("utf-8"))
+        for ch in task_id
+    )
 
 
 def unit_name(task_id: str, attempt: int, restarts: int) -> str:

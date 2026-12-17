@@ -80,6 +80,9 @@ def test_the_kill_margin_must_be_inside_the_ttl() -> None:
 def test_renewals_must_come_before_the_deadline() -> None:
     with pytest.raises(ValidationError, match=r"renew_interval_s .* must be less than"):
         AgentApiSettings(lease_ttl_s=120, kill_margin_s=60, renew_interval_s=60)
+    with pytest.raises(ValidationError, match=r"lease_poll_s .* must be less than"):
+        AgentApiSettings(lease_ttl_s=120, kill_margin_s=60, renew_interval_s=30, lease_poll_s=60)
+    AgentApiSettings(lease_ttl_s=120, kill_margin_s=60, renew_interval_s=30, lease_poll_s=59)
 
 
 def test_a_pooled_block_name_stands_for_its_pools(tmp_path: Path) -> None:

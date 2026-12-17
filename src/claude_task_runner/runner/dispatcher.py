@@ -74,6 +74,7 @@ from claude_task_runner.backends.base import (
     SpawnRequest,
 )
 from claude_task_runner.clock import Clock, utc_from_timestamp
+from claude_task_runner.clock import boot_id as clock_boot_id
 from claude_task_runner.config.linux_user import (
     SECRET_NAMES,
     SudoUnavailable,
@@ -753,7 +754,9 @@ def probe_worker(
             )
             return WorkerProbe.REUSED
     mismatch: str | None = None
-    current_boot = _read_boot_id() if boot_id is not None and start_ticks is not None else None
+    current_boot = (
+        clock_boot_id(_PROC_ROOT) if boot_id is not None and start_ticks is not None else None
+    )
     if current_boot is not None:
         if current_boot != boot_id:
             mismatch = f"the worker started in boot {boot_id}, and this is boot {current_boot}"
@@ -1006,19 +1009,10 @@ def _process_identity(pid: int) -> tuple[str | None, int | None]:
     """``(boot_id, start_ticks)`` of the running process ``pid``, for
     :func:`probe_worker`; ``(None, None)`` when ``/proc`` cannot say."""
     stat = _read_proc_stat(pid)
-    boot_id = _read_boot_id()
+    boot_id = clock_boot_id(_PROC_ROOT)
     if stat is None or boot_id is None:
         return None, None
     return boot_id, stat[1]
-
-
-def _read_boot_id() -> str | None:
-    """This boot's id from ``/proc/sys/kernel/random/boot_id``, or ``None``."""
-    try:
-        text = (_PROC_ROOT / "sys" / "kernel" / "random" / "boot_id").read_text(encoding="ascii")
-    except (OSError, UnicodeDecodeError):
-        return None
-    return text.strip() or None
 
 
 def _read_proc_stat(pid: int) -> tuple[str, int] | None:

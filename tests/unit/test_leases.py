@@ -803,7 +803,9 @@ def test_a_release_after_expiry_is_stale_and_the_grace_holds(clock: FakeClock, r
 
 
 def test_a_waiting_follower_wakes_at_the_expiry() -> None:
-    table = _table(RealClock(), lease_ttl_s=0.3, kill_margin_s=0.1, renew_interval_s=0.1)
+    table = _table(
+        RealClock(), lease_ttl_s=0.3, kill_margin_s=0.1, renew_interval_s=0.1, lease_poll_s=0.1
+    )
     _hello(table)
     _granted(table)
     assert table.next_event("t1", 1) is not None
@@ -1269,3 +1271,20 @@ def test_an_expiry_an_offer_notices_is_written(clock: FakeClock, tmp_path: Path)
     clock.advance(901)
     table.offer(_offer("t2"))
     assert json.loads(lease_path(tmp_path, "t1").read_text())["phase"] == "expired"
+
+
+def test_a_stop_survives_a_supervisor_restart(clock: FakeClock, tmp_path: Path) -> None:
+    """The stop asked for is recorded: after a restart, the renewal still answers it,
+    and a restart of the worker is refused for it."""
+    (tmp_path / "state").mkdir()
+    table = _table(clock, queue_dir=tmp_path)
+    _hello(table)
+    token = _granted(table)
+    table.request_stop("t1", RenewStatus.STOP, "cancelled")
+
+    reloaded = _table(clock, queue_dir=tmp_path)
+    assert reloaded.load() == ["t1"]
+    _hello(reloaded)
+    assert _renew(reloaded, token) is RenewStatus.STOP
+    with pytest.raises(LeaseError, match="asked for the worker to stop"):
+        _restart(reloaded, token)

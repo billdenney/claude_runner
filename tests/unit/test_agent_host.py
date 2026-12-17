@@ -5,6 +5,7 @@ systemd, sudo or git."""
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -283,7 +284,7 @@ def test_a_push_goes_through_a_bundle_and_the_agents_mirror(tmp_path: Path) -> N
     assert all(c[0] == "git" for c in worker.commands)
     assert worker.commands[-1][:5] == ["git", "-C", "/srv/w/t1", "bundle", "create"]
     mirror = str(mirror_path(tmp_path / "mirrors", REMOTE))
-    pushed = agent.commands[-2]
+    pushed = agent.commands[-3]
     assert pushed == ["git", "-C", mirror, "push", "--quiet", REMOTE, "c1:refs/heads/claude/t1"]
     assert not any("--force" in w or w.startswith("+") for w in pushed)
     assert not any("/srv/w/t1" in " ".join(c) for c in agent.commands), (
@@ -301,7 +302,7 @@ def test_a_branch_outside_the_patterns_is_not_pushed(tmp_path: Path) -> None:
     outcome = _push(tmp_path, _worker_git(tmp_path, branch="main"), agent)
     assert outcome.status == "failed"
     assert "matches no [push] branches" in outcome.detail
-    assert agent.commands == []
+    assert agent.commands == [["git", "check-ref-format", "--branch", "main"]]
 
 
 def test_an_origin_outside_the_remotes_is_not_pushed(tmp_path: Path) -> None:
@@ -309,7 +310,7 @@ def test_an_origin_outside_the_remotes_is_not_pushed(tmp_path: Path) -> None:
     outcome = _push(tmp_path, _worker_git(tmp_path), agent, settings=PushSettings(remotes=[]))
     assert outcome.status == "failed"
     assert "not one of the [push] remotes" in outcome.detail
-    assert agent.commands == []
+    assert agent.commands == [["git", "check-ref-format", "--branch", "claude/t1"]]
 
 
 def test_past_the_deadline_nothing_is_pushed(tmp_path: Path) -> None:
@@ -345,8 +346,8 @@ def test_no_git_command_runs_past_the_deadline(tmp_path: Path) -> None:
     (tmp_path / "mirrors").mkdir()
     outcome = _push(tmp_path, _worker_git(tmp_path), recording, time_left=lambda: 42.0)
     assert outcome.status == "pushed"
-    # The last command removes the mirror's ref: local, and run after the push.
-    assert timeouts[:-1] and set(timeouts[:-1]) == {42.0}
+    # The last two commands remove the mirror's ref and collect: local, after the push.
+    assert timeouts[:-2] and set(timeouts[:-2]) == {42.0}
 
 
 def test_the_fetch_checks_every_object_and_the_ref_is_removed_after(tmp_path: Path) -> None:
@@ -355,7 +356,29 @@ def test_the_fetch_checks_every_object_and_the_ref_is_removed_after(tmp_path: Pa
     assert _push(tmp_path, _worker_git(tmp_path), agent).status == "pushed"
     (fetch,) = [c for c in agent.commands if "fetch" in c]
     assert "transfer.fsckObjects=true" in fetch and "fetch.fsckObjects=true" in fetch
-    assert agent.commands[-1][-3:] == ["update-ref", "-d", "refs/ctr/t1"]
+    assert agent.commands[-2][-3:] == ["update-ref", "-d", "refs/ctr/t1"]
+    assert agent.commands[-1][-3:] == ["gc", "--auto", "--quiet"]
+
+
+def test_a_branch_name_git_refuses_is_not_pushed(tmp_path: Path) -> None:
+    agent = Recorder({"git check-ref-format": (1, "")})
+    outcome = _push(tmp_path, _worker_git(tmp_path, branch="claude/t1.lock"), agent)
+    assert outcome.status == "failed"
+    assert "not a branch name git accepts" in outcome.detail
+    assert agent.commands == [["git", "check-ref-format", "--branch", "claude/t1.lock"]]
+
+
+def test_task_ids_never_share_a_safe_name() -> None:
+    """``_`` is escaped too, and every escape has two hex digits, so the names of
+    different task ids differ."""
+    from claude_task_runner.agent.units import safe_name
+
+    ids = ["a.b", "a_2eb", "a_b", "a_5fb", "\u0101", "\u00c4\u0081", "_", "-", "ab"]
+    names = [safe_name(i) for i in ids]
+    assert len(set(names)) == len(ids), dict(zip(ids, names, strict=True))
+    assert safe_name("a_b") == "a_5fb"
+    assert safe_name("t-1") == "t-1"
+    assert all(re.fullmatch(r"[A-Za-z0-9_-]+", n) for n in names)
 
 
 def test_a_commit_that_does_not_descend_from_the_start_is_not_pushed(tmp_path: Path) -> None:
@@ -457,8 +480,9 @@ def test_an_unreadable_journal_file_is_logged_and_skipped(
     journal = Journal(tmp_path)
     journal.ensure()
     journal.path("bad").write_text("{")
+    journal.path("text").write_text('"x"')
     assert journal.entries() == []
-    assert "cannot be read" in caplog.text
+    assert caplog.text.count("cannot be read") == 2, "a file holding no object is skipped too"
 
 
 def test_a_deadline_does_not_survive_a_reboot() -> None:

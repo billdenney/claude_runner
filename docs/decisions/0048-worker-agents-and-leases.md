@@ -85,7 +85,10 @@ restart, expiry, release) is made under the per-task state lock.
   `lease_ttl_s - kill_margin_s` (default margin 60) after it sent the last renewal
   the supervisor acknowledged, measured on the host's monotonic clock. Since the
   agent sent that renewal before the supervisor received it, the agent's deadline
-  always falls before the supervisor's expiry.
+  always falls before the supervisor's expiry. A grant is the exception: it answers a
+  long poll that waited for work, and the supervisor times it from the grant, so the
+  agent counts it from when the answer arrived. Its deadline then falls after the
+  supervisor's expiry by at most the time on the wire, which `kill_margin_s` covers.
 - **The deadline is enforced without the agent.** At each acknowledged renewal
   the agent starts a transient systemd timer in the worker user's manager that
   stops the worker's scope at the new deadline, and then stops the previous
@@ -95,7 +98,9 @@ restart, expiry, release) is made under the per-task state lock.
   agent's journal records the time of the last acknowledged renewal. So a worker is stopped at its deadline even when its agent
   has crashed or been stopped and has not come back. At the deadline the agent,
   or systemd in its place, stops the worker, and the agent pushes nothing after
-  it (§6).
+  it (§6). The worker user controls its own `systemd --user` manager, so a worker
+  can stop its own timer: the timer holds a deadline against honest workers, and
+  the agent's own check of each deadline is the backstop against the unit itself.
 - **Regrant after a grace.** An expired lease is not granted again until
   `regrant_grace_s` after expiry (default 60). The worker was stopped at least
   `kill_margin_s` before expiry, so the grace covers a stop that took longer than
