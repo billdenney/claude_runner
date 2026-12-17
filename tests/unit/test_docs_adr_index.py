@@ -11,11 +11,12 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from datetime import date
 from pathlib import Path
 
 import pytest
 
-from ._planned_adrs import NOT_YET_IMPLEMENTED, planned_adrs
+from ._planned_adrs import MARKERS, NOT_YET_IMPLEMENTED, PROPOSED, PlannedAdr, planned_adrs
 
 REPO_ROOT = Path(__file__).parent.parent.parent
 DECISIONS_DIR = REPO_ROOT / "docs" / "decisions"
@@ -54,6 +55,27 @@ def _index_entries(text: str) -> list[tuple[str, str]]:
             raise ValueError(f"ADR index row does not have four cells: {row!r}")
         entries.append((match.group(1), cells[3].strip()))
     return entries
+
+
+def _exempt_mismatches(entries: list[tuple[str, str]], planned: dict[str, PlannedAdr]) -> list[str]:
+    """Where the index and the ADR headers disagree about an exempt Status.
+
+    An index row that carries a marker must show its ADR's Status exactly, and
+    every exempt ADR's row must show it: the index is what a reader scans to see
+    which ADRs the docs gates skip, and under which Status.
+    """
+    in_index = {
+        number: status
+        for number, status in entries
+        if any(status.startswith(marker) and status != PROPOSED for marker in MARKERS)
+    }
+    in_adrs = {Path(rel).name[:4]: adr.status for rel, adr in planned.items()}
+    return [
+        f"{number}: index {in_index.get(number, '(not exempt)')!r}, "
+        f"ADR {in_adrs.get(number, '(not exempt)')!r}"
+        for number in sorted(in_index.keys() | in_adrs.keys())
+        if in_index.get(number) != in_adrs.get(number)
+    ]
 
 
 def _index_numbers(text: str) -> list[str]:
@@ -156,22 +178,61 @@ class TestIndexMatchesDecisions:
             "number; renumber one of them."
         )
 
-    def test_the_index_marks_exactly_the_adrs_that_are_not_yet_implemented(self) -> None:
+    def test_the_index_marks_exactly_the_exempt_adrs(self) -> None:
         # The Status line of the ADR is what exempts it from the docs gates
         # (see _planned_adrs); the index is what a reader scans, so the two
         # must agree in both directions.
-        in_index = {
-            number
-            for number, status in _index_entries(INDEX.read_text())
-            if status.startswith(NOT_YET_IMPLEMENTED)
-        }
-        in_adrs = {Path(rel).name[:4] for rel in planned_adrs(REPO_ROOT)}
-        assert in_index == in_adrs, (
-            f"ADR(s) whose Status is '{NOT_YET_IMPLEMENTED} (revisit by ...)' and the rows of "
-            "docs/decisions/README.md that say '"
-            f"{NOT_YET_IMPLEMENTED}' differ: index only {sorted(in_index - in_adrs)}, "
-            f"ADR only {sorted(in_adrs - in_index)}"
+        mismatches = _exempt_mismatches(_index_entries(INDEX.read_text()), planned_adrs(REPO_ROOT))
+        assert not mismatches, (
+            "docs/decisions/README.md and the ADR headers disagree about a "
+            f"'{NOT_YET_IMPLEMENTED} (revisit by ...)' or '{PROPOSED} (revisit by ...)' "
+            "Status:\n  " + "\n  ".join(mismatches)
         )
+
+    @pytest.mark.parametrize(
+        ("row", "adr", "expected"),
+        [
+            ("proposed (revisit by 2027-03-31)", (PROPOSED, date(2027, 3, 31)), []),
+            (
+                "accepted; not yet implemented (revisit by 2027-03-31)",
+                (NOT_YET_IMPLEMENTED, date(2027, 3, 31)),
+                [],
+            ),
+            ("proposed", None, []),
+            (
+                "proposed",
+                (PROPOSED, date(2027, 3, 31)),
+                ["0900: index '(not exempt)', ADR 'proposed (revisit by 2027-03-31)'"],
+            ),
+            (
+                "proposed (revisit by 2027-03-31)",
+                None,
+                ["0900: index 'proposed (revisit by 2027-03-31)', ADR '(not exempt)'"],
+            ),
+            (
+                "accepted; not yet implemented (revisit by 2027-03-31)",
+                (PROPOSED, date(2027, 3, 31)),
+                [
+                    "0900: index 'accepted; not yet implemented (revisit by 2027-03-31)', "
+                    "ADR 'proposed (revisit by 2027-03-31)'"
+                ],
+            ),
+            (
+                "proposed (revisit by 2027-04-30)",
+                (PROPOSED, date(2027, 3, 31)),
+                [
+                    "0900: index 'proposed (revisit by 2027-04-30)', "
+                    "ADR 'proposed (revisit by 2027-03-31)'"
+                ],
+            ),
+        ],
+    )
+    def test_the_index_check_sees_each_disagreement(
+        self, row: str, adr: tuple[str, date] | None, expected: list[str]
+    ) -> None:
+        rel = "docs/decisions/0900-widget.md"
+        planned = {} if adr is None else {rel: PlannedAdr(rel, adr[1], adr[0])}
+        assert _exempt_mismatches([("0900", row)], planned) == expected
 
     def test_every_decision_file_is_numbered(self) -> None:
         # The checks above see only NNNN-<slug>.md files; an ADR named any

@@ -19,6 +19,7 @@ from . import test_docs_cli_refs as cli_gate
 from . import test_docs_config_refs as config_gate
 from ._planned_adrs import (
     NOT_YET_IMPLEMENTED,
+    PROPOSED,
     PlannedAdr,
     is_planned,
     overdue,
@@ -28,6 +29,9 @@ from ._planned_adrs import (
 
 PLANNED = f"{NOT_YET_IMPLEMENTED} (revisit by 2027-03-31)"
 """A Status line that exempts an ADR."""
+
+PROPOSED_DATED = f"{PROPOSED} (revisit by 2027-03-31)"
+"""The other Status line that exempts an ADR: a design under review."""
 
 COMMAND = "claude-task-runner planned-widget frobnicate"
 KEY = "[planned_widget].frobnicate_s"
@@ -70,7 +74,15 @@ class TestStatusParser:
         _adr(repo, PLANNED)
         assert planned_adrs(repo) == {
             "docs/decisions/0900-widget.md": PlannedAdr(
-                "docs/decisions/0900-widget.md", date(2027, 3, 31)
+                "docs/decisions/0900-widget.md", date(2027, 3, 31), NOT_YET_IMPLEMENTED
+            )
+        }
+
+    def test_a_dated_proposal_exempts_the_adr(self, repo: Path) -> None:
+        _adr(repo, PROPOSED_DATED)
+        assert planned_adrs(repo) == {
+            "docs/decisions/0900-widget.md": PlannedAdr(
+                "docs/decisions/0900-widget.md", date(2027, 3, 31), PROPOSED
             )
         }
 
@@ -78,6 +90,7 @@ class TestStatusParser:
         "status",
         [
             "proposed",
+            "Proposed (revisit by 2027-03-31)",
             "accepted",
             "superseded by ADR-0003",
             "deprecated; never implemented (see the 2026-09-25 update)",
@@ -105,6 +118,12 @@ class TestStatusParser:
             f"{NOT_YET_IMPLEMENTED} (revisit by 2027-3-31)",
             f"{NOT_YET_IMPLEMENTED}; phase 2 (revisit by 2027-03-31)",
             f"{NOT_YET_IMPLEMENTED} (revisit by 2027-03-31) and more",
+            f"{PROPOSED} (revisit soon)",
+            f"{PROPOSED}(revisit by 2027-03-31)",
+            f"{PROPOSED}  (revisit by 2027-03-31)",
+            f"{PROPOSED}; see the thread",
+            f"{PROPOSED} (revisit by 2027-3-31)",
+            f"{PROPOSED} (revisit by 2027-03-31) and more",
         ],
     )
     def test_a_marker_without_a_valid_revisit_date_fails_loud(
@@ -206,7 +225,9 @@ class TestGatesApplyTheRule:
 class TestRevisitDate:
     def test_a_planned_adr_is_overdue_only_after_its_date(self, repo: Path) -> None:
         _adr(repo, PLANNED)
-        expected = PlannedAdr("docs/decisions/0900-widget.md", date(2027, 3, 31))
+        expected = PlannedAdr(
+            "docs/decisions/0900-widget.md", date(2027, 3, 31), NOT_YET_IMPLEMENTED
+        )
         assert overdue(date(2027, 3, 30), repo) == []
         assert overdue(date(2027, 3, 31), repo) == []
         assert overdue(date(2027, 4, 1), repo) == [expected]
@@ -224,6 +245,15 @@ class TestRevisitDate:
         )
         assert "set its Status to 'accepted'" in report
         assert "move the date and give the reason in the commit message" in report
+
+    def test_an_overdue_proposal_is_reported_as_one(self, repo: Path) -> None:
+        _adr(repo, PROPOSED_DATED)
+        report = overdue_report(overdue(date(2027, 4, 1), repo))
+        assert report.splitlines()[0] == (
+            "  docs/decisions/0900-widget.md: 'proposed' with a revisit date of 2027-03-31, "
+            "now past"
+        )
+        assert "accept it" in report and "or withdraw it" in report
 
 
 class TestThisRepository:

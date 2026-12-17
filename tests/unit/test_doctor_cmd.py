@@ -46,6 +46,18 @@ def test_each_result_is_a_line_with_its_status_word_and_a_failure_exits_1(
     ]
 
 
+def test_a_queue_path_longer_than_the_line_is_printed_whole(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    deep = tmp_path / ("d" * 120)
+    deep.mkdir()
+    _results(monkeypatch, PASS)
+    result = _run(deep)
+    lines = result.stdout.splitlines()
+    assert lines[0] == f"Queue: {(deep / 'q').resolve()}"
+    assert lines[1:] == ["", "  PASS alpha: all good"]
+
+
 def test_a_warning_alone_is_not_a_failure(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     _results(monkeypatch, PASS, WARN)
     result = _run(tmp_path)
