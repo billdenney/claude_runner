@@ -12,7 +12,7 @@ Kept in its own tiny module so both ``runner.orchestrator`` and
 from __future__ import annotations
 
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 
 from claude_task_runner.supervisor.states import InFlightRecord
@@ -35,6 +35,12 @@ class DispatchSlot:
     open (NOT freed) and re-checks happen silently each tick until the
     kernel releases the pid; only the first detection emits an
     operator-visible notification. ``None`` on a healthy slot.
+
+    ``refiled`` is set by a forced dispatch's thread when its start was
+    refused and it filed its request again
+    (:func:`runner.force_dispatch._refile`): the request on file is then not
+    this slot's, and the force-dispatch pass keeps it for when the slot is
+    freed.
     """
 
     task_id: str
@@ -42,6 +48,7 @@ class DispatchSlot:
     started_at: datetime
     thread: threading.Thread
     subprocess_leak_notified_at: datetime | None = None
+    refiled: threading.Event = field(default_factory=threading.Event)
 
 
 def to_in_flight_records(slots: dict[str, DispatchSlot]) -> list[InFlightRecord]:

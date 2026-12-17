@@ -991,7 +991,12 @@ task that does not run.
      so on, up to `deferral_recheck_max_cooldown_s` (by default a day, or
      the cooldown when that is longer). A worker that starts for the task
      resets it. `queue force-dispatch <id>` runs the hook at once when you
-     know the wait is over.
+     know the wait is over. When the task's state changes while the hook
+     runs (a hook that writes its own task's state does that), the start is
+     refused and the supervisor files the request again, up to
+     `[dispatch].force_dispatch_max_refiles` times in a row (3 by default);
+     then the log says `request dropped` and you force it again once the
+     cause is fixed.
    - `input hold:` — the pre-dispatch hook exited 66: the task is blocked on
      the files the reason lists (ADR-0042), missing or present but bad. The
      supervisor skips the task without running the hook or taking a slot,

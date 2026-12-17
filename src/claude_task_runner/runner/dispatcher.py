@@ -102,7 +102,9 @@ from claude_task_runner.queue.schema import (
 )
 from claude_task_runner.queue.sidecar import list_open_sidecars
 from claude_task_runner.queue.store import (
+    QueueIOError,
     load_state,
+    recheck_state,
     state_path_for,
     try_state_write_lock,
     write_state_atomic,
@@ -144,6 +146,15 @@ _HEARTBEAT_PERSIST_FAIL_ESCALATE_AFTER = 5
 
 class DispatchError(RuntimeError):
     """Dispatcher could not produce a usable RunRecord."""
+
+
+class StartRefused(DispatchError):
+    """The attempt was not started, and nothing was written: the task's state
+    changed on disk after the dispatch read it, its lock could not be had, or
+    it could not be read again (:func:`_write_start_state`). The supervisor
+    looks at the task again on a later tick, and re-files a forced request
+    (:func:`runner.orchestrator._dispatch_one_safely`); ``queue
+    force-dispatch`` run with no supervisor reports it and changes nothing."""
 
 
 WORKSPACE_GIT_STOP_REASON = "workspace_git_failed"
@@ -2389,7 +2400,9 @@ def dispatch(
 
     Side effects (when ``persist_state=True``, the default):
 
-    * Writes pre-run state with ``status="running"``.
+    * Writes pre-run state with ``status="running"``, unless the state on
+      disk is no longer ``state``: then :class:`StartRefused` is raised, with
+      nothing written and no worker started (:func:`_write_start_state`).
     * Writes the session id and its host account into the running state
       as soon as claude reports a new one, so a re-dispatch after a
       supervisor that died mid-run resumes the session.
@@ -2612,7 +2625,7 @@ def dispatch(
         }
     )
     if persist_state:
-        _write_dispatch_state(new_state, state_path_for(queue_dir, task.id), "its start")
+        _write_start_state(state, new_state, state_path_for(queue_dir, task.id))
 
     logger.info(
         "[dispatch] task_id=%s model=%s effort=%s attempt=%d add_dirs=%s",
@@ -2692,7 +2705,7 @@ def dispatch(
         # (ValueError). The deferral replaces the ``running`` write.
         if spawn_gate is not None:
             spawn_gate.leave(task.id)
-        return _defer_unstartable(unstartable, exc)
+        return _defer_unstartable(unstartable, exc, on_disk=new_state)
     except BaseException:
         # No worker started, so there is no pid to wait for.
         if spawn_gate is not None:
@@ -2745,9 +2758,13 @@ def dispatch(
                 "pid": process.pid,
                 "log_path": str(stdout_log_path) if stdout_log_path is not None else None,
             }
+            started_state = new_state
             new_state = new_state.model_copy(update=pid_update)
             _write_dispatch_state(
-                new_state, state_path_for(queue_dir, task.id), f"its worker pid={process.pid}"
+                started_state,
+                new_state,
+                state_path_for(queue_dir, task.id),
+                f"its worker pid={process.pid}",
             )
         except Exception as exc:
             logger.error(
@@ -3475,23 +3492,150 @@ def _write_unless_finalized(
         return _recheck_and_write(state, state_path, worker_pid=worker_pid)
 
 
-def _write_dispatch_state(state: TaskState, state_path: Path, what: str) -> None:
-    """Write ``state``, which the dispatch built from the state it was
-    handed, under the state file's lock (:func:`queue.store.state_write_lock`),
-    so no other writer's read and write straddle it. These writes record
-    ``what`` happened to the attempt (its start, its worker's pid, a deferral,
-    a failure before the worker started), and nothing else records it, so a
-    refused lock writes all the same, with an ERROR naming ``what``. An error
-    from the write itself propagates as before."""
+def _write_dispatch_state(seen: TaskState, state: TaskState, state_path: Path, what: str) -> None:
+    """Write ``state``, built from ``seen``, the dispatch's own start, under
+    the state file's lock (:func:`queue.store.state_write_lock`), so no other
+    writer's read and write straddle it. It records ``what`` happened to the
+    attempt (its worker's pid), which nothing else records and whose worker
+    already runs, so it is written all the same, with an ERROR naming
+    ``what``, when the lock is refused, when the file cannot be read again,
+    and when another writer changed the state since the start
+    (:func:`_changed_since`). An error from the write itself propagates."""
+    task_id = state.task_id
     with try_state_write_lock(state_path) as exc:
         if exc is not None:
             logger.error(
                 "task %s: could not lock its state (%s); recording %s without the lock",
-                state.task_id,
+                task_id,
                 exc,
                 what,
             )
+        else:
+            try:
+                changed = _changed_since(seen, state_path, what)
+            except QueueIOError as load_exc:
+                logger.error(
+                    "task %s: could not read its state again (%s); recording %s all the same",
+                    task_id,
+                    load_exc,
+                    what,
+                )
+            else:
+                if changed is not None:
+                    logger.error(
+                        "task %s: its state changed since its start (status %s); recording "
+                        "%s over it, since the worker runs",
+                        task_id,
+                        changed.status,
+                        what,
+                    )
         write_state_atomic(state, state_path)
+
+
+def _changed_since(seen: TaskState, state_path: Path, what: str) -> TaskState | None:
+    """Read the state file again, under its lock, and return ``None`` while it
+    still holds ``seen``, or the state that replaced it.
+
+    The dispatch's policy over :func:`queue.store.recheck_state`: a missing
+    file holds ``seen`` when ``seen`` is a new task's empty state; otherwise it
+    was removed, and a new task's empty state is returned, which is what no
+    file means. A file that does not parse holds ``seen``, logged at WARNING
+    as replaced by ``what``: there is nothing in it to keep. A file that
+    cannot be read raises its :class:`queue.store.QueueIOError`; the caller
+    decides.
+    """
+    recheck = recheck_state(state_path, seen, missing_as_empty=True)
+    if isinstance(recheck.error, QueueIOError):
+        raise recheck.error
+    if recheck.error is not None:
+        logger.warning(
+            "task %s: its state does not load (%s); %s replaces it",
+            seen.task_id,
+            recheck.error,
+            what,
+        )
+        return None
+    return None if recheck.same else recheck.current
+
+
+def _write_start_state(seen: TaskState, new_state: TaskState, state_path: Path) -> None:
+    """Write the attempt's start, ``new_state``, built from ``seen``, the state
+    the dispatch was handed, only when the file still holds ``seen``.
+
+    Between the read and this write the pre-dispatch hook runs, and an
+    operator's ``queue release`` or ``queue restart-fresh``, or another
+    writer's park, can land; ``new_state`` would overwrite it. So the file is
+    read again under its lock (:func:`queue.store.state_write_lock`,
+    :func:`_changed_since`), and a state other than ``seen`` raises
+    :class:`StartRefused` with nothing written and no worker started. A lock
+    that cannot be had, or a file that cannot be read, refuses the start too,
+    since nothing has run yet.
+    """
+    with try_state_write_lock(state_path) as exc:
+        if exc is not None:
+            raise StartRefused(
+                f"task {seen.task_id}: could not lock its state ({exc}); not started"
+            )
+        try:
+            changed = _changed_since(seen, state_path, "its start")
+        except QueueIOError as load_exc:
+            raise StartRefused(
+                f"task {seen.task_id}: could not read its state again ({load_exc}); not started"
+            ) from load_exc
+        if changed is not None:
+            raise StartRefused(
+                f"task {seen.task_id}: its state changed after the dispatch read it; "
+                "not started, and the state is left as it is now"
+            )
+        write_state_atomic(new_state, state_path)
+
+
+def _write_record_state(
+    seen: TaskState, new_state: TaskState, state_path: Path, what: str
+) -> TaskState:
+    """Write ``what`` happened to an attempt that started no worker (a deferral,
+    a failure of the pre-dispatch hook), ``new_state``, only when the file
+    still holds ``seen``, and return the state the file holds afterwards.
+
+    ``seen`` is the state on disk when the dispatch decided: the one it was
+    handed, or its own ``running`` write when the worker then failed to start.
+    The file is read again under its lock (:func:`_changed_since`); a state
+    another writer put there meanwhile (an operator's ``queue release`` made
+    while the hook ran) stands, is returned, and the record is not written,
+    with a WARNING. Nothing else records the attempt, so a lock that cannot be
+    had, or a file that cannot be read again, writes the record all the same,
+    with an ERROR.
+    """
+    task_id = seen.task_id
+    with try_state_write_lock(state_path) as exc:
+        if exc is not None:
+            logger.error(
+                "task %s: could not lock its state (%s); recording %s without the lock",
+                task_id,
+                exc,
+                what,
+            )
+        else:
+            try:
+                changed = _changed_since(seen, state_path, what)
+            except QueueIOError as load_exc:
+                logger.error(
+                    "task %s: could not read its state again (%s); recording %s all the same",
+                    task_id,
+                    load_exc,
+                    what,
+                )
+                changed = None
+            if changed is not None:
+                logger.warning(
+                    "task %s: its state changed after the dispatch read it; %s is not "
+                    "written, and the state is left as it is now",
+                    task_id,
+                    what,
+                )
+                return changed
+        write_state_atomic(new_state, state_path)
+    return new_state
 
 
 def _recheck_and_write(
@@ -4362,6 +4506,7 @@ def _record_deferral(
     cooldown_s: float | None,
     account: str | None,
     update: Mapping[str, object] | None = None,
+    on_disk: TaskState | None = None,
 ) -> DispatchOutcome:
     """Park ``task`` in ``deferred`` with ``reason`` without counting an
     attempt: re-checked ``cooldown_s`` from now, or, with ``None``, held
@@ -4371,6 +4516,11 @@ def _record_deferral(
     a ``running`` state written for a worker that never started. See
     :func:`_record_pre_dispatch_deferral` for why nothing is appended to
     ``runs``.
+
+    Written only while the file still holds ``on_disk`` (``state`` when
+    ``None``; the ``running`` write after it): a state another writer put
+    there since stands, and is the outcome's ``new_state``
+    (:func:`_write_record_state`).
     """
     now = clock.now()
     # For the attempt log only — NOT appended to state.runs.
@@ -4401,7 +4551,12 @@ def _record_deferral(
     )
     if persist_state:
         os.makedirs(state_path_for(queue_dir, task.id).parent, exist_ok=True)
-        _write_dispatch_state(new_state, state_path_for(queue_dir, task.id), "its deferral")
+        new_state = _write_record_state(
+            on_disk if on_disk is not None else state,
+            new_state,
+            state_path_for(queue_dir, task.id),
+            "its deferral",
+        )
     return DispatchOutcome(
         run_record=run,
         new_state=new_state,
@@ -4460,7 +4615,9 @@ UNSTARTABLE_STOP_REASON = "worker_start_deferred"
 """``stop_reason`` of a task parked because its worker could not be started."""
 
 
-def _defer_unstartable(ctx: _UnstartableContext, error: str | Exception) -> DispatchOutcome:
+def _defer_unstartable(
+    ctx: _UnstartableContext, error: str | Exception, *, on_disk: TaskState | None = None
+) -> DispatchOutcome:
     """Park a task whose worker cannot be started, and log it as an ERROR.
 
     ``deferred``, not ``failed``: the cause is configuration (no ``claude``
@@ -4476,6 +4633,11 @@ def _defer_unstartable(ctx: _UnstartableContext, error: str | Exception) -> Disp
     :class:`DispatchError` or an :class:`OSError` is not a configuration
     problem the checks name but a bug, so the ERROR carries its traceback;
     the task is deferred all the same.
+
+    ``on_disk`` is the state the file holds when the start failed: the
+    dispatch's ``running`` write once it was made, ``ctx.state`` before
+    (``None``). The deferral is written only while it is still there
+    (:func:`_record_deferral`).
     """
     traceback: Exception | None = None
     if isinstance(error, Exception):
@@ -4502,6 +4664,7 @@ def _defer_unstartable(ctx: _UnstartableContext, error: str | Exception) -> Disp
         persist_state=ctx.persist_state,
         cooldown_s=_deferral_cooldown_s(ctx.settings_failure_classifier),
         account=ctx.account,
+        on_disk=on_disk,
     )
 
 
@@ -4533,6 +4696,10 @@ def _record_pre_dispatch_failure(
     dispatchable — observed live with 71 consecutive
     ``pre_dispatch_hook_failed`` attempts on the same task, starving
     the rest of the queue at every tick.
+
+    Written only while the file still holds ``state``: a state another
+    writer put there while the hook ran stands, and is the outcome's
+    ``new_state`` (:func:`_write_record_state`).
     """
     started_at = clock.now()
     finished_at = clock.now()
@@ -4578,8 +4745,8 @@ def _record_pre_dispatch_failure(
     )
     if persist_state:
         os.makedirs(state_path_for(queue_dir, task.id).parent, exist_ok=True)
-        _write_dispatch_state(
-            new_state, state_path_for(queue_dir, task.id), "its pre-dispatch failure"
+        new_state = _write_record_state(
+            state, new_state, state_path_for(queue_dir, task.id), "its pre-dispatch failure"
         )
     return DispatchOutcome(
         run_record=run,

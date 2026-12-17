@@ -1194,6 +1194,14 @@ class DispatchSettings(_StrictModel):
     candidate is turned back stops after this many. ``0`` waits for the
     next tick."""
 
+    force_dispatch_max_refiles: int = Field(default=3, ge=0)
+    """How many times in a row a forced dispatch's request is filed again
+    after its start was refused because the task's state changed under it
+    (ADR-0025): a pre-dispatch hook that writes its own task's state refuses
+    every start. Past this many the request is dropped with an ERROR, and the
+    operator forces it again once the cause is fixed. ``0`` never files it
+    again."""
+
 
 class Settings(_StrictModel):
     """Root settings model — the merged effective configuration."""
