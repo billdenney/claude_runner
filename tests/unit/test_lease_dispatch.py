@@ -908,7 +908,13 @@ def test_a_leased_tiered_run_records_what_it_asked_for(
     def script(agent: ScriptedAgent, grant: Any) -> None:
         seen["argv"] = list(grant.argv)
         agent.renew(_init(), _assistant())
-        seen["running"] = load_state(state_path_for(queue_dir, "t1"))
+        # The follower writes the session once it has read the init line.
+        for _ in range(500):
+            running = load_state(state_path_for(queue_dir, "t1"))
+            if running.session_id is not None:
+                break
+            time.sleep(0.01)
+        seen["running"] = running
         agent.renew(_result())
         agent.result(exit_code=0)
         agent.push("nothing")
