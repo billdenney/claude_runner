@@ -16,7 +16,7 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 API_VERSION = "v1"
 """The path prefix of every route, and the protocol version ``hello`` names."""
@@ -53,6 +53,9 @@ class ErrorCode(StrEnum):
     STALE_LEASE = "stale_lease"
     UNSETTLED = "unsettled"
     REFUSED = "refused"
+    INTERNAL = "internal"
+    """The supervisor failed (a bug, a lease it could not write): not a refusal, so the
+    agent retries as it does when the link is down."""
 
     @property
     def http_status(self) -> int:
@@ -67,6 +70,7 @@ _HTTP_STATUS = {
     ErrorCode.STALE_LEASE: 409,
     ErrorCode.UNSETTLED: 409,
     ErrorCode.REFUSED: 409,
+    ErrorCode.INTERNAL: 500,
 }
 
 
@@ -152,9 +156,17 @@ class RenewItem(_Message):
 
 
 class RenewRequest(_Message):
-    """Every lease the agent holds, in one request."""
+    """Every lease the agent holds, in one request, each once."""
 
     leases: list[RenewItem]
+
+    @model_validator(mode="after")
+    def _each_task_once(self) -> RenewRequest:
+        ids = [item.task_id for item in self.leases]
+        twice = sorted({task_id for task_id in ids if ids.count(task_id) > 1})
+        if twice:
+            raise ValueError(f"a renewal names each lease once; twice: {', '.join(twice)}")
+        return self
 
 
 class RenewStatus(StrEnum):

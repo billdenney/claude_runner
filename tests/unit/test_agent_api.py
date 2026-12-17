@@ -8,6 +8,7 @@ link.
 
 from __future__ import annotations
 
+import contextlib
 import socket
 import ssl
 import threading
@@ -19,7 +20,9 @@ import pytest
 from claude_task_runner.agent.client import (
     AgentApiError,
     AgentClient,
+    AgentLinkError,
     PinMismatch,
+    SupervisorFailed,
     certificate_pin,
     normalize_pin,
 )
@@ -42,7 +45,13 @@ from claude_task_runner.agent.protocol import (
 from claude_task_runner.clock import RealClock
 from claude_task_runner.config.schema import AgentApiSettings, AgentEntry, Settings
 from claude_task_runner.supervisor.agent_api import AgentApiServer, start_agent_api
-from claude_task_runner.supervisor.leases import EventKind, LeaseTable, Offer, Phase
+from claude_task_runner.supervisor.leases import (
+    EventKind,
+    LeaseTable,
+    LeaseWriteError,
+    Offer,
+    Phase,
+)
 
 from .test_agent_settings import _data
 
@@ -323,3 +332,91 @@ def test_start_agent_api_serves_the_agents_accounts(tmp_path: Path) -> None:
         assert exc.value.code is ErrorCode.NOT_YOURS
     finally:
         api.stop()
+
+
+@pytest.mark.parametrize(
+    "length",
+    [
+        pytest.param("\u00b2", id="superscript-two"),
+        pytest.param("", id="empty"),
+        pytest.param("-1", id="negative"),
+        pytest.param("1e3", id="not-decimal"),
+        pytest.param("\u0663", id="arabic-indic-three"),
+    ],
+)
+def test_a_content_length_that_is_not_ascii_digits_is_refused(
+    server: AgentApiServer, length: str
+) -> None:
+    answer = _raw(
+        server,
+        f"POST /v1/hello HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {KEY}\r\n"
+        f"Content-Length: {length}\r\n\r\n".encode(),
+    )
+    assert answer.startswith("HTTP/1.1 400"), answer
+    assert '"error":"bad_request"' in answer
+
+
+def test_a_content_length_shorter_than_the_body_is_refused(server: AgentApiServer) -> None:
+    body = b'{"agent": "picasso", "accounts": [], "slots": 1}'
+    answer = _raw(
+        server,
+        f"POST /v1/hello HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {KEY}\r\n"
+        "Content-Length: 10\r\n\r\n".encode()
+        + body,
+    )
+    assert answer.startswith("HTTP/1.1 400")
+
+
+@pytest.mark.parametrize("method", ["GET", "HEAD", "PUT", "DELETE", "PATCH", "OPTIONS"])
+def test_every_method_but_post_checks_the_key_first(server: AgentApiServer, method: str) -> None:
+    anonymous = _raw(server, f"{method} /v1/hello HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+    assert anonymous.startswith("HTTP/1.1 401"), anonymous
+    keyed = _raw(
+        server,
+        f"{method} /v1/hello HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {KEY}\r\n\r\n".encode(),
+    )
+    assert keyed.startswith("HTTP/1.1 404"), keyed
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param(RuntimeError("a bug"), id="bug"),
+        pytest.param(LeaseWriteError("disk full"), id="write"),
+    ],
+)
+def test_a_supervisor_failure_is_internal_and_a_link_error_to_the_agent(
+    server: AgentApiServer,
+    table: LeaseTable,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: Exception,
+) -> None:
+    def boom(*_args: object) -> None:
+        raise failure
+
+    monkeypatch.setattr(table, "hello", boom)
+    with pytest.raises(SupervisorFailed) as exc:
+        _hello(_client(server))
+    assert isinstance(exc.value, AgentLinkError), "the agent retries it"
+    assert not isinstance(exc.value, AgentApiError)
+    answer = _raw(
+        server,
+        f"POST /v1/hello HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {KEY}\r\n"
+        "Content-Length: 50\r\n\r\n".encode()
+        + b'{"agent": "picasso", "accounts": [], "slots": 1}  ',
+    )
+    assert answer.startswith("HTTP/1.1 500")
+    assert '"error":"internal"' in answer
+
+
+def test_a_failed_handshake_prints_no_traceback(
+    server: AgentApiServer, capfd: pytest.CaptureFixture[str]
+) -> None:
+    host, port = server.address
+    with socket.create_connection((host, port), timeout=5) as plain:
+        plain.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        with contextlib.suppress(ConnectionResetError):
+            plain.recv(4096)
+    client = _client(server)
+    _hello(client)  # the server goes on, and has finished with the plain connection
+    assert "Traceback" not in capfd.readouterr().err

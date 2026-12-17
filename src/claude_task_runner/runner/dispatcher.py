@@ -2568,7 +2568,8 @@ def _finish_attempt(
     ``pid`` is the worker's, or ``None`` for one an agent ran (ADR-0048), whose task no
     reaper parks; ``pushed`` is then the commit the agent pushed, which the
     output-evidence gate counts as pushed, and ``lease_end`` why its lease ended with
-    no outcome from the worker, which fails the run as :data:`LEASE_ENDED_STOP_REASON`.
+    no outcome from the worker, which fails the run as :data:`LEASE_ENDED_STOP_REASON`
+    unless a cap was reached first: the cap's stop ended it then.
     ``alive_monitor`` ``None`` keeps no state (``persist_state=False``).
     """
     run_record = _build_run_record(
@@ -2585,7 +2586,7 @@ def _finish_attempt(
         pid=pid,
     )
     run_record = _name_loop_error(run_record, stopped_for, summary)
-    if lease_end is not None and summary.final_result is None:
+    if lease_end is not None and summary.final_result is None and cap_violation is None:
         run_record = run_record.model_copy(
             update={"stop_reason": LEASE_ENDED_STOP_REASON, "error": lease_end}
         )

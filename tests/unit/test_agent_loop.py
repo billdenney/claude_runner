@@ -476,3 +476,58 @@ def test_free_slots_bound_what_the_agent_asks_for(world: World) -> None:
     before = list(world.link.calls)
     world.agent.poll_once()
     assert world.link.calls == before, "one slot, one worker: no lease request"
+
+
+class LosesLeaseAnswers(InProcessLink):
+    """Grants a lease and then loses the answer, once."""
+
+    def __init__(self, table: LeaseTable) -> None:
+        super().__init__(table)
+        self.lose_next = True
+
+    def call(
+        self, route: Route, request: BaseModel, reply_model: type[Any], *, timeout_s: Any = None
+    ) -> Any:
+        reply = super().call(route, request, reply_model, timeout_s=timeout_s)
+        if route is Route.LEASE and self.lose_next and reply.grant is not None:
+            self.lose_next = False
+            raise AgentLinkError("the answer was lost")
+        return reply
+
+
+def test_a_grant_whose_answer_was_lost_is_settled_by_a_new_hello(world: World) -> None:
+    world.link = LosesLeaseAnswers(world.table)
+    world.agent = world.new_agent()
+    world.agent.tick()
+    world.offer()
+    with pytest.raises(AgentLinkError):
+        world.agent.poll_once()
+    assert world.table.phase("t1") is Phase.HELD, "granted, though the agent never heard"
+    world.agent.poll_once()
+    assert world.link.calls.count(Route.LEASE) == 1, "no new work until it said hello again"
+
+    world.agent.tick()
+    assert world.link.calls.count(Route.HELLO) == 2
+    assert [u for u, _a, _c in world.units.started] == ["ctr-worker-t1-a1-r1"], (
+        "the lost grant's worker starts on a restart"
+    )
+    world.advance(30)
+    world.agent.tick()
+    world.agent.poll_once()
+    assert world.link.calls.count(Route.LEASE) == 1, "its one slot is taken"
+
+
+def test_a_new_hello_leaves_a_running_worker_alone(world: World) -> None:
+    unit = world.started_worker()
+    with open(world.run_dir(unit) / STDOUT_FILE, "a") as fh:
+        fh.write('{"type":"a"}\n')
+    world.advance(30)
+    world.agent.tick()
+    world.events()
+    world.agent._hello_again.set()
+    world.advance(30)
+    world.agent.tick()
+    assert [u for u, _a, _c in world.units.started] == [unit]
+    assert [e.lines for e in world.events() if e.kind is EventKind.LINES] == [], (
+        "nothing is read twice"
+    )

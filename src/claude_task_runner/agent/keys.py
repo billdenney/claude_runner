@@ -20,6 +20,9 @@ from pathlib import Path
 KEY_BYTES = 32
 """256 bits."""
 
+MAX_KEY_FILE_BYTES = 4096
+"""A key file is read only up to this: a key and a newline need far less."""
+
 KEY_PREFIX = "ctra1_"
 """Marks a string as an agent key of this format, so a digest pasted where the key
 belongs (or the reverse) is refused by its shape."""
@@ -67,7 +70,8 @@ def read_key_file(path: Path) -> str:
     """The key in ``path``, which must be a regular file no group or other user can read.
 
     Raises :class:`AgentKeyError` naming the file (never its content) when it is
-    missing, is not a regular file, can be read by another user, or holds no key.
+    missing, is not a regular file, can be read by another user, is larger than
+    :data:`MAX_KEY_FILE_BYTES`, or holds no key.
     """
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
@@ -82,8 +86,12 @@ def read_key_file(path: Path) -> str:
                 f"agent key file {path} has mode {stat.S_IMODE(st.st_mode):04o}: "
                 "it must be readable by its owner only (chmod 600)"
             )
+        if st.st_size > MAX_KEY_FILE_BYTES:
+            raise AgentKeyError(
+                f"agent key file {path} is {st.st_size} bytes: too large to hold an agent key"
+            )
         with os.fdopen(fd, encoding="ascii", errors="replace", closefd=False) as fh:
-            text = fh.read().strip()
+            text = fh.read(MAX_KEY_FILE_BYTES + 1).strip()
     finally:
         os.close(fd)
     if not is_key(text):

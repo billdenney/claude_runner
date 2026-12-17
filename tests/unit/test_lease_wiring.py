@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from claude_task_runner.agent.protocol import HelloRequest
+from claude_task_runner.agent.protocol import HelloRequest, RenewStatus
 from claude_task_runner.clock import FakeClock, RealClock
 from claude_task_runner.config.loader import load_settings
 from claude_task_runner.config.schema import (
@@ -45,9 +45,10 @@ from claude_task_runner.runner.dispatcher import (
 from claude_task_runner.runner.in_flight import DispatchSlot
 from claude_task_runner.supervisor import account_pause
 from claude_task_runner.supervisor import adoption as adoption_mod
+from claude_task_runner.supervisor import agent_api as agent_api_mod
 from claude_task_runner.supervisor import persistence as persist_mod
 from claude_task_runner.supervisor.agent_api import admission
-from claude_task_runner.supervisor.leases import LeaseTable, Offer, lease_path
+from claude_task_runner.supervisor.leases import LeaseTable, Offer, lease_is_live, lease_path
 from claude_task_runner.supervisor.reconcile_silent import reconcile_silent_orphans
 from claude_task_runner.supervisor.states import SupervisorState
 
@@ -205,6 +206,12 @@ def test_a_restart_follows_each_lease_whose_task_runs_in_its_attempt(
     assert list(slots) == ["t-run"]
     assert slots["t-run"].account == ACCOUNT
     assert followed == [("t-run", ACCOUNT, "agy-user")]
+    stops = {tid: lease.stop for tid, lease in table._leases.items()}
+    assert stops["t-run"] is None
+    for task_id, why in (("t-later", "running in attempt 2"), ("t-done", "completed in attempt 1")):
+        stop = stops[task_id]
+        assert stop is not None and stop.status is RenewStatus.STOP, task_id
+        assert why in stop.detail
 
 
 # -- routing in the dispatch thread ---------------------------------------------------
@@ -367,3 +374,21 @@ def test_a_commit_pushed_from_another_copy_counts_as_pushed(tmp_path: Path) -> N
     assert [line.split()[1] for line in _unpushed_commits(repo)] == ["c", "b"]
     assert [line.split()[1] for line in _unpushed_commits(repo, pushed=middle)] == ["c"]
     assert _unpushed_commits(repo, pushed=head) == []
+
+
+def test_an_unreadable_lease_record_leaves_the_api_unstarted(
+    queue_dir: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = lease_path(queue_dir, "t1")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{not json")
+    settings = _agent_settings()
+    settings = settings.model_copy(
+        update={"agent_api": settings.agent_api.model_copy(update={"enabled": True})}
+    )
+    assert (
+        agent_api_mod.start_agent_api(settings, RealClock(), queue_dir, admit=lambda _account: None)
+        is None
+    )
+    assert "the agent API is not started" in caplog.text
+    assert lease_is_live(queue_dir, "t1"), "the reapers leave the task alone"

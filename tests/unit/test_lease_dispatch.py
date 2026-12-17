@@ -23,6 +23,7 @@ from claude_task_runner.agent.protocol import (
     RenewItem,
     RenewRequest,
     RenewStatus,
+    RestartRequest,
     ResultRequest,
 )
 from claude_task_runner.backends.claude import ClaudeBackend
@@ -45,6 +46,7 @@ from claude_task_runner.runner.dispatcher import (
 )
 from claude_task_runner.runner.lease_dispatch import dispatch_by_lease, follow_lease
 from claude_task_runner.supervisor.leases import (
+    LeaseError,
     LeaseTable,
     Offer,
     Phase,
@@ -416,6 +418,34 @@ def test_a_cap_asks_the_agent_to_stop_the_worker_and_the_run_is_killed_by_it(
     assert stopped.is_set()
     assert outcome.new_state.status == "failed"
     assert outcome.run_record.killed_by_cap == "tokens"
+
+
+def test_a_cap_stop_pending_at_a_restart_is_recorded_as_the_cap(
+    queue_dir: Path, workdir: Path, config_dir: Path
+) -> None:
+    table = _table(queue_dir)
+
+    def script(agent: ScriptedAgent, grant: Any) -> None:
+        agent.renew(_init(), _assistant(1_000), _assistant(1_000))
+        for _ in range(200):
+            if table._leases["t1"].stop is not None:
+                break
+            threading.Event().wait(0.02)
+        # The worker is gone before the stop reached the agent, which asks to restart it.
+        with pytest.raises(LeaseError, match="asked for the worker to stop"):
+            table.restart(
+                AGENT, RestartRequest(task_id="t1", token=grant.token, request_id="req-0001")
+            )
+
+    agent = ScriptedAgent(table, script).start()
+    outcome = _dispatch(
+        table, queue_dir, workdir, config_dir, caps=_caps(max_tokens_per_task=1_500)
+    )
+    agent.join()
+
+    assert outcome.new_state.status == "failed"
+    assert outcome.run_record.killed_by_cap == "tokens"
+    assert outcome.run_record.stop_reason != "lease_ended"
 
 
 def test_the_pushed_commit_counts_as_pushed_in_the_evidence_gate(

@@ -922,11 +922,11 @@ error says why:
 |---|---|
 | `its lease expired: no renewal for 900 s` | The supervisor heard nothing from the agent for `lease_ttl_s`. The agent's deadline stopped the worker `kill_margin_s` before that, without the agent. |
 | `its lease released: workspace_unusable: ...` | The workspace the pre-dispatch hook prepared was not there when the agent came to start or restart the worker. |
-| `its lease released: restart_failed: ...` or `its lease released: restart refused: ...` | The worker was gone (an agent or host restart) and could not be started again: the account was paused or throttled, or the attempt had used its `max_restarts`. |
+| `its lease released: restart_failed: ...` or `its lease released: restart refused: ...` | The worker was gone (an agent or host restart) and could not be started again: the account was paused or throttled, the attempt had used its `max_restarts`, or the supervisor had asked for the worker to stop. A cap reached before the restart is recorded as the cap, not as `lease_ended`. |
 | `its lease released: terminate_failed: ...` | The agent could not stop the worker. The task is **held**: it is not offered again until the agent reports the worker gone. |
 | `the agent stopped the worker at its deadline` | The agent's deadline passed with no acknowledged renewal. |
 | `the agent stopped the worker: its lease was no longer current` | The supervisor answered a renewal with `stale_lease`. |
-| `its lease was expired at a restart` | The lease expired while the supervisor was down. |
+| `its lease was expired at a restart` | The supervisor was down for longer than `lease_ttl_s - kill_margin_s` after the lease's last renewal, so the agent's deadline had stopped the worker. |
 
 **Cause and steps:** the run counts toward the circuit breaker, and the task is
 dispatched again; an expired lease is not offered again for `regrant_grace_s`, and
@@ -940,6 +940,20 @@ the unit by hand, as the worker's user: `sudo -u agy-worker XDG_RUNTIME_DIR=/run
 (`systemctl --user list-units 'ctr-worker-*'` lists them). The agent reports it gone
 within a tick and the task is free. If the agent will not come back, stop the supervisor,
 delete `<queue>/.claude_task_runner/leases/<id>.json`, and start it again.
+
+## The agent API is not started
+
+**Symptom:** the supervisor's log at startup says `the agent API is not started: lease
+record(s) cannot be read: <file> (<why>)`, and the accounts agents serve take no work.
+
+**Cause:** a lease record under `<queue>/.claude_task_runner/leases/` is not valid. It
+may stand for a worker that still runs, so the supervisor does not guess: it starts
+without the API, and the reapers leave that task alone.
+
+**Steps:** on the agent's host, see whether the task's worker runs (`systemctl --user
+list-units 'ctr-worker-<id>-*'` as the worker's user, as above) and stop it if it does.
+Then stop the supervisor, move the file out of the `leases` directory, and start the
+supervisor again.
 
 ## A run failed with `guard_tampered`
 

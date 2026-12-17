@@ -2,12 +2,14 @@
 
 One agent serves the accounts its settings name. :meth:`Agent.tick` makes one pass:
 
-1. **hello**, when not connected: the supervisor lists every lease it holds for the
+1. **hello**, when not connected, and again after a ``lease`` call got no answer (a
+   grant whose answer was lost is then listed): the supervisor lists every lease it holds for the
    agent's accounts, and each is settled before new work is asked for: a worker whose
    unit still runs is renewed; one that exited while the agent was down has its result
    reported; one that is gone with a usable workspace is restarted; one whose workspace
    is gone is released. A lease in the journal the supervisor no longer lists is stale:
-   its worker is stopped and its workspace removed.
+   its worker is stopped and its workspace removed. A lease already running here is
+   left as it is.
 2. **grants** taken by the poller (:meth:`Agent.poll_once`, on its own thread) are
    started as worker units, each with a deadline timer.
 3. **exits**: a worker whose unit is no longer active is reported (its exit status and
@@ -145,6 +147,9 @@ class Agent:
         self._lock = threading.Lock()
         self._hello: HelloReply | None = None
         self._last_renew: float | None = None
+        self._hello_again = threading.Event()
+        """Set by the poller when a ``lease`` call got no answer: the supervisor may
+        have granted a lease the agent never heard of, and only a hello lists it."""
 
     # -- the loop ---------------------------------------------------------------------
 
@@ -158,7 +163,7 @@ class Agent:
 
     def poll_once(self) -> None:
         """Ask for work once (a long poll) when there is a free slot; for the poller."""
-        if not self.connected or self.free_slots() < 1:
+        if not self.connected or self._hello_again.is_set() or self.free_slots() < 1:
             return
         sent_at = self._clock()
         try:
@@ -172,13 +177,19 @@ class Agent:
             if exc.code is ErrorCode.UNSETTLED:
                 return
             raise
+        except AgentLinkError:
+            # A grant whose answer was lost would otherwise hold its task until its TTL
+            # ran out; the next tick's hello lists it, and settling it starts its worker.
+            self._hello_again.set()
+            raise
         if reply.grant is not None:
             self._grants.put((reply.grant, sent_at))
 
     def tick(self) -> None:
         """One pass of the loop; see the module docstring."""
-        if not self.connected:
+        if not self.connected or self._hello_again.is_set():
             self._say_hello()
+            self._hello_again.clear()
         while True:
             try:
                 grant, sent_at = self._grants.get_nowait()
@@ -216,10 +227,13 @@ class Agent:
         for task_id, entry in journaled.items():
             if entry.unstoppable:
                 # Held by the supervisor until it is reported gone (_check_gone).
-                self._held[task_id] = _Held(entry=entry)
+                self._held.setdefault(task_id, _Held(entry=entry))
             elif task_id not in listed:
                 self._drop_stale(entry, "the supervisor no longer lists it")
         for grant in reply.leases:
+            held = self._held.get(grant.task_id)
+            if held is not None and held.entry.token == grant.token:
+                continue  # running here already; its next renewal settles it
             self._settle(grant, journaled.get(grant.task_id))
 
     def _served(self) -> list[str]:
