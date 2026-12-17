@@ -33,6 +33,11 @@ class AgentLinkError(RuntimeError):
     """The supervisor could not be reached, or its answer could not be read."""
 
 
+class SupervisorFailed(AgentLinkError):
+    """The supervisor answered ``internal``: it failed, and did not refuse. A link
+    error, so the request is retried."""
+
+
 class PinMismatch(AgentLinkError):
     """The server's certificate is not one the agent has pinned. Nothing was sent."""
 
@@ -98,8 +103,9 @@ class AgentClient:
     ) -> _Reply:
         """Send ``request`` to ``route`` and read the answer as ``reply_model``.
 
-        Raises :class:`PinMismatch` (nothing sent), :class:`AgentLinkError` (no answer
-        or an unreadable one) or :class:`AgentApiError` (a refusal).
+        Raises :class:`PinMismatch` (nothing sent), :class:`AgentLinkError` (no answer,
+        an unreadable one, or :class:`SupervisorFailed`) or :class:`AgentApiError` (a
+        refusal).
         """
         body = request.model_dump_json().encode("utf-8")
         conn = http.client.HTTPSConnection(
@@ -139,6 +145,8 @@ class AgentClient:
                 raise AgentLinkError(
                     f"{route.value}: HTTP {response.status} with an unreadable body"
                 ) from exc
+            if error.error is ErrorCode.INTERNAL:
+                raise SupervisorFailed(f"{route.value}: the supervisor failed: {error.detail}")
             raise AgentApiError(error.error, error.detail, response.status)
         try:
             return reply_model.model_validate_json(data)

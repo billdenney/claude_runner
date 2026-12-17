@@ -7,34 +7,51 @@ about a lease may do:
 
 * **Renewal.** A renewal with the current token restarts the TTL from the supervisor's
   own receipt (its monotonic clock: neither side compares the other's clock).
-* **Expiry and the regrant grace.** A lease not renewed for ``lease_ttl_s`` expires.
-  Its task is not offered again until ``regrant_grace_s`` after that, which covers a
-  stop that took longer than the agent's kill margin.
+* **Expiry and the regrant grace.** A lease not renewed for ``lease_ttl_s`` expires at
+  that moment, whichever request notices it. Its task is not offered again until
+  ``regrant_grace_s`` after its expiry, which covers a stop that took longer than the
+  agent's kill margin.
 * **Fencing.** Every message about a lease carries its token; anything but the current
   one is :attr:`~agent.protocol.ErrorCode.STALE_LEASE`, logged with what was refused.
 * **Restart.** Only while the lease is current by the supervisor's clock, only when the
-  account may take a task now (``admit``), at most ``max_restarts`` times an attempt,
-  and idempotent by request id: a retry gets the same new token.
+  account may take a task now (``admit``) and no stop of the worker is pending, at most
+  ``max_restarts`` times an attempt, and idempotent by request id: a retry gets the same
+  new token.
 * **hello.** An agent that says hello is told every lease held for its accounts and is
   given no new work until it has settled each (renewed, restarted, released or
-  reported).
+  reported). It is then granted offers for the accounts it named, while it holds fewer
+  leases than the slots it named.
 * **A worker that could not be stopped** holds its task: nothing is offered for it until
   the agent reports the worker gone.
 
 The dispatch thread of an attempt follows its lease through :meth:`LeaseTable.next_event`
 and asks for the worker to be stopped with :meth:`LeaseTable.request_stop`; what the
-agent sends arrives there as :class:`LeaseEvent` values.
+agent sends arrives there as :class:`LeaseEvent` values. A lease nobody follows keeps at
+most :data:`MAX_QUEUED_LINES` of its worker's lines.
 
-The grant, restart, release, result and push of a lease are written to
+**On disk.** Every change of a lease, each renewal included, is written to
 ``<queue>/.claude_task_runner/leases/<task_id>.json`` under the task's state lock
-(:func:`queue.store.state_write_lock`), so a restarted supervisor reloads them
-(:meth:`LeaseTable.load`) and gives every lease it holds a fresh TTL from its restart:
-nothing could have been granted again while it was down. A renewal changes only the
-in-memory expiry and is not written.
+(:func:`queue.store.state_write_lock`). The write runs after the table's own lock is
+released, so a slow disk or a held state lock never stalls other agents' requests, and
+a sequence number keeps an older record from overwriting a newer one. A caller must
+never call the table while it holds a task's state lock: the table's write would wait
+for it. The grant, restart, release, result and push of a lease are answered only once
+written; when the write fails the change is undone and the request fails with
+:class:`LeaseWriteError`, so the agent retries it. A renewal or an expiry that cannot
+be written stands in memory, with an ERROR.
+
+A restarted supervisor reloads the records (:meth:`LeaseTable.load`). A lease whose
+last renewal, by the wall clock, is older than ``lease_ttl_s - kill_margin_s`` has lost
+its worker to the agent's deadline, so it is expired; any other held lease gets a fresh
+TTL from the restart, since nothing could have been granted again while the supervisor
+was down. A record that cannot be read stops the load (:class:`LeaseFileError`).
 """
 
 from __future__ import annotations
 
+import dataclasses
+import functools
+import itertools
 import json
 import logging
 import secrets
@@ -42,9 +59,10 @@ import threading
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, Concatenate, ParamSpec, TypeVar
 
 from claude_task_runner.agent.protocol import (
     ErrorCode,
@@ -76,6 +94,10 @@ LEASES_DIR = "leases"
 
 LEASE_FILE_VERSION = 1
 
+MAX_QUEUED_LINES = 100_000
+"""The most worker lines a lease keeps for its follower. Past it, new lines are dropped
+with a WARNING: a followed lease is read every tick and never comes near it."""
+
 
 class LeaseError(Exception):
     """A lease message the table refuses, with the protocol's error code."""
@@ -84,6 +106,15 @@ class LeaseError(Exception):
         super().__init__(f"{code.value}: {detail}")
         self.code = code
         self.detail = detail
+
+
+class LeaseWriteError(RuntimeError):
+    """A change to a lease could not be written, so it was undone. Not a refusal: the
+    agent retries the request."""
+
+
+class LeaseFileError(RuntimeError):
+    """A lease record that cannot be read; :meth:`LeaseTable.load` loads nothing."""
 
 
 class LeaseBusy(RuntimeError):
@@ -110,6 +141,9 @@ class Phase(StrEnum):
 
 _LIVE = frozenset({Phase.HELD, Phase.RESULTED})
 """The phases in which an agent's messages about the lease are accepted."""
+
+_ENDED = frozenset({Phase.DONE, Phase.RELEASED})
+"""The phases that free the task at once; their records are not reloaded."""
 
 
 class EventKind(StrEnum):
@@ -160,10 +194,14 @@ class _Lease:
     """Monotonic; while HELD or RESULTED."""
     free_at: float | None = None
     """Monotonic; while EXPIRED: when the task may be offered again."""
+    renewed_at: datetime | None = None
+    """Wall clock: the grant, or the last renewal; written, for a restart's check."""
     stop: RenewAnswer | None = None
     reason: str = ""
     offered_at: float = 0.0
     events: deque[LeaseEvent] = field(default_factory=deque)
+    queued_lines: int = 0
+    dropped_lines: int = 0
 
     def grant(self) -> Grant:
         assert self.token is not None
@@ -183,6 +221,30 @@ class _Lease:
         )
 
 
+_UNSAVED = frozenset({"offer", "agent", "offered_at", "events", "queued_lines", "dropped_lines"})
+"""The fields a failed write leaves as they are: the lease's identity and its queue."""
+
+
+def _snapshot(lease: _Lease) -> _Lease:
+    return dataclasses.replace(lease, restart_requests=dict(lease.restart_requests))
+
+
+def _restore(lease: _Lease, saved: _Lease) -> None:
+    for f in dataclasses.fields(_Lease):
+        if f.name not in _UNSAVED:
+            setattr(lease, f.name, getattr(saved, f.name))
+
+
+@dataclass(frozen=True)
+class _Pending:
+    """A record to write once the table's lock is released."""
+
+    task_id: str
+    seq: int
+    record: dict[str, Any] | None
+    """``None`` removes the file."""
+
+
 def leases_dir(queue_dir: Path) -> Path:
     return queue_runtime_dir(queue_dir) / LEASES_DIR
 
@@ -193,6 +255,25 @@ def lease_path(queue_dir: Path, task_id: str) -> Path:
 
 def _new_token() -> str:
     return secrets.token_urlsafe(24)
+
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def _flushing(
+    method: Callable[Concatenate[LeaseTable, _P], _R],
+) -> Callable[Concatenate[LeaseTable, _P], _R]:
+    """Write what the method left to write (renewals, expiries) once it is done."""
+
+    def run(self: LeaseTable, /, *args: _P.args, **kwargs: _P.kwargs) -> _R:
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            self._flush()
+
+    functools.update_wrapper(run, method)
+    return run
 
 
 class LeaseTable:
@@ -211,21 +292,32 @@ class LeaseTable:
         """``account_agent`` names the agent that serves an account (``None``: none).
         ``admit`` answers whether an account may take a task now: ``None`` when it may,
         else why not (paused, throttled, at its cap); it is called with the table's lock
-        held, so it must not wait on anything that waits on the table. ``queue_dir`` ``None`` keeps
-        nothing on disk."""
+        held, so it must not wait on anything that waits on the table. ``queue_dir``
+        ``None`` keeps nothing on disk."""
         self._settings = settings
         self._agents = {a.name: a for a in agents}
         self._account_agent = account_agent
         self._clock = clock
         self._queue_dir = queue_dir
         self._admit = admit
-        self._cond = threading.Condition()
+        # A plain lock, not reentrant: _record releases it for the write and relies on
+        # that freeing it.
+        self._cond = threading.Condition(threading.Lock())
         self._leases: dict[str, _Lease] = {}
         self._unsettled: dict[str, set[str]] = {}
         """Per agent that said hello: the leases it has not settled yet."""
+        self._hello: dict[str, HelloRequest] = {}
+        """Per agent: its last hello, whose accounts and slots bound what it is granted."""
+        self._seq = itertools.count(1)
+        self._dirty: set[str] = set()
+        """Leases changed by a renewal or an expiry, to write after the lock is released."""
+        self._written: dict[str, int] = {}
+        """Per task: the sequence number of its last record written; only under its
+        state lock."""
 
     # -- the dispatch thread's side -------------------------------------------------
 
+    @_flushing
     def offer(self, offer: Offer) -> None:
         """Put ``offer`` up for its account's agent. Raises :class:`LeaseBusy` when the
         task may not be offered now, and :class:`LeaseError` when no agent serves the
@@ -245,7 +337,7 @@ class LeaseTable:
 
     def _check_free(self, lease: _Lease) -> None:
         task_id = lease.offer.task_id
-        if lease.phase in (Phase.DONE, Phase.RELEASED):
+        if lease.phase in _ENDED:
             return
         if lease.phase is Phase.EXPIRED:
             assert lease.free_at is not None
@@ -262,6 +354,7 @@ class LeaseTable:
             )
         raise LeaseBusy(f"task {task_id} has a lease in phase {lease.phase.value}")
 
+    @_flushing
     def wait_taken(self, task_id: str) -> bool:
         """Wait up to ``[agent_api] offer_timeout_s`` for ``task_id``'s offer to be taken.
 
@@ -287,8 +380,9 @@ class LeaseTable:
                         self._settings.offer_timeout_s,
                     )
                     return False
-                self._cond.wait(remaining)
+                self._wait(remaining)
 
+    @_flushing
     def next_event(self, task_id: str, timeout_s: float) -> LeaseEvent | None:
         """The next event of ``task_id``'s lease, waiting ``timeout_s`` at most."""
         with self._cond:
@@ -297,14 +391,17 @@ class LeaseTable:
                 self._expire_due()
                 lease = self._leases.get(task_id)
                 if lease is not None and lease.events:
-                    return lease.events.popleft()
+                    event = lease.events.popleft()
+                    lease.queued_lines -= len(event.lines)
+                    return event
                 remaining = deadline - self._now()
                 if remaining <= 0:
                     return None
-                self._cond.wait(remaining)
+                self._wait(remaining)
 
     def request_stop(self, task_id: str, status: RenewStatus, detail: str) -> None:
-        """Answer the lease's next renewal with ``status`` (``cap_reached`` or ``stop``)."""
+        """Answer the lease's next renewal with ``status`` (``cap_reached`` or ``stop``).
+        The stop stands until the lease ends, and a pending one refuses a restart."""
         if status not in (RenewStatus.CAP_REACHED, RenewStatus.STOP):
             raise ValueError(f"not a stop: {status}")
         with self._cond:
@@ -312,6 +409,7 @@ class LeaseTable:
             if lease is not None and lease.phase in _LIVE:
                 lease.stop = RenewAnswer(status=status, detail=detail)
 
+    @_flushing
     def phase(self, task_id: str) -> Phase | None:
         with self._cond:
             self._expire_due()
@@ -323,13 +421,20 @@ class LeaseTable:
         held for an unstoppable worker stays."""
         with self._cond:
             lease = self._leases.get(task_id)
-            if lease is None or lease.phase not in (Phase.DONE, Phase.RELEASED):
+            if lease is None or lease.phase not in _ENDED:
                 return
             del self._leases[task_id]
-        self._remove_file(task_id)
+            pending = _Pending(task_id, next(self._seq), None)
+        if self._queue_dir is None:
+            return
+        try:
+            self._write(pending)
+        except LeaseWriteError as exc:
+            logger.error("task %s: could not remove its lease file (%s)", task_id, exc)
 
     # -- the agent's side -------------------------------------------------------------
 
+    @_flushing
     def hello(self, agent: str, request: HelloRequest) -> HelloReply:
         """Every lease held for ``agent``'s accounts, which it must settle first."""
         entry = self._entry(agent)
@@ -346,6 +451,7 @@ class LeaseTable:
                 if lease.agent == agent and lease.phase in _LIVE
             ]
             self._unsettled[agent] = {lease.offer.task_id for lease in held}
+            self._hello[agent] = request
             grants = [lease.grant() for lease in held]
         logger.info(
             "agent %s said hello: %d slot(s), %d lease(s) to settle",
@@ -361,32 +467,52 @@ class LeaseTable:
             leases=grants,
         )
 
+    @_flushing
     def take(self, agent: str, wait_s: float) -> Grant | None:
-        """Grant ``agent`` the oldest offer for its accounts, waiting ``wait_s`` at most."""
+        """Grant ``agent`` the oldest offer for the accounts it named in its hello,
+        waiting ``wait_s`` at most. Refused while the agent holds as many leases as the
+        slots it named."""
         self._entry(agent)
         with self._cond:
+            hello = self._hello.get(agent)
             unsettled = self._unsettled.get(agent)
-            if unsettled is None:
+            if hello is None or unsettled is None:
                 raise LeaseError(ErrorCode.UNSETTLED, "say hello first")
             if unsettled:
                 raise LeaseError(
                     ErrorCode.UNSETTLED,
                     f"settle these leases first: {', '.join(sorted(unsettled))}",
                 )
+            accounts = set(hello.accounts)
             deadline = self._now() + wait_s
             while True:
                 self._expire_due()
+                held = sum(
+                    1
+                    for lease in self._leases.values()
+                    if lease.agent == agent and lease.phase in _LIVE
+                )
+                if held >= hello.slots:
+                    raise LeaseError(
+                        ErrorCode.REFUSED,
+                        f"agent {agent!r} holds {held} lease(s) and said hello with "
+                        f"{hello.slots} slot(s)",
+                    )
                 offers = [
                     lease
                     for lease in self._leases.values()
-                    if lease.agent == agent and lease.phase is Phase.OFFERED
+                    if lease.agent == agent
+                    and lease.phase is Phase.OFFERED
+                    and lease.offer.account in accounts
                 ]
                 if offers:
                     lease = min(offers, key=lambda one: one.offered_at)
+                    saved = _snapshot(lease)
                     lease.phase = Phase.HELD
                     lease.token = _new_token()
                     lease.expires_at = self._now() + self._settings.lease_ttl_s
-                    self._persist(lease)
+                    lease.renewed_at = self._clock.now()
+                    self._record(lease, saved)
                     lease.events.append(LeaseEvent(EventKind.TAKEN))
                     self._cond.notify_all()
                     logger.info(
@@ -400,8 +526,9 @@ class LeaseTable:
                 remaining = deadline - self._now()
                 if remaining <= 0:
                     return None
-                self._cond.wait(remaining)
+                self._wait(remaining)
 
+    @_flushing
     def renew(self, agent: str, request: RenewRequest) -> RenewReply:
         """Renew each lease named, and forward its worker's lines to its follower."""
         self._entry(agent)
@@ -417,13 +544,15 @@ class LeaseTable:
                     )
                     continue
                 lease.expires_at = self._now() + self._settings.lease_ttl_s
+                lease.renewed_at = self._clock.now()
+                self._dirty.add(item.task_id)
                 self._settle(agent, item.task_id)
-                if item.events:
-                    lease.events.append(LeaseEvent(EventKind.LINES, lines=tuple(item.events)))
+                self._queue_lines(lease, item.events)
                 answers[item.task_id] = lease.stop or RenewAnswer(status=RenewStatus.OK)
             self._cond.notify_all()
         return RenewReply(leases=answers)
 
+    @_flushing
     def restart(self, agent: str, request: RestartRequest) -> Grant:
         """A new token for the same attempt, whose worker is gone (ADR-0048 section 7)."""
         self._entry(agent)
@@ -437,25 +566,33 @@ class LeaseTable:
             lease = self._live(agent, request.task_id, request.token, "restart")
             if lease.phase is not Phase.HELD:
                 raise LeaseError(ErrorCode.REFUSED, "the worker's result is already in")
-            if lease.restarts >= self._settings.max_restarts:
-                self._end(
-                    lease,
-                    Phase.RELEASED,
-                    f"restart refused: the attempt was restarted {lease.restarts} time(s), "
-                    f"the most [agent_api] max_restarts allows",
+            refusal: str | None = None
+            if lease.stop is not None:
+                refusal = (
+                    f"the supervisor asked for the worker to stop ({lease.stop.status.value}"
+                    + (f": {lease.stop.detail}" if lease.stop.detail else "")
+                    + ")"
                 )
+            elif lease.restarts >= self._settings.max_restarts:
+                refusal = (
+                    f"the attempt was restarted {lease.restarts} time(s), "
+                    "the most [agent_api] max_restarts allows"
+                )
+            else:
+                refusal = self._admit(lease.offer.account)
+            if refusal is not None:
+                self._end(lease, Phase.RELEASED, f"restart refused: {refusal}")
+                self._ended(lease, LeaseEvent(EventKind.RELEASED, detail=lease.reason))
+                self._dirty.add(request.task_id)
                 raise LeaseError(ErrorCode.REFUSED, lease.reason)
-            why_not = self._admit(lease.offer.account)
-            if why_not is not None:
-                self._end(lease, Phase.RELEASED, f"restart refused: {why_not}")
-                raise LeaseError(ErrorCode.REFUSED, lease.reason)
+            saved = _snapshot(lease)
             lease.token = _new_token()
             lease.restarts += 1
             lease.restart_requests[request.request_id] = lease.token
             lease.expires_at = self._now() + self._settings.lease_ttl_s
-            lease.stop = None
+            lease.renewed_at = self._clock.now()
+            self._record(lease, saved)
             self._settle(agent, request.task_id)
-            self._persist(lease)
             lease.events.append(LeaseEvent(EventKind.RESTARTED, detail=f"restart {lease.restarts}"))
             self._cond.notify_all()
             logger.info(
@@ -467,10 +604,12 @@ class LeaseTable:
             )
             return lease.grant()
 
+    @_flushing
     def release(self, agent: str, request: ReleaseRequest) -> None:
         """The agent gives the lease back, or reports its unstoppable worker gone."""
         self._entry(agent)
         with self._cond:
+            self._expire_due()
             lease = self._leases.get(request.task_id)
             if (
                 lease is not None
@@ -479,27 +618,34 @@ class LeaseTable:
                 and lease.token == request.token
                 and request.reason == "worker_gone"
             ):
+                saved = _snapshot(lease)
                 self._end(lease, Phase.RELEASED, "the worker that could not be stopped is gone")
+                self._record(lease, saved)
+                self._ended(lease, LeaseEvent(EventKind.RELEASED, detail=lease.reason))
                 return
             lease = self._live(agent, request.task_id, request.token, "release")
-            self._settle(agent, request.task_id)
             text = request.reason + (f": {request.detail}" if request.detail else "")
-            if request.reason == "terminate_failed":
-                lease.phase = Phase.UNSTOPPABLE
-                lease.reason = text
-                lease.expires_at = None
-                self._persist(lease)
-                lease.events.append(LeaseEvent(EventKind.RELEASED, detail=text))
-                self._cond.notify_all()
-                logger.error(
-                    "task %s: agent %s could not stop its worker; the task is held (%s)",
-                    request.task_id,
-                    agent,
-                    text,
-                )
+            saved = _snapshot(lease)
+            if request.reason != "terminate_failed":
+                self._end(lease, Phase.RELEASED, text)
+                self._record(lease, saved)
+                self._ended(lease, LeaseEvent(EventKind.RELEASED, detail=text))
                 return
-            self._end(lease, Phase.RELEASED, text)
+            lease.phase = Phase.UNSTOPPABLE
+            lease.reason = text
+            lease.expires_at = None
+            self._record(lease, saved)
+            self._settle(agent, request.task_id)
+            lease.events.append(LeaseEvent(EventKind.RELEASED, detail=text))
+            self._cond.notify_all()
+            logger.error(
+                "task %s: agent %s could not stop its worker; the task is held (%s)",
+                request.task_id,
+                agent,
+                text,
+            )
 
+    @_flushing
     def result(self, agent: str, request: ResultRequest) -> None:
         """The worker's outcome; the lease lives on until the push is reported."""
         self._entry(agent)
@@ -508,15 +654,17 @@ class LeaseTable:
             lease = self._live(agent, request.task_id, request.token, "result")
             if lease.phase is not Phase.HELD:
                 raise LeaseError(ErrorCode.REFUSED, "the result is already in")
+            saved = _snapshot(lease)
             lease.phase = Phase.RESULTED
             lease.expires_at = self._now() + self._settings.lease_ttl_s
+            lease.renewed_at = self._clock.now()
+            self._record(lease, saved)
             self._settle(agent, request.task_id)
-            self._persist(lease)
-            if request.events:
-                lease.events.append(LeaseEvent(EventKind.LINES, lines=tuple(request.events)))
+            self._queue_lines(lease, request.events)
             lease.events.append(LeaseEvent(EventKind.RESULT, result=request))
             self._cond.notify_all()
 
+    @_flushing
     def push(self, agent: str, request: PushRequest) -> None:
         """The agent's push report, after the result: the lease ends."""
         self._entry(agent)
@@ -525,37 +673,87 @@ class LeaseTable:
             lease = self._live(agent, request.task_id, request.token, "push")
             if lease.phase is not Phase.RESULTED:
                 raise LeaseError(ErrorCode.REFUSED, "a push is reported after the result")
-            lease.events.append(LeaseEvent(EventKind.PUSH, push=request))
+            saved = _snapshot(lease)
             self._end(lease, Phase.DONE, f"push {request.status}")
+            self._record(lease, saved)
+            self._ended(lease, LeaseEvent(EventKind.PUSH, push=request))
 
     # -- loading ----------------------------------------------------------------------
 
+    @_flushing
     def load(self) -> list[str]:
-        """Reload the leases on record after a restart, each with a fresh TTL (an
-        expired one with a fresh grace). Returns the task ids loaded."""
+        """Reload the leases on record after a restart; returns the task ids loaded.
+
+        A held lease whose last renewal is older than ``lease_ttl_s - kill_margin_s``
+        is loaded expired; any other gets a fresh TTL. An expired one is free
+        ``regrant_grace_s`` after it expired. The records of ended leases are removed.
+        Raises :class:`LeaseFileError`, loading nothing, when a record cannot be read.
+        """
         if self._queue_dir is None:
             return []
         directory = leases_dir(self._queue_dir)
-        loaded: list[str] = []
         if not directory.is_dir():
-            return loaded
+            return []
+        records: list[tuple[Path, _Lease]] = []
+        bad: list[str] = []
+        for path in sorted(directory.glob("*.json")):
+            try:
+                records.append((path, _from_record(json.loads(path.read_text(encoding="utf-8")))))
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                bad.append(f"{path} ({exc})")
+        if bad:
+            raise LeaseFileError(
+                "lease record(s) cannot be read: "
+                + "; ".join(bad)
+                + ". Each may hold a worker that still runs: check its agent, then move "
+                "the file out of the leases directory"
+            )
+        loaded: list[str] = []
+        removed: list[_Pending] = []
         with self._cond:
-            for path in sorted(directory.glob("*.json")):
-                try:
-                    lease = _from_record(json.loads(path.read_text(encoding="utf-8")))
-                except (OSError, ValueError, KeyError, TypeError) as exc:
-                    logger.error("lease file %s cannot be read (%s); it is ignored", path, exc)
+            for path, lease in records:
+                task_id = lease.offer.task_id
+                if path.stem != task_id:
+                    raise LeaseFileError(f"lease record {path} is for task {task_id}")
+                if lease.phase in _ENDED or lease.phase is Phase.OFFERED:
+                    removed.append(_Pending(task_id, next(self._seq), None))
                     continue
-                if lease.phase in _LIVE:
-                    lease.expires_at = self._now() + self._settings.lease_ttl_s
-                elif lease.phase is Phase.EXPIRED:
-                    lease.free_at = self._now() + self._settings.regrant_grace_s
-                elif lease.phase is not Phase.UNSTOPPABLE:
-                    continue
-                self._leases[lease.offer.task_id] = lease
-                loaded.append(lease.offer.task_id)
+                self._reload(lease)
+                self._leases[task_id] = lease
+                self._dirty.add(task_id)
+                loaded.append(task_id)
+        for pending in removed:
+            try:
+                self._write(pending)
+            except LeaseWriteError as exc:
+                logger.error("could not remove ended lease %s (%s)", pending.task_id, exc)
         return loaded
 
+    def _reload(self, lease: _Lease) -> None:
+        settings = self._settings
+        since = (
+            None
+            if lease.renewed_at is None
+            else (self._clock.now() - lease.renewed_at).total_seconds()
+        )
+        if lease.phase in _LIVE:
+            if since is not None and since <= settings.lease_ttl_s - settings.kill_margin_s:
+                lease.expires_at = self._now() + settings.lease_ttl_s
+                lease.renewed_at = self._clock.now()
+                return
+            lease.phase = Phase.EXPIRED
+            lease.reason = (
+                "no renewal on record" if since is None else f"no renewal for {since:.0f} s"
+            ) + " across a supervisor restart"
+            lease.events.append(LeaseEvent(EventKind.EXPIRED, detail=lease.reason))
+            logger.warning("task %s's lease expired: %s", lease.offer.task_id, lease.reason)
+        if lease.phase is Phase.EXPIRED:
+            # Free regrant_grace_s after the expiry, at renewed_at + lease_ttl_s; with no
+            # renewal on record, a whole grace from now.
+            after_expiry = 0.0 if since is None else since - settings.lease_ttl_s
+            lease.free_at = self._now() + max(0.0, settings.regrant_grace_s - after_expiry)
+
+    @_flushing
     def held(self) -> list[tuple[str, Phase]]:
         """The task ids and phases of every lease in the table."""
         with self._cond:
@@ -566,6 +764,16 @@ class LeaseTable:
 
     def _now(self) -> float:
         return self._clock.monotonic()
+
+    def _wait(self, remaining: float) -> None:
+        """Wait on the table, waking no later than the next lease's expiry."""
+        now = self._now()
+        due = [
+            lease.expires_at - now
+            for lease in self._leases.values()
+            if lease.phase in _LIVE and lease.expires_at is not None
+        ]
+        self._cond.wait(max(0.0, min([remaining, *due])))
 
     def _entry(self, agent: str) -> AgentEntry:
         entry = self._agents.get(agent)
@@ -600,16 +808,36 @@ class LeaseTable:
         if unsettled is not None:
             unsettled.discard(task_id)
 
-    def _end(self, lease: _Lease, phase: Phase, reason: str) -> None:
+    def _queue_lines(self, lease: _Lease, lines: Sequence[str]) -> None:
+        if not lines:
+            return
+        if lease.queued_lines + len(lines) > MAX_QUEUED_LINES:
+            if lease.dropped_lines == 0:
+                logger.warning(
+                    "task %s: %d worker lines wait for a follower; later lines are dropped",
+                    lease.offer.task_id,
+                    lease.queued_lines,
+                )
+            lease.dropped_lines += len(lines)
+            return
+        lease.queued_lines += len(lines)
+        lease.events.append(LeaseEvent(EventKind.LINES, lines=tuple(lines)))
+
+    @staticmethod
+    def _end(lease: _Lease, phase: Phase, reason: str) -> None:
+        """End ``lease`` in memory; the caller records it, then calls :meth:`_ended`."""
         lease.phase = phase
         lease.reason = reason
         lease.expires_at = None
+
+    def _ended(self, lease: _Lease, event: LeaseEvent) -> None:
+        """Announce an end that is recorded: no agent need settle the lease, and its
+        follower gets ``event``."""
         for unsettled in self._unsettled.values():
             unsettled.discard(lease.offer.task_id)
-        if phase is not Phase.DONE:
-            lease.events.append(LeaseEvent(EventKind.RELEASED, detail=reason))
-            logger.info("task %s's lease ended: %s", lease.offer.task_id, reason)
-        self._persist(lease)
+        lease.events.append(event)
+        if lease.phase is not Phase.DONE:
+            logger.info("task %s's lease ended: %s", lease.offer.task_id, lease.reason)
         self._cond.notify_all()
 
     def _expire_due(self) -> None:
@@ -617,8 +845,8 @@ class LeaseTable:
         for lease in self._leases.values():
             if lease.phase in _LIVE and lease.expires_at is not None and now >= lease.expires_at:
                 lease.phase = Phase.EXPIRED
+                lease.free_at = lease.expires_at + self._settings.regrant_grace_s
                 lease.expires_at = None
-                lease.free_at = now + self._settings.regrant_grace_s
                 lease.reason = f"no renewal for {self._settings.lease_ttl_s:g} s"
                 for unsettled in self._unsettled.values():
                     unsettled.discard(lease.offer.task_id)
@@ -629,31 +857,69 @@ class LeaseTable:
                     lease.agent,
                     lease.reason,
                 )
-                self._persist(lease)
+                self._dirty.add(lease.offer.task_id)
                 self._cond.notify_all()
 
-    def _persist(self, lease: _Lease) -> None:
+    def _record(self, lease: _Lease, saved: _Lease) -> None:
+        """Write ``lease`` with the table's lock released for the write, which the
+        caller holds. When the write fails, undo the change back to ``saved`` (unless
+        another request changed the lease meanwhile) and raise :class:`LeaseWriteError`."""
         if self._queue_dir is None:
             return
-        task_id = lease.offer.task_id
-        path = lease_path(self._queue_dir, task_id)
-        path.parent.mkdir(parents=True, exist_ok=True)
+        pending = _Pending(lease.offer.task_id, next(self._seq), _to_record(lease))
+        self._cond.release()
         try:
-            with state_write_lock(state_path_for(self._queue_dir, task_id)):
-                write_json_atomic(path, _to_record(lease))
-        except OSError as exc:
-            # The lease lives on in memory; a supervisor restart before the next write
-            # would not find it, and its agent's next hello then treats it as stale.
-            logger.error("task %s: could not record its lease (%s)", task_id, exc)
+            self._write(pending)
+        except LeaseWriteError:
+            self._cond.acquire()
+            if self._leases.get(pending.task_id) is lease and self._unchanged_since(lease, pending):
+                _restore(lease, saved)
+                self._cond.notify_all()
+            raise
+        self._cond.acquire()
 
-    def _remove_file(self, task_id: str) -> None:
+    def _unchanged_since(self, lease: _Lease, pending: _Pending) -> bool:
+        return pending.record == _to_record(lease)
+
+    def _flush(self) -> None:
+        """Write the leases a renewal or an expiry changed. A failure is logged: the
+        change stands in memory, and the next renewal writes again."""
         if self._queue_dir is None:
+            with self._cond:
+                self._dirty.clear()
             return
+        with self._cond:
+            pending = [
+                _Pending(task_id, next(self._seq), _to_record(self._leases[task_id]))
+                for task_id in sorted(self._dirty)
+                if task_id in self._leases
+            ]
+            self._dirty.clear()
+        for one in pending:
+            try:
+                self._write(one)
+            except LeaseWriteError as exc:
+                logger.error("task %s: could not record its lease (%s)", one.task_id, exc)
+
+    def _write(self, pending: _Pending) -> None:
+        """Write or remove a lease record under its task's state lock, unless a newer
+        record is already written. Raises :class:`LeaseWriteError`."""
+        assert self._queue_dir is not None
+        path = lease_path(self._queue_dir, pending.task_id)
         try:
-            with state_write_lock(state_path_for(self._queue_dir, task_id)):
-                lease_path(self._queue_dir, task_id).unlink(missing_ok=True)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with state_write_lock(state_path_for(self._queue_dir, pending.task_id)):
+                if self._written.get(pending.task_id, 0) > pending.seq:
+                    return
+                if pending.record is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    write_json_atomic(path, pending.record)
+                self._written[pending.task_id] = pending.seq
         except OSError as exc:
-            logger.error("task %s: could not remove its lease file (%s)", task_id, exc)
+            raise LeaseWriteError(
+                f"task {pending.task_id}: its lease record {path} cannot be written: {exc}"
+            ) from exc
 
 
 def _to_record(lease: _Lease) -> dict[str, Any]:
@@ -674,6 +940,7 @@ def _to_record(lease: _Lease) -> dict[str, Any]:
         "token": lease.token,
         "restarts": lease.restarts,
         "restart_requests": lease.restart_requests,
+        "renewed_at": None if lease.renewed_at is None else lease.renewed_at.isoformat(),
         "reason": lease.reason,
     }
 
@@ -692,6 +959,10 @@ def _from_record(data: dict[str, Any]) -> _Lease:
         session_id=data["session_id"],
         start_sha=data["start_sha"],
     )
+    renewed = data["renewed_at"]
+    renewed_at = None if renewed is None else datetime.fromisoformat(str(renewed))
+    if renewed_at is not None and renewed_at.tzinfo is None:
+        raise ValueError(f"renewed_at {renewed!r} has no time zone")
     lease = _Lease(
         offer=offer,
         agent=str(data["agent"]),
@@ -699,6 +970,7 @@ def _from_record(data: dict[str, Any]) -> _Lease:
         token=data["token"],
         restarts=int(data["restarts"]),
         restart_requests={str(k): str(v) for k, v in data["restart_requests"].items()},
+        renewed_at=renewed_at,
         reason=str(data["reason"]),
     )
     return lease
