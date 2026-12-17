@@ -351,6 +351,31 @@ def test_an_unstoppable_worker_is_still_reported_gone_after_the_agent_restarts(
     assert Journal(world.config.journal_dir).entries() == []
 
 
+def test_an_unstoppable_worker_is_reported_gone_after_its_journal_is_lost(
+    world: World,
+) -> None:
+    """hello lists the lease of a worker the agent could not stop; an agent with no
+    journal entry for it holds the slot, leaves the workspace, and reports the worker
+    gone with the listed token once its unit is."""
+    unit = world.started_worker()
+    world.units.stuck.add(unit)
+    world.table.request_stop("t1", RenewStatus.STOP, "cancelled")
+    world.advance(30)
+    world.agent.tick()
+    assert world.table.phase("t1") is Phase.UNSTOPPABLE
+    Journal(world.config.journal_dir).remove("t1")
+
+    world.agent = world.new_agent()
+    world.agent.tick()
+    assert world.agent.free_slots() == 0
+    assert [e.unstoppable for e in Journal(world.config.journal_dir).entries()] == [True]
+    assert not any(cmd[0] == "rm" for cmd in world.worker_cmds)
+    world.units.active.discard(unit)
+    world.agent.tick()
+    assert world.table.phase("t1") is Phase.RELEASED
+    assert Journal(world.config.journal_dir).entries() == []
+
+
 def test_a_gone_report_the_supervisor_cannot_take_yet_is_sent_again(world: World) -> None:
     unit = world.started_worker()
     world.units.stuck.add(unit)

@@ -336,7 +336,10 @@ class Agent:
         self._connected = False
         self._renewed_since_hello = False
         journaled = {entry.task_id: entry for entry in self._journal.entries()}
-        listed = {grant.task_id for grant in reply.leases}
+        listed = {grant.task_id for grant in [*reply.leases, *reply.unstoppable]}
+        for grant in reply.unstoppable:
+            self._keep_unstoppable(grant, journaled.get(grant.task_id))
+            journaled.pop(grant.task_id, None)
         for task_id, entry in journaled.items():
             if entry.unstoppable:
                 # Held by the supervisor until it is reported gone (_check_gone).
@@ -349,6 +352,17 @@ class Agent:
                 continue  # held here already: its renewal or its restart settles it
             self._settle(grant, journaled.get(grant.task_id))
         self._connected = True
+
+    def _keep_unstoppable(self, grant: Grant, entry: JournalEntry | None) -> None:
+        """Hold a lease the supervisor lists as one whose worker could not be stopped,
+        and report the worker gone when it is (:meth:`_check_gone`). With its journal
+        entry lost, the grant names the unit and the token to report with."""
+        if entry is None or entry.token != grant.token:
+            entry = self._entry_for(grant)
+        if not entry.unstoppable:
+            entry = entry.with_(unstoppable=True)
+            self._journal.write(entry)
+        self._held[grant.task_id] = _Held(entry=entry)
 
     def _served(self) -> list[str]:
         return list(self._config.accounts)
