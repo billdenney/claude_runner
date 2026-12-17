@@ -191,7 +191,10 @@ eow_time_switch = "40h"       # length of EOW segment (~2 nights)
 # spelling `extra_high` is still read as `xhigh`, with a warning (ADR-0010).
 # ---------------------------------------------------------------------------
 [effort_levels]
+"claude-fable-5-2"  = ["low", "medium", "high", "max", "xhigh"]
 "claude-opus-5-5"   = ["low", "medium", "high", "max", "xhigh"]
+"claude-sonnet-5-5" = ["low", "medium", "high"]
+"claude-haiku-5-5"  = ["low", "medium", "high"]
 "claude-opus-5"     = ["low", "medium", "high", "max", "xhigh"]
 "claude-sonnet-5"   = ["low", "medium", "high"]
 "claude-haiku-4-5"  = ["low", "medium", "high"]

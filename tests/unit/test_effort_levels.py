@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import pytest
 
+from claude_task_runner.backends.agy.settings import DEFAULT_MODELS
+from claude_task_runner.config.loader import load_defaults
 from claude_task_runner.queue.schema import DEFAULT_MODEL, Task
 from claude_task_runner.runner import readiness
 from claude_task_runner.runner.effort_levels import (
@@ -119,3 +121,21 @@ class TestHoldReason:
         """The supervisor un-parks only its own effort holds, never an
         operator's park, a hook deferral or a readiness hold."""
         assert not is_hold_reason(reason)
+
+
+def test_every_claude_model_the_defaults_name_has_effort_levels() -> None:
+    """A model the package itself names, but ``[effort_levels]`` lacks, is refused
+    on the ``claude`` backend: the default model, the usage probe's model and the
+    Claude models ``agy`` serves by default."""
+    defaults = load_defaults()
+    named = {DEFAULT_MODEL, defaults["usage"]["api_probe_model"]}
+    named |= {model for model in DEFAULT_MODELS if model.startswith("claude-")}
+    assert sorted(named - set(defaults["effort_levels"])) == []
+
+
+def test_the_current_claude_models_have_effort_levels() -> None:
+    levels = load_defaults()["effort_levels"]
+    assert levels["claude-fable-5-2"] == ["low", "medium", "high", "max", "xhigh"]
+    assert levels["claude-opus-5-5"] == ["low", "medium", "high", "max", "xhigh"]
+    assert levels["claude-sonnet-5-5"] == ["low", "medium", "high"]
+    assert levels["claude-haiku-5-5"] == ["low", "medium", "high"]
