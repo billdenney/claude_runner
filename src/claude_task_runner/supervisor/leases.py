@@ -86,7 +86,9 @@ from claude_task_runner.agent.protocol import (
 )
 from claude_task_runner.clock import Clock
 from claude_task_runner.config.schema import AgentApiSettings, AgentEntry
+from claude_task_runner.queue.schema import TaskState
 from claude_task_runner.queue.store import (
+    load_state,
     queue_runtime_dir,
     state_path_for,
     state_write_lock,
@@ -136,7 +138,9 @@ class Phase(StrEnum):
     RESULTED = "resulted"
     """The worker's result is in; the agent renews it until it reports the push."""
     DONE = "done"
-    """The push is reported: the lease has ended."""
+    """The push is reported: the lease has ended. Its record, with the result and the
+    push report, stays until the follower has recorded the run (:meth:`LeaseTable.forget`),
+    so a supervisor that restarts first replays both to a new follower."""
     RELEASED = "released"
     """Given back by the agent, withdrawn, or refused a restart: the task is free."""
     EXPIRED = "expired"
@@ -149,7 +153,7 @@ _LIVE = frozenset({Phase.HELD, Phase.RESULTED})
 """The phases in which an agent's messages about the lease are accepted."""
 
 _ENDED = frozenset({Phase.DONE, Phase.RELEASED})
-"""The phases that free the task at once; their records are not reloaded."""
+"""The phases that free the task at once."""
 
 _SLOTTED = _LIVE | {Phase.UNSTOPPABLE}
 """The phases whose worker may still run, and so fills one of its agent's slots."""
@@ -271,6 +275,58 @@ def lease_path(queue_dir: Path, task_id: str) -> Path:
     return leases_dir(queue_dir) / f"{task_id}.json"
 
 
+def lease_is_live(queue_dir: Path, state: TaskState) -> bool:
+    """Whether the running attempt of ``state`` is a lease's whose run is still to be
+    recorded: the state is ``running`` with no pid of its own, and the task's lease on
+    record is for that attempt and not released (held, resulted, done and not yet
+    recorded, expired, or held for a worker that could not be stopped).
+
+    The reapers leave such a task alone: its dispatch thread, or the follower a restarted
+    supervisor starts for it, records its run. A lease file of another attempt, or
+    beside a local worker's pid, is stale and exempts nothing. A file that cannot be
+    read may be a live lease, so it counts as one, with an ERROR.
+    """
+    if state.status != "running" or state.pid is not None:
+        return False
+    data = _lease_on_disk(queue_dir, state.task_id)
+    if data is None or data is _UNREADABLE:
+        return data is _UNREADABLE
+    if data.get("attempt") != state.attempts:
+        return False
+    return data.get("phase") != Phase.RELEASED.value
+
+
+def lease_on_record(queue_dir: Path, task_id: str) -> bool:
+    """Whether a lease of ``task_id`` that is not released is on record, of any attempt:
+    for a task whose state cannot be read, so its attempt cannot be compared. A file that
+    cannot be read counts as one, with an ERROR."""
+    data = _lease_on_disk(queue_dir, task_id)
+    if data is None or data is _UNREADABLE:
+        return data is _UNREADABLE
+    return data.get("phase") != Phase.RELEASED.value
+
+
+_UNREADABLE: dict[str, Any] = {}
+"""What :func:`_lease_on_disk` returns for a lease file it cannot read."""
+
+
+def _lease_on_disk(queue_dir: Path, task_id: str) -> dict[str, Any] | None:
+    """The lease record of ``task_id`` as written; ``None`` when there is none, and
+    :data:`_UNREADABLE` (logged at ERROR) when the file cannot be read as one."""
+    path = lease_path(queue_dir, task_id)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        logger.error("task %s: its lease file %s cannot be read (%s)", task_id, path, exc)
+        return _UNREADABLE
+    if not isinstance(data, dict):
+        logger.error("task %s: its lease file %s holds no lease", task_id, path)
+        return _UNREADABLE
+    return data
+
+
 def _new_token() -> str:
     return secrets.token_urlsafe(24)
 
@@ -347,6 +403,18 @@ class LeaseTable:
         """Set by :meth:`close`: takes return no grant."""
 
     # -- the dispatch thread's side -------------------------------------------------
+
+    def unavailable(self, account: str) -> str | None:
+        """Why no agent can take an attempt on ``account`` now, or ``None`` when one
+        may: no agent serves the account, or its agent has not said hello to this
+        supervisor."""
+        agent = self._account_agent(account)
+        if agent is None:
+            return f"no agent serves account {account!r}"
+        with self._cond:
+            if agent not in self._unsettled:
+                return f"agent {agent!r}, which serves account {account!r}, has not connected"
+        return None
 
     @_flushing
     def offer(self, offer: Offer) -> None:
@@ -442,6 +510,12 @@ class LeaseTable:
             if lease is not None and lease.phase in _LIVE:
                 lease.stop = RenewAnswer(status=status, detail=detail)
                 self._dirty.add(task_id)
+
+    def offer_of(self, task_id: str) -> Offer | None:
+        """What ``task_id``'s lease was offered with: its account, user and attempt."""
+        with self._cond:
+            lease = self._leases.get(task_id)
+            return None if lease is None else lease.offer
 
     @_flushing
     def phase(self, task_id: str) -> Phase | None:
@@ -747,8 +821,12 @@ class LeaseTable:
 
         A held lease whose last renewal is older than ``lease_ttl_s - kill_margin_s``
         is loaded expired; any other gets a fresh TTL. An expired one is free
-        ``regrant_grace_s`` after it expired. The records of ended leases are removed.
-        Raises :class:`LeaseFileError`, loading nothing, when a record cannot be read.
+        ``regrant_grace_s`` after it expired. A done lease whose task is still
+        ``running`` in the lease's attempt is loaded with its result and push report
+        queued for a new follower; one whose run is recorded is removed, and one whose
+        task state cannot be read is left on disk, unloaded, with an ERROR. The records
+        of released leases, and of offers no agent took, are removed. Raises
+        :class:`LeaseFileError`, loading nothing, when a record cannot be read.
         """
         if self._queue_dir is None:
             return []
@@ -772,12 +850,23 @@ class LeaseTable:
         for path, lease in records:
             if path.stem != lease.offer.task_id:
                 raise LeaseFileError(f"lease record {path} is for task {lease.offer.task_id}")
+        recording = {
+            lease.offer.task_id: self._still_recording(lease)
+            for _path, lease in records
+            if lease.phase is Phase.DONE
+        }
         loaded: list[str] = []
         removed: list[_Pending] = []
         with self._cond:
             for _path, lease in records:
                 task_id = lease.offer.task_id
-                if lease.phase in _ENDED or lease.phase is Phase.OFFERED:
+                if lease.phase is Phase.DONE and recording[task_id] is None:
+                    continue
+                if (
+                    lease.phase is Phase.RELEASED
+                    or lease.phase is Phase.OFFERED
+                    or (lease.phase is Phase.DONE and not recording[task_id])
+                ):
                     removed.append(_Pending(task_id, next(self._seq), None))
                     continue
                 self._reload(lease)
@@ -791,8 +880,36 @@ class LeaseTable:
                 logger.error("could not remove ended lease %s (%s)", pending.task_id, exc)
         return loaded
 
+    def _still_recording(self, lease: _Lease) -> bool | None:
+        """Whether the run of a done lease's attempt is still to be recorded: its task
+        is ``running`` in that attempt. ``None`` when the task's state cannot be read."""
+        assert self._queue_dir is not None
+        task_id = lease.offer.task_id
+        try:
+            state = load_state(state_path_for(self._queue_dir, task_id))
+        except Exception as exc:
+            logger.error(
+                "task %s: its lease is done, and its state cannot be read (%s); the lease "
+                "record is left as it is",
+                task_id,
+                exc,
+            )
+            return None
+        return state.status == "running" and state.attempts == lease.offer.attempt
+
     def _reload(self, lease: _Lease) -> None:
         settings = self._settings
+        if lease.phase is Phase.DONE:
+            # Its follower stopped before recording the run: a new one replays the end.
+            if lease.result is not None:
+                lease.events.append(LeaseEvent(EventKind.RESULT, result=lease.result))
+            if lease.push is not None:
+                lease.events.append(LeaseEvent(EventKind.PUSH, push=lease.push))
+            else:
+                lease.events.append(
+                    LeaseEvent(EventKind.RELEASED, detail="done; its push report was not kept")
+                )
+            return
         since = (
             None
             if lease.renewed_at is None

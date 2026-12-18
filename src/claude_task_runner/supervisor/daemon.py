@@ -69,6 +69,7 @@ from claude_task_runner.runner.spawn_gate import SpawnGate
 from claude_task_runner.runner.turn_backs import TurnBackLog
 from claude_task_runner.supervisor import account_pause
 from claude_task_runner.supervisor import adoption as adoption_mod
+from claude_task_runner.supervisor import agent_api as agent_api_mod
 from claude_task_runner.supervisor import persistence as persist_mod
 from claude_task_runner.supervisor import pidfile as pidfile_mod
 from claude_task_runner.supervisor import reconcile as reconcile_mod
@@ -81,6 +82,7 @@ from claude_task_runner.supervisor.actions import (
     Notify,
     ScheduleWakeupAt,
 )
+from claude_task_runner.supervisor.leases import LeaseTable
 from claude_task_runner.supervisor.states import SupervisorSnapshot
 from claude_task_runner.throttle import policy as throttle_policy
 from claude_task_runner.usage.drift import (
@@ -828,6 +830,7 @@ def run_refill_pass(
     parked_tracker: adoption_mod.ParkedWorkerTracker | None = None,
     notify_callback: Callable[[str, str], None] | None = None,
     event_callback: Callable[[str, dict[str, object]], None] | None = None,
+    lease_table: LeaseTable | None = None,
 ) -> SupervisorSnapshot:
     """One refill pass (ADR-0042): wait for the turned-back dispatch threads
     to end, then reap, select and dispatch as a tick's dispatch step does,
@@ -853,6 +856,7 @@ def run_refill_pass(
         idle_log=idle_log,
         parked_tracker=parked_tracker,
         turn_backs=turn_backs,
+        lease_table=lease_table,
     )
     snapshot = with_recent_dispatches(snapshot, turn_backs)
     persist_mod.write_atomic(snapshot, state_path)
@@ -1297,6 +1301,9 @@ def start_daemon(
     # recorded runs queued between ticks (supervisor.adoption).
     parked_tracker = adoption_mod.ParkedWorkerTracker()
 
+    # The lease API's table and listener (ADR-0048), once started below.
+    agent_api: tuple[LeaseTable, agent_api_mod.AgentApiServer] | None = None
+
     # The handlers go in before the lock is taken, so a stop during startup
     # still reaches the loop's first check, and come out after it is
     # released, whether this returns or raises.
@@ -1374,6 +1381,17 @@ def start_daemon(
                     len(orphan_locks),
                     [lock.name for lock in orphan_locks],
                 )
+            # The lease API (ADR-0048) starts before the recovery passes: it
+            # reloads the leases on record, and the tasks agents still run on
+            # them are followed, not reaped or demoted. ``snapshot`` is read at
+            # each restart an agent asks for, so it sees the latest tick's.
+            agent_api = agent_api_mod.start_agent_api(
+                settings,
+                clk,
+                queue_dir,
+                admit=agent_api_mod.admission(queue_dir, lambda: snapshot),
+            )
+            lease_table = agent_api[0] if agent_api is not None else None
 
             # Exited-worker finalize (ADR-0025, amended 2026-09-26): must
             # precede the silent-orphan reaper and reconcile_orphans. A
@@ -1469,6 +1487,15 @@ def start_daemon(
                 on_park=parked_tracker.note_park,
             )
             adopted_ids = {a.task_id for a in adopted}
+            if lease_table is not None:
+                followed = adoption_mod.follow_held_leases(
+                    queue_dir,
+                    table=lease_table,
+                    settings=settings,
+                    clock=clk,
+                    in_flight_slots=in_flight_slots,
+                )
+                adopted_ids.update(followed)
             for adoption in adopted:
                 if notify_callback is not None:
                     notify_callback(
@@ -1563,6 +1590,7 @@ def start_daemon(
                     # A failed reload returns the config already in force.
                     if reloaded is not settings:
                         ceiling_watch.rearm()
+                        reloaded = keep_started_agents(settings, reloaded)
                     settings = reloaded
                     reload_flag["pending"] = False
 
@@ -1627,6 +1655,7 @@ def start_daemon(
                             spawn_gate=spawn_gate,
                             prior_in_flight=snapshot.in_flight,
                             on_park=parked_tracker.note_park,
+                            lease_table=lease_table,
                         )
                     except Exception:
                         # Keep the loop alive, but tally the failure so a
@@ -1724,6 +1753,7 @@ def start_daemon(
                         idle_log=idle_log,
                         parked_tracker=parked_tracker,
                         turn_backs=turn_backs,
+                        lease_table=lease_table,
                     )
                     snapshot = with_recent_dispatches(snapshot, turn_backs)
                     persist_mod.write_atomic(snapshot, state_path)
@@ -1860,6 +1890,7 @@ def start_daemon(
                         parked_tracker=parked_tracker,
                         notify_callback=notify_callback,
                         event_callback=event_callback,
+                        lease_table=lease_table,
                     ),
                 )
                 ticks += 1
@@ -1868,9 +1899,26 @@ def start_daemon(
             # a worker record its pid, or the next supervisor could neither
             # adopt that worker nor see it, and would dispatch its task again.
             _wait_for_worker_starts(spawn_gate)
+            # Agents keep their workers; the next supervisor reloads the leases.
+            if agent_api is not None:
+                agent_api[1].stop()
             pidfile_mod.clear_pid_file(pid_path)
 
     return handle
+
+
+def keep_started_agents(current: Settings, reloaded: Settings) -> Settings:
+    """``reloaded`` with the ``[agent_api]`` and ``[[agents]]`` of ``current``, with a
+    WARNING when they differ: the lease API and its table keep the agents they started
+    with, and dispatch must route to the same ones. A change takes effect at the
+    supervisor's next start."""
+    if (reloaded.agent_api, reloaded.agents) == (current.agent_api, current.agents):
+        return reloaded
+    logger.warning(
+        "[agent_api] and [[agents]] changes take effect at the supervisor's next start; "
+        "until then the supervisor keeps the ones it started with"
+    )
+    return reloaded.model_copy(update={"agent_api": current.agent_api, "agents": current.agents})
 
 
 def _apply_sighup_reload(

@@ -85,6 +85,7 @@ if TYPE_CHECKING:
     from claude_task_runner.clock import Clock
     from claude_task_runner.config.schema import ResolvedAccount, Settings
     from claude_task_runner.runner.orchestrator import ParkCallback
+    from claude_task_runner.supervisor.leases import LeaseTable
 
 logger = logging.getLogger(__name__)
 
@@ -443,6 +444,7 @@ def tick_consume(
     spawn_gate: SpawnGate | None = None,
     prior_in_flight: Sequence[InFlightRecord] = (),
     on_park: ParkCallback | None = None,
+    lease_table: LeaseTable | None = None,
 ) -> int:
     """Drain the force-dispatch request queue; return tasks actually dispatched.
 
@@ -454,7 +456,7 @@ def tick_consume(
 
     Force-dispatched tasks honour ``task.account`` pinning when set;
     otherwise they route to the first configured account that exists.
-    ``spawn_gate`` and ``on_park`` go to each dispatch thread, as in
+    ``spawn_gate``, ``on_park`` and ``lease_table`` go to each dispatch thread, as in
     :func:`runner.orchestrator.tick_dispatch`.
 
     ``prior_in_flight`` is the in-flight list the last tick persisted
@@ -660,6 +662,7 @@ def tick_consume(
             spawn_gate=spawn_gate,
             allow_live_worker=req.allow_live_worker,
             on_park=on_park,
+            lease_table=lease_table,
             on_start_refused=functools.partial(
                 _refile, queue_dir, req, refiled, settings.dispatch.force_dispatch_max_refiles
             ),
@@ -742,6 +745,7 @@ def _spawn_dispatch_thread(
     spawn_gate: SpawnGate | None = None,
     allow_live_worker: bool = False,
     on_park: ParkCallback | None = None,
+    lease_table: LeaseTable | None = None,
     on_start_refused: Callable[[], None] | None = None,
     refiled: threading.Event | None = None,
 ) -> None:
@@ -771,14 +775,17 @@ def _spawn_dispatch_thread(
             "spawn_gate": spawn_gate,
             "allow_live_worker": allow_live_worker,
             "on_park": on_park,
+            "lease_table": lease_table,
             "on_start_refused": on_start_refused,
         },
         name=f"force-dispatch-{task.id}",
         # ADR-0025: match the orchestrator's thread lifetime — daemon when
         # adoption is on so a fast stop need not join the (file-backed,
         # restart-survivable) worker; non-daemon otherwise so the
-        # graceful-drain stop joins it as before.
-        daemon=bool(getattr(getattr(settings, "supervisor", None), "adopt_workers", False)),
+        # graceful-drain stop joins it as before. A lease's worker runs on
+        # its agent, and the next supervisor follows the lease (ADR-0048).
+        daemon=bool(getattr(getattr(settings, "supervisor", None), "adopt_workers", False))
+        or settings.agent_of(account) is not None,
     )
     thread.start()
     in_flight_slots[task.id] = DispatchSlot(

@@ -163,6 +163,11 @@ WORKSPACE_GIT_STOP_REASON = "workspace_git_failed"
 """The ``stop_reason`` of a run whose workspace could not be inspected afterwards
 (:class:`WorkspaceGitError`)."""
 
+LEASE_ENDED_STOP_REASON = "lease_ended"
+"""The ``stop_reason`` of a run whose worker an agent ran (ADR-0048) and which has no
+result of the worker's own: its lease ended first (given back or expired), or the agent
+stopped the worker (at its deadline, or for a stale lease). ``error`` says which."""
+
 
 @dataclass(frozen=True)
 class DispatchOutcome:
@@ -2229,13 +2234,18 @@ def _uncommitted_paths(working_dir: Path, *, git_user: str | None = None) -> lis
     return [ln[3:].strip() for ln in completed.stdout.splitlines() if ln.strip()]
 
 
-def _unpushed_commits(working_dir: Path, *, git_user: str | None = None) -> list[str]:
+def _unpushed_commits(
+    working_dir: Path, *, git_user: str | None = None, pushed: str | None = None
+) -> list[str]:
     """Return one-line summaries of commits on HEAD that no remote ref contains.
 
     Uses ``git rev-list HEAD --not --remotes``, the canonical "not pushed
     anywhere" query. Remote-tracking refs are updated by ``git push`` itself,
     so a branch pushed during the run is seen as pushed without needing a
     fetch.
+
+    ``pushed`` names a commit pushed from another copy of the repository, which no
+    remote-tracking ref here shows: what it holds counts as pushed.
 
     Returns ``[]`` -- explicitly NOT flagging -- when the repository has no
     remote-tracking refs at all. Without that guard every commit in a
@@ -2260,7 +2270,7 @@ def _unpushed_commits(working_dir: Path, *, git_user: str | None = None) -> list
     try:
         completed = run_git(
             working_dir,
-            ["rev-list", "--oneline", "HEAD", "--not", "--remotes"],
+            ["rev-list", "--oneline", "HEAD", "--not", "--remotes", *([pushed] if pushed else [])],
             timeout=15,
             git_user=git_user,
         )
@@ -2278,6 +2288,7 @@ def _verify_output_evidence(
     pre_sha: str | None,
     has_open_sidecar: bool,
     git_user: str | None = None,
+    pushed: str | None = None,
 ) -> OutputEvidence:
     """Check whether a clean-exit run left an observable artifact behind.
 
@@ -2288,7 +2299,8 @@ def _verify_output_evidence(
 
     When ``task.working_dir is None`` the dispatcher caller skips
     calling this function entirely (existing non-worktree-task
-    behavior is preserved).
+    behavior is preserved). ``pushed`` is a commit pushed from a copy of the
+    workspace (an agent's push, ADR-0048 section 6): what it holds is pushed.
     """
     working_dir = task.working_dir
     assert working_dir is not None  # caller ensures
@@ -2323,7 +2335,7 @@ def _verify_output_evidence(
         has_sidecar=has_open_sidecar,
         has_deliverable=has_deliverable,
         uncommitted=leftover,
-        unpushed=tuple(_unpushed_commits(working_dir, git_user=git_user)),
+        unpushed=tuple(_unpushed_commits(working_dir, git_user=git_user, pushed=pushed)),
     )
 
 
@@ -2352,6 +2364,446 @@ def _after_run(
             logger.error("could not pause account %s after a guard change: %s", account, exc)
     return run_record.model_copy(
         update={"stop_reason": GUARD_TAMPERED_STOP_REASON, "error": tampered}
+    )
+
+
+@dataclass(frozen=True)
+class _Prepared:
+    """An attempt ready to start: what :func:`_prepare_attempt` worked out."""
+
+    pre_sha: str | None
+    argv: list[str]
+    add_dirs: list[Path]
+    git_user: str | None
+    spawn_env: dict[str, str] | None
+    secret_stdin: str | None
+    unstartable: _UnstartableContext
+    task: Task
+    """The task as the attempt runs it: with the backend's workspace in place of its
+    ``working_dir`` when it has one (:func:`runner.workspace.attempt_workspace`)."""
+    workspace: Path | None
+    """That workspace, recorded on the running state; ``None`` for the task's own."""
+    source_working_dir: Path | None
+    """The task's own ``working_dir`` (the hooks' ``TASK_SOURCE_WORKING_DIR``)."""
+
+
+def _prepare_attempt(
+    *,
+    task: Task,
+    state: TaskState,
+    plan: SpawnPlan,
+    queue_dir: Path,
+    clock: Clock,
+    settings_hooks: HookSettings,
+    settings_failure_classifier: FailureClassifierSettings | None,
+    settings_dispatch: DispatchSettings | None,
+    claude_executable: str,
+    claude_config_dir: str,
+    linux_user: str | None,
+    account: str | None,
+    persist_state: bool,
+    backend: Backend,
+    backend_settings: Settings | None,
+    resolution: ModelResolution,
+    for_agent: bool,
+    model: str,
+) -> _Prepared | DispatchOutcome:
+    """Everything before a worker starts: the account's checks, the pre-dispatch hook
+    and its verdict, the HEAD snapshot and the worker's command line.
+
+    Returns the outcome to record instead when the attempt does not start (the hook
+    turned it back or failed, or the worker cannot be started). ``for_agent`` builds the
+    command line an agent runs as the account's user itself (ADR-0048): no ``sudo``
+    prefix, and only an environment that may be shown (:func:`_agent_env`). ``model``
+    is the model the attempt asks for (:func:`_ask`), which the hook is told.
+    """
+    # A worker that cannot be started parks the task (_defer_unstartable):
+    # the checks run before the ``running`` write below, and a process that
+    # fails to start after it replaces that write, so no task is left
+    # ``running`` with no worker.
+    unstartable = _UnstartableContext(
+        task=task,
+        state=state,
+        plan=plan,
+        queue_dir=queue_dir,
+        clock=clock,
+        persist_state=persist_state,
+        settings_failure_classifier=settings_failure_classifier,
+        account=account,
+    )
+    if shutil.which(claude_executable) is None:
+        return _defer_unstartable(
+            unstartable, f"{backend.name} binary not found: {claude_executable}"
+        )
+    # A backend that runs the task somewhere of its own (``agy``) has that directory in
+    # place of ``working_dir`` for the whole attempt: hooks, worker, git checks, gate.
+    try:
+        workspace = attempt_workspace(task, state, plan, backend, backend_settings, account)
+    except Exception as exc:
+        return _defer_unstartable(unstartable, exc)
+    source_working_dir = task.working_dir
+    if workspace is not None:
+        task = task.model_copy(update={"working_dir": workspace})
+    elif for_agent and task.working_dir is None:
+        return _defer_unstartable(
+            unstartable,
+            "an agent runs a worker in its backend's workspace for the task or in the "
+            "task's working_dir; it has neither",
+        )
+    # The account's checks run before the pre-dispatch hook, so an account
+    # that cannot start a worker does not run the hook for every task.
+    spawn_env: dict[str, str] | None
+    try:
+        if for_agent:
+            spawn_env, sudo_prefix, secret_stdin = _agent_env(backend, claude_config_dir, task.id)
+        else:
+            spawn_env, sudo_prefix, secret_stdin = _account_spawn(
+                backend, claude_config_dir, linux_user, task.id
+            )
+    except Exception as exc:
+        return _defer_unstartable(unstartable, exc)
+
+    # Pre-dispatch hook. Run with cwd=queue_dir (or None), NOT
+    # task.working_dir: the hook's job is often to *create*
+    # task.working_dir (e.g. `git worktree add`), so requiring it to
+    # already exist would be a chicken-and-egg failure. The hook reads
+    # $TASK_WORKING_DIR from its env (see HookEnv) when it needs to know
+    # the target path.
+    pre_hook_cwd = queue_dir if queue_dir.exists() else None
+    # Wall clock, not ``clock``: an input hold compares it with the ctimes
+    # the kernel stamps on the files the hook names (runner.holds.fingerprint).
+    hook_started_ns = _wall_clock_ns()
+    hook_result = hooks_mod.run_pre_dispatch(
+        settings_hooks,
+        task,
+        attempt=state.attempts + 1,
+        session_id=state.session_id,
+        cwd=pre_hook_cwd,
+        backend=backend.name,
+        account=account,
+        linux_user=linux_user,
+        model=model,
+        source_working_dir=source_working_dir,
+    )
+    # The hook's exit code says what it asks for (runner.hooks, ADR-0026 and
+    # ADR-0042). A wait, an input hold and a review hold park the task
+    # `deferred` and never count toward the circuit breaker; anything else
+    # non-zero, a timeout, and a 66 or 79 without the stdout lines the
+    # contract asks for, are hard failures counted toward it, so a
+    # permanently broken hook stops being re-dispatched.
+    verdict = hooks_mod.classify_pre_dispatch(hook_result)
+    if hook_result is not None and verdict.kind != "proceed":
+        if verdict.kind == "failed":
+            if verdict.reason:
+                logger.error(
+                    "task %s: the pre-dispatch hook broke its exit-code contract (ADR-0042): "
+                    "%s; recorded as a hard failure",
+                    task.id,
+                    verdict.reason,
+                )
+            return _record_pre_dispatch_failure(
+                task=task,
+                state=state,
+                plan=plan,
+                queue_dir=queue_dir,
+                hook_result=hook_result,
+                clock=clock,
+                persist_state=persist_state,
+                settings_failure_classifier=settings_failure_classifier,
+                account=account,
+                contract_violation=verdict.reason or None,
+            )
+        return _record_pre_dispatch_deferral(
+            task=task,
+            state=state,
+            plan=plan,
+            queue_dir=queue_dir,
+            hook_result=hook_result,
+            clock=clock,
+            persist_state=persist_state,
+            settings_failure_classifier=settings_failure_classifier,
+            account=account,
+            verdict=verdict,
+            hook_started_ns=hook_started_ns,
+        )
+
+    # Snapshot HEAD before spawning so the post-run output-evidence
+    # gate (ADR-0020) can detect a new commit. Failure here is a
+    # warning, not an error — the gate degrades gracefully to checking
+    # only sidecar/deliverable evidence. The running state records it,
+    # so a supervisor that adopts or finalizes this attempt after a
+    # restart (ADR-0025) can apply the same gates.
+    try:
+        git_user = _git_user(backend, linux_user)
+        pre_sha = _snapshot_pre_dispatch_sha(task.working_dir, git_user=git_user)
+        argv, resolved_add_dirs = _task_spawn(
+            task,
+            plan,
+            queue_dir,
+            settings_dispatch=settings_dispatch,
+            claude_executable=claude_executable,
+            claude_config_dir=claude_config_dir,
+            sudo_prefix=sudo_prefix,
+            backend=backend,
+            account=account,
+            backend_settings=backend_settings,
+            resolution=resolution,
+            linux_user=linux_user,
+        )
+    except Exception as exc:
+        return _defer_unstartable(unstartable, exc)
+    return _Prepared(
+        pre_sha=pre_sha,
+        argv=argv,
+        add_dirs=resolved_add_dirs,
+        git_user=git_user,
+        spawn_env=spawn_env,
+        secret_stdin=secret_stdin,
+        unstartable=unstartable,
+        task=task,
+        workspace=workspace,
+        source_working_dir=source_working_dir,
+    )
+
+
+def _finish_attempt(
+    *,
+    task: Task,
+    plan: SpawnPlan,
+    new_state: TaskState,
+    started_at: datetime,
+    finished_at: datetime,
+    summary: StreamSummary,
+    cap_violation: caps_mod.CapViolation | None,
+    exit_code: int,
+    stderr_tail: str,
+    pid: int | None,
+    stopped_for: Exception | None,
+    backend: Backend,
+    pushed: str | None = None,
+    lease_end: str | None = None,
+    claude_config_dir: str,
+    account: str | None,
+    backend_settings: Settings | None,
+    queue_dir: Path,
+    settings_failure_classifier: FailureClassifierSettings | None,
+    settings_dispatch: DispatchSettings | None,
+    settings_hooks: HookSettings,
+    git_user: str | None,
+    linux_user: str | None,
+    clock: Clock,
+    pre_sha: str | None,
+    alive_monitor: _DispatcherAliveMonitor | None,
+    source_working_dir: Path | None,
+) -> DispatchOutcome:
+    """Record an attempt whose worker has exited: its run, the guard check, the
+    output-evidence gates, an open sidecar, the final write and the post-dispatch hook.
+
+    ``pid`` is the worker's, or ``None`` for one an agent ran (ADR-0048), whose task no
+    reaper parks; ``pushed`` is then the commit the agent pushed, which the
+    output-evidence gate counts as pushed, and ``lease_end`` why its lease ended with
+    no outcome from the worker, which fails the run as :data:`LEASE_ENDED_STOP_REASON`
+    unless a cap was reached first (the cap's stop ended it then) or the dispatch loop
+    raised (``stopped_for``: its stop ended it).
+    ``alive_monitor`` ``None`` keeps no state (``persist_state=False``).
+    ``task`` carries the workspace the attempt ran in, and ``source_working_dir`` is
+    the task's own ``working_dir``, which the post-dispatch hook is told.
+    """
+    run_record = _build_run_record(
+        task_id=task.id,
+        attempt=new_state.attempts,
+        started_at=started_at,
+        finished_at=finished_at,
+        plan=plan,
+        summary=summary,
+        cap_violation=cap_violation,
+        process_exit_code=exit_code,
+        stderr_tail=stderr_tail,
+        account=account,
+        pid=pid,
+    )
+    run_record = _name_loop_error(run_record, stopped_for, summary)
+    if (
+        lease_end is not None
+        and summary.final_result is None
+        and cap_violation is None
+        # A loop that raised asked for the stop: its error says why (_name_loop_error).
+        and stopped_for is None
+    ):
+        run_record = run_record.model_copy(
+            update={"stop_reason": LEASE_ENDED_STOP_REASON, "error": lease_end}
+        )
+
+    # The backend's check that the guard the worker ran under is as it was built
+    # (ADR-0045 §8). A worker that changed it ran its later tool calls under another
+    # guard: the run fails with the reason and the account takes no more tasks until
+    # the operator clears the pause.
+    run_record = _after_run(
+        backend,
+        config_dir=claude_config_dir,
+        account=account,
+        backend_settings=backend_settings,
+        run_record=run_record,
+        task_id=task.id,
+        queue_dir=queue_dir,
+    )
+
+    # Detect open sidecar once and thread it through finalization. The
+    # output-evidence gate (ADR-0020) consults it when deciding whether
+    # a clean exit really produced anything; the awaiting_sidecar
+    # override below uses the same answer.
+    has_open_sidecar = any(tid == task.id for tid, _seq, _path in list_open_sidecars(queue_dir))
+
+    final_state, run_record = _finalize_state(
+        prior=new_state,
+        plan=plan,
+        task=task,
+        run=run_record,
+        summary=summary,
+        cap_violation=cap_violation,
+        settings_failure_classifier=settings_failure_classifier,
+        pre_sha=pre_sha,
+        has_open_sidecar=has_open_sidecar,
+        queue_dir=queue_dir,
+        settings_dispatch=settings_dispatch,
+        git_user=git_user,
+        clock=clock,
+        pushed=pushed,
+        # Every attempt recorded here started a worker, its own or an agent's.
+        started=True,
+    )
+
+    if has_open_sidecar:
+        final_state = _apply_open_sidecar(
+            final_state,
+            task=task,
+            pre_sha=pre_sha,
+            settings_failure_classifier=settings_failure_classifier,
+        )
+
+    # The hook gets this attempt's session whoever records the attempt.
+    attempt_session_id = final_state.session_id
+    if alive_monitor is not None:
+        # A reaper may have recorded the attempt while the worker ran (a
+        # stuck sleep loop it killed, say). Its record wins, as on the
+        # adopted path, but a park of this worker gives way to its run.
+        # The monitor ticks until this write (``record_final``), so a
+        # reaper does not take the time spent since the worker exited for
+        # silence. It is there exactly when ``persist_state`` is.
+        recorded = final_state
+        final_state, _wrote = alive_monitor.record_final(
+            lambda: _write_unless_finalized(
+                recorded, state_path_for(queue_dir, task.id), worker_pid=pid, record=True
+            )
+        )
+
+    _run_post_dispatch_hook(
+        settings_hooks,
+        task,
+        attempt=run_record.attempt,
+        session_id=attempt_session_id,
+        backend=backend.name,
+        account=account,
+        linux_user=linux_user,
+        # What the attempt asked for, which its running state holds.
+        model=new_state.model,
+        source_working_dir=source_working_dir,
+    )
+
+    return DispatchOutcome(
+        run_record=run_record,
+        new_state=final_state,
+        summary=summary,
+    )
+
+
+@dataclass(frozen=True)
+class _Ask:
+    """What an attempt asks its backend for (ADR-0046): the tier, if any, and the model
+    and effort, and how the backend serves them (``resolution``)."""
+
+    tier: str | None
+    model: str
+    effort: str
+    resolution: ModelResolution
+
+
+def _ask(
+    task: Task, asked: Serving | None, resolution: ModelResolution | None, backend: Backend
+) -> _Ask:
+    """The attempt's ask: what ``asked`` (the row that serves the task's tier) asks for,
+    else the task's own model (or the default) and effort. ``resolution`` defaults to the
+    ask itself. Both differences, a tier served by a model and a backend serving a model
+    as another, are logged."""
+    if asked is not None:
+        tier, model, effort = asked.tier, asked.ask.model, asked.ask.effort
+    else:
+        tier, model, effort = None, task.model or DEFAULT_MODEL, task.effort
+    resolution = resolution if resolution is not None else ModelResolution(model, effort)
+    if tier is not None:
+        logger.info(
+            "task %s: tier %r is served by model %r at effort %r on the %s backend",
+            task.id,
+            tier,
+            model,
+            effort,
+            backend.name,
+        )
+    if (resolution.model, resolution.effort) != (model, effort):
+        logger.info(
+            "task %s: the %s backend serves model %r at effort %r as model %r at effort %r",
+            task.id,
+            backend.name,
+            model,
+            effort,
+            resolution.model,
+            resolution.effort,
+        )
+    return _Ask(tier, model, effort, resolution)
+
+
+def _running_state(
+    state: TaskState,
+    *,
+    started_at: datetime,
+    pre_sha: str | None,
+    backend: Backend,
+    ask: _Ask,
+    workspace: Path | None,
+) -> TaskState:
+    """``state`` as an attempt starting at ``started_at`` writes it: ``running``, one
+    more attempt, what it asks for, the backend's ``workspace`` it runs in (``None``:
+    the task's own ``working_dir``), and no worker or log on record yet."""
+    return state.model_copy(
+        update={
+            "status": "running",
+            "attempts": state.attempts + 1,
+            "last_started_at": started_at,
+            "pre_dispatch_sha": pre_sha,
+            # What reads this worker's stream if the supervisor restarts. Only a
+            # backend other than claude is written (``queue.schema.TaskState.backend``).
+            "backend": None if backend.name == "claude" else backend.name,
+            # What the attempt asked the backend for, copied into its run record and,
+            # when it makes a session, into the session's (ADR-0046 section 4).
+            "tier": ask.tier,
+            "model": ask.model,
+            "effort": ask.effort,
+            "workspace": None if workspace is None else str(workspace),
+            # A state demoted at a restart keeps its old worker's pid and
+            # log. Until this attempt's own are recorded, the state must not
+            # point at that worker.
+            "pid": None,
+            "log_path": None,
+            # The task is dispatching, so any deferral has ended. A worker
+            # that then fails to start defers from the prior state, which keeps
+            # the count of deferrals in a row and the turn-back marks.
+            "deferral_count": 0,
+            "deferred_reason": None,
+            "next_eligible_at": None,
+            "consecutive_hook_deferrals": 0,
+            "last_turned_back_at": None,
+            "hold": None,
+        }
     )
 
 
@@ -2450,187 +2902,43 @@ def dispatch(
     after its loop failed, with its ``why``, so the supervisor reports it as
     it reports its other parks.
     """
-    # A worker that cannot be started parks the task (_defer_unstartable):
-    # the checks run before the ``running`` write below, and a process that
-    # fails to start after it replaces that write, so no task is left
-    # ``running`` with no worker.
-    if asked is not None:
-        ask_tier, ask_model, ask_effort = asked.tier, asked.ask.model, asked.ask.effort
-    else:
-        ask_tier, ask_model, ask_effort = None, task.model or DEFAULT_MODEL, task.effort
-    resolution = resolution if resolution is not None else ModelResolution(ask_model, ask_effort)
-    if ask_tier is not None:
-        logger.info(
-            "task %s: tier %r is served by model %r at effort %r on the %s backend",
-            task.id,
-            ask_tier,
-            ask_model,
-            ask_effort,
-            backend.name,
-        )
-    if (resolution.model, resolution.effort) != (ask_model, ask_effort):
-        logger.info(
-            "task %s: the %s backend serves model %r at effort %r as model %r at effort %r",
-            task.id,
-            backend.name,
-            ask_model,
-            ask_effort,
-            resolution.model,
-            resolution.effort,
-        )
-    unstartable = _UnstartableContext(
+    ask = _ask(task, asked, resolution, backend)
+    resolution = ask.resolution
+    prepared = _prepare_attempt(
         task=task,
         state=state,
         plan=plan,
         queue_dir=queue_dir,
         clock=clock,
-        persist_state=persist_state,
+        settings_hooks=settings_hooks,
         settings_failure_classifier=settings_failure_classifier,
-        account=account,
-    )
-    if shutil.which(claude_executable) is None:
-        return _defer_unstartable(
-            unstartable, f"{backend.name} binary not found: {claude_executable}"
-        )
-    # A backend that runs the task somewhere of its own (``agy``) has that directory in
-    # place of ``working_dir`` for the whole attempt: hooks, worker, git checks, gate.
-    try:
-        workspace = attempt_workspace(task, state, plan, backend, backend_settings, account)
-    except Exception as exc:
-        return _defer_unstartable(unstartable, exc)
-    source_working_dir = task.working_dir
-    if workspace is not None:
-        task = task.model_copy(update={"working_dir": workspace})
-    # The account's checks run before the pre-dispatch hook, so an account
-    # that cannot start a worker does not run the hook for every task.
-    try:
-        spawn_env, sudo_prefix, secret_stdin = _account_spawn(
-            backend, claude_config_dir, linux_user, task.id
-        )
-    except Exception as exc:
-        return _defer_unstartable(unstartable, exc)
-
-    # Pre-dispatch hook. Run with cwd=queue_dir (or None), NOT
-    # task.working_dir: the hook's job is often to *create*
-    # task.working_dir (e.g. `git worktree add`), so requiring it to
-    # already exist would be a chicken-and-egg failure. The hook reads
-    # $TASK_WORKING_DIR from its env (see HookEnv) when it needs to know
-    # the target path.
-    pre_hook_cwd = queue_dir if queue_dir.exists() else None
-    # Wall clock, not ``clock``: an input hold compares it with the ctimes
-    # the kernel stamps on the files the hook names (runner.holds.fingerprint).
-    hook_started_ns = _wall_clock_ns()
-    hook_result = hooks_mod.run_pre_dispatch(
-        settings_hooks,
-        task,
-        attempt=state.attempts + 1,
-        session_id=state.session_id,
-        cwd=pre_hook_cwd,
-        backend=backend.name,
-        account=account,
+        settings_dispatch=settings_dispatch,
+        claude_executable=claude_executable,
+        claude_config_dir=claude_config_dir,
         linux_user=linux_user,
-        model=ask_model,
-        source_working_dir=source_working_dir,
+        account=account,
+        persist_state=persist_state,
+        backend=backend,
+        backend_settings=backend_settings,
+        resolution=resolution,
+        for_agent=False,
+        model=ask.model,
     )
-    # The hook's exit code says what it asks for (runner.hooks, ADR-0026 and
-    # ADR-0042). A wait, an input hold and a review hold park the task
-    # `deferred` and never count toward the circuit breaker; anything else
-    # non-zero, a timeout, and a 66 or 79 without the stdout lines the
-    # contract asks for, are hard failures counted toward it, so a
-    # permanently broken hook stops being re-dispatched.
-    verdict = hooks_mod.classify_pre_dispatch(hook_result)
-    if hook_result is not None and verdict.kind != "proceed":
-        if verdict.kind == "failed":
-            if verdict.reason:
-                logger.error(
-                    "task %s: the pre-dispatch hook broke its exit-code contract (ADR-0042): "
-                    "%s; recorded as a hard failure",
-                    task.id,
-                    verdict.reason,
-                )
-            return _record_pre_dispatch_failure(
-                task=task,
-                state=state,
-                plan=plan,
-                queue_dir=queue_dir,
-                hook_result=hook_result,
-                clock=clock,
-                persist_state=persist_state,
-                settings_failure_classifier=settings_failure_classifier,
-                account=account,
-                contract_violation=verdict.reason or None,
-            )
-        return _record_pre_dispatch_deferral(
-            task=task,
-            state=state,
-            plan=plan,
-            queue_dir=queue_dir,
-            hook_result=hook_result,
-            clock=clock,
-            persist_state=persist_state,
-            settings_failure_classifier=settings_failure_classifier,
-            account=account,
-            verdict=verdict,
-            hook_started_ns=hook_started_ns,
-        )
-
-    # Snapshot HEAD before spawning so the post-run output-evidence
-    # gate (ADR-0020) can detect a new commit. Failure here is a
-    # warning, not an error — the gate degrades gracefully to checking
-    # only sidecar/deliverable evidence. The running state records it,
-    # so a supervisor that adopts or finalizes this attempt after a
-    # restart (ADR-0025) can apply the same gates.
-    try:
-        git_user = _git_user(backend, linux_user)
-        pre_sha = _snapshot_pre_dispatch_sha(task.working_dir, git_user=git_user)
-        argv, resolved_add_dirs = _task_spawn(
-            task,
-            plan,
-            queue_dir,
-            settings_dispatch=settings_dispatch,
-            claude_executable=claude_executable,
-            claude_config_dir=claude_config_dir,
-            sudo_prefix=sudo_prefix,
-            backend=backend,
-            account=account,
-            backend_settings=backend_settings,
-            resolution=resolution,
-            linux_user=linux_user,
-        )
-    except Exception as exc:
-        return _defer_unstartable(unstartable, exc)
+    if isinstance(prepared, DispatchOutcome):
+        return prepared
+    pre_sha, argv, resolved_add_dirs = prepared.pre_sha, prepared.argv, prepared.add_dirs
+    git_user, spawn_env, secret_stdin = prepared.git_user, prepared.spawn_env, prepared.secret_stdin
+    unstartable = prepared.unstartable
+    task = prepared.task
 
     started_at = clock.now()
-    new_state = state.model_copy(
-        update={
-            "status": "running",
-            "attempts": state.attempts + 1,
-            "last_started_at": started_at,
-            "pre_dispatch_sha": pre_sha,
-            # What reads this worker's stream if the supervisor restarts. Only a
-            # backend other than claude is written (``queue.schema.TaskState.backend``).
-            "backend": None if backend.name == "claude" else backend.name,
-            # What the attempt asked the backend for, copied into its run record and,
-            # when it makes a session, into the session's (ADR-0046 section 4).
-            "tier": ask_tier,
-            "model": ask_model,
-            "effort": ask_effort,
-            "workspace": None if workspace is None else str(workspace),
-            # A state demoted at a restart keeps its old worker's pid and
-            # log. Until this attempt's own are recorded below, the state
-            # must not point at that worker.
-            "pid": None,
-            "log_path": None,
-            # The task is dispatching, so any deferral has ended. A worker
-            # that then fails to start defers from ``state``, which keeps
-            # the count of deferrals in a row and the turn-back marks.
-            "deferral_count": 0,
-            "deferred_reason": None,
-            "next_eligible_at": None,
-            "consecutive_hook_deferrals": 0,
-            "last_turned_back_at": None,
-            "hold": None,
-        }
+    new_state = _running_state(
+        state,
+        started_at=started_at,
+        pre_sha=pre_sha,
+        backend=backend,
+        ask=ask,
+        workspace=prepared.workspace,
     )
     if persist_state:
         _write_start_state(state, new_state, state_path_for(queue_dir, task.id))
@@ -2638,8 +2946,8 @@ def dispatch(
     logger.info(
         "[dispatch] task_id=%s model=%s effort=%s attempt=%d add_dirs=%s",
         task.id,
-        ask_model,
-        ask_effort,
+        ask.model,
+        ask.effort,
         new_state.attempts,
         _truncate_paths_for_log(resolved_add_dirs),
     )
@@ -2802,8 +3110,8 @@ def dispatch(
     #    ``dispatcher_alive_at`` on a fixed cadence regardless of events.
     #
     # The state lock serializes the read-modify-write so neither writer
-    # clobbers the other's field. Both update ``new_state`` (the local
-    # source of truth) and atomic-write the YAML, but only while the YAML
+    # clobbers the other's field. Both update the state ``_RunningWrites``
+    # holds (the local source of truth) and atomic-write the YAML, but only while the YAML
     # still says ``running``: once a reaper has moved the task off it,
     # they stand down rather than write it back (``_write_running``).
     #
@@ -2813,35 +3121,13 @@ def dispatch(
     # the reaper does not look for them.
     heartbeat_persist_fn: Callable[[datetime], None] | None
     alive_monitor: _DispatcherAliveMonitor | None
+    writes: _RunningWrites | None = None
     if persist_state:
-        state_lock = threading.Lock()
-        state_path = state_path_for(queue_dir, task.id)
-
-        def _persist_heartbeat(when: datetime) -> None:
-            nonlocal new_state
-            with state_lock:
-                new_state = _write_running(new_state, state_path, {"last_heartbeat_at": when})
-
-        def _persist_alive(when: datetime) -> None:
-            nonlocal new_state
-            with state_lock:
-                new_state = _write_running(new_state, state_path, {"dispatcher_alive_at": when})
-
-        def _persist_session(session_id: str) -> None:
-            nonlocal new_state
-            with state_lock:
-                if session_id == new_state.session_id:
-                    return  # a resumed session, already on record
-                # A new session is hosted on the account it runs on
-                # (ADR-0024), as _finalize_state records it at the end.
-                new_state = _write_running(
-                    new_state, state_path, _new_session_fields(new_state, session_id, account)
-                )
-
-        heartbeat_persist_fn = _persist_heartbeat
-        session_persist_fn: Callable[[str], None] | None = _persist_session
+        writes = _RunningWrites(new_state, state_path_for(queue_dir, task.id), account=account)
+        heartbeat_persist_fn = writes.heartbeat
+        session_persist_fn: Callable[[str], None] | None = writes.session
         alive_monitor = _DispatcherAliveMonitor(
-            persist_fn=_persist_alive,
+            persist_fn=writes.alive,
             clock=clock,
             interval_s=settings_caps.dispatcher_alive_write_interval_s,
             task_id=task.id,
@@ -2850,6 +3136,9 @@ def dispatch(
         heartbeat_persist_fn = None
         session_persist_fn = None
         alive_monitor = None
+
+    def _current() -> TaskState:
+        return writes.state if writes is not None else new_state
 
     # Build the line source + terminate callback for the loop. Both
     # owned paths kill via the live Popen group; only the source of
@@ -2914,7 +3203,7 @@ def dispatch(
                 outcome = "is not parked: this dispatch keeps no state"
                 if persist_state:
                     outcome = _park_unstopped_worker(
-                        new_state, state_path_for(queue_dir, task.id), process.pid, on_park
+                        _current(), state_path_for(queue_dir, task.id), process.pid, on_park
                     )
                 raise _unstopped_after_loop_error(
                     task.id, process.pid, loop_error, outcome=outcome
@@ -2994,97 +3283,32 @@ def dispatch(
 
         finished_at = clock.now()
 
-        run_record = _build_run_record(
-            task_id=task.id,
-            attempt=new_state.attempts,
+        return _finish_attempt(
+            task=task,
+            plan=plan,
+            new_state=_current(),
             started_at=started_at,
             finished_at=finished_at,
-            plan=plan,
             summary=summary,
             cap_violation=cap_violation,
-            process_exit_code=process.returncode if process.returncode is not None else -1,
+            exit_code=process.returncode if process.returncode is not None else -1,
             stderr_tail=stderr_tail,
-            account=account,
             pid=process.pid,
-        )
-        run_record = _name_loop_error(run_record, stopped_for, summary)
-
-        # The backend's check that the guard the worker ran under is as it was built
-        # (ADR-0045 §8). A worker that changed it ran its later tool calls under another
-        # guard: the run fails with the reason and the account takes no more tasks until
-        # the operator clears the pause.
-        run_record = _after_run(
-            backend,
-            config_dir=claude_config_dir,
+            stopped_for=stopped_for,
+            backend=backend,
+            claude_config_dir=claude_config_dir,
             account=account,
             backend_settings=backend_settings,
-            run_record=run_record,
-            task_id=task.id,
             queue_dir=queue_dir,
-        )
-
-        # Detect open sidecar once and thread it through finalization. The
-        # output-evidence gate (ADR-0020) consults it when deciding whether
-        # a clean exit really produced anything; the awaiting_sidecar
-        # override below uses the same answer.
-        has_open_sidecar = any(tid == task.id for tid, _seq, _path in list_open_sidecars(queue_dir))
-
-        final_state, run_record = _finalize_state(
-            prior=new_state,
-            plan=plan,
-            task=task,
-            run=run_record,
-            summary=summary,
-            cap_violation=cap_violation,
             settings_failure_classifier=settings_failure_classifier,
-            pre_sha=pre_sha,
-            has_open_sidecar=has_open_sidecar,
-            queue_dir=queue_dir,
             settings_dispatch=settings_dispatch,
+            settings_hooks=settings_hooks,
             git_user=git_user,
-            clock=clock,
-        )
-
-        if has_open_sidecar:
-            final_state = _apply_open_sidecar(
-                final_state,
-                task=task,
-                pre_sha=pre_sha,
-                settings_failure_classifier=settings_failure_classifier,
-            )
-
-        # The hook gets this attempt's session whoever records the attempt.
-        attempt_session_id = final_state.session_id
-        if alive_monitor is not None:
-            # A reaper may have recorded the attempt while the worker ran (a
-            # stuck sleep loop it killed, say). Its record wins, as on the
-            # adopted path, but a park of this worker gives way to its run.
-            # The monitor ticks until this write (``record_final``), so a
-            # reaper does not take the time spent since the worker exited for
-            # silence. It is there exactly when ``persist_state`` is.
-            recorded = final_state
-            final_state, _wrote = alive_monitor.record_final(
-                lambda: _write_unless_finalized(
-                    recorded, state_path_for(queue_dir, task.id), worker_pid=process.pid
-                )
-            )
-
-        _run_post_dispatch_hook(
-            settings_hooks,
-            task,
-            attempt=run_record.attempt,
-            session_id=attempt_session_id,
-            backend=backend.name,
-            account=account,
             linux_user=linux_user,
-            model=ask_model,
-            source_working_dir=source_working_dir,
-        )
-
-        return DispatchOutcome(
-            run_record=run_record,
-            new_state=final_state,
-            summary=summary,
+            clock=clock,
+            pre_sha=pre_sha,
+            alive_monitor=alive_monitor,
+            source_working_dir=prepared.source_working_dir,
         )
     finally:
         # Every way out of the dispatch stops the ticks; after a
@@ -3211,36 +3435,12 @@ def adopt_worker(
         state.attempts,
     )
 
-    # Shared running-state writer (heartbeat + dispatcher-alive) — same
-    # lock discipline as dispatch()'s monitor so the two fields don't
-    # clobber each other. ``new_state`` is the local source of truth, and
-    # it is written only while the YAML still says ``running``
-    # (``_write_running``).
-    new_state = state
-    state_lock = threading.Lock()
+    # The same running-state writes as dispatch()'s (_RunningWrites).
     state_path = state_path_for(queue_dir, task.id)
-
-    def _persist_heartbeat(when: datetime) -> None:
-        nonlocal new_state
-        with state_lock:
-            new_state = _write_running(new_state, state_path, {"last_heartbeat_at": when})
-
-    def _persist_alive(when: datetime) -> None:
-        nonlocal new_state
-        with state_lock:
-            new_state = _write_running(new_state, state_path, {"dispatcher_alive_at": when})
-
-    def _persist_session(session_id: str) -> None:
-        nonlocal new_state
-        with state_lock:
-            if session_id == new_state.session_id:
-                return  # recorded by the supervisor that started the worker
-            new_state = _write_running(
-                new_state, state_path, _new_session_fields(new_state, session_id, account)
-            )
+    writes = _RunningWrites(state, state_path, account=account)
 
     alive_monitor = _DispatcherAliveMonitor(
-        persist_fn=_persist_alive,
+        persist_fn=writes.alive,
         clock=clock,
         interval_s=settings_caps.dispatcher_alive_write_interval_s,
         task_id=task.id,
@@ -3275,9 +3475,9 @@ def adopt_worker(
                 clock=clock,
                 task=task,
                 started_at=started_at,
-                heartbeat_persist_fn=_persist_heartbeat,
+                heartbeat_persist_fn=writes.heartbeat,
                 cap_kill=cap_kill,
-                session_persist_fn=_persist_session,
+                session_persist_fn=writes.session,
                 parse=backend.parse_lines,
                 backlog=backlog,
                 backlog_written_at=_last_log_write_at(
@@ -3304,7 +3504,7 @@ def adopt_worker(
             if after is _AfterLoopError.RUNNING:
                 # No tick may write the running state back over the park.
                 alive_monitor.stop()
-                outcome = _park_unstopped_worker(new_state, state_path, pid, on_park)
+                outcome = _park_unstopped_worker(writes.state, state_path, pid, on_park)
                 raise _unstopped_after_loop_error(
                     task.id, pid, loop_error, outcome=outcome
                 ) from loop_error
@@ -3324,7 +3524,7 @@ def adopt_worker(
 
         return _finalize_adopted(
             task=task,
-            prior=new_state,
+            prior=writes.state,
             summary=summary,
             cap_violation=cap_violation,
             started_at=started_at,
@@ -3458,8 +3658,64 @@ def _last_log_write_at(
     return max(started_at, min(mtime, now))
 
 
+class _RunningWrites:
+    """The writes into a running task's state while its worker runs: the heartbeat,
+    the dispatcher-alive tick and a new session id.
+
+    :attr:`state` is the local source of truth, written only while the YAML still
+    says ``running`` (:func:`_write_running`). One lock serializes the
+    read-modify-writes, so the heartbeat and the monitor's tick do not clobber each
+    other's field. After :meth:`close` none writes.
+    """
+
+    def __init__(self, state: TaskState, state_path: Path, *, account: str | None) -> None:
+        self.state = state
+        self._state_path = state_path
+        self._account = account
+        self._lock = threading.Lock()
+        self._closed = False
+
+    def close(self) -> TaskState:
+        """Stop writing, once a write in progress has landed, and return the state on
+        disk as the last write left it: what a write that replaces the running state
+        (a deferral) compares the file with. A monitor stopped with its tick still
+        writing (its join is capped) cannot change the file after this returns. The
+        wait is bounded by the write's own lock wait
+        (:data:`queue.store.STATE_LOCK_WAIT_S`)."""
+        with self._lock:
+            self._closed = True
+            return self.state
+
+    def heartbeat(self, when: datetime) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self.state = _write_running(self.state, self._state_path, {"last_heartbeat_at": when})
+
+    def alive(self, when: datetime) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self.state = _write_running(self.state, self._state_path, {"dispatcher_alive_at": when})
+
+    def session(self, session_id: str) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            if session_id == self.state.session_id:
+                return  # a resumed session, already on record
+            # A new session is hosted on the account it runs on (ADR-0024), and
+            # keeps the backend, model and effort that made it (ADR-0046), as
+            # _finalize_state records it at the end.
+            self.state = _write_running(
+                self.state,
+                self._state_path,
+                _new_session_fields(self.state, session_id, self._account),
+            )
+
+
 def _write_unless_finalized(
-    state: TaskState, state_path: Path, *, worker_pid: int | None
+    state: TaskState, state_path: Path, *, worker_pid: int | None, record: bool | None = None
 ) -> tuple[TaskState, bool]:
     """Persist ``state`` unless another writer recorded the attempt first;
     return what is on disk afterwards, and whether this wrote it.
@@ -3482,11 +3738,15 @@ def _write_unless_finalized(
     own recheck and write, so neither lands between the other's. When the
     lock cannot be had, a running-state write is skipped with a WARNING
     (the next tick writes again), and a record of the run is written
-    without it, with an ERROR, rather than lost.
+    without it, with an ERROR, rather than lost. ``record`` says which this
+    write is; ``None`` takes a write with a ``worker_pid`` for a record. A
+    worker an agent ran (ADR-0048) has no pid here, so its record says so.
     """
+    if record is None:
+        record = worker_pid is not None
     with try_state_write_lock(state_path) as exc:
         if exc is not None:
-            if worker_pid is None:
+            if not record:
                 logger.warning(
                     "task %s: could not lock its state (%s); skipping this write",
                     state.task_id,
@@ -3972,9 +4232,14 @@ def _finalize_state(
     settings_dispatch: DispatchSettings | None = None,
     git_user: str | None = None,
     clock: Clock | None = None,
+    pushed: str | None = None,
+    started: bool | None = None,
 ) -> tuple[TaskState, RunRecord]:
     """Apply a RunRecord to a TaskState, returning the post-attempt state
     and the (possibly amended) RunRecord.
+
+    ``started`` says whether the attempt started a worker; ``None`` takes it from the
+    run's pid. A worker an agent ran on a lease has no pid, so its finalize says so.
 
     When ``settings_failure_classifier`` is supplied AND consecutive
     failures (including this one) reach the configured
@@ -4025,6 +4290,7 @@ def _finalize_state(
                 pre_sha=pre_sha,
                 has_open_sidecar=has_open_sidecar,
                 git_user=git_user,
+                pushed=pushed,
             )
         except WorkspaceGitError as exc:
             # The workspace could not be looked at, so the run cannot be called
@@ -4117,7 +4383,9 @@ def _finalize_state(
     # The run record of an attempt that started a worker names what it asked for
     # (ADR-0046 section 4), which the ``running`` write put on the state. A pre-dispatch
     # hook failure started none, and ``prior`` then holds an earlier attempt's.
-    if run.model is None and run.pid is not None and prior.model is not None:
+    if started is None:
+        started = run.pid is not None
+    if run.model is None and started and prior.model is not None:
         run = run.model_copy(
             update={
                 "tier": prior.tier,
@@ -4235,6 +4503,43 @@ def _hand_over_secrets(process: subprocess.Popen[str], text: str) -> None:
     process.stdin = None
 
 
+def _worker_env(
+    backend: Backend, config_dir: str, task_id: str
+) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
+    """What the backend adds for the account, the worker's environment without its
+    secrets (``TASK_ID`` and the additions), and the secrets.
+
+    Raises :class:`DispatchError` when the backend refuses the account's state root.
+    """
+    try:
+        additions = backend.account_env(config_dir)
+    except BackendUnavailable as exc:
+        raise DispatchError(str(exc)) from exc
+    secrets = {k: v for k, v in additions.items() if k in SECRET_NAMES}
+    worker_env = {"TASK_ID": task_id, **{k: v for k, v in additions.items() if k not in secrets}}
+    return additions, worker_env, secrets
+
+
+def _agent_env(
+    backend: Backend, config_dir: str, task_id: str
+) -> tuple[dict[str, str], list[str], None]:
+    """The environment of a worker an agent starts (ADR-0048), in :func:`_account_spawn`'s
+    shape with no ``sudo`` prefix and no standard input.
+
+    The agent runs the worker as the account's user itself, so ``HOME`` is that user's
+    and is left out. The rest travels in the lease (on disk, and on the agent's command
+    line), so an account whose backend hands its worker a secret is refused
+    (:class:`DispatchError`), never sent.
+    """
+    _additions, worker_env, secrets = _worker_env(backend, config_dir, task_id)
+    if secrets:
+        raise DispatchError(
+            f"the {backend.name} backend hands its workers a secret ({', '.join(sorted(secrets))}), "
+            "which a lease cannot carry: this account cannot be served by an agent"
+        )
+    return {k: v for k, v in worker_env.items() if k != "HOME"}, [], None
+
+
 def _account_spawn(
     backend: Backend, config_dir: str, linux_user: str | None, task_id: str
 ) -> tuple[dict[str, str] | None, list[str], str | None]:
@@ -4275,12 +4580,7 @@ def _account_spawn(
             f"the {backend.name} backend runs its workers as a separate Linux user "
             f"(linux_user is {linux_user!r}, the supervisor's own or none)"
         )
-    try:
-        additions = backend.account_env(config_dir)
-    except BackendUnavailable as exc:
-        raise DispatchError(str(exc)) from exc
-    secrets = {k: v for k, v in additions.items() if k in SECRET_NAMES}
-    worker_env = {"TASK_ID": task_id, **{k: v for k, v in additions.items() if k not in secrets}}
+    additions, worker_env, secrets = _worker_env(backend, config_dir, task_id)
     spawn_env: dict[str, str] | None = {**os.environ, **worker_env, **secrets}
 
     # Multi-Linux-user dispatch: when the resolved account has a

@@ -66,7 +66,13 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from claude_task_runner.backends.routing import backend_of_state, config_dir_of, linux_user_of
+from claude_task_runner.agent.protocol import RenewStatus
+from claude_task_runner.backends.routing import (
+    backend_of,
+    backend_of_state,
+    config_dir_of,
+    linux_user_of,
+)
 from claude_task_runner.clock import Clock
 from claude_task_runner.config.schema import Settings
 from claude_task_runner.queue.schema import Task, TaskState
@@ -74,6 +80,7 @@ from claude_task_runner.queue.store import (
     list_state_files,
     load_state,
     load_task,
+    state_path_for,
     task_path_for,
 )
 from claude_task_runner.runner import caps as caps_mod
@@ -81,7 +88,9 @@ from claude_task_runner.runner import dispatcher as dispatcher_mod
 from claude_task_runner.runner.dispatcher import WorkerProbe
 from claude_task_runner.runner.heartbeat import HeartbeatVerdict
 from claude_task_runner.runner.in_flight import DispatchSlot
+from claude_task_runner.runner.lease_dispatch import follow_lease
 from claude_task_runner.supervisor import reconcile_silent
+from claude_task_runner.supervisor.leases import LeaseTable
 from claude_task_runner.supervisor.states import InFlightRecord
 
 logger = logging.getLogger(__name__)
@@ -748,6 +757,100 @@ def _names_park(state_path: Path) -> bool:
         return False
 
 
+def follow_held_leases(
+    queue_dir: Path,
+    *,
+    table: LeaseTable,
+    settings: Settings,
+    clock: Clock,
+    in_flight_slots: dict[str, DispatchSlot],
+) -> list[str]:
+    """Follow every lease the table reloaded whose task is still ``running`` in the
+    lease's attempt (ADR-0048); return their task ids.
+
+    Mutates ``in_flight_slots`` in place: each such task gets a slot, on the lease's
+    account, whose thread follows the lease to its end and records the run
+    (:func:`runner.lease_dispatch.follow_lease`). The caller shields the ids from
+    ``reconcile_orphans``. A live lease whose task is no longer running in that attempt
+    is answered ``stop`` at its next renewal, and an ended one is forgotten; one whose
+    state or Task YAML cannot be loaded is left to the table.
+    """
+    followed: list[str] = []
+    for task_id, _phase in table.held():
+        offer = table.offer_of(task_id)
+        if offer is None:
+            continue
+        try:
+            state = load_state(state_path_for(queue_dir, task_id))
+            task = load_task(task_path_for(queue_dir, task_id))
+        except Exception as exc:
+            logger.warning(
+                "lease of task %s: its state or Task cannot be loaded (%s)", task_id, exc
+            )
+            continue
+        if state.status != "running" or state.attempts != offer.attempt:
+            # Nothing would record this worker's run: have its agent stop it, or drop an
+            # ended lease whose run is recorded.
+            table.request_stop(
+                task_id,
+                RenewStatus.STOP,
+                f"no run follows this lease: the task is {state.status} "
+                f"in attempt {state.attempts}",
+            )
+            table.forget(task_id)
+            continue
+        thread = threading.Thread(
+            target=_follow_one_safely,
+            args=(table, task, state, queue_dir, clock, settings, offer.account, offer.linux_user),
+            name=f"follow-{task_id}",
+            # A fast stop abandons it: the agent keeps the worker, and the next
+            # supervisor reloads the lease and follows it again.
+            daemon=True,
+        )
+        thread.start()
+        in_flight_slots[task_id] = DispatchSlot(
+            task_id=task_id,
+            account=offer.account,
+            started_at=state.last_started_at or clock.now(),
+            thread=thread,
+        )
+        followed.append(task_id)
+        logger.info("following the lease of task %s on account %s", task_id, offer.account)
+    return followed
+
+
+def _follow_one_safely(
+    table: LeaseTable,
+    task: Task,
+    state: TaskState,
+    queue_dir: Path,
+    clock: Clock,
+    settings: Settings,
+    account: str,
+    linux_user: str,
+) -> None:
+    """Thread entrypoint of :func:`follow_held_leases`; a crash is logged."""
+    try:
+        follow_lease(
+            table=table,
+            task=task,
+            state=state,
+            queue_dir=queue_dir,
+            clock=clock,
+            settings_caps=settings.task_caps,
+            settings_hooks=settings.hooks,
+            settings_failure_classifier=settings.failure_classifier,
+            settings_dispatch=settings.dispatch,
+            claude_config_dir=config_dir_of(settings, account),
+            linux_user=linux_user,
+            account=account,
+            backend=backend_of(settings, account),
+            backend_settings=settings,
+        )
+    except Exception:
+        logger.exception("following the lease of task %s failed", task.id)
+
+
 def _adopt_one_safely(
     task: Task,
     state: TaskState,
@@ -793,4 +896,5 @@ __all__ = [
     "ParkedWorkers",
     "adopt_running_workers",
     "finalize_exited_workers",
+    "follow_held_leases",
 ]

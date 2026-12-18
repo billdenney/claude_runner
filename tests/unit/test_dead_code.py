@@ -49,10 +49,7 @@ so without this the gate would pass only while some classmethod uses ``cls``."""
 VULTURE_EXCLUDE = ["*/claude_task_runner/skills/*"]
 """The skills' helper scripts are standalone commands, not package code."""
 
-UNREACHABLE_ALLOWLIST: dict[str, str] = {
-    "claude_task_runner.supervisor.agent_api": "the worker agent's stack (ADR-0048) wires it in a later part",
-    "claude_task_runner.supervisor.leases": "the worker agent's stack (ADR-0048) wires it in a later part",
-}
+UNREACHABLE_ALLOWLIST: dict[str, str] = {}
 """Modules allowed outside every entry point's import closure, with why."""
 
 VULTURE_ALLOWLIST: dict[tuple[str, str], str] = {
@@ -88,26 +85,6 @@ VULTURE_ALLOWLIST: dict[tuple[str, str], str] = {
     ("supervisor/agent_api.py", "log_message"): "overrides BaseHTTPRequestHandler's logging",
     ("supervisor/agent_api.py", "version_string"): "overrides the Server header's value",
     # --- Dead; each names what removes it or decides its fate --------------
-    (
-        "supervisor/agent_api.py",
-        "start_agent_api",
-    ): "the worker agent's stack (ADR-0048) wires it in a later part",
-    (
-        "supervisor/leases.py",
-        "forget",
-    ): "the worker agent's stack (ADR-0048) wires it in a later part",
-    (
-        "supervisor/leases.py",
-        "next_event",
-    ): "the worker agent's stack (ADR-0048) wires it in a later part",
-    (
-        "supervisor/leases.py",
-        "request_stop",
-    ): "the worker agent's stack (ADR-0048) wires it in a later part",
-    (
-        "supervisor/leases.py",
-        "wait_taken",
-    ): "the worker agent's stack (ADR-0048) wires it in a later part",
 }
 """vulture findings that may stay, keyed by (path under the package, name)."""
 

@@ -536,3 +536,25 @@ class TestAFileThatStaysStuckIsLoggedOnceAnHour:
                 "the file is kept and looked at again on the next scan",
             ]
         )
+
+
+def test_a_corrupt_state_with_a_lease_on_record_is_kept(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An agent may still run the task's worker on its lease: the task is not rebuilt as
+    pending (it would be dispatched again beside it). A released lease holds nothing."""
+    from claude_task_runner.supervisor.leases import lease_path
+
+    qd = _queue(tmp_path)
+    held = _seed_corrupt(qd, "t-held", status="running")
+    _seed_corrupt(qd, "t-released", status="running")
+    for task_id, phase in (("t-held", "held"), ("t-released", "released")):
+        path = lease_path(qd, task_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f'{{"version": 1, "attempt": 1, "phase": "{phase}"}}')
+
+    results = quarantine_corrupt_state_files(qd, now=_NOW)
+
+    assert [r.task_id for r in results] == ["t-released"]
+    assert held.exists()
+    assert "t-held has a lease on record" in caplog.text

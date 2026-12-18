@@ -309,6 +309,7 @@ def _settings() -> Any:
         **ROUTING,
         session=SimpleNamespace(max_resume_attempts=0),
         task_caps=SimpleNamespace(),
+        agent_of=lambda _account: None,
         hooks=SimpleNamespace(),
         failure_classifier=None,
         dispatch=SimpleNamespace(),

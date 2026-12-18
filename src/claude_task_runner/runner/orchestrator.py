@@ -81,6 +81,7 @@ from claude_task_runner.runner import account_dispatch as account_dispatch_mod
 from claude_task_runner.runner import dispatcher as dispatcher_mod
 from claude_task_runner.runner import effort_levels as effort_levels_mod
 from claude_task_runner.runner import holds as holds_mod
+from claude_task_runner.runner import lease_dispatch as lease_dispatch_mod
 from claude_task_runner.runner import readiness as readiness_mod
 from claude_task_runner.runner.block_list import blocked_task_ids
 from claude_task_runner.runner.in_flight import DispatchSlot, to_in_flight_records
@@ -95,6 +96,7 @@ from claude_task_runner.supervisor.states import InFlightRecord, SupervisorState
 if TYPE_CHECKING:
     from claude_task_runner.clock import Clock
     from claude_task_runner.config.schema import ResolvedAccount, Settings
+    from claude_task_runner.supervisor.leases import LeaseTable
     from claude_task_runner.supervisor.states import (
         AccountState,
         InFlightRecord,
@@ -343,6 +345,7 @@ def tick_dispatch(
     idle_log: IdleDispatchLog | None = None,
     parked_tracker: adoption_mod.ParkedWorkerTracker | None = None,
     turn_backs: TurnBackLog | None = None,
+    lease_table: LeaseTable | None = None,
 ) -> SupervisorSnapshot:
     """Reap finished threads and dispatch new tasks up to the target.
 
@@ -355,7 +358,8 @@ def tick_dispatch(
     stop can join them, preserving the historical behaviour exactly.
     ``spawn_gate`` goes to each dispatch thread, so the stop still waits
     for a thread that has started its worker but not yet recorded its pid
-    (see :mod:`runner.spawn_gate`).
+    (see :mod:`runner.spawn_gate`). ``lease_table`` goes to each dispatch thread too,
+    for a task whose account an agent serves (ADR-0048).
 
     Mutates ``in_flight_slots`` in place: removes finished threads,
     inserts newly-spawned :class:`DispatchSlot` entries (one per
@@ -571,12 +575,15 @@ def tick_dispatch(
                 "spawn_gate": spawn_gate,
                 "on_park": tracker.note_park,
                 "on_turned_back": turn_backs.note_turned_back if turn_backs else None,
+                "lease_table": lease_table,
             },
             name=f"dispatch-{task.id}",
             # ADR-0025: daemon when adoption is on so a fast stop need not
             # join the worker thread; the file-backed worker survives as
-            # its own process and is adopted by the next supervisor.
-            daemon=adopt_on,
+            # its own process and is adopted by the next supervisor. A
+            # lease's worker runs on its agent, and the next supervisor
+            # follows the lease (ADR-0048), so its thread is a daemon too.
+            daemon=adopt_on or settings.agent_of(choice.account) is not None,
         )
         if turn_backs is not None:
             # Noted before the thread starts, so a turn-back it reports
@@ -2377,6 +2384,7 @@ def _dispatch_one_safely(
     allow_live_worker: bool = False,
     on_park: ParkCallback | None = None,
     on_turned_back: Callable[[str], None] | None = None,
+    lease_table: LeaseTable | None = None,
     on_start_refused: Callable[[], None] | None = None,
 ) -> None:
     """Thread entrypoint — load state, plan spawn, call dispatch, log errors.
@@ -2414,6 +2422,10 @@ def _dispatch_one_safely(
     ``on_turned_back`` receives the task id when the pre-dispatch hook
     turns the dispatch back (:data:`runner.dispatcher.TURNED_BACK_STOP_REASONS`),
     so the supervisor can reuse the slot before its next tick (ADR-0042).
+
+    A task whose account an agent serves (``[[agents]]``) runs on that agent's lease
+    (:func:`runner.lease_dispatch.dispatch_by_lease`, ADR-0048) from ``lease_table``;
+    with no table it is not dispatched.
 
     ``on_start_refused`` is called when the dispatch refused to start
     (:class:`runner.dispatcher.StartRefused`); a forced dispatch files its
@@ -2501,35 +2513,65 @@ def _dispatch_one_safely(
                 session_id, claude_config_dir, linux_user
             ),
         )
-        outcome = dispatcher_mod.dispatch(
-            task=task,
-            state=state,
-            plan=plan,
-            queue_dir=queue_dir,
-            clock=clock,
-            settings_caps=settings.task_caps,
-            settings_hooks=settings.hooks,
-            settings_failure_classifier=settings.failure_classifier,
-            settings_dispatch=settings.dispatch,
-            claude_executable=claude_executable,
-            claude_config_dir=claude_config_dir,
-            linux_user=linux_user,
-            account=account,
-            # ADR-0025: file-backed, restart-survivable workers when the
-            # operator left adoption on (default). When off, dispatch
-            # keeps the legacy pipe-backed behaviour bit-for-bit. ``getattr``
-            # tolerates the SimpleNamespace settings stubs in some tests;
-            # the real strict ``Settings`` always carries the field.
-            adopt_workers=bool(
-                getattr(getattr(settings, "supervisor", None), "adopt_workers", False)
-            ),
-            spawn_gate=spawn_gate,
-            on_park=on_park,
-            backend=backend,
-            backend_settings=settings,
-            resolution=served.resolution,
-            asked=served,
-        )
+        if settings.agent_of(account) is not None:
+            if lease_table is None:
+                logger.error(
+                    "task %s is not dispatched: account %s is served by an agent, and "
+                    "this supervisor serves no lease API",
+                    task.id,
+                    account,
+                )
+                return
+            outcome = lease_dispatch_mod.dispatch_by_lease(
+                table=lease_table,
+                task=task,
+                state=state,
+                plan=plan,
+                queue_dir=queue_dir,
+                clock=clock,
+                settings_caps=settings.task_caps,
+                settings_hooks=settings.hooks,
+                settings_failure_classifier=settings.failure_classifier,
+                settings_dispatch=settings.dispatch,
+                claude_executable=claude_executable,
+                claude_config_dir=claude_config_dir,
+                linux_user=linux_user,
+                account=account,
+                backend=backend,
+                backend_settings=settings,
+                resolution=served.resolution,
+                asked=served,
+            )
+        else:
+            outcome = dispatcher_mod.dispatch(
+                task=task,
+                state=state,
+                plan=plan,
+                queue_dir=queue_dir,
+                clock=clock,
+                settings_caps=settings.task_caps,
+                settings_hooks=settings.hooks,
+                settings_failure_classifier=settings.failure_classifier,
+                settings_dispatch=settings.dispatch,
+                claude_executable=claude_executable,
+                claude_config_dir=claude_config_dir,
+                linux_user=linux_user,
+                account=account,
+                # ADR-0025: file-backed, restart-survivable workers when the
+                # operator left adoption on (default). When off, dispatch
+                # keeps the legacy pipe-backed behaviour bit-for-bit. ``getattr``
+                # tolerates the SimpleNamespace settings stubs in some tests;
+                # the real strict ``Settings`` always carries the field.
+                adopt_workers=bool(
+                    getattr(getattr(settings, "supervisor", None), "adopt_workers", False)
+                ),
+                spawn_gate=spawn_gate,
+                on_park=on_park,
+                backend=backend,
+                backend_settings=settings,
+                resolution=served.resolution,
+                asked=served,
+            )
     except SessionLookupError as exc:
         # Not a crash and not "no session": the task keeps its session and is looked for again
         # on the next tick, once the operator has made the account's home searchable.

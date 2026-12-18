@@ -69,6 +69,7 @@ from claude_task_runner.queue.store import (
     write_state_atomic,
 )
 from claude_task_runner.runner import dispatcher as dispatcher_mod
+from claude_task_runner.supervisor.leases import lease_on_record
 
 logger = logging.getLogger(__name__)
 
@@ -287,6 +288,21 @@ def quarantine_corrupt_state_files(
             except OSError:
                 raw = ""
             salvaged = _salvage_status(raw)
+
+            if lease_on_record(queue_dir, task_id):
+                # An agent may still run the task's worker on that lease; rebuilt as
+                # pending, the task would be dispatched again beside it.
+                stuck.add(str(sp))
+                _log_stuck(
+                    sp,
+                    "lease",
+                    RuntimeError("a lease of the task is on record"),
+                    f"corrupt-state quarantine: {task_id} has a lease on record, so an agent "
+                    "may still run its worker; the file is kept and looked at again on the "
+                    "next scan (settle the lease, then fix or move the state file)",
+                    when,
+                )
+                continue
 
             # What the task is left with is worked out before the corrupt file is touched, and
             # written before it is retired: a failure on the way leaves the file for the next scan

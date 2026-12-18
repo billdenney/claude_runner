@@ -61,6 +61,7 @@ def _make_settings(*, initial: int = 1, max_c: int = 2) -> Any:
             max_concurrency=max_c,
         ),
         task_caps=SimpleNamespace(),
+        agent_of=lambda _account: None,
         session=SimpleNamespace(),
         effort_levels=load_defaults()["effort_levels"],
         **ROUTING,
@@ -306,6 +307,30 @@ class TestTickConsume:
                 refiles=1,
             )
         ]
+
+    def test_the_thread_gets_the_lease_table_and_the_refile(self, queue_dir: Path) -> None:
+        """A forced task on an agent-served account runs on its lease (ADR-0048), and a
+        refused start files the request again: the thread is handed both."""
+        _make_task(queue_dir, "t1")
+        fd_mod.write_request(queue_dir, "t1")
+        table = object()
+        seen: dict[str, Any] = {}
+
+        def capture(*_args: Any, **kwargs: Any) -> None:
+            seen.update(kwargs)
+
+        in_flight: dict[str, DispatchSlot] = {}
+        with patch("claude_task_runner.runner.orchestrator._dispatch_one_safely", capture):
+            fd_mod.tick_consume(
+                queue_dir=queue_dir,
+                settings=_make_settings(),
+                clock=RealClock(),
+                in_flight_slots=in_flight,
+                lease_table=table,  # type: ignore[arg-type]
+            )
+            in_flight["t1"].thread.join(timeout=5)
+        assert seen["lease_table"] is table
+        assert callable(seen["on_start_refused"])
 
     def test_a_request_is_not_filed_again_after_a_start(self, queue_dir: Path) -> None:
         _make_task(queue_dir, "t1")
@@ -621,6 +646,7 @@ def _make_multi_account_settings(queue_dir: Path, *, max_c: int = 2) -> Any:
     return SimpleNamespace(
         concurrency=SimpleNamespace(initial_concurrency=1, max_concurrency=max_c),
         task_caps=SimpleNamespace(),
+        agent_of=lambda _account: None,
         session=SimpleNamespace(),
         effort_levels=load_defaults()["effort_levels"],
         **ROUTING,
@@ -1841,3 +1867,27 @@ class TestAWorkerThatCannotStart:
             )
         else:
             assert last.startswith("task t1 still not running after 1.0s, and its request")
+
+
+@pytest.mark.parametrize(("agent", "daemon"), [(None, False), ("picasso", True)])
+def test_a_lease_dispatch_thread_is_a_daemon(
+    queue_dir: Path, agent: str | None, daemon: bool
+) -> None:
+    """A lease's worker runs on its agent and the next supervisor follows the lease, so
+    a fast stop need not join its thread, with adoption off as well."""
+    _make_task(queue_dir, "t1")
+    fd_mod.write_request(queue_dir, "t1")
+    settings = _make_settings(max_c=2)
+    settings.agent_of = lambda _account: agent
+    in_flight: dict[str, DispatchSlot] = {}
+    release = threading.Event()
+    with patch(
+        "claude_task_runner.runner.orchestrator._dispatch_one_safely",
+        side_effect=lambda *a, **k: release.wait(5),
+    ):
+        fd_mod.tick_consume(
+            queue_dir=queue_dir, settings=settings, clock=RealClock(), in_flight_slots=in_flight
+        )
+        assert in_flight["t1"].thread.daemon is daemon
+        release.set()
+        in_flight["t1"].thread.join(timeout=5)
