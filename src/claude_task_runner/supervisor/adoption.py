@@ -61,7 +61,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -125,7 +125,7 @@ account's ``max_concurrency``, only against an explicit
 ``[concurrency].max_concurrency``."""
 
 
-def _prior_accounts(
+def accounts_in_flight_before(
     settings: Settings, prior_in_flight: Sequence[InFlightRecord]
 ) -> dict[str, str]:
     """Task id → the account the previous supervisor's in-flight record names,
@@ -168,7 +168,7 @@ def adopt_running_workers(
 
     results: list[AdoptionResult] = []
     now = clock.now()
-    prior_accounts = _prior_accounts(settings, prior_in_flight)
+    prior_accounts = accounts_in_flight_before(settings, prior_in_flight)
     sole_account = settings.accounts[0].name if len(settings.accounts) == 1 else None
 
     for state_path in list_state_files(queue_dir):
@@ -312,7 +312,7 @@ def finalize_exited_workers(
     if not settings.supervisor.adopt_workers:
         return []
 
-    prior_accounts = _prior_accounts(settings, prior_in_flight)
+    prior_accounts = accounts_in_flight_before(settings, prior_in_flight)
     results: list[ExitedWorkerResult] = []
 
     for state_path in list_state_files(queue_dir):
@@ -326,31 +326,54 @@ def finalize_exited_workers(
             )
             continue
 
-        if not _has_exited(state, queue_dir):
-            continue
-        try:
-            result = _record_exited(
-                queue_dir,
-                state,
-                settings=settings,
-                clock=clock,
-                account=prior_accounts.get(state.task_id) or state.session_host_account(),
-            )
-        except _RecordFailed as exc:
-            # One task must not keep the supervisor from starting.
-            logger.warning(
-                "exited-worker finalize: task %s's worker pid=%s exited, but its run "
-                "was not recorded: %s; leaving its state as it is",
-                state.task_id,
-                state.pid,
-                exc,
-                exc_info=exc.__cause__,
-            )
-            continue
+        result = record_if_exited(
+            queue_dir, state, settings=settings, clock=clock, prior_accounts=prior_accounts
+        )
         if result is not None:
             results.append(result)
 
     return results
+
+
+def record_if_exited(
+    queue_dir: Path,
+    state: TaskState,
+    *,
+    settings: Settings,
+    clock: Clock,
+    prior_accounts: Mapping[str, str],
+) -> ExitedWorkerResult | None:
+    """:func:`finalize_exited_workers` for one state: record the run of its worker
+    from the log when the worker has exited and the log holds a ``result`` event.
+
+    ``None`` when nothing was recorded: the worker still runs, it left no
+    ``result`` event, or recording failed (logged at WARNING, the state left as it
+    is). ``prior_accounts`` maps a task id to the account the previous
+    supervisor's in-flight record names (:func:`prior_accounts`).
+    ``supervisor.reconcile.reconcile_orphans`` calls it too, for a worker that
+    exited after :func:`finalize_exited_workers` ran and before it is demoted.
+    """
+    if not _has_exited(state, queue_dir):
+        return None
+    try:
+        return _record_exited(
+            queue_dir,
+            state,
+            settings=settings,
+            clock=clock,
+            account=prior_accounts.get(state.task_id) or state.session_host_account(),
+        )
+    except _RecordFailed as exc:
+        # One task must not keep the supervisor from starting.
+        logger.warning(
+            "exited-worker finalize: task %s's worker pid=%s exited, but its run "
+            "was not recorded: %s; leaving its state as it is",
+            state.task_id,
+            state.pid,
+            exc,
+            exc_info=exc.__cause__,
+        )
+        return None
 
 
 class _RecordFailed(Exception):
@@ -627,7 +650,7 @@ class ParkedWorkerTracker:
         """
         sole = settings.accounts[0].name if len(settings.accounts) == 1 else None
         account = (
-            _prior_accounts(settings, prior_in_flight).get(state.task_id)
+            accounts_in_flight_before(settings, prior_in_flight).get(state.task_id)
             or state.session_host_account()
             or sole
             or UNATTRIBUTED_ACCOUNT
