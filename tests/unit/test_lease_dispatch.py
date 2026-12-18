@@ -28,6 +28,7 @@ from claude_task_runner.agent.protocol import (
     RestartRequest,
     ResultRequest,
 )
+from claude_task_runner.backends.base import Backend
 from claude_task_runner.backends.claude import ClaudeBackend
 from claude_task_runner.clock import RealClock
 from claude_task_runner.config.schema import (
@@ -35,6 +36,7 @@ from claude_task_runner.config.schema import (
     AgentEntry,
     FailureClassifierSettings,
     HookSettings,
+    Settings,
     TaskCapsSettings,
 )
 from claude_task_runner.queue.schema import Task, TaskState
@@ -55,6 +57,8 @@ from claude_task_runner.supervisor.leases import (
     lease_is_live,
     lease_path,
 )
+
+from ._agy_refusal import BLOCKED_LINES, AgyLinesBackend, settings_on_pool
 
 AGENT = "picasso"
 ACCOUNT = "agy1"
@@ -179,6 +183,8 @@ def _dispatch(
     state: TaskState | None = None,
     plan: SpawnPlan | None = None,
     task: Task | None = None,
+    backend: Backend | None = None,
+    backend_settings: Settings | None = None,
     **extra: Any,
 ) -> dispatcher_mod.DispatchOutcome:
     return dispatch_by_lease(
@@ -197,7 +203,9 @@ def _dispatch(
         claude_config_dir=str(config_dir),
         linux_user=USER,
         account=ACCOUNT,
-        **{"backend": _Backend(), "backend_settings": None, **extra},
+        backend=backend or _Backend(),
+        backend_settings=backend_settings,
+        **extra,
     )
 
 
@@ -1388,35 +1396,8 @@ def test_running_writes_write_nothing_once_closed(queue_dir: Path) -> None:
     assert load_state(path) == state
 
 
-_BLOCKED_LINES = (
-    (Path(__file__).parent.parent / "fixtures" / "agy" / "content_filter_blocked.ndjson")
-    .read_text()
-    .splitlines()
-)
-"""The stream of a live agy attempt the provider's content filter blocked."""
-
-
-class _AgyLinesBackend(_Backend):
-    """The test backend reading its worker's lines as agy's, so a run can end in a
-    provider's refusal."""
-
-    name = "agy"
-
-    def parse_lines(self, lines: Any, *, summary: Any = None) -> Any:
-        from claude_task_runner.backends.agy.stream import parse_lines
-
-        return parse_lines(lines, summary=summary)
-
-
-def _pool_3p() -> Any:
-    """Settings that put the account on quota pool ``3p``: the refusal is keyed on it."""
-    from types import SimpleNamespace
-
-    return SimpleNamespace(pool_of=lambda account: "3p" if account == ACCOUNT else None)
-
-
 def test_a_leased_run_its_provider_refused_records_the_refusal_on_the_accounts_pool(
-    queue_dir: Path, workdir: Path, config_dir: Path
+    queue_dir: Path, workdir: Path, config_dir: Path, tmp_path: Path
 ) -> None:
     """ADR-0045, update of 2026-12-18: the lease path reads the refusal through the
     backend's own parser, and keys it on the account's quota pool."""
@@ -1433,7 +1414,7 @@ def test_a_leased_run_its_provider_refused_records_the_refusal_on_the_accounts_p
     )
 
     def script(agent: ScriptedAgent, grant: Any) -> None:
-        agent.renew(*_BLOCKED_LINES)
+        agent.renew(*BLOCKED_LINES)
         agent.result(exit_code=1)
         agent.push("nothing")
 
@@ -1444,8 +1425,8 @@ def test_a_leased_run_its_provider_refused_records_the_refusal_on_the_accounts_p
         workdir,
         config_dir,
         asked=asked,
-        backend=_AgyLinesBackend(),
-        backend_settings=_pool_3p(),
+        backend=AgyLinesBackend(),
+        backend_settings=settings_on_pool(tmp_path, ACCOUNT),
     )
     agent.join()
 
@@ -1459,14 +1440,14 @@ def test_a_leased_run_its_provider_refused_records_the_refusal_on_the_accounts_p
 
 
 def test_a_followed_lease_its_provider_refused_records_the_refusal_on_the_accounts_pool(
-    queue_dir: Path, workdir: Path, config_dir: Path
+    queue_dir: Path, workdir: Path, config_dir: Path, tmp_path: Path
 ) -> None:
     table, agent, state = _restarted(queue_dir, workdir, phase_after=lambda agent: None)
     agent.table = table
     state = state.model_copy(update={"backend": "agy", "model": "claude-opus-5-5"})
     write_state_atomic(state, state_path_for(queue_dir, "t1"))
     table.hello(AGENT, HelloRequest(agent=AGENT, accounts=[ACCOUNT], slots=1))
-    agent.renew(*_BLOCKED_LINES)
+    agent.renew(*BLOCKED_LINES)
     agent.result(exit_code=1)
     agent.push("nothing")
 
@@ -1483,8 +1464,8 @@ def test_a_followed_lease_its_provider_refused_records_the_refusal_on_the_accoun
         claude_config_dir=str(config_dir),
         linux_user=USER,
         account=ACCOUNT,
-        backend=_AgyLinesBackend(),
-        backend_settings=_pool_3p(),
+        backend=AgyLinesBackend(),
+        backend_settings=settings_on_pool(tmp_path, ACCOUNT),
     )
 
     assert outcome.run_record.stop_reason == "provider_refused"

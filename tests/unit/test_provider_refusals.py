@@ -41,6 +41,7 @@ from claude_task_runner.queue.store import (
     load_state,
     queue_runtime_dir,
     state_path_for,
+    state_write_lock,
     task_path_for,
     todo_dir,
     write_state_atomic,
@@ -51,23 +52,24 @@ from claude_task_runner.runner import orchestrator as orch_mod
 from claude_task_runner.runner.caps import CapViolation
 from claude_task_runner.runner.dispatcher import (
     PROVIDER_REFUSED_STOP_REASON,
+    StartRefused,
     _count_trailing_failures,
     _finalize_state,
+    _write_start_state,
 )
 from claude_task_runner.runner.effort_levels import NO_BACKEND_HOLD_PREFIX
 from claude_task_runner.runner.force_dispatch import _pick_account
 from claude_task_runner.runner.session import ResumeStrategy, SpawnPlan
 from claude_task_runner.runner.stream import StreamSummary
+from claude_task_runner.supervisor.states import SupervisorSnapshot, SupervisorState
 
+from ._agy_refusal import BLOCKED_ERROR, BLOCKED_LINES
 from .test_agy_routing import _state as _account_state
-from .test_model_tiers import ALL_OPEN, THROTTLED, _tiered
+from .test_model_tiers import ALL_OPEN, STRONG, THROTTLED, _tiered
 
 FIXTURES = Path(__file__).parent.parent / "fixtures" / "agy"
 WHEN = datetime(2026, 12, 18, 9, 0, tzinfo=UTC)
-BLOCKED = (
-    "agent executor error: generating and executing: A response attempt was blocked "
-    "by content safety filters\nOutput retries exhausted after 4 attempts"
-)
+BLOCKED = BLOCKED_ERROR
 OPUS = "claude-opus-5-5"
 REFUSED_3P = ProviderRefusal(backend="agy", pool="3p", model=OPUS, refused_at=WHEN, error=BLOCKED)
 REFUSAL_TEXT = (
@@ -83,8 +85,7 @@ RESUME = SpawnPlan(
 def _blocked_summary() -> StreamSummary:
     """The stream of the live attempt the content filter blocked, through agy's parser."""
     summary = StreamSummary()
-    lines = (FIXTURES / "content_filter_blocked.ndjson").read_text().splitlines()
-    for _ in parse_lines(lines, summary=summary):
+    for _ in parse_lines(BLOCKED_LINES, summary=summary):
         pass
     return summary
 
@@ -323,6 +324,76 @@ class TestTheNextDispatch:
         assert after.session_host_account() is None
         assert _route(queue_dir, settings, task, states) is None
 
+    def test_a_session_past_its_affinity_does_not_route_back_to_the_refusing_pool(
+        self, tmp_path: Path, queue_dir: Path
+    ) -> None:
+        """The task was refused on ag.3p, then ran on native; native is throttled and
+        the session has expired, so the task re-routes as if it had none."""
+        settings = _tiered(tmp_path)
+        task = _task(tier="strong")
+        states = {"native": THROTTLED, "ag.3p": _account_state(), "ag.gemini": THROTTLED}
+        stale = WHEN - timedelta(days=1)
+        state = TaskState(
+            task_id="t1",
+            status="pending",
+            session_id="s-native",
+            session_account="native",
+            last_finished_at=stale,
+        )
+        _write(queue_dir, task, state)
+        assert _route(queue_dir, settings, task, states) == "ag.3p"
+        _write(queue_dir, task, state.model_copy(update={"provider_refusals": [REFUSED_3P]}))
+        assert _route(queue_dir, settings, task, states) is None
+
+    def test_a_tier_ordered_by_utilisation_skips_the_refused_pool(
+        self, tmp_path: Path, queue_dir: Path
+    ) -> None:
+        """By utilisation ag.gemini (0%) comes first, then ag.3p (10%), then native."""
+        settings = _tiered(tmp_path, tiers={"strong": {"rows": STRONG, "order": "utilisation"}})
+        task = _task(tier="strong")
+        _write(queue_dir, task, TaskState(task_id="t1", status="pending"))
+        assert _route(queue_dir, settings, task, ALL_OPEN) == "ag.gemini"
+        gemini = [
+            REFUSED_3P.model_copy(update={"pool": "gemini", "model": m})
+            for m in ("gemini-4-neon", "gemini-4-carbon")
+        ]
+        refused = TaskState(task_id="t1", status="pending", provider_refusals=gemini)
+        write_state_atomic(refused, state_path_for(queue_dir, "t1"))
+        assert _route(queue_dir, settings, task, ALL_OPEN) == "ag.3p"
+        write_state_atomic(
+            refused.model_copy(update={"provider_refusals": [*gemini, REFUSED_3P]}),
+            state_path_for(queue_dir, "t1"),
+        )
+        assert _route(queue_dir, settings, task, ALL_OPEN) == "native"
+
+
+class TestThePreviewAgreesWithDispatch:
+    def test_no_account_is_free_when_only_the_refusing_one_is_open(
+        self, tmp_path: Path, queue_dir: Path
+    ) -> None:
+        """The session's account is throttled, so the task waits for it; the preview
+        says whether another account would take it if the session were dropped, and
+        the refusing one would not."""
+        settings = _tiered(tmp_path)
+        task = _task(tier="strong")
+        states = {"native": THROTTLED, "ag.3p": _account_state(), "ag.gemini": THROTTLED}
+        snapshot = SupervisorSnapshot(
+            state=SupervisorState.DISPATCHING, since=WHEN, accounts=states
+        )
+        state = TaskState(
+            task_id="t1",
+            status="pending",
+            session_id="s-native",
+            session_account="native",
+            last_finished_at=WHEN,
+        )
+        _write(queue_dir, task, state)
+        before = orch_mod.preview_selection(queue_dir, settings, snapshot=snapshot, now=WHEN)
+        assert (before.routes, before.affinity_held) == ({"t1": None}, ["t1"])
+        _write(queue_dir, task, state.model_copy(update={"provider_refusals": [REFUSED_3P]}))
+        after = orch_mod.preview_selection(queue_dir, settings, snapshot=snapshot, now=WHEN)
+        assert (after.routes, after.affinity_held) == ({"t1": None}, [])
+
 
 class TestEveryRowRefusedIsADeferral:
     def _only_opus_on_agy(self, tmp_path: Path) -> Settings:
@@ -451,10 +522,14 @@ class TestForgetRefusals:
     def _invoke(self, qd: Path, *args: str) -> Any:
         return CliRunner().invoke(queue_app, ["forget-refusals", "t1", "--queue", str(qd), *args])
 
+    def _seed(self, qd: Path, **fields: Any) -> TaskState:
+        state = TaskState(task_id="t1", **{"status": "pending", **fields})
+        write_state_atomic(state, state_path_for(qd, "t1"))
+        return state
+
     def test_it_forgets_them(self, queue_dir: Path) -> None:
         later = REFUSED_3P.model_copy(update={"refused_at": WHEN + timedelta(hours=1)})
-        state = TaskState(task_id="t1", status="pending", provider_refusals=[REFUSED_3P, later])
-        write_state_atomic(state, state_path_for(queue_dir, "t1"))
+        state = self._seed(queue_dir, provider_refusals=[REFUSED_3P, later])
         result = self._invoke(queue_dir, "--json")
         assert result.exit_code == 0, result.output
         assert json.loads(result.stdout) == {
@@ -467,24 +542,77 @@ class TestForgetRefusals:
             update={"provider_refusals": []}
         )
 
-    def test_a_task_with_none_is_a_noop(self, queue_dir: Path) -> None:
-        write_state_atomic(
-            TaskState(task_id="t1", status="pending"), state_path_for(queue_dir, "t1")
+    def test_it_says_what_it_forgot(self, queue_dir: Path) -> None:
+        later = REFUSED_3P.model_copy(update={"pool": "gemini", "model": "gemini-4-neon"})
+        self._seed(queue_dir, provider_refusals=[REFUSED_3P, later])
+        result = self._invoke(queue_dir)
+        assert result.exit_code == 0, result.output
+        assert result.stdout == (
+            f"forgot 2 provider refusal(s) of task t1: {REFUSED_3P.describe()}; "
+            f"{later.describe()}\n"
         )
+
+    def test_a_task_with_none_is_a_noop(self, queue_dir: Path) -> None:
+        state = self._seed(queue_dir)
         result = self._invoke(queue_dir)
         assert result.exit_code == 0
-        assert "task t1 has no provider refusals." in result.stdout
+        assert result.stdout == "task t1 has no provider refusals.\n"
+        assert load_state(state_path_for(queue_dir, "t1")) == state
+
+    def test_a_task_with_none_is_a_noop_in_json(self, queue_dir: Path) -> None:
+        self._seed(queue_dir)
+        result = self._invoke(queue_dir, "--json")
+        assert result.exit_code == 0
+        assert json.loads(result.stdout) == {
+            "ok": True,
+            "noop": True,
+            "task_id": "t1",
+            "forgotten": [],
+        }
 
     def test_a_running_task_is_left_alone(self, queue_dir: Path) -> None:
-        state = TaskState(task_id="t1", status="running", provider_refusals=[REFUSED_3P])
-        write_state_atomic(state, state_path_for(queue_dir, "t1"))
-        result = self._invoke(queue_dir)
+        self._seed(queue_dir, status="running", provider_refusals=[REFUSED_3P])
+        result = self._invoke(queue_dir, "--json")
         assert result.exit_code == 2
+        assert json.loads(result.stdout) == {
+            "ok": False,
+            "error": "task 't1' is running: its worker may still be running and would "
+            "write its refusals back when it finishes. Wait for it to finish, then run "
+            "forget-refusals again.",
+        }
         assert load_state(state_path_for(queue_dir, "t1")).provider_refusals == [REFUSED_3P]
 
+    def test_a_state_another_writer_holds_is_left_alone(self, queue_dir: Path) -> None:
+        state = self._seed(queue_dir, provider_refusals=[REFUSED_3P])
+        path = state_path_for(queue_dir, "t1")
+        with state_write_lock(path):
+            result = self._invoke(queue_dir, "--json")
+        assert result.exit_code == 2
+        error = json.loads(result.stdout)["error"]
+        assert error.startswith("cannot lock the state of task 't1': ")
+        assert error.endswith("nothing was changed. Run the command again.")
+        assert load_state(path) == state
+
     def test_a_task_with_no_state_is_an_error(self, queue_dir: Path) -> None:
-        result = self._invoke(queue_dir)
+        result = self._invoke(queue_dir, "--json")
         assert result.exit_code == 1
+        assert json.loads(result.stdout) == {
+            "ok": False,
+            "error": f"no state for task 't1' ({state_path_for(queue_dir, 't1')})",
+        }
+
+    def test_a_dispatch_that_read_the_refusals_before_they_were_forgotten_does_not_start(
+        self, queue_dir: Path
+    ) -> None:
+        """The selector read the state, then the operator forgot its refusals before the
+        running write: the start is refused, so the running state (and the finalize built
+        on it) cannot write the forgotten refusals back."""
+        seen = self._seed(queue_dir, provider_refusals=[REFUSED_3P])
+        assert self._invoke(queue_dir).exit_code == 0
+        start = seen.model_copy(update={"status": "running", "attempts": 1})
+        with pytest.raises(StartRefused, match="its state changed after the dispatch read it"):
+            _write_start_state(seen, start, state_path_for(queue_dir, "t1"))
+        assert load_state(state_path_for(queue_dir, "t1")).provider_refusals == []
 
 
 def test_a_claude_only_queue_still_skips_a_refused_model(tmp_path: Path) -> None:

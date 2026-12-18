@@ -65,6 +65,7 @@ from claude_task_runner.runner.dispatcher import (
     park_live_worker,
 )
 
+from ._agy_refusal import BLOCKED_LINES, AgyLinesBackend, settings_on_pool
 from ._git_world import git, isolate_git
 from ._sidecar_files import make_request, write_request
 from ._worker_probe_stubs import fake_proc
@@ -1802,36 +1803,21 @@ def test_finalize_exited_dates_a_log_mtime_no_datetime_can_hold_now(
     ]
 
 
-class _AgyLinesBackend(ClaudeBackend):
-    """A backend reading its worker's log as agy's stream, so a run can end in a
-    provider's refusal."""
-
-    name = "agy"
-
-    def parse_lines(self, lines: Any, *, summary: Any = None) -> Any:
-        from claude_task_runner.backends.agy.stream import parse_lines
-
-        return parse_lines(lines, summary=summary)
-
-
 def test_finalize_exited_records_a_provider_refusal_on_the_accounts_pool(
-    queue_dir: Path,
+    queue_dir: Path, tmp_path: Path
 ) -> None:
     """ADR-0045, update of 2026-12-18: a worker the provider refused, finished in the
     restart gap, is recorded against its account's quota pool, as a watched one is."""
-    from types import SimpleNamespace
-
-    fixture = Path(__file__).parent.parent / "fixtures" / "agy" / "content_filter_blocked.ndjson"
     task = Task(id="026-exited-refused", title="t", prompt="p", working_dir=None)
     log = _attempt_log(queue_dir, task.id)
-    _write_log(log, fixture.read_text().splitlines())
+    _write_log(log, BLOCKED_LINES)
     state = _seed_running(queue_dir, task, log_path=log, started_at=_STARTED)
     state = state.model_copy(update={"backend": "agy", "model": "claude-opus-5-5"})
     write_state_atomic(state, state_path_for(queue_dir, task.id))
 
     outcome = finalize_exited_worker(
         linux_user=None,
-        backend=_AgyLinesBackend(),
+        backend=AgyLinesBackend(),
         task=task,
         state=state,
         queue_dir=queue_dir,
@@ -1840,9 +1826,7 @@ def test_finalize_exited_records_a_provider_refusal_on_the_accounts_pool(
         clock=FakeClock(_RESTART),
         account="ag.3p",
         claude_config_dir="",
-        backend_settings=SimpleNamespace(  # type: ignore[arg-type]
-            pool_of=lambda account: "3p" if account == "ag.3p" else None
-        ),
+        backend_settings=settings_on_pool(tmp_path, "ag.3p"),
     )
 
     assert outcome is not None
