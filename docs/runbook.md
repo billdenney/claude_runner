@@ -717,7 +717,14 @@ supervisor):
      directory under it, and `--x` on each directory above it. That is more than
      `<queue>/reports` when tasks write elsewhere too (one queue also writes to
      `refharvest/reports` and to a `reports` directory deep under `from_people/`); check
-     the `reports` paths the queue's prompts name.
+     the `reports` paths the queue's prompts name. List each, as an absolute path, in
+     `[backends.agy].write_roots`, so `doctor`'s `agy_access` check (step 11) writes in it
+     as the user and judges its default ACL:
+
+     ```toml
+     [backends.agy]
+     write_roots = ["/home/me/queue/reports", "/home/me/refharvest/reports"]
+     ```
 
    - **Check with a real write.** `sudo -u agy-worker test -w <dir>` can report false for
      a directory the ACL makes writable. Write a file and remove it instead:
