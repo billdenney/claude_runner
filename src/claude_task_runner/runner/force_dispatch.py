@@ -65,7 +65,7 @@ from claude_task_runner.backends.routing import (
     request_refusal,
 )
 from claude_task_runner.config.loader import AccountResolution, resolve_accounts
-from claude_task_runner.queue.schema import Task, TaskState
+from claude_task_runner.queue.schema import ProviderRefusal, Task, TaskState
 from claude_task_runner.queue.store import (
     load_state,
     load_task,
@@ -353,6 +353,7 @@ def _pick_account(
     in_flight: Sequence[InFlightRecord] = (),
     settings: Settings | None = None,
     session: SessionRun | None = None,
+    refused: Sequence[ProviderRefusal] = (),
 ) -> _AccountPick:
     """Session affinity, then ``task.account`` pinning, then a free account.
 
@@ -381,7 +382,9 @@ def _pick_account(
     by_name = {acct.name: acct for acct in resolution.accounts}
     broken = {b.name: b for b in resolution.broken}
     serves, rank = (
-        account_filters(task, settings, session=session) if settings is not None else (None, None)
+        account_filters(task, settings, session=session, refused=refused)
+        if settings is not None
+        else (None, None)
     )
     if serves is not None:
         # The account the request is bound to: the session's host account, whose session
@@ -636,7 +639,13 @@ def tick_consume(
         #   request bound to one waits.
         affined = state.session_host_account() if state is not None else None
         pick = _pick_account(
-            task, affined, resolution, in_flight, settings, session=SessionRun.of(state)
+            task,
+            affined,
+            resolution,
+            in_flight,
+            settings,
+            session=SessionRun.of(state),
+            refused=state.provider_refusals if state is not None else (),
         )
         if pick.account is None:
             if pick.drop:
@@ -867,6 +876,7 @@ def dispatch_synchronously(
         resolve_accounts(settings),
         settings=settings,
         session=session,
+        refused=state.provider_refusals,
     )
     if pick.account is None:
         raise ForceDispatchError(f"task {task.id}: {pick.reason}")
@@ -887,6 +897,7 @@ def dispatch_synchronously(
         pool=picked.pool,
         config_dir=picked.config_dir,
         session=session if session is not None and session.account == picked.name else None,
+        refused=state.provider_refusals,
     )
     if isinstance(served, Refusal):
         raise ForceDispatchError(f"task {task.id}: {served}")

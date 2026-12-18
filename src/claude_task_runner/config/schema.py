@@ -1638,6 +1638,12 @@ class Settings(_StrictModel):
                 return agent
         return None
 
+    def pool_of(self, account: str | None) -> str | None:
+        """The quota pool of the configured account named ``account``; ``None`` for no
+        account, one no longer configured, and one of a backend with one quota."""
+        acct = next((a for a in self.accounts if a.name == account), None)
+        return None if acct is None else acct.pool
+
     @model_validator(mode="after")
     def _validate_tiers_and_data_rules(self) -> Settings:
         """Every tier row names a registered backend, and every tier and data rule the

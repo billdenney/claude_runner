@@ -221,6 +221,7 @@ class TestABackendThatCannotBeUsed:
             session=SessionSettings(max_resume_attempts=3),
             task_caps=SimpleNamespace(),
             agent_of=lambda _account: None,
+            pool_of=lambda _account: None,
             hooks=SimpleNamespace(),
             failure_classifier=None,
             dispatch=SimpleNamespace(),
