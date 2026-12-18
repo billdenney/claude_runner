@@ -44,10 +44,10 @@ import json
 import logging
 import os
 import shutil
-import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from claude_task_runner.atomic_file import write_atomic
 from claude_task_runner.queue.store import require_queue_dir
 from claude_task_runner.supervisor import pidfile as pidfile_mod
 
@@ -177,25 +177,7 @@ def _write_registry(queues: list[Path], configs: dict[Path, Path] | None = None)
         payload["configs"] = kept
     path = queues_registry_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=path.parent,
-            delete=False,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-        ) as tmp:
-            tmp_path = Path(tmp.name)
-            tmp.write(json.dumps(payload, indent=2) + "\n")
-            tmp.flush()
-            os.fsync(tmp.fileno())
-        os.replace(tmp_path, path)
-    except BaseException:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
-        raise
+    write_atomic(path, lambda out: out.write(json.dumps(payload, indent=2) + "\n"))
 
 
 def managed_queue(queues: list[Path]) -> Path | None:

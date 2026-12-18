@@ -43,14 +43,13 @@ Migrates an older file one way at load time, one version at a time:
 from __future__ import annotations
 
 import json
-import os
-import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
 
+from claude_task_runner import atomic_file
 from claude_task_runner.queue.store import queue_runtime_dir, runtime_path
 from claude_task_runner.supervisor.states import (
     SUPERVISOR_SCHEMA_VERSION,
@@ -338,19 +337,9 @@ def write_atomic(snapshot: SupervisorSnapshot, path: Path) -> None:
     parent = path.parent
     parent.mkdir(parents=True, exist_ok=True)
     payload = snapshot.model_dump(mode="json")
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        dir=parent,
-        delete=False,
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-    ) as tmp:
-        json.dump(payload, tmp, indent=2, sort_keys=True, default=str)
-        tmp.flush()
-        os.fsync(tmp.fileno())
-        tmp_path = Path(tmp.name)
-    os.replace(tmp_path, path)
+    atomic_file.write_atomic(
+        path, lambda out: json.dump(payload, out, indent=2, sort_keys=True, default=str)
+    )
 
 
 def initial_snapshot(

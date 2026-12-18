@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from claude_task_runner import atomic_file as atomic_file_mod
 from claude_task_runner.cron import registry as registry_mod
 from claude_task_runner.cron.registry import (
     Registry,
@@ -457,7 +458,7 @@ class TestRegistryWrites:
         def _denied(*_args: object, **_kwargs: object) -> None:
             raise PermissionError(errno.EACCES, "Permission denied")
 
-        monkeypatch.setattr(registry_mod.tempfile, "NamedTemporaryFile", _denied)
+        monkeypatch.setattr(atomic_file_mod, "open", _denied, raising=False)
         with pytest.raises(PermissionError, match="Permission denied"):
             unregister_queue(keep)
         assert queues_registry_path().read_text(encoding="utf-8") == before

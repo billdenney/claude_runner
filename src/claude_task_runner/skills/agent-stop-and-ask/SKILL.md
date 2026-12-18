@@ -223,27 +223,23 @@ queue path via an env var or a preamble note.
 ### 4. Write the request atomically
 
 ```python
-import json, os, tempfile
-from pathlib import Path
+import json, os
 
 target = sidecar_dir / f"request-{sequence:03d}.json"
-with tempfile.NamedTemporaryFile(
-    mode="w",
-    encoding="utf-8",
-    dir=sidecar_dir,
-    delete=False,
-    prefix=f".{target.name}.",
-    suffix=".tmp",
-) as tmp:
+tmp_path = sidecar_dir / f".{target.name}.{os.getpid()}.tmp"
+with open(tmp_path, "x", encoding="utf-8") as tmp:
     json.dump(payload, tmp, indent=2, default=str)
     tmp.flush()
     os.fsync(tmp.fileno())
-    tmp_path = Path(tmp.name)
 os.replace(tmp_path, target)
 ```
 
-The atomic tempfile + `os.replace` write is required: a partial JSON
-file would crash the operator's `/runner-answer-sidecar` skill.
+The atomic write (a temporary file, then `os.replace`) is required: a
+partial JSON file would crash the operator's `/runner-answer-sidecar`
+skill. Create the temporary file with `open(tmp_path, "x")`, never
+`tempfile.NamedTemporaryFile` or `mkstemp`: those make a file only you
+can read, and the rename keeps that mode, so the operator, who may be
+another Linux user, could not read your question.
 
 ### 5. Exit cleanly — DO NOT POLL FOR THE RESPONSE
 

@@ -55,7 +55,6 @@ import select
 import shutil
 import signal
 import subprocess
-import tempfile
 import threading
 import time
 from collections import deque
@@ -67,6 +66,7 @@ from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, TypeVar
 
 from claude_task_runner import process_signals
+from claude_task_runner.atomic_file import write_atomic
 from claude_task_runner.backends.base import (
     Backend,
     BackendUnavailable,
@@ -817,7 +817,7 @@ def worker_identity_path(queue_dir: Path, task_id: str, attempt: int) -> Path:
 def write_worker_identity(path: Path, pid: int) -> None:
     """Record running process ``pid``'s boot id and start tick at ``path``.
 
-    A small JSON file, written with tempfile + ``os.replace``. Kept out of
+    A small JSON file, written atomically (:func:`atomic_file.write_atomic`). Kept out of
     the state YAML so a runner without this field still reads every state.
     Nothing is written when ``/proc`` cannot say (the probe then falls back
     to the start-time window). ``OSError`` propagates.
@@ -827,13 +827,7 @@ def write_worker_identity(path: Path, pid: int) -> None:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {"pid": pid, "boot_id": boot_id, "start_ticks": start_ticks}
-    with tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=path.parent, delete=False, prefix=f".{path.name}."
-    ) as tmp:
-        json.dump(payload, tmp)
-        tmp.flush()
-        os.fsync(tmp.fileno())
-    os.replace(tmp.name, path)
+    write_atomic(path, lambda out: json.dump(payload, out))
 
 
 def read_worker_identity(queue_dir: Path, state: TaskState) -> tuple[str, int] | None:
