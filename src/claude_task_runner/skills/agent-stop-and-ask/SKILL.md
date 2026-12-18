@@ -223,10 +223,10 @@ queue path via an env var or a preamble note.
 ### 4. Write the request atomically
 
 ```python
-import json, os
+import json, os, secrets
 
 target = sidecar_dir / f"request-{sequence:03d}.json"
-tmp_path = sidecar_dir / f".{target.name}.{os.getpid()}.tmp"
+tmp_path = sidecar_dir / f".{target.name}.{secrets.token_hex(4)}.tmp"
 with open(tmp_path, "x", encoding="utf-8") as tmp:
     json.dump(payload, tmp, indent=2, default=str)
     tmp.flush()
@@ -239,7 +239,8 @@ partial JSON file would crash the operator's `/runner-answer-sidecar`
 skill. Create the temporary file with `open(tmp_path, "x")`, never
 `tempfile.NamedTemporaryFile` or `mkstemp`: those make a file only you
 can read, and the rename keeps that mode, so the operator, who may be
-another Linux user, could not read your question.
+another Linux user, could not read your question. If `open` raises
+`FileExistsError`, run the block again: it picks a new random name.
 
 ### 5. Exit cleanly — DO NOT POLL FOR THE RESPONSE
 

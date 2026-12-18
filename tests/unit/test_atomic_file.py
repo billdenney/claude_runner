@@ -10,6 +10,7 @@ ACL, and fail on any new ``mkstemp`` or ``NamedTemporaryFile`` in ``src``.
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -294,18 +295,153 @@ def test_the_skill_snippet_writes_a_request_the_operator_can_read(
     assert sorted(p.name for p in shared.iterdir()) == ["request-001.json"]
 
 
-_TEMPFILE_CALL = re.compile(r"\b(NamedTemporaryFile|mkstemp)\s*\(")
+_PRIVATE = frozenset({"mkstemp", "NamedTemporaryFile"})
+"""The ``tempfile`` names that make a ``0o600`` file."""
+
+
+def _private_tempfile_uses(source: str) -> list[int]:
+    """The lines of ``source`` that reach :data:`_PRIVATE` in ``tempfile``: an import
+    of the name (or ``*``), an attribute of the module under any name it is imported
+    as, or a ``getattr`` of it. Docstrings and comments are not code, so they pass."""
+    tree = ast.parse(source)
+    modules = {"tempfile"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules |= {a.asname or a.name for a in node.names if a.name == "tempfile"}
+    lines = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "tempfile":
+            if any(a.name in _PRIVATE or a.name == "*" for a in node.names):
+                lines.append(node.lineno)
+        elif isinstance(node, ast.Attribute) and node.attr in _PRIVATE:
+            if isinstance(node.value, ast.Name) and node.value.id in modules:
+                lines.append(node.lineno)
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr"
+            and len(node.args) >= 2
+            and isinstance(node.args[0], ast.Name)
+            and node.args[0].id in modules
+            and not (isinstance(node.args[1], ast.Constant) and node.args[1].value not in _PRIVATE)
+        ):
+            lines.append(node.lineno)
+    return sorted(lines)
+
+
+def _python_in(path: Path) -> list[tuple[int, str]]:
+    """``path``'s Python, with the line each piece starts on: the whole of a ``.py``
+    file, each ```` ```python ```` block of a Markdown file (a skill an agent runs)."""
+    text = path.read_text(encoding="utf-8")
+    if path.suffix == ".py":
+        return [(1, text)]
+    return [
+        (text.count("\n", 0, match.start(1)) + 1, match.group(1))
+        for match in re.finditer(r"```python\n(.*?)```", text, re.DOTALL)
+    ]
 
 
 def test_no_writer_in_src_makes_a_private_temporary_file() -> None:
     """``mkstemp`` and ``NamedTemporaryFile`` make ``0o600`` files; a file meant to be
     replaced whole goes through :mod:`claude_task_runner.atomic_file` instead. The
-    skill an agent follows counts too."""
+    skills an agent follows count too."""
     found = [
-        f"{path.relative_to(SRC)}:{number}: {line.strip()}"
+        f"{path.relative_to(SRC)}:{start + line - 1}"
         for path in sorted(SRC.rglob("*"))
-        if path.suffix in {".py", ".md", ".sh"}
-        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
-        if _TEMPFILE_CALL.search(line)
+        if path.suffix in {".py", ".md"}
+        for start, source in _python_in(path)
+        for line in _private_tempfile_uses(source)
     ]
     assert found == []
+
+
+def test_the_gate_reads_the_skill_python_blocks() -> None:
+    assert any("open(tmp_path" in source for _, source in _python_in(SKILL))
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import tempfile\ntempfile.mkstemp()",
+        "import tempfile\nwith tempfile.NamedTemporaryFile() as f:\n    pass",
+        "from tempfile import mkstemp as mk\nmk()",
+        "from tempfile import NamedTemporaryFile",
+        "from tempfile import *",
+        "import tempfile as t\nt.mkstemp()",
+        "import tempfile\nmake = tempfile.mkstemp\nmake()",
+        "import tempfile\ngetattr(tempfile, 'mkstemp')()",
+        "import tempfile\nname = 'mkstemp'\ngetattr(tempfile, name)()",
+    ],
+)
+def test_the_gate_flags_every_way_to_reach_them(source: str) -> None:
+    assert _private_tempfile_uses(source) != []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        '"""tempfile.mkstemp and NamedTemporaryFile make 0o600 files."""',
+        "# never tempfile.mkstemp() here",
+        "import tempfile\ntempfile.TemporaryDirectory()",
+        "import tempfile\ngetattr(tempfile, 'gettempdir')()",
+        "from tempfile import mkdtemp",
+        "import os\nos.mkstemp = None",
+    ],
+)
+def test_the_gate_passes_docs_comments_and_other_names(source: str) -> None:
+    assert _private_tempfile_uses(source) == []
+
+
+def test_the_skill_snippet_writes_past_a_stale_temporary_file(tmp_path: Path) -> None:
+    """A worker that crashed left its temporary file; a later worker with the same pid
+    still writes its question."""
+    stale = tmp_path / f".request-001.json.{os.getpid()}.tmp"
+    stale.write_text("{")
+    for _ in range(2):
+        exec(_skill_snippet(), {"sidecar_dir": tmp_path, "sequence": 1, "payload": {}})
+    assert json.loads((tmp_path / "request-001.json").read_text()) == {}
+
+
+def test_a_cleanup_that_fails_does_not_hide_the_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(out: object) -> None:
+        raise RuntimeError("boom")
+
+    def refuse(self: Path, missing_ok: bool = False) -> None:
+        raise PermissionError("cannot remove")
+
+    monkeypatch.setattr(Path, "unlink", refuse)
+    with pytest.raises(RuntimeError, match="boom"):
+        atomic_file.write_atomic(tmp_path / "f.json", fail)
+
+
+def test_a_rename_whose_cleanup_fails_raises_the_rename_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def no_rename(*_args: object) -> None:
+        raise OSError("rename failed")
+
+    def refuse(self: Path, missing_ok: bool = False) -> None:
+        raise PermissionError("cannot remove")
+
+    monkeypatch.setattr(atomic_file.os, "replace", no_rename)
+    monkeypatch.setattr(Path, "unlink", refuse)
+    with pytest.raises(OSError, match="rename failed"):
+        _write_text(tmp_path / "f.json")
+
+
+def test_an_exclusive_request_whose_temporary_file_is_gone_raises_the_link_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The request is on file, and something removed the temporary file meanwhile: the
+    caller sees that the request exists, not that the temporary file is missing."""
+
+    def taken(source: Path, _target: Path) -> None:
+        Path(source).unlink()
+        raise FileExistsError("a request is on file")
+
+    monkeypatch.setattr(force_dispatch.os, "link", taken)
+    qd = _target("runner.force_dispatch.write_request", tmp_path, tmp_path)
+    with pytest.raises(FileExistsError, match="a request is on file"):
+        _force_request_exclusive(qd)

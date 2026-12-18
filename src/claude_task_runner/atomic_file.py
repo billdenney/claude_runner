@@ -54,8 +54,15 @@ def temp_file_beside(path: Path) -> Iterator[TextIO]:
             tmp.flush()
             os.fsync(tmp.fileno())
     except BaseException:
-        tmp_path.unlink(missing_ok=True)
+        _remove_quietly(tmp_path)
         raise
+
+
+def _remove_quietly(path: Path) -> None:
+    """Remove a temporary file while another error is on its way out; a failure here
+    must not replace that error."""
+    with contextlib.suppress(OSError):
+        path.unlink()
 
 
 def write_atomic(path: Path, write: Callable[[TextIO], object], *, sync_dir: bool = False) -> None:
@@ -72,7 +79,7 @@ def write_atomic(path: Path, write: Callable[[TextIO], object], *, sync_dir: boo
     try:
         os.replace(tmp_path, path)
     except BaseException:
-        tmp_path.unlink(missing_ok=True)
+        _remove_quietly(tmp_path)
         raise
     if sync_dir:
         dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)

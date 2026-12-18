@@ -196,7 +196,7 @@ def write_request(
     try:
         os.link(tmp_path, target)  # fails where a request is on file
     finally:
-        tmp_path.unlink()
+        tmp_path.unlink(missing_ok=True)
     return target
 
 
