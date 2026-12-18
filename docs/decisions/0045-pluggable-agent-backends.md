@@ -127,7 +127,7 @@ table above that is `claude`-shaped goes behind one of them.
 | `resolve_model(model, effort, settings) -> ModelResolution \| Refusal` | `effort_levels.validate_effort` | the backend's model id, effort, quota pool, or a typed refusal (§5, §7) |
 | `capabilities(config_dir, settings) -> Capabilities` | nothing | what the backend can honour for this account now: `skills`, `git_guard` (§8), with a reason for each it cannot |
 | `prepare(config_dir, working_dir)` | `claude_init.ensure_initialized` | per-run setup, idempotent (the trust and onboarding keys for `claude`; the guard and skills root for `agy`) |
-| `doctor_checks(settings) -> list[callable]` | `claude_binary`, `effort_levels_cli` | the backend's own checks, run for each backend an account uses |
+| `doctor_checks(settings, queue_dir) -> list[callable]` | `claude_binary`, `effort_levels_cli` | the backend's own checks, run for each backend an account uses; `queue_dir` is the queue the doctor was asked about, which may not exist |
 
 Three members came with the second backend: `pools(table)` (the quota pools a
 backend's table names; empty for one quota), `check_task(task)` (a task field the

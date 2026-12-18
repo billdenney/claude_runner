@@ -376,11 +376,12 @@ class AgyBackend:
             linux_user=account.linux_user,
         )
 
-    def doctor_checks(self, settings: Settings) -> list[Callable[[], Any]]:
-        """The ``agy`` binary, the model rows against ``agy models``, and the guard."""
+    def doctor_checks(self, settings: Settings, queue_dir: Path) -> list[Callable[[], Any]]:
+        """The ``agy`` binary, the model rows against ``agy models``, the guard, the
+        worker's isolation, and what the supervisor and the worker share in the queue."""
         from claude_task_runner.backends.agy.doctor import agy_checks
 
-        return agy_checks(settings)
+        return agy_checks(settings, queue_dir)
 
 
 if TYPE_CHECKING:

@@ -438,7 +438,7 @@ class ClaudeBackend:
         ``git-guard.sh`` rides in Claude Code's own ``settings.json``."""
         return Capabilities(provided=frozenset(Capability))
 
-    def doctor_checks(self, settings: Settings) -> list[Callable[[], Any]]:
+    def doctor_checks(self, settings: Settings, queue_dir: Path) -> list[Callable[[], Any]]:
         """The ``claude`` binary and the effort levels it accepts."""
         from claude_task_runner.doctor import checks
 
