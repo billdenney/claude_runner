@@ -46,7 +46,6 @@ import functools
 import json
 import logging
 import os
-import tempfile
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -54,6 +53,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from claude_task_runner.atomic_file import temp_file_beside, write_atomic
 from claude_task_runner.backends.base import Refusal
 from claude_task_runner.backends.registry import BackendLoadError
 from claude_task_runner.backends.routing import (
@@ -187,25 +187,16 @@ def write_request(
         "allow_live_worker": bool(allow_live_worker),
         "refiles": refiles,
     }
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        dir=target.parent,
-        delete=False,
-        prefix=f".{target.name}.",
-        suffix=".tmp",
-    ) as tmp:
-        json.dump(payload, tmp)
-        tmp.flush()
-        os.fsync(tmp.fileno())
-        tmp_path = Path(tmp.name)
     if not exclusive:
-        os.replace(tmp_path, target)
+        write_atomic(target, lambda out: json.dump(payload, out))
         return target
+    with temp_file_beside(target) as tmp:
+        json.dump(payload, tmp)
+    tmp_path = Path(tmp.name)
     try:
         os.link(tmp_path, target)  # fails where a request is on file
     finally:
-        tmp_path.unlink()
+        tmp_path.unlink(missing_ok=True)
     return target
 
 

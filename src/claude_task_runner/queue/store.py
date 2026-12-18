@@ -9,9 +9,9 @@
   there. The helpers that create the queue's subdirectories never create
   the queue directory itself.
 
-Atomic writes use ``tempfile.NamedTemporaryFile`` + ``os.replace`` so
-concurrent reads always see a complete file (key invariant 8 in
-``docs/architecture.md``).
+Atomic writes go through :func:`atomic_file.write_atomic` (a temporary file and
+``os.replace``) so concurrent reads always see a complete file (key invariant 8 in
+``docs/architecture.md``), with the mode a plain ``open`` would give it.
 
 Reads parse with LibYAML's ``CSafeLoader`` when PyYAML was built with it
 (see :func:`_yaml_loader`): every supervisor tick loads every task YAML
@@ -26,11 +26,10 @@ import functools
 import json
 import logging
 import os
-import tempfile
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TypeAlias, TypeVar, cast
+from typing import Any, TextIO, TypeAlias, TypeVar, cast
 
 import yaml
 from pydantic import BaseModel, ValidationError
@@ -38,6 +37,7 @@ from yaml.composer import ComposerError
 from yaml.nodes import Node
 from yaml.resolver import BaseResolver
 
+from claude_task_runner.atomic_file import write_atomic
 from claude_task_runner.filelock import LockTimeout, flock_exclusive
 from claude_task_runner.once import first_time
 from claude_task_runner.queue.schema import (
@@ -419,8 +419,12 @@ def _omit_defaults(model: BaseModel, data: dict[str, Any]) -> None:
                     _omit_defaults(item, dumped)
 
 
+def _dump_yaml(payload: dict[str, Any], out: TextIO) -> None:
+    yaml.safe_dump(payload, out, sort_keys=False, default_flow_style=False)
+
+
 def write_state_atomic(state: TaskState, path: Path) -> None:
-    """Write a TaskState YAML via tempfile + ``os.replace``.
+    """Write a TaskState YAML atomically (:func:`atomic_file.write_atomic`).
 
     Concurrent readers either see the previous version or the new one —
     never a torn file. ``path``'s parent must exist.
@@ -430,53 +434,20 @@ def write_state_atomic(state: TaskState, path: Path) -> None:
         raise QueueIOError(f"parent dir does not exist: {parent}")
 
     payload = _model_to_yaml_dict(state)
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        dir=parent,
-        delete=False,
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-    ) as tmp:
-        yaml.safe_dump(payload, tmp, sort_keys=False, default_flow_style=False)
-        tmp.flush()
-        os.fsync(tmp.fileno())
-        tmp_path = Path(tmp.name)
-    os.replace(tmp_path, path)
+    write_atomic(path, lambda out: _dump_yaml(payload, out))
 
 
 def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
-    """Write ``payload`` as JSON via tempfile + ``os.replace``, as
-    :func:`write_state_atomic` writes YAML, then fsync the directory so the rename
-    survives a crash. ``path``'s parent must exist."""
+    """Write ``payload`` as JSON atomically, as :func:`write_state_atomic` writes YAML,
+    then fsync the directory so the rename survives a crash. ``path``'s parent must exist."""
     parent = path.parent
     if not parent.exists():
         raise QueueIOError(f"parent dir does not exist: {parent}")
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=parent,
-            delete=False,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-        ) as tmp:
-            tmp_path = Path(tmp.name)
-            json.dump(payload, tmp, indent=2, sort_keys=False, default=str)
-            tmp.flush()
-            os.fsync(tmp.fileno())
-        os.replace(tmp_path, path)
-    except BaseException:
-        # A write that fails leaves no temp file behind in the directory.
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
-        raise
-    dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(dir_fd)
-    finally:
-        os.close(dir_fd)
+    write_atomic(
+        path,
+        lambda out: json.dump(payload, out, indent=2, sort_keys=False, default=str),
+        sync_dir=True,
+    )
 
 
 def write_task_atomic(task: Task, path: Path) -> None:
@@ -486,19 +457,7 @@ def write_task_atomic(task: Task, path: Path) -> None:
         raise QueueIOError(f"parent dir does not exist: {parent}")
 
     payload = _model_to_yaml_dict(task)
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        dir=parent,
-        delete=False,
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-    ) as tmp:
-        yaml.safe_dump(payload, tmp, sort_keys=False, default_flow_style=False)
-        tmp.flush()
-        os.fsync(tmp.fileno())
-        tmp_path = Path(tmp.name)
-    os.replace(tmp_path, path)
+    write_atomic(path, lambda out: _dump_yaml(payload, out))
 
 
 def list_pending_tasks(queue_dir: Path) -> Iterator[Path]:

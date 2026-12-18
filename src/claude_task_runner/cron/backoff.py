@@ -43,8 +43,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
-import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -52,6 +50,7 @@ from pathlib import Path
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 
+from claude_task_runner.atomic_file import write_atomic
 from claude_task_runner.clock import Clock
 from claude_task_runner.config.schema import WatchdogSettings
 from claude_task_runner.queue.schema import CURRENT_SCHEMA_VERSION
@@ -191,19 +190,7 @@ def write_state_atomic(state: WatchdogState, path: Path) -> None:
     parent = path.parent
     parent.mkdir(parents=True, exist_ok=True)
     payload = state.model_dump(mode="json")
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        dir=parent,
-        delete=False,
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-    ) as tmp:
-        json.dump(payload, tmp, indent=2, sort_keys=True, default=str)
-        tmp.flush()
-        os.fsync(tmp.fileno())
-        tmp_path = Path(tmp.name)
-    os.replace(tmp_path, path)
+    write_atomic(path, lambda out: json.dump(payload, out, indent=2, sort_keys=True, default=str))
 
 
 STALE_RESTART_AGE = timedelta(hours=24)
