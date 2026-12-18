@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -484,6 +485,109 @@ class TestTickConsume:
         assert fd_mod.list_requests(queue_dir) == [
             fd_mod.ForceDispatchRequest(task_id="t1", requested_at=at)
         ]
+
+    def test_a_consume_that_fails_releases_the_claim_and_leaves_the_request(
+        self, queue_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An unlink can fail with more than FileNotFoundError. The request is still
+        on file and no thread was started, so the claim must not hold the stop up."""
+        from claude_task_runner.runner.spawn_gate import SpawnGate
+
+        _make_task(queue_dir, "t1")
+        fd_mod.write_request(queue_dir, "t1")
+
+        def denied(_qd: Path, _task_id: str) -> None:
+            raise PermissionError(13, "denied")
+
+        monkeypatch.setattr(fd_mod, "consume_request", denied)
+        gate = SpawnGate()
+        in_flight: dict[str, DispatchSlot] = {}
+
+        with pytest.raises(PermissionError):
+            fd_mod.tick_consume(
+                queue_dir=queue_dir,
+                settings=_make_settings(max_c=2),
+                clock=RealClock(),
+                in_flight_slots=in_flight,
+                spawn_gate=gate,
+            )
+
+        assert in_flight == {}
+        assert gate.close(0.0) == []
+        assert gate.refile_claims() == []
+        assert [r.task_id for r in fd_mod.list_requests(queue_dir)] == ["t1"]
+
+    def test_a_forced_dispatch_parked_at_the_closed_gate_does_not_hold_the_stop_up(
+        self, queue_dir: Path
+    ) -> None:
+        """The forced dispatch is in its pre-dispatch hook when the stop comes, and
+        reaches the gate once the stop has closed it. Its daemon thread parks there for
+        good; its claim goes to refile_claims at once, so close returns without waiting
+        its bound, and the request is filed again uncounted."""
+        from claude_task_runner.runner import dispatcher as dispatcher_mod
+        from claude_task_runner.runner.spawn_gate import SpawnGate
+
+        _make_task(queue_dir, "t1")
+        at = datetime(2026, 5, 1, tzinfo=UTC)
+        fd_mod.write_request(queue_dir, "t1", requested_at=at, refiles=3)
+        settings = _make_settings(max_c=2)
+        settings.supervisor = SimpleNamespace(adopt_workers=True)
+        flag = {"stop": False}
+        gate = SpawnGate(stopping=lambda: flag["stop"])
+        in_hook = threading.Event()
+        hook_done = threading.Event()
+
+        def held_in_the_hook(**kwargs: Any) -> None:
+            in_hook.set()
+            hook_done.wait(timeout=30)
+            dispatcher_mod._enter_spawn_gate(kwargs["spawn_gate"], kwargs["task"].id)
+
+        in_flight: dict[str, DispatchSlot] = {}
+        with patch(
+            "claude_task_runner.runner.orchestrator.dispatcher_mod.dispatch", held_in_the_hook
+        ):
+            fd_mod.tick_consume(
+                queue_dir=queue_dir,
+                settings=settings,
+                clock=RealClock(),
+                in_flight_slots=in_flight,
+                spawn_gate=gate,
+            )
+            assert in_hook.wait(timeout=10)
+            flag["stop"] = True
+            threading.Timer(0.2, hook_done.set).start()
+            began = time.monotonic()
+            assert gate.close(10.0) == []
+            waited = time.monotonic() - began
+
+        assert waited < 3.0
+        assert gate.refile_claims() == ["t1"]
+        assert fd_mod.list_requests(queue_dir) == [
+            fd_mod.ForceDispatchRequest(task_id="t1", requested_at=at, refiles=3)
+        ]
+        assert in_flight["t1"].thread.daemon and in_flight["t1"].thread.is_alive()
+
+    def test_a_dispatch_that_is_not_forced_leaves_a_forced_claim_alone(self) -> None:
+        """Only the forced dispatch's thread settles its request's claim."""
+        from claude_task_runner.runner import orchestrator as orch_mod
+        from claude_task_runner.runner.spawn_gate import SpawnGate
+
+        gate = SpawnGate()
+        gate.claim("t1", lambda: None)
+        with patch.object(orch_mod, "_dispatch_one", lambda *a, **k: None):
+            orch_mod._dispatch_one_safely(
+                Task(id="t1", title="t", prompt="p"),
+                Path("."),
+                None,  # type: ignore[arg-type]
+                RealClock(),
+                "claude",
+                "",
+                None,
+                "default",
+                spawn_gate=gate,
+            )
+            assert gate.close(0.0) == []
+            assert gate.refile_claims() == ["t1"]
 
     def test_a_refile_counts_and_marks_its_slot(self, queue_dir: Path) -> None:
         req = fd_mod.ForceDispatchRequest(

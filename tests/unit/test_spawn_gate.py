@@ -163,3 +163,107 @@ def test_close_rejects_a_timeout_that_is_not_a_finite_non_negative_number(
     assert entered.wait(5.0)
     assert gate.close(0.0) == ["t1"]
     gate.leave("t1")
+
+
+# -- claims: a forced request from its consume until its dispatch enters the gate --
+
+
+def test_a_claim_is_refused_once_the_stop_is_asked_for() -> None:
+    gate = SpawnGate(stopping=lambda: True)
+    with pytest.raises(
+        StopRequested, match=r"^the supervisor is stopping; task t1's request is left on file$"
+    ):
+        gate.claim("t1", lambda: None)
+    assert gate.refile_claims() == []
+
+
+def test_entering_the_gate_takes_the_claim_over() -> None:
+    refiled: list[str] = []
+    gate = SpawnGate()
+    gate.claim("t1", lambda: refiled.append("t1"))
+    gate.enter("t1")
+    gate.leave("t1")
+    assert gate.close(0.0) == []
+    assert (gate.refile_claims(), refiled) == ([], [])
+
+
+def test_close_waits_for_a_claim_until_it_is_released() -> None:
+    gate = SpawnGate()
+    gate.claim("t1", lambda: None)
+    releaser = threading.Timer(0.2, gate.release_claim, args=("t1",))
+    releaser.start()
+    began = time.monotonic()
+    assert gate.close(5.0) == []
+    assert 0.1 < time.monotonic() - began < 4.0
+    assert gate.refile_claims() == []
+
+
+def test_a_claim_still_held_after_close_is_filed_again_by_refile_claims() -> None:
+    refiled: list[str] = []
+    gate = SpawnGate()
+    gate.claim("t2", lambda: refiled.append("t2"))
+    gate.claim("t1", lambda: refiled.append("t1"))
+    assert gate.close(0.0) == []
+    assert gate.refile_claims() == ["t1", "t2"]
+    assert refiled == ["t1", "t2"]
+    # Each is filed once.
+    assert gate.refile_claims() == []
+
+
+def test_releasing_a_claim_no_one_holds_is_a_no_op() -> None:
+    gate = SpawnGate()
+    gate.release_claim("t1")
+    assert gate.close(0.0) == []
+
+
+def test_a_daemon_thread_parked_at_the_closed_gate_hands_its_claim_to_refile_claims() -> None:
+    """A forced dispatch was in its pre-dispatch hook when the stop came; it reaches
+    the gate after close began. It parks for good, and its claim no longer holds
+    close up: refile_claims files the request again."""
+    refiled: list[str] = []
+    flag = {"stop": False}
+    gate = SpawnGate(stopping=lambda: flag["stop"])
+    gate.claim("t1", lambda: refiled.append("t1"))
+    flag["stop"] = True
+    closed: list[float] = []
+
+    def close() -> None:
+        began = time.monotonic()
+        gate.close(10.0)
+        closed.append(time.monotonic() - began)
+
+    closer = threading.Thread(target=close, daemon=True)
+    closer.start()
+    time.sleep(0.2)  # close is waiting for the claim
+    _enter_in_thread(gate, "t1", daemon=True)
+    closer.join(timeout=5)
+
+    assert closed and closed[0] < 2.0
+    assert gate.refile_claims() == ["t1"]
+    assert refiled == ["t1"]
+
+
+def test_the_stopping_supervisor_files_again_a_claim_still_held(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """supervisor.daemon._wait_for_worker_starts closes the gate and then files
+    again, from its own thread, each forced request no thread settled."""
+    import logging
+
+    from claude_task_runner.supervisor import daemon as daemon_mod
+
+    monkeypatch.setattr(daemon_mod, "WORKER_START_WAIT_S", 0.1)
+    refiled: list[str] = []
+    gate = SpawnGate()
+    gate.claim("t1", lambda: refiled.append("t1"))
+
+    with caplog.at_level(logging.INFO, logger="claude_task_runner.supervisor.daemon"):
+        daemon_mod._wait_for_worker_starts(gate)
+
+    assert refiled == ["t1"]
+    assert [
+        r.getMessage() for r in caplog.records if r.name == "claude_task_runner.supervisor.daemon"
+    ] == [
+        "supervisor exiting: 1 forced request(s) whose dispatch had not started are on file "
+        "again for the next supervisor: ['t1']"
+    ]

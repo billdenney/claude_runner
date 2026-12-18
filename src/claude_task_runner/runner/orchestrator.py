@@ -2397,9 +2397,9 @@ def _dispatch_one_safely(
     on_start_refused: Callable[[], None] | None = None,
     on_stopped: Callable[[], None] | None = None,
 ) -> None:
-    """Thread entrypoint: :func:`_dispatch_one`, then drop the task's claim on
-    ``spawn_gate``, if a forced request took one (:meth:`SpawnGate.claim`) and its
-    dispatch did not enter the gate. ``on_stopped`` files a forced request again when
+    """Thread entrypoint: :func:`_dispatch_one`, then, for a forced dispatch (one
+    with ``on_stopped``), drop its request's claim on ``spawn_gate``
+    (:meth:`SpawnGate.claim`) if its dispatch did not enter the gate. ``on_stopped`` files a forced request again when
     the stop refused its dispatch, before the claim goes, so the stopping
     supervisor waits for it."""
     try:
@@ -2421,7 +2421,9 @@ def _dispatch_one_safely(
             on_stopped=on_stopped,
         )
     finally:
-        if spawn_gate is not None:
+        # Only a forced dispatch (the one that passes on_stopped) took a claim over;
+        # another thread for the task must not drop it.
+        if spawn_gate is not None and on_stopped is not None:
             spawn_gate.release_claim(task.id)
 
 
@@ -2648,9 +2650,8 @@ def _dispatch_one(
         # A forced dispatch's request, consumed when this thread was spawned, is
         # filed again.
         logger.warning("%s", exc)
-        stopped = isinstance(exc.__cause__, StopRequested) or (
-            spawn_gate is not None and spawn_gate.stopping()
-        )
+        # A refusal for a changed state is counted even during a stop.
+        stopped = isinstance(exc.__cause__, StopRequested)
         callback = on_stopped if stopped else on_start_refused
         if callback is not None:
             callback()

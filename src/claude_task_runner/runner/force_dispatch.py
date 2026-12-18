@@ -669,7 +669,14 @@ def tick_consume(
             except StopRequested:
                 logger.info("force-dispatch: the supervisor is stopping; leaving the requests")
                 break
-        consume_request(queue_dir, task.id)
+        try:
+            consume_request(queue_dir, task.id)
+        except BaseException:
+            # The request is still on file: nothing to file again, and no thread to
+            # settle the claim.
+            if spawn_gate is not None:
+                spawn_gate.release_claim(task.id)
+            raise
         try:
             _spawn_dispatch_thread(
                 task=task,

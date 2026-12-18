@@ -65,6 +65,9 @@ class SpawnGate:
         self._closed = False
         self._stopping = stopping
         self._claims: dict[str, Callable[[], None]] = {}
+        # Claims of threads parked at the closed gate: no thread will settle them,
+        # so close does not wait for them, and refile_claims files them again.
+        self._abandoned: dict[str, Callable[[], None]] = {}
 
     def stopping(self) -> bool:
         """Whether no new worker may start: the stop was asked for, or the gate closed."""
@@ -77,12 +80,19 @@ class SpawnGate:
         :class:`StopRequested` instead, and the caller writes and starts
         nothing. After :meth:`close`, a daemon thread waits here until the
         process exits, so it does not even report the refusal: the supervisor
-        lock may already be another supervisor's. A non-daemon thread
+        lock may already be another supervisor's; a forced request's claim it
+        holds is handed to :meth:`refile_claims` first. A non-daemon thread
         (``adopt_workers`` off) is refused: the interpreter joins it at exit,
         and would wait forever for one parked here.
         """
         with self._cond:
             if self._closed and threading.current_thread().daemon:
+                # Parked for good: a forced request's claim goes to
+                # refile_claims, so the stop does not wait for it.
+                refile = self._claims.pop(task_id, None)
+                if refile is not None:
+                    self._abandoned[task_id] = refile
+                    self._cond.notify_all()
                 while True:
                     self._cond.wait()
             if self.stopping():
@@ -116,8 +126,9 @@ class SpawnGate:
         thread, and return their task ids, sorted. For the stopping supervisor, after
         :meth:`close`: a daemon thread may not live to file its own."""
         with self._cond:
-            claims = sorted(self._claims.items())
+            claims = sorted({**self._claims, **self._abandoned}.items())
             self._claims.clear()
+            self._abandoned.clear()
         for _task_id, refile in claims:
             refile()
         return [task_id for task_id, _ in claims]
