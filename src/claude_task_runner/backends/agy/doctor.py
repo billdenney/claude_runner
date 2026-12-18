@@ -797,6 +797,11 @@ def check_agy_access(
       named user, a group either is in, or the owner entry for the directory's owner), so
       what one of them makes there the other can still write.
 
+    This shows the default ACLs and the directories are right, not the mode a tool asks for
+    when it makes a file: that mode still caps the new file's mask, so a file made with
+    ``0644`` (as ``agy``'s file tool does) gives the other user read access only, whatever
+    the default ACL says.
+
     A FAIL names each problem; a probe that could not be run is one, since then nothing was
     checked. What could not be looked at (no ACL support, a sidecar directory not made yet,
     no ``write_roots``) is a WARN, never a PASS.
