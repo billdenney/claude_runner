@@ -836,12 +836,15 @@ supervisor):
     be listed, it names the directory on the way that refused, with the ACL its owner can
     set, and a group you joined that the running supervisor does not have. With no
     `workspace_template` this part does not apply. As the user, it writes and removes a
-    file in the queue's sidecar directory, in one task directory under it, and in each
+    file in the queue's sidecar directory, in its newest task directory, and in each
     directory named in `[backends.agy].write_roots` (a real write, never `test -w`); a
     probe that cannot be run is a FAIL. It also checks that each of those directories,
-    and each task directory under the sidecar directory, has a default ACL giving the
-    user and you `rwx`, through a named user entry, a group either is in, or the owner
-    entry for the directory's owner. Name every directory the queue's tasks write reports
+    and each task directory under the sidecar directory, has a default ACL that lets each
+    of you read, write and enter what the other makes there. A file gets the default ACL
+    with its maker as owner and the maker's group (the directory's, when it is setgid), so
+    the owner entry never shares it: it takes a named user entry or a group entry, through
+    the mask, and your groups are those the running doctor has. Run as root, the doctor
+    judges no ACL and warns. Name every directory the queue's tasks write reports
     to in `write_roots`: left empty, the reports are not checked, and the
     check is a WARN. Then `account list` shows both pool accounts and their backend.
 

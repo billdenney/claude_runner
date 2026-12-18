@@ -117,8 +117,86 @@ def test_a_reports_directory_shared_only_by_its_mode_bits_is_a_fail(
     got = check_agy_access(_settings(queue_tree), queue_tree["queue"])
     assert got.status is CheckStatus.FAIL
     assert f"{TEST_USER} cannot create a file in {queue_tree['reports']}" in got.remediation
-    assert (
-        f"{queue_tree['reports']} has no default ACL giving {TEST_USER} and {ME} rwx"
-        in got.remediation
-    )
+    assert f"{queue_tree['reports']} has no default ACL; one is required" in got.remediation
     assert _probes(queue_tree) == []
+
+
+def _as_worker(script: str, *args: str) -> bool:
+    """Whether ``sh -c script`` as the test user exits 0."""
+    done = subprocess.run(
+        ["sudo", "-n", "-u", str(TEST_USER), "sh", "-c", script, "sh", *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return done.returncode == 0
+
+
+_MAKE = 'umask 022; : > "$1/f" && mkdir "$1/d"'
+_USE = 'printf x >> "$1/f" && cat "$1/f" >/dev/null && : > "$1/d/x" && ls "$1/d" >/dev/null'
+
+
+def _i_can_use(where: Path) -> bool:
+    try:
+        with open(where / "f", "a+") as handle:
+            handle.write("x")
+            handle.seek(0)
+            handle.read()
+        (where / "d" / "y").write_text("")
+        os.listdir(where / "d")
+    except OSError:
+        return False
+    return True
+
+
+@pytest.mark.parametrize(
+    ("acl", "setgid"),
+    [
+        pytest.param("d:u:{w}:rwx,d:u:{me}:rwx", False, id="named-users"),
+        pytest.param("d:u::rwx,d:u:{w}:rwx,d:g::---,d:m::rwx,d:o::---", False, id="owner-entry"),
+        pytest.param("d:u:{w}:rwx,d:u:{me}:rwx,d:m::rx", False, id="mask-rx"),
+        pytest.param("", True, id="setgid-no-default"),
+    ],
+)
+def test_the_check_says_what_the_kernel_does(
+    queue_tree: dict[str, Path], acl: str, setgid: bool
+) -> None:
+    """Each makes a file and a directory in a shared directory, the other tries to write
+    and list them, and what the kernel allowed is what the check said."""
+    shared = queue_tree["top"] / "shared"
+    shared.mkdir()
+    shared.chmod(0o2770 if setgid else 0o770)
+    _setfacl("-m", f"u:{TEST_USER}:rwx", str(shared))
+    if acl:
+        _setfacl("-m", acl.format(w=TEST_USER, me=ME), str(shared))
+    by_worker, by_me = shared / "w", shared / "m"
+    old = os.umask(0o022)
+    try:
+        by_me.mkdir()
+    finally:
+        os.umask(old)
+    assert _as_worker('umask 022; mkdir "$1"', str(by_worker))
+    try:
+        assert _as_worker(_MAKE, str(by_worker))
+        old = os.umask(0o022)
+        try:
+            (by_me / "f").write_text("")
+            (by_me / "d").mkdir()
+        finally:
+            os.umask(old)
+        # Each made its own directory in the shared one, and a file and a directory in
+        # that: all three get the shared directory's default ACL, as the check assumes.
+        kernel_me = _i_can_use(by_worker)
+        kernel_worker = _as_worker(_USE, str(by_me))
+        settings = _settings(queue_tree)
+        table = dict(settings.backends["agy"])
+        table["write_roots"] = [str(shared)]
+        settings = settings.model_copy(update={"backends": {"agy": table}})
+        got = check_agy_access(settings, queue_tree["queue"])
+        said_me = f"{shared}: by its default ACL, {ME} cannot" not in got.remediation
+        said_worker = f"{shared}: by its default ACL, {TEST_USER} cannot" not in got.remediation
+        if not acl:
+            said_me = said_worker = f"{shared} has no default ACL" not in got.remediation
+        assert (said_me, said_worker) == (kernel_me, kernel_worker), got.remediation
+    finally:
+        _as_worker('rm -rf -- "$1"', str(by_worker))

@@ -14,6 +14,7 @@ import struct
 import subprocess
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -559,53 +560,81 @@ def default_acl(path: str) -> dict[tuple[int, int], int]:
 def acl_permits(
     entries: dict[tuple[int, int], int],
     uid: int,
-    gids: set[int],
+    groups: set[int],
     owner_uid: int,
     owner_gid: int,
-) -> int:
-    """The permission bits a POSIX ACL gives the user ``uid`` in the groups ``gids``, as the
-    kernel checks them: the owner entry for the owner; else a named user entry, through the
-    mask; else the best of the group entries that match (the owning group and named groups),
-    through the mask, or nothing when some match and none suffices for a bit; else other.
-    ``owner_uid`` and ``owner_gid`` are the directory's, which the entries are read against."""
+    want: int,
+) -> bool:
+    """Whether a file with the ACL ``entries``, owned by ``owner_uid`` and the group
+    ``owner_gid``, gives the user ``uid`` in ``groups`` every bit of ``want``, as the kernel
+    decides (``posix_acl_permission``): the owner entry for the owner; else a named user
+    entry, through the mask; else the first group entry that matches (the owning group or a
+    named one) and holds all of ``want`` through the mask, and no access when some match
+    and none does; else other."""
     mask = entries.get((_ACL_MASK, -1), 0o7)
-    if uid == owner_uid and (_ACL_USER_OBJ, -1) in entries:
-        return entries[(_ACL_USER_OBJ, -1)]
+    if uid == owner_uid:
+        return entries.get((_ACL_USER_OBJ, -1), 0) & want == want
     if (_ACL_USER, uid) in entries:
-        return entries[(_ACL_USER, uid)] & mask
-    matched = [
-        perm
-        for (tag, ident), perm in entries.items()
-        if (tag == _ACL_GROUP_OBJ and owner_gid in gids) or (tag == _ACL_GROUP and ident in gids)
-    ]
+        return entries[(_ACL_USER, uid)] & mask & want == want
+    matched = False
+    for (tag, ident), perm in entries.items():
+        if (tag == _ACL_GROUP_OBJ and owner_gid in groups) or (
+            tag == _ACL_GROUP and ident in groups
+        ):
+            matched = True
+            if perm & mask & want == want:
+                return True
     if matched:
-        granted = 0
-        for perm in matched:
-            granted |= perm & mask
-        return granted
-    return entries.get((_ACL_OTHER, -1), 0)
+        return False
+    return entries.get((_ACL_OTHER, -1), 0) & want == want
 
 
-def _acl_lacks(path: str, sharers: dict[str, tuple[int, set[int]]]) -> list[str] | None:
-    """The names in ``sharers`` (name to uid and groups) the default ACL of ``path`` does
-    not give ``rwx`` (:func:`acl_permits`); ``None`` when that cannot be read."""
+@dataclass(frozen=True)
+class _Sharer:
+    """A user that makes files in a shared directory and uses the other's."""
+
+    name: str
+    uid: int
+    gid: int
+    """The group a file it makes gets, unless the directory is setgid."""
+    groups: frozenset[int]
+
+
+def _default_acl_problems(path: str, a: _Sharer, b: _Sharer) -> tuple[list[str], list[str]] | None:
+    """What the default ACL of ``path`` keeps each of ``a`` and ``b`` from doing with what
+    the other makes there, and the fixes; ``None`` when it cannot be read. A default ACL
+    becomes the ACL of a file made in ``path``: its owner is the file's maker and its owning
+    group the maker's group (the directory's, when the directory is setgid), so each
+    ordered pair is judged with :func:`acl_permits` on those, wanting ``rwx``."""
     try:
         entries = default_acl(path)
         st = os.stat(path)
     except (AclUnreadable, OSError):
         return None
     if not entries:
-        return list(sharers)
-    return [
-        name
-        for name, (uid, gids) in sharers.items()
-        if acl_permits(entries, uid, gids, st.st_uid, st.st_gid) & 0o7 != 0o7
-    ]
+        return (
+            [
+                f"{path} has no default ACL; one is required, since without it what {a.name} "
+                f"or {b.name} makes there gets its maker's umask, and setgid alone does not "
+                "give the other write access"
+            ],
+            [f"setfacl -d -m u:{a.name}:rwx,u:{b.name}:rwx {path}"],
+        )
+    problems: list[str] = []
+    fixes: list[str] = []
+    for maker, user in ((a, b), (b, a)):
+        gid = st.st_gid if st.st_mode & stat.S_ISGID else maker.gid
+        if not acl_permits(entries, user.uid, set(user.groups), maker.uid, gid, 0o7):
+            problems.append(
+                f"{path}: by its default ACL, {user.name} cannot read, write and enter what "
+                f"{maker.name} makes there"
+            )
+            fixes.append(f"setfacl -d -m u:{user.name}:rwx {path}")
+    return problems, fixes
 
 
-def _write_probe(user: str, directory: str, run: Runner | None) -> tuple[bool, str] | None:
-    """``None`` when ``user`` can create and remove a file in ``directory``; else whether
-    it was asked (``False`` when the probe could not be run or its answer read) and why not.
+def _write_probe(user: str, directory: str, run: Runner | None) -> str | None:
+    """Why ``user`` cannot create and remove a file in ``directory``; ``None`` when it can.
     A real write: ``test -w`` can say no for a directory an ACL lets the user write. When
     the probe's own call does not answer cleanly, the probe is removed again as the user,
     since the supervisor may not be able to see that directory at all."""
@@ -615,21 +644,21 @@ def _write_probe(user: str, directory: str, run: Runner | None) -> tuple[bool, s
         done = run_as_user(user, ["sh", "-c", _PROBE_SCRIPT, "sh", directory, name], run=run)
     except AsUserError as exc:
         why = f"the probe as {user} in {directory} could not run: {exc.__cause__ or exc}"
-        return False, _with_cleanup(user, probe, run, why)
+        return _with_cleanup(user, probe, run, why)
     answer = (done.stdout or "").strip()
     if done.returncode == 0 and answer == "yes":
         return None
     if done.returncode == 0 and answer == "no":
         why = (done.stderr or "").strip()[:200]
-        return True, f"{user} cannot create a file in {directory}" + (f": {why}" if why else "")
+        return f"{user} cannot create a file in {directory}" + (f": {why}" if why else "")
     if done.returncode == 0 and answer == "kept":
         why = f"{user} can create a file in {directory} but not remove it"
-        return True, _with_cleanup(user, probe, run, why)
+        return _with_cleanup(user, probe, run, why)
     why = (
         f"the probe as {user} in {directory} exited {done.returncode}: "
         f"{said(done.stdout, done.stderr)[:200] or '(no message)'}"
     )
-    return False, _with_cleanup(user, probe, run, why)
+    return _with_cleanup(user, probe, run, why)
 
 
 def _with_cleanup(user: str, probe: str, run: Runner | None, why: str) -> str:
@@ -671,11 +700,13 @@ def _refuser(path: Path) -> tuple[Path, int]:
     return path, os.R_OK | os.X_OK
 
 
-def _owner(path: Path) -> str:
+def _owner(path: Path) -> str | None:
+    """The name of the user that owns ``path``, its uid when it has no name, or ``None``
+    when ``path`` cannot be looked at."""
     try:
         uid = path.stat().st_uid
     except OSError:
-        return "?"
+        return None
     try:
         return pwd.getpwuid(uid).pw_name
     except KeyError:
@@ -707,18 +738,23 @@ def _group_note(path: Path, need: int) -> str:
     return ""
 
 
-def _cannot_list(path: Path, me: str, *, holds_workspaces: bool) -> tuple[str, str] | None:
-    """Why this process cannot list ``path``, and the ACL that would let it, or ``None``.
-    The fix is for the directory that refused, set by its owner: ``x`` on a directory on
-    the way, ``rx`` on ``path`` (and its default, for the directory of the workspaces)."""
+def _cannot_list(path: Path, me: str, *, holds_workspaces: bool) -> tuple[str, str | None] | None:
+    """Why this process cannot list ``path``, and the ACL that would let it (``None`` when
+    there is none to give), or ``None`` when it can. The fix is for the directory that
+    refused, set by its owner: ``x`` on a directory on the way, ``rx`` on ``path`` (and its
+    default, for the directory of the workspaces)."""
     try:
         with os.scandir(path) as entries:
             next(entries, None)
         return None
+    except FileNotFoundError:
+        return f"{path}: it does not exist", None
     except OSError as exc:
         reason = exc.strerror or str(exc)
     where, need = _refuser(path)
     owner = _owner(where)
+    if owner is None:
+        return f"{path}: {reason}", None
     sudo = "sudo" if owner == "root" else f"sudo -u {owner}"
     if where != path:
         line = f"{path}: {reason} at {where}{_group_note(where, need)}"
@@ -727,15 +763,18 @@ def _cannot_list(path: Path, me: str, *, holds_workspaces: bool) -> tuple[str, s
     return f"{path}: {reason}{_group_note(path, need)}", f"{sudo} setfacl {acl} {path}"
 
 
-def _supervisor_lists(directory: Path, me: str) -> list[tuple[str, str]]:
+def _supervisor_lists(directory: Path, me: str) -> list[tuple[str, str | None]]:
     """What the supervisor cannot list, with the fix for each: ``directory`` and each
     directory in it (each a workspace), by a real listing, as the dispatch does before it
     starts a worker."""
     refused = _cannot_list(directory, me, holds_workspaces=True)
     if refused is not None:
         return [refused]
-    with os.scandir(directory) as entries:
-        inside = sorted(Path(e.path) for e in entries if e.is_dir(follow_symlinks=False))
+    try:
+        with os.scandir(directory) as entries:
+            inside = sorted(Path(e.path) for e in entries if e.is_dir(follow_symlinks=False))
+    except OSError as exc:
+        return [(f"{directory}: {exc.strerror or exc}", None)]
     return [r for p in inside if (r := _cannot_list(p, me, holds_workspaces=False)) is not None]
 
 
@@ -793,7 +832,8 @@ def check_agy_access(
             refused = _supervisor_lists(parent, me)
             for line, fix in refused:
                 problems.append(f"the supervisor cannot list {line}")
-                fixes.append(fix)
+                if fix is not None:
+                    fixes.append(fix)
             if not refused:
                 passed.append(f"the supervisor lists the workspaces in {parent}")
 
@@ -825,7 +865,13 @@ def check_agy_access(
             "was checked"
         )
 
-    my_groups = {*os.getgroups(), os.getegid()}
+    as_root = os.getuid() == 0
+    if as_root:
+        unchecked.append(
+            "the doctor runs as root, which ACLs do not bind, so no default ACL was judged; "
+            "run it as the supervisor's user"
+        )
+    operator = _Sharer(me, os.getuid(), os.getegid(), frozenset({*os.getgroups(), os.getegid()}))
     for user in users:
         broken = _canary(user, run)
         if broken is not None:
@@ -836,42 +882,57 @@ def check_agy_access(
         except KeyError:
             problems.append(f"{user} is not a user on this host")
             continue
-        sharers = {
-            user: (login.pw_uid, set(os.getgrouplist(user, login.pw_gid))),
-            me: (os.getuid(), my_groups),
-        }
+        worker = _Sharer(
+            user, login.pw_uid, login.pw_gid, frozenset(os.getgrouplist(user, login.pw_gid))
+        )
         written = 0
         for what, root in roots:
-            dirs = [root]
+            targets = [root]
+            tasks: list[str] = []
             if what == "the sidecar directory":
                 try:
                     with os.scandir(root) as entries:
-                        dirs += sorted(e.path for e in entries if e.is_dir(follow_symlinks=False))
+                        found = [
+                            (e.stat(follow_symlinks=False).st_mtime, e.path)
+                            for e in entries
+                            if e.is_dir(follow_symlinks=False)
+                        ]
                 except OSError as exc:
                     unchecked.append(f"the task directories in {root}: {exc.strerror or exc}")
-            # The sidecar directory and one task directory in it: the worker writes its
-            # requests in its task's directory.
-            for target in dirs[:2]:
+                else:
+                    tasks = sorted(path for _, path in found)
+                    if found:
+                        # The worker writes its requests in its own task's directory; the
+                        # newest is the one most like a new task's.
+                        targets.append(max(found)[1])
+                    else:
+                        unchecked.append(
+                            f"{root} has no task directory yet, so none was written as {user}"
+                        )
+            for target in targets:
                 failed = _write_probe(user, target, run)
                 if failed is None:
                     written += 1
                 else:
-                    problems.append(f"{failed[1]} ({what})")
-            for path in dirs:
-                lacks = _acl_lacks(path, sharers)
-                if lacks is None:
+                    problems.append(f"{failed} ({what})")
+            if as_root:
+                continue
+            for path in [root, *tasks]:
+                judged = _default_acl_problems(path, worker, operator)
+                if judged is None:
                     unchecked.append(f"the default ACL of {path} could not be read")
-                elif lacks:
-                    problems.append(
-                        f"{path} has no default ACL giving {' and '.join(lacks)} rwx, so what "
-                        "one of them makes there the other cannot write"
-                    )
-                    grants = ",".join(f"u:{name}:rwx" for name in lacks)
-                    fixes.append(f"setfacl -d -m {grants} {path}")
+                else:
+                    problems += judged[0]
+                    fixes += judged[1]
         if written:
             passed.append(
-                f"{user} wrote {written} shared director{'y' if written == 1 else 'ies'}, each "
-                "with a default ACL for it and the operator"
+                f"{user} wrote {written} shared director{'y' if written == 1 else 'ies'}"
+                + (
+                    ""
+                    if as_root
+                    else ", each with a default ACL that lets it and the operator use what the "
+                    "other makes there (the operator's groups are this process's own)"
+                )
             )
 
     problems = list(dict.fromkeys(problems))

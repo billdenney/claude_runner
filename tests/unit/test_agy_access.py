@@ -23,6 +23,7 @@ from claude_task_runner.backends.agy.doctor import (
     PROBE_PREFIX,
     AclUnreadable,
     _write_probe,
+    acl_permits,
     agy_checks,
     check_agy_access,
     default_acl,
@@ -163,7 +164,8 @@ class TestShared:
         assert got.status is CheckStatus.PASS, got.remediation
         assert got.detail == (
             f"the supervisor lists the workspaces in {world['work']}; agyuser wrote 3 shared "
-            "directories, each with a default ACL for it and the operator"
+            "directories, each with a default ACL that lets it and the operator use what the "
+            "other makes there (the operator's groups are this process's own)"
         )
         probes = [c[-2] for c in run.commands if c[4:6] == ["sh", "-c"]]
         assert probes == [str(world["sidecar"]), str(world["task"]), str(world["reports"])]
@@ -285,6 +287,34 @@ class TestTheSupervisorsSide:
         assert f"sudo -u {ME} setfacl -m u:{ME}:x {world['work']}" in got.remediation
         assert f"setfacl -m u:{ME}:rx -m d:u:{ME}:rx" not in got.remediation
 
+    def test_a_workspace_directory_that_is_not_there_is_named_with_no_acl_to_set(
+        self, world: dict[str, Path]
+    ) -> None:
+        missing = world["work"] / "nowhere"
+        got = _check(world, workspace_template=str(missing / "{task_id}"))
+        assert got.status is CheckStatus.FAIL
+        assert f"the supervisor cannot list {missing}: it does not exist" in got.remediation
+        assert "setfacl -m u:" not in got.remediation
+        assert "sudo -u ?" not in got.remediation
+
+    def test_a_listing_that_fails_the_second_time_is_reported_not_raised(
+        self, world: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        real = os.scandir
+        calls: list[str] = []
+
+        def flaky(path: Any = ".") -> Any:
+            if str(path) == str(world["work"]):
+                calls.append(str(path))
+                if len(calls) == 2:
+                    raise PermissionError(13, "Permission denied")
+            return real(path)
+
+        monkeypatch.setattr(os, "scandir", flaky)
+        got = _check(world)
+        assert got.status is CheckStatus.FAIL
+        assert f"the supervisor cannot list {world['work']}: Permission denied" in got.remediation
+
     def test_no_workspace_template_does_not_apply_and_still_passes(
         self, world: dict[str, Path]
     ) -> None:
@@ -356,8 +386,7 @@ class TestTheWorkersWrites:
         there = world["reports"] / f"{PROBE_PREFIX}fixed"
         there.write_text("not the doctor's")
         failed = _write_probe("agyuser", str(world["reports"]), _AsWorker())
-        assert failed is not None and failed[0] is True
-        assert "cannot create a file" in failed[1]
+        assert failed is not None and "cannot create a file" in failed
         assert there.read_text() == "not the doctor's"
 
     def test_a_task_directory_it_cannot_write_is_a_fail(self, world: dict[str, Path]) -> None:
@@ -387,6 +416,25 @@ class TestTheWorkersWrites:
         assert "agyuser: sudo -n -u agyuser true exited 1" in got.remediation
         assert "nothing was written as it" in got.remediation
 
+    def test_the_newest_task_directory_is_the_one_written(self, world: dict[str, Path]) -> None:
+        older = world["sidecar"] / "a-older"
+        older.mkdir()
+        _share(older)
+        os.utime(older, (1, 1))
+        run = _AsWorker()
+        _check(world, run)
+        probes = [c[-2] for c in run.commands if c[4:6] == ["sh", "-c"]]
+        assert probes == [str(world["sidecar"]), str(world["task"]), str(world["reports"])]
+
+    def test_no_task_directory_is_not_claimed_as_written(self, world: dict[str, Path]) -> None:
+        world["task"].rmdir()
+        got = _check(world)
+        assert got.status is CheckStatus.WARN
+        assert (
+            f"not checked: {world['sidecar']} has no task directory yet, so none was written "
+            "as agyuser" in got.remediation
+        )
+
     def test_no_sidecar_directory_yet_is_a_warning(self, world: dict[str, Path]) -> None:
         shutil.rmtree(world["sidecar"])
         got = _check(world)
@@ -395,104 +443,137 @@ class TestTheWorkersWrites:
 
 
 class TestTheDefaultAcls:
-    def test_a_task_directory_without_them_is_a_fail_with_the_fix(
-        self, world: dict[str, Path]
-    ) -> None:
-        _setfacl("-k", str(world["task"]))
+    """A default ACL is the ACL of a file made later: its owner is the file's maker and its
+    owning group the maker's (the directory's when it is setgid), never the directory's
+    owner. Each of the two must be able to use what the other makes."""
+
+    def _only(self, world: dict[str, Path], entries: str, *, setgid: bool = False) -> None:
+        for path in (world["sidecar"], world["task"], world["reports"]):
+            _setfacl("-b", str(path))
+            _setfacl("-m", entries, str(path))
+            if setgid:
+                path.chmod(path.stat().st_mode | 0o2000)
+
+    def test_none_at_all_says_one_is_required(self, world: dict[str, Path]) -> None:
+        _setfacl("-b", str(world["task"]))
         got = _check(world)
         assert got.status is CheckStatus.FAIL
-        assert f"{world['task']} has no default ACL giving agyuser and {ME} rwx" in got.remediation
+        assert f"{world['task']} has no default ACL; one is required" in got.remediation
         assert f"setfacl -d -m u:agyuser:rwx,u:{ME}:rwx {world['task']}" in got.remediation
 
-    def test_one_without_the_operator_names_only_the_operator(self, world: dict[str, Path]) -> None:
-        _setfacl("-x", f"d:u:{os.getuid()}", str(world["reports"]))
-        _setfacl("-m", "d:u::rx,d:g::rx,d:o::rx", str(world["reports"]))
+    def test_the_owner_entry_does_not_share_what_the_other_makes(
+        self, world: dict[str, Path]
+    ) -> None:
+        """The operator owns the directory and the default owner entry is rwx, but a file
+        the worker makes is the worker's: the operator would be denied it."""
+        self._only(world, f"d:u::rwx,d:u:{WORKER_UID}:rwx,d:g::---,d:m::rwx,d:o::---")
         got = _check(world)
         assert got.status is CheckStatus.FAIL
-        assert f"{world['reports']} has no default ACL giving {ME} rwx" in got.remediation
+        assert (
+            f"{world['reports']}: by its default ACL, {ME} cannot read, write and enter what "
+            "agyuser makes there" in got.remediation
+        )
+        assert "agyuser cannot read" not in got.remediation
         assert f"setfacl -d -m u:{ME}:rwx {world['reports']}" in got.remediation
 
-    def test_a_mask_that_takes_write_away_is_a_fail(self, world: dict[str, Path]) -> None:
+    def test_a_mask_that_takes_write_away_is_a_fail_both_ways(self, world: dict[str, Path]) -> None:
         _share(world["sidecar"], mask="rx")
         got = _check(world)
         assert got.status is CheckStatus.FAIL
-        # The operator owns the directory, and the owner entry is not masked.
-        assert f"{world['sidecar']} has no default ACL giving agyuser rwx" in got.remediation
+        assert f"{ME} cannot read, write and enter what agyuser makes" in got.remediation
+        assert f"agyuser cannot read, write and enter what {ME} makes" in got.remediation
 
-    @pytest.mark.parametrize(
-        ("entries", "operator_owns_it", "worker_in_owning_group"),
-        [
-            pytest.param(f"d:u::rwx,d:g:{WORKER_UID}:rwx", True, False, id="worker-named-group"),
-            pytest.param("d:u::rwx,d:g::rwx", True, True, id="worker-owning-group"),
-            pytest.param(
-                f"d:u::rx,d:u:{WORKER_UID}:rwx,d:g::rwx", False, False, id="me-owning-group"
-            ),
-            pytest.param(
-                f"d:u::rx,d:u:{WORKER_UID}:rwx,d:g:{os.getgid()}:rwx",
-                False,
-                False,
-                id="me-named-group",
-            ),
-            pytest.param(f"d:u::rwx,d:u:{WORKER_UID}:rwx", True, False, id="me-owner-entry"),
-        ],
-    )
-    def test_a_group_or_the_owner_entry_shares_it_too(
-        self,
-        world: dict[str, Path],
-        monkeypatch: pytest.MonkeyPatch,
-        entries: str,
-        operator_owns_it: bool,
-        worker_in_owning_group: bool,
-    ) -> None:
-        """The named entries of the runbook are not the only way: the kernel's own rules
-        decide (the owner entry for the directory's owner, else a named user, else any group
-        either is in), each through the mask but the owner's."""
-        for path in (world["sidecar"], world["task"], world["reports"]):
-            _setfacl("-k", str(path))
-            _setfacl("-m", f"d:g::rx,d:o::---,{entries},d:m::rwx", str(path))
-        if not operator_owns_it:
-            real_uid, real_gid, real = os.getuid(), os.getgid(), pwd.getpwuid
-            monkeypatch.setattr(os, "getuid", lambda: 99999)
-            monkeypatch.setattr(
-                pwd,
-                "getpwuid",
-                lambda uid: (
-                    pwd.struct_passwd((ME, "x", 99999, real_gid, "", "/", "/bin/sh"))
-                    if uid == 99999
-                    else real(uid)
-                ),
-            )
-            monkeypatch.setattr(os, "getgroups", lambda: [real_gid])
-            assert real_uid != 99999
-        if worker_in_owning_group:
-            gid = world["reports"].stat().st_gid
-            monkeypatch.setattr(os, "getgrouplist", lambda name, base: [base, gid])
+    def test_named_groups_share_it(self, world: dict[str, Path]) -> None:
+        self._only(
+            world,
+            f"d:u::rwx,d:g::---,d:g:{WORKER_UID}:rwx,d:g:{os.getgid()}:rwx,d:m::rwx,d:o::---",
+        )
         got = _check(world)
         assert got.status is CheckStatus.PASS, got.remediation
 
-    def test_the_owner_entry_decides_for_the_owner_whatever_the_groups_give(
-        self, world: dict[str, Path]
+    def test_the_owning_group_of_a_setgid_directory_shares_it(
+        self, world: dict[str, Path], monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        _setfacl("-k", str(world["reports"]))
-        _setfacl(
-            "-m",
-            f"d:u::rx,d:u:{WORKER_UID}:rwx,d:g::rwx,d:g:{os.getgid()}:rwx,d:o::rwx,d:m::rwx",
-            str(world["reports"]),
-        )
+        gid = world["reports"].stat().st_gid
+        monkeypatch.setattr(os, "getgrouplist", lambda name, base: [base, gid])
+        self._only(world, "d:u::rwx,d:g::rwx,d:m::rwx,d:o::---", setgid=True)
         got = _check(world)
-        assert got.status is CheckStatus.FAIL
-        assert f"{world['reports']} has no default ACL giving {ME} rwx" in got.remediation
+        assert got.status is CheckStatus.PASS, got.remediation
 
-    def test_a_group_entry_the_mask_cuts_does_not_share_it(self, world: dict[str, Path]) -> None:
-        _setfacl("-k", str(world["reports"]))
-        _setfacl(
-            "-m",
-            f"d:u::rwx,d:g::rx,d:o::---,d:g:{WORKER_UID}:rwx,d:m::rx",
-            str(world["reports"]),
+    def test_without_setgid_the_owning_group_is_the_maker_s(
+        self, world: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The worker is in the directory's group, but without setgid what the operator
+        makes gets the operator's group, which the worker is in, and what the worker makes
+        gets the worker's, which the operator is not in."""
+        gid = world["reports"].stat().st_gid
+        monkeypatch.setattr(os, "getgrouplist", lambda name, base: [base, gid])
+        self._only(world, "d:u::rwx,d:g::rwx,d:m::rwx,d:o::---")
+        got = _check(world)
+        assert got.status is CheckStatus.FAIL
+        assert f"{ME} cannot read, write and enter what agyuser makes" in got.remediation
+        assert f"agyuser cannot read, write and enter what {ME} makes" not in got.remediation
+
+    def test_groups_are_not_added_together(
+        self, world: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The worker is in two groups, one giving r-x and the other -w-: no one entry
+        holds rwx, so the kernel grants none of it."""
+        gid = world["reports"].stat().st_gid
+        monkeypatch.setattr(os, "getgrouplist", lambda name, base: [base, gid, 4242])
+        self._only(
+            world,
+            f"d:u::rwx,d:u:{os.getuid()}:rwx,d:g::rx,d:g:4242:w,d:m::rwx,d:o::---",
+            setgid=True,
         )
         got = _check(world)
         assert got.status is CheckStatus.FAIL
-        assert f"{world['reports']} has no default ACL giving agyuser rwx" in got.remediation
+        assert f"agyuser cannot read, write and enter what {ME} makes" in got.remediation
+
+    def test_root_is_not_bound_by_them_so_none_is_judged(
+        self, world: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._only(world, "d:u::rwx,d:g::---,d:o::---")
+        real = pwd.getpwuid
+        monkeypatch.setattr(os, "getuid", lambda: 0)
+        monkeypatch.setattr(
+            pwd,
+            "getpwuid",
+            lambda uid: (
+                pwd.struct_passwd(("root", "x", 0, 0, "", "/root", "/bin/sh"))
+                if uid == 0
+                else real(uid)
+            ),
+        )
+        got = _check(world)
+        assert got.status is CheckStatus.WARN
+        assert "not checked: the doctor runs as root, which ACLs do not bind" in got.remediation
+
+
+class TestAclPermits:
+    """:func:`acl_permits` on hand-made entries, against the kernel's order of checks."""
+
+    USER_OBJ, USER, GROUP_OBJ, GROUP, MASK, OTHER = 0x01, 0x02, 0x04, 0x08, 0x10, 0x20
+
+    def test_the_owner_gets_the_owner_entry_unmasked(self) -> None:
+        e = {(self.USER_OBJ, -1): 7, (self.MASK, -1): 0}
+        assert acl_permits(e, 5, set(), 5, 9, 7) is True
+
+    def test_a_named_user_goes_through_the_mask(self) -> None:
+        e = {(self.USER_OBJ, -1): 7, (self.USER, 6): 7, (self.MASK, -1): 5}
+        assert acl_permits(e, 6, set(), 5, 9, 7) is False
+        assert acl_permits(e, 6, set(), 5, 9, 5) is True
+
+    def test_one_group_entry_must_hold_every_bit(self) -> None:
+        e = {(self.GROUP_OBJ, -1): 5, (self.GROUP, 42): 2, (self.MASK, -1): 7}
+        assert acl_permits(e, 6, {9, 42}, 5, 9, 7) is False
+        assert acl_permits(e, 6, {9, 42}, 5, 9, 5) is True
+        assert acl_permits(e, 6, {9, 42}, 5, 9, 2) is True
+
+    def test_a_matching_group_that_falls_short_shuts_out_other(self) -> None:
+        e = {(self.GROUP, 42): 1, (self.OTHER, -1): 7, (self.MASK, -1): 7}
+        assert acl_permits(e, 6, {42}, 5, 9, 7) is False
+        assert acl_permits(e, 6, set(), 5, 9, 7) is True
 
     def test_an_acl_that_cannot_be_read_is_not_a_pass(
         self, world: dict[str, Path], monkeypatch: pytest.MonkeyPatch
