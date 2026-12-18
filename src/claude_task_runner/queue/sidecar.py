@@ -29,9 +29,7 @@ unambiguously inside Claude Code.
 from __future__ import annotations
 
 import json
-import os
 import re
-import tempfile
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -49,6 +47,7 @@ from claude_task_runner.queue.store import (
     QueueSchemaError,
     queue_runtime_dir,
     runtime_path,
+    write_json_atomic,
 )
 
 _REQUEST_RE = re.compile(r"^request-(\d+)\.json$")
@@ -70,25 +69,6 @@ def response_path(queue_dir: Path, task_id: str, sequence: int) -> Path:
     return sidecar_dir_for(queue_dir, task_id) / f"response-{sequence:03d}.json"
 
 
-def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
-    parent = path.parent
-    if not parent.exists():
-        raise QueueIOError(f"parent dir does not exist: {parent}")
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        dir=parent,
-        delete=False,
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-    ) as tmp:
-        json.dump(payload, tmp, indent=2, sort_keys=False, default=str)
-        tmp.flush()
-        os.fsync(tmp.fileno())
-        tmp_path = Path(tmp.name)
-    os.replace(tmp_path, path)
-
-
 def write_response(queue_dir: Path, response: SidecarResponse) -> Path:
     """Write a SidecarResponse JSON. Returns the resulting file path."""
     if response.schema_version != CURRENT_SCHEMA_VERSION:
@@ -97,7 +77,7 @@ def write_response(queue_dir: Path, response: SidecarResponse) -> Path:
             f"{response.schema_version}, current is {CURRENT_SCHEMA_VERSION}"
         )
     path = response_path(queue_dir, response.task_id, response.sequence)
-    _write_json_atomic(path, response.model_dump(mode="json"))
+    write_json_atomic(path, response.model_dump(mode="json"))
     return path
 
 

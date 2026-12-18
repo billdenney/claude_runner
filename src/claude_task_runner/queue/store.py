@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import json
 import logging
 import os
 import tempfile
@@ -442,6 +443,40 @@ def write_state_atomic(state: TaskState, path: Path) -> None:
         os.fsync(tmp.fileno())
         tmp_path = Path(tmp.name)
     os.replace(tmp_path, path)
+
+
+def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    """Write ``payload`` as JSON via tempfile + ``os.replace``, as
+    :func:`write_state_atomic` writes YAML, then fsync the directory so the rename
+    survives a crash. ``path``'s parent must exist."""
+    parent = path.parent
+    if not parent.exists():
+        raise QueueIOError(f"parent dir does not exist: {parent}")
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=parent,
+            delete=False,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            json.dump(payload, tmp, indent=2, sort_keys=False, default=str)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        # A write that fails leaves no temp file behind in the directory.
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+    dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
 
 
 def write_task_atomic(task: Task, path: Path) -> None:

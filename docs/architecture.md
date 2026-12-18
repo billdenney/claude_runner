@@ -254,6 +254,10 @@ all 100% test coverage in `tests/unit/test_curve.py`,
     │                               #   start (`.adopted` records that)
     ├── force_dispatch/<id>.req     # `queue force-dispatch` requests, consumed
     │                               #   on the next supervisor tick
+    ├── leases/<id>.json            # the lease of a task an agent runs
+    │                               #   (ADR-0048): agent, token, phase,
+    │                               #   restarts; written under the task's
+    │                               #   state lock, reloaded at startup
     ├── logs/<id>/                  # per-attempt worker output (ADR-0025):
     │   ├── attempt-<N>.stream.jsonl  #   parsed stdout NDJSON stream (re-read
     │   │                             #   on adoption to rebuild StreamSummary,

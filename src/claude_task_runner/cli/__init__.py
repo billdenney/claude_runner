@@ -8,6 +8,7 @@ import typer
 
 from claude_task_runner.cli import (
     account_cmd,
+    agent_key_cmd,
     doctor_cmd,
     install_cmd,
     install_skills_cmd,
@@ -108,6 +109,11 @@ app.add_typer(
     doctor_cmd.app,
     name="doctor",
     short_help="Self-diagnostic battery (pass/warn/fail per check).",
+)
+app.add_typer(
+    agent_key_cmd.app,
+    name="agent-key",
+    help="Make the keys agents authenticate to the supervisor with.",
 )
 app.add_typer(
     worktree_cmd.app,

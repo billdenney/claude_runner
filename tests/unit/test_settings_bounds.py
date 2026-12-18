@@ -103,6 +103,15 @@ BOUNDED_BY_ANOTHER_SETTING = {
         "most ten years, so an interval over five years is rejected by that rule "
         "(REAPER_THRESHOLD_FLOORS), not by its own bound."
     ),
+    ("claude_runner.toml", "agent_api.kill_margin_s"): (
+        "[agent_api].kill_margin_s must be less than lease_ttl_s (ADR-0048: a worker "
+        "stops that long before its lease expires), so it is bounded by the TTL, not by "
+        "its own ceiling. One more than the ceiling still fails on the field's own bound."
+    ),
+    ("claude_runner.toml", "agent_api.renew_interval_s"): (
+        "[agent_api].renew_interval_s must be less than lease_ttl_s - kill_margin_s, or "
+        "a worker would be stopped between two renewals, so it is bounded by those."
+    ),
 }
 """Duration settings whose ceiling alone cannot load, and why."""
 

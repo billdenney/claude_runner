@@ -1209,6 +1209,117 @@ class DispatchSettings(_StrictModel):
     again."""
 
 
+AGENT_KEY_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
+"""An agent key's SHA-256, as ``claude-task-runner agent-key new`` prints it."""
+
+
+def _agent_serves(written: str, acct: AccountSettings) -> bool:
+    """Whether an ``[[agents]]`` entry's ``written`` account names ``acct``: its own name, or
+    the block name of a pooled account (``agy1`` for ``agy1.3p``)."""
+    return acct.name == written or (acct.pool is not None and acct.name == f"{written}.{acct.pool}")
+
+
+class AgentApiSettings(_StrictModel):
+    """``[agent_api]``: the HTTPS listener agents pull work from, and their leases (ADR-0048).
+
+    Off by default. With it off no ``[[agents]]`` entry may be listed, and every account
+    is dispatched by the supervisor itself, as before.
+    """
+
+    enabled: bool = False
+    """Serve the lease API. ``[[agents]]`` entries need it on."""
+
+    listen: str = "127.0.0.1"
+    """The address the listener binds. The loopback address serves an agent on the
+    supervisor's own host; another host's agent needs an address it can reach."""
+
+    port: int = Field(default=8443, ge=1, le=65535)
+    """The TCP port of the listener."""
+
+    cert_file: str = ""
+    """The PEM certificate the listener serves, which may be self-signed. Agents pin it
+    by the SHA-256 of its DER form. Required when ``enabled``."""
+
+    key_file: str = ""
+    """The PEM private key of ``cert_file``, readable by the supervisor's user only.
+    Required when ``enabled``."""
+
+    lease_ttl_s: float = Field(default=900.0, gt=0, le=MAX_DURATION_S)
+    """How long a lease lives past the supervisor's receipt of its last renewal."""
+
+    renew_interval_s: float = Field(default=30.0, gt=0, le=MAX_DURATION_S)
+    """How often an agent renews its leases. Sent to the agent on ``hello``."""
+
+    kill_margin_s: float = Field(default=60.0, gt=0, le=MAX_DURATION_S)
+    """How long before the supervisor's expiry an agent stops a worker whose renewals
+    are not acknowledged: the agent's deadline is ``lease_ttl_s - kill_margin_s`` after
+    the last renewal acknowledged. Sent to the agent on ``hello``."""
+
+    regrant_grace_s: float = Field(default=60.0, ge=0, le=MAX_DURATION_S)
+    """How long after a lease expires before its task may be granted again."""
+
+    max_restarts: int = Field(default=3, ge=0)
+    """How many times one attempt may be restarted on its lease (ADR-0048 section 7)."""
+
+    lease_poll_s: float = Field(default=30.0, gt=0, le=MAX_DURATION_S)
+    """How long a ``lease`` request waits for a grant before it answers with none."""
+
+    offer_timeout_s: float = Field(default=120.0, gt=0, le=MAX_DURATION_S)
+    """How long a task offered to an agent's account waits for the agent to take it.
+    An offer no agent takes in that time is withdrawn and the task deferred."""
+
+    @model_validator(mode="after")
+    def _validate_times(self) -> AgentApiSettings:
+        if self.kill_margin_s >= self.lease_ttl_s:
+            raise ValueError(
+                f"[agent_api] kill_margin_s ({self.kill_margin_s:g}) must be less than "
+                f"lease_ttl_s ({self.lease_ttl_s:g}): a worker is stopped kill_margin_s "
+                "before its lease expires"
+            )
+        if self.renew_interval_s >= self.lease_ttl_s - self.kill_margin_s:
+            raise ValueError(
+                f"[agent_api] renew_interval_s ({self.renew_interval_s:g}) must be less than "
+                f"lease_ttl_s - kill_margin_s ({self.lease_ttl_s - self.kill_margin_s:g}), "
+                "or a worker is stopped between two renewals"
+            )
+        if self.enabled and not (self.cert_file and self.key_file):
+            raise ValueError("[agent_api] enabled = true needs cert_file and key_file")
+        return self
+
+
+class AgentEntry(_StrictModel):
+    """One ``[[agents]]`` entry: an agent, its key's digest and the accounts it serves."""
+
+    name: str
+    """The agent's name, as its ``hello`` gives it. Same character rules as an account."""
+
+    key_sha256: list[str] = Field(min_length=1, max_length=2)
+    """The SHA-256 (hex) of the agent's key; two while a key is rotated. The supervisor
+    never holds the key itself."""
+
+    accounts: list[str] = Field(min_length=1)
+    """The accounts this agent serves. An account belongs to one agent only. A pooled
+    account's block name (``agy1``) stands for every pool of it (``agy1.3p``, ...)."""
+
+    @model_validator(mode="after")
+    def _validate_entry(self) -> AgentEntry:
+        if not ACCOUNT_NAME_RE.match(self.name):
+            raise ValueError(
+                f"agent name {self.name!r} must match {ACCOUNT_NAME_RE.pattern!r} "
+                "(alnum / underscore / hyphen / dot, max 64 chars, must not start "
+                "with hyphen or dot)"
+            )
+        for digest in self.key_sha256:
+            if not AGENT_KEY_DIGEST_RE.match(digest):
+                raise ValueError(
+                    f"agent {self.name!r}: key_sha256 entries are 64 lowercase hex digits, "
+                    "as `claude-task-runner agent-key new` prints them"
+                )
+        if len(set(self.key_sha256)) != len(self.key_sha256):
+            raise ValueError(f"agent {self.name!r}: key_sha256 lists one digest twice")
+        return self
+
+
 class Settings(_StrictModel):
     """Root settings model — the merged effective configuration."""
 
@@ -1257,6 +1368,10 @@ class Settings(_StrictModel):
     or more billing identities declare an explicit ``[[accounts]]``
     block per account; see :class:`AccountSettings`.
     """
+    agent_api: AgentApiSettings = Field(default_factory=AgentApiSettings)
+    """``[agent_api]``: the lease API agents pull work from (ADR-0048)."""
+    agents: list[AgentEntry] = Field(default_factory=list)
+    """``[[agents]]``: the agents that may connect, and the accounts each serves."""
 
     @model_validator(mode="before")
     @classmethod
@@ -1470,6 +1585,52 @@ class Settings(_StrictModel):
                 f"directory of {acct.linux_user!r}, where its login lives. "
                 "See docs/runbook.md, 'Adding an agy account'."
             )
+
+    @model_validator(mode="after")
+    def _validate_agents(self) -> Settings:
+        """Each ``[[agents]]`` account exists and belongs to one agent (ADR-0048 section 4).
+
+        Agents need the lease API on, and serve only a backend whose workers run as a
+        user of their own (``agy``); the ``claude`` accounts keep the supervisor's direct
+        spawn until they move to an agent too.
+        """
+        if self.agents and not self.agent_api.enabled:
+            raise ValueError("[[agents]] needs [agent_api] enabled = true")
+        names = [agent.name for agent in self.agents]
+        dupes = sorted({n for n in names if names.count(n) > 1})
+        if dupes:
+            raise ValueError(f"duplicate agent names: {dupes}")
+        owner: dict[str, str] = {}
+        for agent in self.agents:
+            for written in agent.accounts:
+                matched = [acct for acct in self.accounts if _agent_serves(written, acct)]
+                if not matched:
+                    raise ValueError(
+                        f"agent {agent.name!r} serves {written!r}, which is no account"
+                    )
+                for acct in matched:
+                    if acct.name in owner:
+                        raise ValueError(
+                            f"account {acct.name!r} is served by agents {owner[acct.name]!r} and "
+                            f"{agent.name!r}: an account belongs to one agent"
+                        )
+                    if acct.backend == "claude":
+                        raise ValueError(
+                            f"agent {agent.name!r} serves {acct.name!r}, a claude account: "
+                            "claude accounts are dispatched by the supervisor itself"
+                        )
+                    owner[acct.name] = agent.name
+        return self
+
+    def agent_of(self, account: str) -> AgentEntry | None:
+        """The ``[[agents]]`` entry that serves ``account``, or ``None``."""
+        acct = next((a for a in self.accounts if a.name == account), None)
+        if acct is None:
+            return None
+        for agent in self.agents:
+            if any(_agent_serves(written, acct) for written in agent.accounts):
+                return agent
+        return None
 
     @model_validator(mode="after")
     def _validate_tiers_and_data_rules(self) -> Settings:

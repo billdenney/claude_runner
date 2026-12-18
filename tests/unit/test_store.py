@@ -6,6 +6,7 @@ import codecs
 import errno
 import inspect
 import io
+import json
 import logging
 import os
 import re
@@ -1000,6 +1001,23 @@ def test_state_drops_the_retired_spawn_identity_keys(tmp_path: Path) -> None:
     text = path.read_text()
     assert "worker_boot_id" not in text
     assert "worker_start_ticks" not in text
+
+
+def test_write_json_atomic_writes_and_leaves_no_temp_file_when_it_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "lease.json"
+    store_mod.write_json_atomic(target, {"a": 1})
+    assert json.loads(target.read_text()) == {"a": 1}
+
+    def full(fd: int) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(store_mod.os, "fsync", full)
+    with pytest.raises(OSError, match="No space left"):
+        store_mod.write_json_atomic(target, {"a": 2})
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["lease.json"]
+    assert json.loads(target.read_text()) == {"a": 1}
 
 
 # ---------------------------------------------------------------------------
