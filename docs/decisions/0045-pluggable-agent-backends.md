@@ -905,7 +905,8 @@ mode a tool asks for.
 
 **Change.**
 
-- A backend member, `repair_after_run(task_id, queue_dir, linux_user, settings)`, is
+- A backend member, `repair_after_run(task_id, queue_dir, linux_user, settings,
+  started_at)`, is
   called from the one place every recorded worker run goes through (the dispatcher's
   `_after_run`): an owned worker, a run an agent made on a lease, a lease a restarted
   supervisor followed, a worker adopted after a restart, and one that finished in the gap,
@@ -914,13 +915,28 @@ mode a tool asks for.
   user, over each `[backends.agy].write_roots` directory and the task's sidecar
   directory: `chmod g+w` on each regular file the worker owns that lacks it, `chmod g+wx`
   on each such directory. Links are not followed and the operator's files are not
-  touched; the paths are arguments, never part of a shell line. Each `find` is bounded by
-  a 60 s timeout.
+  touched; the paths are arguments, never part of a shell line, and must be absolute
+  (the settings refuse a relative `write_roots` entry, so none can read as an option).
+  Each `find` touches only what changed status from a minute before the run's start
+  (`-newerct @<epoch>`), so it walks the tree but changes only what the run could have
+  made; the doctor's full scan is the catch-all. All the roots share one 60 s deadline;
+  a root it does not reach is a warning.
+- The repair runs in the thread that records the run, which for an adopted worker or
+  one recorded from its log is the supervisor's own. It is not moved off that thread:
+  its result is only logged, but a thread per run would need its own lifetime and
+  shutdown handling, and with the ctime floor the cost is a walk of the shared
+  directories, bounded at 60 s.
+- Group write reaches every member of a file's owning group where the file has no ACL
+  of its own. The owning group of each `write_roots` directory must therefore hold only
+  the operator and the worker, or the directory must not be setgid; `agy_access` warns
+  about a setgid one whose group holds anyone else, and fails a `write_roots` entry that
+  is a symbolic link, which the repair does not follow.
 - A failure (a `sudo` that refuses or times out, a `find` or `chmod` that fails, or any
   error in the backend) is logged as a WARNING and never changes the run's outcome.
 - `agy_access` warns about worker-owned files under those directories that the operator
   cannot write by the ACL or mode they have now, with a count, up to three names and the
-  `find` to run by hand.
+  `find` to run by hand (the same command the runner runs, without the time floor); it
+  looks at up to 20000 files per directory and says when it stopped.
 
 **Reversibility.** Returning `[]` from `repair_after_run` stops the repair; files it
 repaired keep group write, which the default ACL had meant them to have.

@@ -847,13 +847,21 @@ supervisor):
     judges no ACL and warns. `agy`'s file tool makes files `0644`, and the mode a tool
     asks for still caps a new file's ACL mask, so you could read what it writes but not
     write it; after every `agy` run the runner gives the worker's own files under
-    `write_roots` and the task's sidecar directory group write (and its directories
-    group write and search), as the worker. The check warns, with a count, a few names and
-    the command to run by hand, about worker files you still cannot write: ones made
-    before this, or by a run whose repair failed (the supervisor's log has a WARNING for
-    that). Name every directory the queue's tasks write reports
-    to in `write_roots`: left empty, the reports are not checked, and the
-    check is a WARN. Then `account list` shows both pool accounts and their backend.
+    `write_roots` and the task's sidecar directory that changed since the run began group
+    write (and its directories group write and search), as the worker, within 60 s for all
+    of them. The check warns, with a count, a few names and the command to run by hand,
+    about worker files you still cannot write: ones made before this, or by a run whose
+    repair failed or ran out of time (the supervisor's log has a WARNING for that); it
+    looks at up to 20000 files per directory and says when it stopped. Name every
+    directory the queue's tasks write reports to in `write_roots`, each as an absolute
+    path to the directory itself, not a symbolic link to it (the check fails a link): left
+    empty, the reports are not checked, and the check is a WARN.
+
+    Group write reaches every member of a file's owning group where the file has no ACL
+    of its own. So the owning group of each `write_roots` directory must hold only you
+    and the `agy` user, or the directory must not be setgid (then what the worker makes
+    there takes the worker's own group). The check warns about a setgid directory whose
+    group has anyone else in it. Then `account list` shows both pool accounts and their backend.
 
 **What a task needs, and why one is refused.** `account list` and the dispatch log say
 why an account was not used for a task:
