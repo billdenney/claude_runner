@@ -240,3 +240,33 @@ def test_a_stop_during_the_dispatch_s_preparation_starts_nothing_and_writes_noth
     assert not _stdout_log(queue_dir, task.id).parent.exists()
     assert gate.calls == [("enter", False, "failed", None, None)]
     assert gate.close(0.0) == []
+
+
+def test_a_raise_after_the_running_write_leaves_the_gate_and_puts_the_state_back(
+    queue_dir: Path, task: Task, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Between the running write and the worker's start, anything that raises
+    leaves the gate (so a stop does not wait its whole bound) and puts back the
+    state the dispatch was handed (so the task is not left running with no worker)."""
+
+    def failing(_paths: object) -> str:
+        raise RuntimeError("logging failed")
+
+    monkeypatch.setattr(dispatcher_mod, "_truncate_paths_for_log", failing)
+    started: list[object] = []
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: started.append(a))
+    before = TaskState(task_id=task.id, status="failed", attempts=2, stop_reason="orphaned")
+    write_state_atomic(before, state_path_for(queue_dir, task.id))
+    gate = _RecordingGate(queue_dir, task.id)
+
+    with pytest.raises(RuntimeError, match=r"^logging failed$"):
+        _dispatch(queue_dir, task, adopt=True, gate=gate, state=before)
+
+    assert started == []
+    assert load_state(state_path_for(queue_dir, task.id)) == before
+    assert gate.calls == [
+        ("enter", False, "failed", None, None),
+        # Put back before the gate is left, so a stop never sees it running.
+        ("leave", False, "failed", None, None),
+    ]
+    assert gate.close(0.0) == []

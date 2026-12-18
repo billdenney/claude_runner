@@ -2940,28 +2940,6 @@ def dispatch(
         ask=ask,
         workspace=prepared.workspace,
     )
-    # From here until the pid is on record, a stopping supervisor waits for
-    # this thread (runner.spawn_gate). Once the stop is asked for, the gate
-    # refuses instead, before anything is written: the task stays as the
-    # dispatch found it, and the next supervisor selects it afresh.
-    _enter_spawn_gate(spawn_gate, task.id)
-    if persist_state:
-        try:
-            _write_start_state(state, new_state, state_path_for(queue_dir, task.id))
-        except BaseException:
-            if spawn_gate is not None:
-                spawn_gate.leave(task.id)
-            raise
-
-    logger.info(
-        "[dispatch] task_id=%s model=%s effort=%s attempt=%d add_dirs=%s",
-        task.id,
-        ask.model,
-        ask.effort,
-        new_state.attempts,
-        _truncate_paths_for_log(resolved_add_dirs),
-    )
-
     # ADR-0025: file-backed output. When adoption is on (and we have a
     # state YAML to record the log path on), redirect the worker's
     # stdout/stderr to per-attempt files so the worker is independent of
@@ -2982,6 +2960,33 @@ def dispatch(
     # stay a uniform ``Popen[str]``.
     stdout_sink: IO[bytes] | int = subprocess.PIPE
     stderr_sink: IO[bytes] | int = subprocess.PIPE
+
+    # From here until the pid is on record, a stopping supervisor waits for
+    # this thread (runner.spawn_gate). Once the stop is asked for, the gate
+    # refuses instead, before anything is written: the task stays as the
+    # dispatch found it, and the next supervisor selects it afresh. Anything
+    # that raises before the worker's start below leaves the gate, and puts
+    # the state back when the running write was made.
+    _enter_spawn_gate(spawn_gate, task.id)
+    written = False
+    try:
+        if persist_state:
+            _write_start_state(state, new_state, state_path_for(queue_dir, task.id))
+            written = True
+        logger.info(
+            "[dispatch] task_id=%s model=%s effort=%s attempt=%d add_dirs=%s",
+            task.id,
+            ask.model,
+            ask.effort,
+            new_state.attempts,
+            _truncate_paths_for_log(resolved_add_dirs),
+        )
+    except BaseException:
+        if written:
+            _put_back(state, new_state, state_path_for(queue_dir, task.id))
+        if spawn_gate is not None:
+            spawn_gate.leave(task.id)
+        raise
 
     try:
         if use_files:
@@ -3775,6 +3780,15 @@ def _enter_spawn_gate(spawn_gate: SpawnGate | None, task_id: str) -> None:
         spawn_gate.enter(task_id)
     except StopRequested as exc:
         raise StartRefused(f"{exc}; its state is left as it is") from exc
+
+
+def _put_back(before: TaskState, on_disk: TaskState, state_path: Path) -> TaskState:
+    """Write ``before``, the state a dispatch was handed, over its own ``running``
+    write, ``on_disk``, when the attempt did not start after all (the supervisor
+    stopped while it was on offer, or something raised before its worker or lease
+    began); a state another writer put there meanwhile stands
+    (:func:`_write_record_state`). Returns what the file holds afterwards."""
+    return _write_record_state(on_disk, before, state_path, "the state it had before its start")
 
 
 def _write_dispatch_state(seen: TaskState, state: TaskState, state_path: Path, what: str) -> None:

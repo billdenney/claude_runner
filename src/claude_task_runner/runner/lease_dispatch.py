@@ -52,6 +52,7 @@ from claude_task_runner.runner import dispatcher as dispatcher_mod
 from claude_task_runner.runner.dispatcher import (
     _ADOPT_PLAN,
     DispatchOutcome,
+    StartRefused,
     _ask,
     _attempt_log_paths,
     _CapKill,
@@ -63,6 +64,7 @@ from claude_task_runner.runner.dispatcher import (
     _git_user,
     _log_backlog,
     _prepare_attempt,
+    _put_back,
     _reparse_stdout_file,
     _running_state,
     _RunningWrites,
@@ -301,24 +303,22 @@ def dispatch_by_lease(
     state_path = state_path_for(queue_dir, task.id)
     # Refused (StartRefused, nothing written or offered) when the supervisor is stopping
     # (runner.spawn_gate), or when another writer changed the state after the dispatch
-    # read it. A stopping supervisor waits for an offer already being made.
+    # read it. The attempt holds the gate from here until its offer is settled, and an
+    # offer still untaken when the stop comes is withdrawn.
     _enter_spawn_gate(spawn_gate, task.id)
+    written: _RunningWrites | None = None
+    alive_monitor: _DispatcherAliveMonitor | None = None
+    taken = False
     try:
         _write_start_state(state, running, state_path)
-    except BaseException:
-        if spawn_gate is not None:
-            spawn_gate.leave(task.id)
-        raise
-
-    writes = _RunningWrites(running, state_path, account=account)
-    alive_monitor = _DispatcherAliveMonitor(
-        persist_fn=writes.alive,
-        clock=clock,
-        interval_s=settings_caps.dispatcher_alive_write_interval_s,
-        task_id=task.id,
-    )
-    alive_monitor.start()
-    try:
+        written = writes = _RunningWrites(running, state_path, account=account)
+        alive_monitor = _DispatcherAliveMonitor(
+            persist_fn=writes.alive,
+            clock=clock,
+            interval_s=settings_caps.dispatcher_alive_write_interval_s,
+            task_id=task.id,
+        )
+        alive_monitor.start()
         offer = Offer(
             task_id=task.id,
             attempt=running.attempts,
@@ -331,21 +331,43 @@ def dispatch_by_lease(
             start_sha=prepared.pre_sha,
         )
         try:
-            try:
-                table.offer(offer)
-            except (LeaseBusy, LeaseError) as exc:
-                alive_monitor.stop()
-                return _defer_unstartable(prepared.unstartable, str(exc), on_disk=writes.close())
-            if not table.wait_taken(task.id):
-                alive_monitor.stop()
-                return _defer_unstartable(
-                    prepared.unstartable,
-                    f"no agent took the attempt on account {account}",
-                    on_disk=writes.close(),
+            table.offer(offer)
+        except (LeaseBusy, LeaseError) as exc:
+            alive_monitor.stop()
+            taken = True  # settled: the deferral below records it
+            return _defer_unstartable(prepared.unstartable, str(exc), on_disk=writes.close())
+        taken_now = (
+            table.wait_taken(task.id)
+            if spawn_gate is None
+            else table.wait_taken(task.id, stopping=spawn_gate.stopping)
+        )
+        if not taken_now:
+            alive_monitor.stop()
+            if spawn_gate is not None and spawn_gate.stopping():
+                # Settled below, by the state put back as the dispatch found it.
+                raise StartRefused(
+                    f"the supervisor is stopping; task {task.id}'s offer was withdrawn "
+                    "before an agent took it; its state is put back as it was"
                 )
-        finally:
-            if spawn_gate is not None:
-                spawn_gate.leave(task.id)
+            taken = True
+            return _defer_unstartable(
+                prepared.unstartable,
+                f"no agent took the attempt on account {account}",
+                on_disk=writes.close(),
+            )
+        taken = True
+    except BaseException:
+        if not taken:
+            if alive_monitor is not None:
+                alive_monitor.stop()
+            if written is not None:
+                _put_back(state, written.close(), state_path)
+        raise
+    finally:
+        if spawn_gate is not None:
+            spawn_gate.leave(task.id)
+    assert alive_monitor is not None  # set before the offer was taken
+    try:
         logger.info(
             "[dispatch] task_id=%s model=%s effort=%s attempt=%d on a lease of account %s",
             task.id,

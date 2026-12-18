@@ -97,6 +97,9 @@ from claude_task_runner.queue.store import (
 
 logger = logging.getLogger(__name__)
 
+STOP_CHECK_INTERVAL_S = 0.25
+"""How often :meth:`LeaseTable.wait_taken` looks at whether the supervisor is stopping."""
+
 LEASES_DIR = "leases"
 """Under the queue's runtime directory: one ``<task_id>.json`` per lease on record."""
 
@@ -454,11 +457,17 @@ class LeaseTable:
         raise LeaseBusy(f"task {task_id} has a lease in phase {lease.phase.value}")
 
     @_flushing
-    def wait_taken(self, task_id: str) -> bool:
+    def wait_taken(self, task_id: str, stopping: Callable[[], bool] | None = None) -> bool:
         """Wait up to ``[agent_api] offer_timeout_s`` for ``task_id``'s offer to be taken.
 
         ``False`` when no agent took it: the offer is withdrawn, and the caller defers
         the task. ``True`` once it is taken (its ``taken`` event stays for the follower).
+
+        ``stopping`` (the supervisor's :meth:`runner.spawn_gate.SpawnGate.stopping`) is
+        read every :data:`STOP_CHECK_INTERVAL_S`: once it is true, an offer no agent has
+        taken yet is withdrawn at once and ``False`` returned, so no agent takes it after
+        the supervisor has gone. It is set by a signal handler, which cannot wake this
+        wait, hence the polling.
         """
         with self._cond:
             deadline = self._now() + self._settings.offer_timeout_s
@@ -469,6 +478,14 @@ class LeaseTable:
                     return False
                 if lease.phase is not Phase.OFFERED:
                     return True
+                if stopping is not None and stopping():
+                    del self._leases[task_id]
+                    logger.info(
+                        "task %s: the supervisor is stopping; its offer to agent %s is withdrawn",
+                        task_id,
+                        lease.agent,
+                    )
+                    return False
                 remaining = deadline - self._now()
                 if remaining <= 0:
                     del self._leases[task_id]
@@ -479,7 +496,7 @@ class LeaseTable:
                         self._settings.offer_timeout_s,
                     )
                     return False
-                self._wait(remaining)
+                self._wait(remaining if stopping is None else min(remaining, STOP_CHECK_INTERVAL_S))
 
     @_flushing
     def next_event(self, task_id: str, timeout_s: float) -> LeaseEvent | None:
