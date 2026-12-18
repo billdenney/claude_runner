@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from claude_task_runner.backends.agy.workspace import workspace_problem
+from claude_task_runner.backends.agy.workspace import clone_problem, workspace_problem
 
 from ._git_world import isolate_git
 
@@ -317,3 +317,40 @@ class TestTheWorkspaceIsNotTheUsersOwnPlace:
         workspace = layout.tmp / where
         workspace.mkdir(parents=True, exist_ok=True)
         assert workspace_problem(workspace, layout.user, state_dir=str(layout.state)) is None
+
+
+class TestACloneAboutToBeRemoved:
+    """``clone_problem``: the workspace's own ``.git``, both owned by the user."""
+
+    def test_a_clone_it_owns_is_fine(self, work: Path) -> None:
+        _git(work, "init", "-q")
+        assert clone_problem(work, ME, os.getuid()) is None
+
+    def test_an_enclosing_repository_is_not_the_workspace_s_own(self, tmp_path: Path) -> None:
+        _git(tmp_path, "init", "-q")
+        inner = tmp_path / "inner"
+        inner.mkdir()
+        assert workspace_problem(inner, ME) is None
+        assert clone_problem(inner, ME, os.getuid()) == (
+            f"the workspace {inner} has no .git: it is not a clone"
+        )
+
+    def test_a_symlink_is_not_a_clone(self, work: Path, tmp_path: Path) -> None:
+        _git(work, "init", "-q")
+        link = tmp_path / "link"
+        link.symlink_to(work)
+        assert (
+            clone_problem(link, ME, os.getuid()) == f"the workspace {link} is not a plain directory"
+        )
+
+    def test_a_gitfile_is_a_linked_worktree(self, work: Path) -> None:
+        (work / ".git").write_text("gitdir: /elsewhere\n")
+        assert "is a linked worktree" in (clone_problem(work, ME, os.getuid()) or "")
+
+    def test_another_uid_is_refused(self, work: Path) -> None:
+        _git(work, "init", "-q")
+        assert "is owned by uid" in (clone_problem(work, ME, os.getuid() + 1) or "")
+
+    def test_a_workspace_that_is_not_there_raises(self, tmp_path: Path) -> None:
+        with pytest.raises(FileNotFoundError):
+            clone_problem(tmp_path / "absent", ME, os.getuid())

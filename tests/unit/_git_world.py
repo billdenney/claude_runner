@@ -23,12 +23,16 @@ from __future__ import annotations
 import os
 import subprocess
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from claude_task_runner.queue.schema import Task, TaskState
+from claude_task_runner.backends.agy import AgyBackend
+from claude_task_runner.config.loader import load_defaults
+from claude_task_runner.config.schema import Settings
+from claude_task_runner.queue.schema import RunRecord, Task, TaskState
 from claude_task_runner.queue.store import (
     queue_runtime_dir,
     state_path_for,
@@ -37,6 +41,7 @@ from claude_task_runner.queue.store import (
     write_state_atomic,
     write_task_atomic,
 )
+from claude_task_runner.worktree.reclaim import CloneScope
 
 _GITCONFIG = """\
 [user]
@@ -152,6 +157,75 @@ class World:
         if status is not None:
             self.write_state(task_id, status)
         return wt
+
+    def add_clone(
+        self,
+        task_id: str,
+        *,
+        status: str = "completed",
+        push: bool = True,
+        in_state: bool = True,
+        in_run: bool = True,
+        **task_fields: Any,
+    ) -> Path:
+        """A task an agy account ran in a clone, as the pre-dispatch hook makes one.
+
+        The task's ``working_dir`` names a worktree that was never made (the attempt
+        ran in the clone); the clone is recorded on the state and on the run.
+        ``push`` pushes the worker's commit to ``claude/<id>`` on origin.
+        """
+        clone = self.root / "agy-work" / task_id
+        git(self.root, "clone", "-q", str(self.origin), str(clone))
+        git(clone, "checkout", "-q", "-B", f"claude/{task_id}", "origin/main")
+        self.commit(clone, f"models/{task_id}.R")
+        if push:
+            git(clone, "push", "-q", "origin", f"claude/{task_id}")
+        self.write_task(task_id, working_dir=self.worktree(task_id), **task_fields)
+        self.write_clone_state(
+            task_id, status, [clone] if in_run else [], clone if in_state else None
+        )
+        return clone
+
+    def clone_scope(self, owners: tuple[str, ...]) -> CloneScope:
+        """The agy backend, putting each task's clone at ``<root>/agy-work/<id>`` (where
+        :meth:`add_clone` makes it), with ``owners`` as its accounts' linux_user."""
+        data = load_defaults()
+        data["backends"] = {
+            "agy": {"workspace_template": str(self.root / "agy-work" / "{task_id}")}
+        }
+        return CloneScope(
+            settings=Settings.model_validate(data),
+            backends=(AgyBackend(),),
+            owners=frozenset(owners),
+        )
+
+    def write_clone_state(
+        self, task_id: str, status: str, run_workspaces: list[Path], workspace: Path | None
+    ) -> None:
+        """A state an agy backend wrote: one run per entry of ``run_workspaces``."""
+        when = datetime(2026, 12, 1, tzinfo=UTC)
+        runs = [
+            RunRecord(
+                attempt=n,
+                started_at=when,
+                finished_at=when,
+                stop_reason="end_turn",
+                duration_s=1.0,
+                backend="agy",
+                workspace=str(path),
+            )
+            for n, path in enumerate(run_workspaces, start=1)
+        ]
+        state = TaskState.model_validate(
+            {
+                "task_id": task_id,
+                "status": status,
+                "backend": "agy",
+                "workspace": None if workspace is None else str(workspace),
+                "runs": runs,
+            }
+        )
+        write_state_atomic(state, state_path_for(self.queue, task_id))
 
     def commit(self, wt: Path, rel: str) -> None:
         path = wt / rel

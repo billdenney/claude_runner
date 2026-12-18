@@ -75,9 +75,10 @@ def _describe(result: reclaim_mod.ReclaimResult) -> str:
         notes.append(f"{result.reason.value}: {result.detail}")
     elif result.detail:
         notes.append(result.detail)
-    if result.forced:
+    if result.discarded:
+        how = "--force" if result.forced else "the removal"
         notes.append(
-            f"--force discards {len(result.discarded)} untracked path(s): "
+            f"{how} discards {len(result.discarded)} untracked path(s): "
             + ", ".join(result.discarded)
         )
     return "; ".join(notes)
@@ -117,6 +118,11 @@ def reclaim(
     ``git branch -d`` only. Every other worktree is listed with the reason it
     was kept.
 
+    A workspace clone an agy attempt ran in (``[backends.agy].workspace_template``)
+    is judged as a clone: git runs as the user that owns it, it goes when the
+    task is completed, its status is clean and every commit is on a remote ref,
+    and it is removed with ``rm -rf`` as that user.
+
     See ADR-0034.
     """
     try:
@@ -141,6 +147,7 @@ def reclaim(
             apply=apply,
             in_flight_task_ids=in_flight,
             limit=limit,
+            clones=reclaim_mod.clone_scope(settings),
         )
     except reclaim_mod.ReclaimError as exc:
         raise _fail(str(exc), json=json) from exc

@@ -176,3 +176,74 @@ reported with its directory (`done/<stem>`).
 YAMLs next to the 5,192 in `todo/`, about 4 % more parsing.
 
 **Reversibility.** `task_dirs = ["todo"]` restores the earlier scan exactly.
+
+## Amendment (2026-12-17) — `agy` workspace clones
+
+**What happened.** ADR-0045 runs an `agy` task in a clone its worker's Linux
+user owns (`[backends.agy].workspace_template`, for example
+`/srv/agy-work/<task id>`), recorded as `workspace` on the task's state and on
+each run, not in the task's `working_dir`. The reclaim looked only at
+`working_dir`, so these clones piled up and the runbook said to remove them by
+hand.
+
+**Change.** A task's candidates are now every directory its attempts ran in:
+its `working_dir`, as before, plus each distinct `workspace` its state and its
+runs record. A workspace is judged as what it is, a plain clone with a
+repository of its own, not a linked worktree. A recorded path is not trusted
+on its own, since the state file is only data:
+
+- **Where.** Its real path must be where a backend whose workers own their
+  workspace (`requires_linux_user`), named by an enabled account, puts this
+  task's workspace now (`Backend.workspace`, the rendered template). A path
+  anywhere else, including a clone left at a template's old location, is kept
+  as `not_a_clone`. The CLI and the periodic pass both build this scope from
+  the queue's settings (`clone_scope`); with no such account, or one whose
+  backend gives tasks no workspace (an empty template), there is none, and no
+  clone is removed.
+- **Nothing nested.** A clone that holds, or sits inside, a directory another
+  entry names (a task's `working_dir` or workspace) is kept as
+  `shared_working_dir`: `rm -rf` of the outer one would take the inner.
+- **Whose.** It must be a plain directory, not a symlink, holding a `.git`
+  directory of its own (a gitfile is a linked worktree, whose repository is
+  someone else's), both owned by the `linux_user` of one of those accounts, and
+  never root or the supervisor (`not_a_clone` otherwise). The check is
+  `backends.agy.workspace.clone_problem`, which shares its parts with the
+  dispatch's `workspace_problem`.
+- **As whom.** The clone's `.git/config` is its owner's to write, and git runs
+  the commands it names, so every git call on it runs as that owner through
+  `runner/git_as.py` (`ok_codes=None`: every exit status is judged here), and
+  the removal is `rm -rf --one-file-system` run as that owner, with a timeout
+  of its own. A failure to run git as the owner keeps the clone as
+  `git_error`.
+- **What must hold.** The linked-worktree, lock and branch-name checks do not
+  apply. The task must still be `completed` and not in flight, and `git
+  status` clean by the same rule. A stash keeps it (`dirty`). In place of the
+  merge check, every ref (`rev-list --all`: branches, tags, notes, and the
+  `HEAD` of the clone and of any worktree added to it) must be reachable from
+  a remote-tracking ref (`unpushed` otherwise); a clone with no
+  remote-tracking ref keeps every commit.
+- **One path.** The checks and the removal act on the real path taken at
+  screening. Under `lock_file`, right before the removal, the status, that
+  the recorded path still resolves there, the owner, the pushed check and `git
+  status` are read again. Clones share `--limit` and `max_per_pass` with
+  worktrees.
+- **A removal cut short.** `rm -rf` that fails or times out is reported as
+  possibly partial. A workspace where the template puts a task's clone that is
+  there with no `.git` is kept as `partial` on every pass, an error, since
+  otherwise it would look like "nothing checked out" and go unreported.
+
+**Why "pushed" here.** *Alternatives* rejects "pushed" for a worktree: there,
+the local branch in the operator's repository was the copy the reclaim
+deleted, and only reachability from the parent branch proved the work
+survives. A clone's branches are its worker's copies of what it pushed. The
+check reads the remote-tracking refs as the last `git push` left them, with no
+fetch (the clone's credentials are its owner's, and a fetch per clone per pass
+would be slow), so a remote branch deleted after the push still counts as
+pushed. Removing a clone is therefore safe only while task branches are
+deleted on the remote once merged and not before; the runbook says so.
+
+Each result now carries `kind` (`worktree` or `clone`) in its JSON.
+
+**Reversibility.** A task whose state records no workspace is judged exactly
+as before, and `clones=None` removes no clone. The removals rest on the checks
+above.

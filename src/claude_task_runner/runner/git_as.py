@@ -32,7 +32,7 @@ def run_git(
     *,
     timeout: float,
     git_user: str | None,
-    ok_codes: Sequence[int] = (0,),
+    ok_codes: Sequence[int] | None = (0,),
 ) -> subprocess.CompletedProcess[str]:
     """``git <args>`` in ``working_dir``.
 
@@ -41,7 +41,8 @@ def run_git(
     started from ``/`` so that the supervisor never runs git with that directory as its working
     directory, and with no more of the supervisor's environment than ``PATH`` for ``sudo``.
     Any failure to run it, and any exit status not in ``ok_codes``, is a
-    :class:`WorkspaceGitError`. Without one the command runs as the supervisor in
+    :class:`WorkspaceGitError`; ``ok_codes=None`` returns every exit status, for a caller
+    that judges git's answer itself, so only a git that could not be run is an error. Without one the command runs as the supervisor in
     ``working_dir``, and the caller judges the result.
     """
     if git_user is None:
@@ -60,7 +61,7 @@ def run_git(
         )
     except AsUserError as exc:
         raise WorkspaceGitError(f"{what} could not run: {exc}") from exc
-    if completed.returncode not in ok_codes:
+    if ok_codes is not None and completed.returncode not in ok_codes:
         raise WorkspaceGitError(
             f"{what} exited {completed.returncode}: {completed.stderr.strip() or '(no message)'}"
         )

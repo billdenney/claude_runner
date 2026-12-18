@@ -122,6 +122,7 @@ def test_run_worktree_reclaim_surfaces_results(
             "apply": True,
             "in_flight_task_ids": {"t-live"},
             "limit": 7,
+            "clones": None,
         }
     ]
     # One notification per repository error (not one per affected worktree),
@@ -137,6 +138,29 @@ def test_run_worktree_reclaim_surfaces_results(
         ("worktree_reclaim_failed", "t-fail"),
         ("worktree_reclaim_failed", "t-probe"),
     ]
+
+
+def test_run_worktree_reclaim_passes_the_clone_scope_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    report = ReclaimReport(
+        applied=True, remote="origin", parent_branch="main", tasks_scanned=0, results=()
+    )
+    seen: list[object] = []
+
+    def fake(queue_dir: Path, settings: WorktreeReclaimSettings, **kw: Any) -> ReclaimReport:
+        seen.append(kw["clones"])
+        return report
+
+    monkeypatch.setattr(reclaim_mod, "reclaim_worktrees", fake)
+    scope = object()
+    run_worktree_reclaim(
+        queue_dir=tmp_path,
+        settings=WorktreeReclaimSettings(),
+        in_flight_task_ids=set(),
+        clones=scope,  # type: ignore[arg-type]
+    )
+    assert seen == [scope]
 
 
 def test_run_worktree_reclaim_without_callbacks(
@@ -253,11 +277,31 @@ def test_first_tick_then_every_interval(world: World, monkeypatch: pytest.Monkey
     settings = _settings(periodic=True, interval_s=3600, max_per_pass=5)
     # Ticks at t = 0, 1800, 3600, 5400, 7200 s: passes at 0, 3600 and 7200.
     _run_daemon(world.queue, settings, monkeypatch, ticks=5, tick_s=1800)
+    # A queue with no agy account has no clone scope: no clone is removed.
     assert recorder.calls == [
-        {"apply": True, "in_flight_task_ids": set(), "limit": 5},
-        {"apply": True, "in_flight_task_ids": set(), "limit": 5},
-        {"apply": True, "in_flight_task_ids": set(), "limit": 5},
+        {"apply": True, "in_flight_task_ids": set(), "limit": 5, "clones": None},
+        {"apply": True, "in_flight_task_ids": set(), "limit": 5, "clones": None},
+        {"apply": True, "in_flight_task_ids": set(), "limit": 5, "clones": None},
     ]
+
+
+def test_the_pass_gets_the_queue_s_clone_scope(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder = _Recorder()
+    monkeypatch.setattr(reclaim_mod, "reclaim_worktrees", recorder)
+    settings = _settings(periodic=True)
+    scope = object()
+    asked: list[object] = []
+
+    def clone_scope(given: object) -> object:
+        asked.append(given)
+        return scope
+
+    monkeypatch.setattr(reclaim_mod, "clone_scope", clone_scope)
+    _run_daemon(world.queue, settings, monkeypatch, ticks=1)
+    assert asked == [settings]
+    assert recorder.calls[0]["clones"] is scope
 
 
 def test_live_slots_are_passed_as_in_flight(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
