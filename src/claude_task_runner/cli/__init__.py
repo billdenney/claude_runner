@@ -8,6 +8,7 @@ import typer
 
 from claude_task_runner.cli import (
     account_cmd,
+    agent_cmd,
     agent_key_cmd,
     doctor_cmd,
     install_cmd,
@@ -109,6 +110,11 @@ app.add_typer(
     doctor_cmd.app,
     name="doctor",
     short_help="Self-diagnostic battery (pass/warn/fail per check).",
+)
+app.add_typer(
+    agent_cmd.app,
+    name="agent",
+    help="Run the worker agent of a host. It pulls tasks on leases.",
 )
 app.add_typer(
     agent_key_cmd.app,

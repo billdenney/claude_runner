@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 import time
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -176,3 +177,35 @@ def test_the_message_for_an_os_error_without_an_errno_leaves_it_out() -> None:
         out_of_range_message(1.5, OSError("no code"))
         == "timestamp 1.5 is out of range: the C library's gmtime rejects it"
     )
+
+
+def test_boot_id_reads_the_kernels_and_is_none_when_it_cannot(tmp_path: Path) -> None:
+    from claude_task_runner.clock import boot_id
+
+    assert boot_id(tmp_path) is None
+    (tmp_path / "sys" / "kernel" / "random").mkdir(parents=True)
+    path = tmp_path / "sys" / "kernel" / "random" / "boot_id"
+    path.write_text("\n")
+    assert boot_id(tmp_path) is None
+    path.write_bytes(b"\xff")
+    assert boot_id(tmp_path) is None
+    path.write_text("5b0d3a5e-2f1c\n")
+    assert boot_id(tmp_path) == "5b0d3a5e-2f1c"
+
+
+def test_the_agent_and_the_dispatcher_share_one_boot_id_reader() -> None:
+    import inspect
+
+    from claude_task_runner.agent import agent, journal
+    from claude_task_runner.runner import dispatcher
+
+    assert agent.boot_id is boot_id_of_clock()
+    assert not hasattr(journal, "boot_id")
+    assert "_read_boot_id" not in vars(dispatcher)
+    assert "clock_boot_id(_PROC_ROOT)" in inspect.getsource(dispatcher._process_identity)
+
+
+def boot_id_of_clock() -> object:
+    from claude_task_runner import clock
+
+    return clock.boot_id

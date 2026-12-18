@@ -14,6 +14,7 @@ from __future__ import annotations
 import math
 import time
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Protocol
 
 
@@ -108,3 +109,14 @@ def utc_from_timestamp(timestamp: float) -> datetime:
         return datetime.fromtimestamp(timestamp, tz=UTC)
     except (ValueError, OverflowError, OSError) as exc:
         raise TimestampOutOfRange(out_of_range_message(timestamp, exc)) from exc
+
+
+def boot_id(proc_root: Path = Path("/proc")) -> str | None:
+    """This boot's id, from ``<proc_root>/sys/kernel/random/boot_id``; ``None`` when it
+    cannot be read. It tells a time or a process on the boot clock of this boot from one
+    of an earlier boot."""
+    try:
+        text = (proc_root / "sys" / "kernel" / "random" / "boot_id").read_text(encoding="ascii")
+    except (OSError, UnicodeDecodeError):
+        return None
+    return text.strip() or None

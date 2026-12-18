@@ -50,8 +50,6 @@ VULTURE_EXCLUDE = ["*/claude_task_runner/skills/*"]
 """The skills' helper scripts are standalone commands, not package code."""
 
 UNREACHABLE_ALLOWLIST: dict[str, str] = {
-    "claude_task_runner.agent.client": "the worker agent's stack (ADR-0048) wires it in a later part",
-    "claude_task_runner.agent.protocol": "the worker agent's stack (ADR-0048) wires it in a later part",
     "claude_task_runner.supervisor.agent_api": "the worker agent's stack (ADR-0048) wires it in a later part",
     "claude_task_runner.supervisor.leases": "the worker agent's stack (ADR-0048) wires it in a later part",
 }
@@ -90,23 +88,6 @@ VULTURE_ALLOWLIST: dict[tuple[str, str], str] = {
     ("supervisor/agent_api.py", "log_message"): "overrides BaseHTTPRequestHandler's logging",
     ("supervisor/agent_api.py", "version_string"): "overrides the Server header's value",
     # --- Dead; each names what removes it or decides its fate --------------
-    (
-        "agent/client.py",
-        "AgentClient",
-    ): "the worker agent's stack (ADR-0048) wires it in a later part",
-    (
-        "agent/keys.py",
-        "read_key_file",
-    ): "the worker agent's stack (ADR-0048) wires it in a later part",
-    ("agent/protocol.py", "commit"): "the worker agent's stack (ADR-0048) wires it in a later part",
-    (
-        "agent/protocol.py",
-        "free_slots",
-    ): "the worker agent's stack (ADR-0048) wires it in a later part",
-    (
-        "agent/protocol.py",
-        "stopped_by",
-    ): "the worker agent's stack (ADR-0048) wires it in a later part",
     (
         "supervisor/agent_api.py",
         "start_agent_api",

@@ -746,7 +746,9 @@ def test_a_release_after_expiry_is_stale_and_the_grace_holds(clock: FakeClock, r
 
 
 def test_a_waiting_follower_wakes_at_the_expiry() -> None:
-    table = _table(RealClock(), lease_ttl_s=0.3, kill_margin_s=0.1, renew_interval_s=0.1)
+    table = _table(
+        RealClock(), lease_ttl_s=0.3, kill_margin_s=0.1, renew_interval_s=0.1, lease_poll_s=0.1
+    )
     _hello(table)
     _granted(table)
     assert table.next_event("t1", 1) is not None

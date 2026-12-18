@@ -115,3 +115,13 @@ def test_a_key_file_too_large_is_refused_unread(tmp_path: Path) -> None:
     path.chmod(0o600)
     with pytest.raises(AgentKeyError, match="too large"):
         read_key_file(path)
+
+
+def test_a_key_file_of_another_user_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "agent.key"
+    write_key_file(path, new_key())
+    monkeypatch.setattr(os, "getuid", lambda: os.stat(path).st_uid + 1)
+    with pytest.raises(AgentKeyError, match="owned by uid"):
+        read_key_file(path)

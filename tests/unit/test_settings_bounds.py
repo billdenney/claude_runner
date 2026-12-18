@@ -112,6 +112,11 @@ BOUNDED_BY_ANOTHER_SETTING = {
         "[agent_api].renew_interval_s must be less than lease_ttl_s - kill_margin_s, or "
         "a worker would be stopped between two renewals, so it is bounded by those."
     ),
+    ("claude_runner.toml", "agent_api.lease_poll_s"): (
+        "[agent_api].lease_poll_s must be less than lease_ttl_s - kill_margin_s: a grant "
+        "is timed from the end of the long poll, so it must reach its agent before its "
+        "worker's deadline. It is bounded by those."
+    ),
 }
 """Duration settings whose ceiling alone cannot load, and why."""
 
