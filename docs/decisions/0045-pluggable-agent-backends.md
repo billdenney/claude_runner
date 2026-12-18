@@ -891,3 +891,51 @@ protected paths and git rules.
 **Reversibility.** Setting every default row to `[]`
 (`[backends.agy.claude_tools] Bash = []` and so on) grants nothing beyond
 `allow_commands`. A runner from before this change refuses such tasks again.
+
+## Amendment (2026-12-18) — a provider's refusal sends the task elsewhere
+
+**What happened.** In the live nlmixr2lib queue on 2026-12-18, a task's every attempt on
+the `agy` account `agy.3p` (`claude-opus-5-5` through `agy`) ended with the result error
+"agent executor error: generating and executing: A response attempt was blocked by
+content safety filters" and `"retryable":false` in `AGY_ERROR`. The first attempt was
+blocked on the first response, before any tool call, so the prompt itself set the filter
+off. The runner treated each as an ordinary failure: it resumed the blocked conversation
+on the same account and spent the circuit breaker on it, and the task never reached
+the `claude` accounts or the other `agy` pool of its tier.
+
+**Change.**
+
+- **The backend names the refusal.** `agy`'s stream parser sets
+  `ResultEvent.provider_refusal` to the result's `error` when an `ERROR` result names
+  the content safety filter. The match is `agy`'s output format, so it lives in that
+  backend; a backend that sets nothing is unchanged. A run that dies before its result
+  line is an ordinary failure.
+- **The run is recorded, not counted.** The dispatcher records it with `stop_reason`
+  `provider_refused`, naming the backend, the account's quota pool and the model. The
+  circuit breaker's count of trailing failures passes over such a run: it neither
+  counts nor resets. `attempts` still goes up, since it numbers the attempt's logs.
+  The task goes back to `pending` with every session field cleared, so no account
+  resumes the blocked conversation and no session affinity pulls the task back.
+- **The state records it.** `TaskState.provider_refusals` lists each refusal:
+  `backend`, `pool`, `model`, `refused_at` and `error`. The field is written only when
+  it is not empty, so the state stays at `schema_version` 3 (as `workspace` was added
+  under ADR-0046): a runner from before this change reads every state but one that
+  records a refusal.
+- **Routing skips what was refused.** An (account, tier row) whose backend, the
+  account's quota pool and the row's model a refusal names is refused as
+  `provider_refused`, in the selector, the dispatch backstop and force-dispatch
+  alike. Another pool of the same backend, or another backend, still serves the row.
+  When no account the task can reach is left, it is deferred with `no backend can serve
+  this task:` and each refusal named, as for any account that may not take it, and the
+  selector releases it once some account may. A task pinned to a refusing account, or
+  asking for one model that only refusing accounts serve, is deferred the same way.
+- **The operator clears it.** `queue forget-refusals <task_id>` forgets a task's
+  refusals, for a prompt that has changed or a provider worth trying again.
+
+**Key.** A refusal names the backend, the quota pool and the model, not the account or
+the effort: every account on one pool goes through the same provider and its filter,
+and the effort does not change the prompt.
+
+**Reversibility.** A runner from before this change refuses a state that records a
+refusal (its strict schema does not know the field); `queue forget-refusals` on every
+such task first makes the states readable to it again.
