@@ -29,6 +29,7 @@ import json
 import logging
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -316,13 +317,19 @@ class AgyBackend:
         return verify_account(accounts)
 
     def repair_after_run(
-        self, task_id: str, queue_dir: Path, linux_user: str | None, settings: Settings | None
+        self,
+        task_id: str,
+        queue_dir: Path,
+        linux_user: str | None,
+        settings: Settings | None,
+        started_at: datetime | None,
     ) -> list[str]:
         """Group write, as the worker's user, for the files and directories it owns under
         each ``[backends.agy].write_roots`` directory and the task's sidecar directory
         (:mod:`agy.modes`): ``agy``'s file tool makes files ``0644``, which caps their ACL
-        mask at read. A run without a separate user, or without the settings, has nothing
-        to repair."""
+        mask at read. Only what changed status since about ``started_at`` is touched, and
+        all the roots share one time limit. A run without a separate user, or without the
+        settings, has nothing to repair."""
         if settings is None or not linux_user or not needs_sudo(linux_user):
             return []
         cfg = self._cfg(settings)
@@ -339,7 +346,7 @@ class AgyBackend:
             sidecar = None
         if sidecar is not None and sidecar.is_dir():
             roots.append(str(sidecar))
-        return failures + repair_modes(linux_user, roots)
+        return failures + repair_modes(linux_user, roots, started_at=started_at)
 
     def parse_lines(
         self, lines: Iterable[str | bytes], *, summary: StreamSummary | None = None

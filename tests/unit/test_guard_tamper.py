@@ -277,11 +277,18 @@ class Repairing(RecordingBackend):
 
     fails: ClassVar[list[str] | Exception | None] = None
     calls: ClassVar[list[tuple[str, Path, str | None]]] = []
+    started: ClassVar[list[Any]] = []
 
     def repair_after_run(
-        self, task_id: str, queue_dir: Path, linux_user: str | None, settings: Any
+        self,
+        task_id: str,
+        queue_dir: Path,
+        linux_user: str | None,
+        settings: Any,
+        started_at: Any,
     ) -> list[str]:
         self.calls.append((task_id, queue_dir, linux_user))
+        self.started.append(started_at)
         if isinstance(self.fails, Exception):
             raise self.fails
         return list(self.fails or [])
@@ -294,15 +301,18 @@ class TestTheRepairAfterEveryRun:
     @pytest.fixture(autouse=True)
     def _reset(self) -> None:
         Repairing.calls = []
+        Repairing.started = []
         Repairing.fails = None
 
     def test_an_owned_worker_s_run_is_repaired(self, queue_dir: Path) -> None:
-        _dispatch(queue_dir, Repairing())
+        outcome = _dispatch(queue_dir, Repairing())
         assert Repairing.calls == [("t", queue_dir, None)]
+        assert Repairing.started == [outcome.run_record.started_at]
 
     def test_a_worker_that_finished_in_the_gap_is_repaired(self, queue_dir: Path) -> None:
-        TestAWorkerThatSurvivedARestart()._finalize(queue_dir, Repairing())
+        outcome = TestAWorkerThatSurvivedARestart()._finalize(queue_dir, Repairing())
         assert Repairing.calls == [("020-adopted", queue_dir, None)]
+        assert Repairing.started == [outcome.run_record.started_at]
 
     def test_an_adopted_worker_is_repaired(
         self, queue_dir: Path, monkeypatch: pytest.MonkeyPatch
@@ -353,4 +363,4 @@ class TestTheRepairAfterEveryRun:
         )
 
     def test_claude_repairs_nothing(self, tmp_path: Path) -> None:
-        assert ClaudeBackend().repair_after_run("t", tmp_path, "someone", None) == []
+        assert ClaudeBackend().repair_after_run("t", tmp_path, "someone", None, None) == []

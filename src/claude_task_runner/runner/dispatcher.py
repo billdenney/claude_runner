@@ -2360,7 +2360,9 @@ def _after_run(
     (:meth:`Backend.repair_after_run`); a failure there is a warning and changes nothing of
     the run."""
     try:
-        for failure in backend.repair_after_run(task_id, queue_dir, linux_user, backend_settings):
+        for failure in backend.repair_after_run(
+            task_id, queue_dir, linux_user, backend_settings, run_record.started_at
+        ):
             logger.warning("task %s: the file modes could not be repaired: %s", task_id, failure)
     except Exception as exc:
         logger.warning("task %s: the file modes could not be repaired: %s", task_id, exc)

@@ -1399,8 +1399,14 @@ class TestTheRepairAfterALease:
         seen: list[tuple[str, Path, str | None]] = []
 
         def record(
-            self: Any, task_id: str, queue_dir: Path, linux_user: str | None, settings: Any
+            self: Any,
+            task_id: str,
+            queue_dir: Path,
+            linux_user: str | None,
+            settings: Any,
+            started_at: Any,
         ) -> list[str]:
+            assert started_at is not None
             seen.append((task_id, queue_dir, linux_user))
             return []
 

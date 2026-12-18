@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -425,7 +426,12 @@ class ClaudeBackend:
         return None
 
     def repair_after_run(
-        self, task_id: str, queue_dir: Path, linux_user: str | None, settings: Settings | None
+        self,
+        task_id: str,
+        queue_dir: Path,
+        linux_user: str | None,
+        settings: Settings | None,
+        started_at: datetime | None,
     ) -> list[str]:
         """Nothing: a ``claude`` worker's files are made with the operator's own umask."""
         return []

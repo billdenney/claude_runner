@@ -8,6 +8,7 @@ import grp
 import os
 import pwd
 import re
+import shlex
 import shutil
 import stat
 import struct
@@ -20,6 +21,7 @@ from typing import TYPE_CHECKING
 
 from claude_task_runner.as_user import AS_USER_TIMEOUT_S, AsUserError, Runner, can, run_as_user
 from claude_task_runner.backends.agy import guard as guard_module
+from claude_task_runner.backends.agy.modes import repair_argv
 from claude_task_runner.backends.agy.root import RootError, account_dir, state_root
 from claude_task_runner.backends.agy.settings import AgySettings, agy_settings, workspace_for
 from claude_task_runner.backends.agy.workdir import empty_workdir
@@ -500,6 +502,10 @@ ACL_ACCESS_XATTR = "system.posix_acl_access"
 UNWRITABLE_EXAMPLES = 3
 """How many of the worker's files the operator cannot write the doctor names."""
 
+UNWRITABLE_SCAN_LIMIT = 20_000
+"""How many files under one shared directory the doctor looks at for ones the operator
+cannot write; past it the count is a lower bound and the detail says so."""
+
 _ACL_VERSION = 2
 _ACL_USER_OBJ = 0x01
 _ACL_USER = 0x02
@@ -802,14 +808,23 @@ def _supervisor_lists(directory: Path, me: str) -> list[tuple[str, str | None]]:
     return [r for p in inside if (r := _cannot_list(p, me, holds_workspaces=False)) is not None]
 
 
-def _unwritable_files(root: str, worker_uid: int, operator: _Sharer) -> tuple[int, list[str]]:
+def _unwritable_files(
+    root: str, worker_uid: int, operator: _Sharer, *, limit: int | None = None
+) -> tuple[int, list[str], bool]:
     """How many regular files under ``root`` that ``worker_uid`` owns the operator cannot
-    write, by the ACL or mode each has now, and the first few of them. Symbolic links are
-    not followed; a file or directory that cannot be looked at is passed over."""
+    write, by the ACL or mode each has now, the first few of them, and whether every file
+    was looked at (``False`` once ``limit`` files, by default :data:`UNWRITABLE_SCAN_LIMIT`,
+    have been). Symbolic links are not followed; a file or directory that cannot be looked
+    at is passed over."""
+    limit = UNWRITABLE_SCAN_LIMIT if limit is None else limit
     count = 0
+    seen = 0
     examples: list[str] = []
     for top, _dirs, files in os.walk(root, followlinks=False):
         for name in files:
+            if seen >= limit:
+                return count, examples, False
+            seen += 1
             path = os.path.join(top, name)
             try:
                 st = os.lstat(path)
@@ -824,7 +839,49 @@ def _unwritable_files(root: str, worker_uid: int, operator: _Sharer) -> tuple[in
                 count += 1
                 if len(examples) < UNWRITABLE_EXAMPLES:
                     examples.append(path)
-    return count, examples
+    return count, examples, True
+
+
+def _group_members(gid: int) -> set[str] | None:
+    """The users in group ``gid``, by the group database and each user's primary group;
+    ``None`` when the group is not known."""
+    try:
+        members = set(grp.getgrgid(gid).gr_mem)
+    except KeyError:
+        return None
+    members |= {login.pw_name for login in pwd.getpwall() if login.pw_gid == gid}
+    return members
+
+
+def _broad_setgid_group(root: str, sharers: set[str]) -> str | None:
+    """A warning when ``root`` is setgid to a group with members beyond ``sharers``: what
+    is made there takes that group, and the group write the runner gives the worker's files
+    after each run reaches every member where a file has no ACL of its own."""
+    try:
+        st = os.stat(root)
+    except OSError:
+        return None
+    if not st.st_mode & stat.S_ISGID:
+        return None
+    members = _group_members(st.st_gid)
+    if members is None:
+        return (
+            f"{root} is setgid to group {st.st_gid}, which this host cannot list: the group "
+            "write the runner gives the agy user's files there reaches all its members"
+        )
+    others = sorted(members - sharers)
+    if not others:
+        return None
+    try:
+        name = grp.getgrgid(st.st_gid).gr_name
+    except KeyError:
+        name = str(st.st_gid)
+    return (
+        f"{root} is setgid to group {name}, which also holds {', '.join(others)}: the group "
+        "write the runner gives the agy user's files there reaches them too; make the "
+        f"directory not setgid (chmod g-s {shlex.quote(root)}) or its group one only the "
+        "operator and the agy user are in"
+    )
 
 
 def check_agy_access(
@@ -912,7 +969,12 @@ def check_agy_access(
         except ValueError as exc:
             problems.append(f"a [backends.agy].write_roots entry cannot be resolved: {exc}")
             continue
-        if Path(path).is_dir():
+        if Path(path).is_symlink():
+            problems.append(
+                f"[backends.agy].write_roots names {path}, a symbolic link, which the repair "
+                f"after each run does not follow: name {os.path.realpath(path)} instead"
+            )
+        elif Path(path).is_dir():
             roots.append(("a write root", path))
         else:
             problems.append(f"[backends.agy].write_roots names {path}, which is not a directory")
@@ -981,13 +1043,22 @@ def check_agy_access(
                 else:
                     problems += judged[0]
                     fixes += judged[1]
-            count, examples = _unwritable_files(root, worker.uid, operator)
+            broad = _broad_setgid_group(root, {me, user})
+            if broad is not None:
+                warnings.append(broad)
+            count, examples, complete = _unwritable_files(root, worker.uid, operator)
             if count:
                 warnings.append(
-                    f"{count} file(s) {user} owns under {root} cannot be written by {me}, by "
-                    f"their ACL mask or mode (for example {', '.join(examples)}); to repair "
-                    f"them: sudo -u {user} find -P {root} -user {user} -type f ! -perm -g+w "
-                    "-exec chmod g+w -- {} +"
+                    f"{'' if complete else 'at least '}{count} file(s) {user} owns under "
+                    f"{root} cannot be written by {me}, by their ACL mask or mode (for example "
+                    f"{', '.join(examples)}"
+                    + (
+                        ""
+                        if complete
+                        else f"; the doctor stopped after {UNWRITABLE_SCAN_LIMIT} files"
+                    )
+                    + "); to repair them: "
+                    + shlex.join(["sudo", "-u", user, *repair_argv(user, root)])
                 )
         if written:
             passed.append(
@@ -1021,10 +1092,7 @@ def check_agy_access(
         return CheckResult(
             name="agy_access",
             status=CheckStatus.WARN,
-            detail=(
-                f"{len(warnings)} shared director{'y holds' if len(warnings) == 1 else 'ies hold'}"
-                " files of the agy user the operator cannot write"
-            ),
+            detail=f"{len(warnings)} warning(s) about what the agy user and the operator share",
             remediation="\n".join(warnings + [f"not checked: {note}" for note in unchecked])
             + "\n"
             + see,

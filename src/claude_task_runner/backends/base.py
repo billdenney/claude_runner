@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol, runtime_checkable
@@ -254,11 +255,17 @@ class Backend(Protocol):
         ...
 
     def repair_after_run(
-        self, task_id: str, queue_dir: Path, linux_user: str | None, settings: Settings | None
+        self,
+        task_id: str,
+        queue_dir: Path,
+        linux_user: str | None,
+        settings: Settings | None,
+        started_at: datetime | None,
     ) -> list[str]:
         """Put right, as the worker's user, what the worker left that the operator cannot use
         (for ``agy``, the group write its file tool leaves off), after every run that is
-        recorded. Returns what could not be done, which the caller logs; it never changes
+        recorded; ``started_at`` is when the run began, before which the worker made
+        nothing. Returns what could not be done, which the caller logs; it never changes
         the run's outcome, and it never raises."""
         ...
 

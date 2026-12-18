@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import os
 import pwd
+import re
 import shutil
 import subprocess
+import tempfile
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -18,14 +21,22 @@ import pytest
 
 from claude_task_runner.backends.agy import AgyBackend
 from claude_task_runner.backends.agy.doctor import access_acl, acl_permits
-from claude_task_runner.backends.agy.modes import REPAIR_TIMEOUT_S, repair_argv, repair_modes
+from claude_task_runner.backends.agy.modes import (
+    CTIME_MARGIN_S,
+    REPAIR_TIMEOUT_S,
+    repair_argv,
+    repair_modes,
+)
 from claude_task_runner.config import linux_user as linux_user_mod
 
 from .test_backend_agy import _settings as agy_settings_for
 
 ME = pwd.getpwuid(os.getuid()).pw_name
+STARTED = datetime(2026, 12, 18, 9, 0, tzinfo=UTC)
 OPERATOR_UID = 54321
 """The uid the default ACL names for the operator; the test reads the ACL for it."""
+
+TMP_ROOT = os.path.realpath(tempfile.gettempdir()) + "/"
 
 pytestmark = pytest.mark.skipif(shutil.which("setfacl") is None, reason="setfacl is not installed")
 
@@ -45,12 +56,16 @@ class _Local:
 
     def __call__(self, cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         assert cmd[1:3] == ["-n", "-u"], cmd
+        # Only a find over an absolute path under the test's own temporary tree is run:
+        # anything else (a root find would read as an option, such as -delete) is refused
+        # here rather than run in the test's working directory.
+        assert cmd[4:6] == ["find", "-P"] and cmd[6].startswith(TMP_ROOT), cmd
         self.argvs.append(cmd[4:])
         if isinstance(self.answer, Exception):
             raise self.answer
         if self.answer is not None:
             return self.answer
-        assert kwargs["timeout"] == REPAIR_TIMEOUT_S
+        assert 0 < kwargs["timeout"] <= REPAIR_TIMEOUT_S
         return subprocess.run(cmd[4:], capture_output=True, text=True, check=False)
 
 
@@ -148,6 +163,75 @@ class TestTheRepair:
         assert got[0].startswith(f"{tmp_path}: ")
 
 
+class TestTheBounds:
+    def test_only_what_changed_since_the_run_began_is_touched(self, shared: Path) -> None:
+        report = _made_as_agy_makes_it(shared / "report.md")
+        later = datetime.now(UTC) + timedelta(hours=1)
+        assert repair_modes(ME, [str(shared)], started_at=later, run=_Local()) == []
+        assert not _operator_may_write(report)
+        now = datetime.now(UTC)
+        assert repair_modes(ME, [str(shared)], started_at=now, run=_Local()) == []
+        assert _operator_may_write(report)
+
+    def test_the_floor_is_the_start_less_the_margin_as_its_own_argument(
+        self, tmp_path: Path
+    ) -> None:
+        run = _Local()
+        repair_modes(ME, [str(tmp_path)], started_at=STARTED, run=run)
+        argv = run.argvs[0]
+        at = argv.index("-newerct")
+        assert argv[at + 1] == f"@{int(STARTED.timestamp()) - CTIME_MARGIN_S}"
+        assert argv == repair_argv(ME, str(tmp_path), since=int(STARTED.timestamp()) - 60)
+
+    def test_all_the_roots_share_one_deadline(self, tmp_path: Path) -> None:
+        now = [0.0]
+        timeouts: list[float] = []
+
+        def run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            timeouts.append(kwargs["timeout"])
+            now[0] += 25
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        roots = [str(tmp_path / n) for n in ("a", "b", "c", "d")]
+        got = repair_modes(ME, roots, run=run, timeout=60, monotonic=lambda: now[0])
+        assert timeouts == [60, 35, 10]
+        assert got == [f"{roots[3]}: not repaired, the 60 s for the repair ran out"]
+
+    def test_a_directory_another_user_owns_is_left_alone(self, shared: Path) -> None:
+        """The directory branch of the ``find`` is under the same ``-user`` as the file's."""
+        sub = shared / "operators-dir"
+        sub.mkdir()
+        sub.chmod(0o700)
+        repair_modes("root", [str(shared)], run=_Local())
+        assert sub.stat().st_mode & 0o777 == 0o700
+
+    @pytest.mark.parametrize("root", ["-delete", "reports", ""])
+    def test_a_root_that_is_not_absolute_is_refused_and_not_run(self, root: str) -> None:
+        ran: list[list[str]] = []
+
+        def record_only(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            ran.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        got = repair_modes(ME, [root], run=record_only)
+        assert got == [f"{root!r} is not an absolute path"]
+        assert ran == []
+
+
+class TestWriteRootsMustBeAbsolute:
+    @pytest.mark.parametrize("entry", ["-delete", "reports", "./reports"])
+    def test_a_relative_entry_is_refused_when_the_settings_load(
+        self, tmp_path: Path, entry: str
+    ) -> None:
+        with pytest.raises(
+            ValueError, match=f"write_roots: '{re.escape(entry)}' is not an absolute"
+        ):
+            agy_settings_for(tmp_path, write_roots=[entry])
+
+    def test_an_absolute_or_home_entry_loads(self, tmp_path: Path) -> None:
+        agy_settings_for(tmp_path, write_roots=[str(tmp_path), "~/reports"])
+
+
 class TestWhatTheBackendRepairs:
     @pytest.fixture
     def worker_is_another_user(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -155,19 +239,19 @@ class TestWhatTheBackendRepairs:
 
     def _calls(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, **agy: Any
-    ) -> tuple[list[tuple[str, list[str]]], Path]:
+    ) -> tuple[list[tuple[str, list[str], Any]], Path]:
         from claude_task_runner.backends import agy as agy_mod
 
-        seen: list[tuple[str, list[str]]] = []
+        seen: list[tuple[str, list[str], Any]] = []
         monkeypatch.setattr(
             agy_mod,
             "repair_modes",
-            lambda user, roots: seen.append((user, list(roots))) or [],
+            lambda user, roots, started_at: seen.append((user, list(roots), started_at)) or [],
         )
         queue = tmp_path / "queue"
         (queue / ".claude_task_runner" / "sidecar" / "t1").mkdir(parents=True)
         settings = agy_settings_for(tmp_path, **agy)
-        AgyBackend().repair_after_run("t1", queue, "agyuser", settings)
+        AgyBackend().repair_after_run("t1", queue, "agyuser", settings, STARTED)
         return seen, queue
 
     def test_each_write_root_and_the_task_s_sidecar_directory(
@@ -184,6 +268,7 @@ class TestWhatTheBackendRepairs:
                     str(tmp_path / "r2"),
                     str(queue / ".claude_task_runner" / "sidecar" / "t1"),
                 ],
+                STARTED,
             )
         ]
 
@@ -194,12 +279,12 @@ class TestWhatTheBackendRepairs:
 
         seen: list[list[str]] = []
         monkeypatch.setattr(
-            agy_mod, "repair_modes", lambda user, roots: seen.append(list(roots)) or []
+            agy_mod, "repair_modes", lambda user, roots, started_at: seen.append(list(roots)) or []
         )
         queue = tmp_path / "queue"
         (queue / ".claude_task_runner" / "sidecar").mkdir(parents=True)
         settings = agy_settings_for(tmp_path, write_roots=[str(tmp_path / "r1")])
-        AgyBackend().repair_after_run("t2", queue, "agyuser", settings)
+        AgyBackend().repair_after_run("t2", queue, "agyuser", settings, None)
         assert seen == [[str(tmp_path / "r1")]]
 
     @pytest.mark.parametrize("user", [None, ""])
@@ -210,7 +295,7 @@ class TestWhatTheBackendRepairs:
 
         monkeypatch.setattr(agy_mod, "repair_modes", lambda *a: pytest.fail("repaired"))
         settings = agy_settings_for(tmp_path)
-        assert AgyBackend().repair_after_run("t1", tmp_path, user, settings) == []
+        assert AgyBackend().repair_after_run("t1", tmp_path, user, settings, None) == []
 
     def test_the_supervisor_s_own_user_has_nothing_to_repair(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -220,6 +305,8 @@ class TestWhatTheBackendRepairs:
         monkeypatch.setattr(linux_user_mod, "current_username", lambda: "agyuser")
         monkeypatch.setattr(agy_mod, "repair_modes", lambda *a: pytest.fail("repaired"))
         assert (
-            AgyBackend().repair_after_run("t1", tmp_path, "agyuser", agy_settings_for(tmp_path))
+            AgyBackend().repair_after_run(
+                "t1", tmp_path, "agyuser", agy_settings_for(tmp_path), None
+            )
             == []
         )
