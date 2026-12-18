@@ -132,7 +132,9 @@ table above that is `claude`-shaped goes behind one of them.
 Three members came with the second backend: `pools(table)` (the quota pools a
 backend's table names; empty for one quota), `check_task(task)` (a task field the
 backend has no meaning for, refused, never ignored) and `after_run(config_dir,
-account, settings)` (whether the guard the worker ran under is as built; §8).
+account, settings)` (whether the guard the worker ran under is as built; §8). A fourth,
+`repair_after_run(task_id, queue_dir, linux_user, settings)`, came later (see the
+amendment on file modes).
 `usage_source` takes the account, so a pooled backend's source reads its pool, and
 `prepare` takes the request (the task, the account, the settings).
 `plan_next_spawn` takes the backend's `session_exists` for the account it dispatches
@@ -891,3 +893,34 @@ protected paths and git rules.
 **Reversibility.** Setting every default row to `[]`
 (`[backends.agy.claude_tools] Bash = []` and so on) grants nothing beyond
 `allow_commands`. A runner from before this change refuses such tasks again.
+
+## Amendment (2026-12-18) — the runner restores group write on an `agy` worker's files
+
+**What happened.** `agy`'s file tool makes files with mode `0644`. In a directory with
+a default ACL the umask is not applied, but the mode a call asks for still caps the new
+file's ACL mask, so every report the worker wrote on the live queue had `mask::r--`, and
+the operator could not write it although the default ACL named them `rwx`. The doctor's
+`agy_access` check, which proves the default ACLs and directories right, cannot see the
+mode a tool asks for.
+
+**Change.**
+
+- A backend member, `repair_after_run(task_id, queue_dir, linux_user, settings)`, is
+  called from the one place every recorded worker run goes through (the dispatcher's
+  `_after_run`): an owned worker, a run an agent made on a lease, a lease a restarted
+  supervisor followed, a worker adopted after a restart, and one that finished in the gap,
+  which is how reconcile records a run from its log. `claude` repairs nothing.
+- For `agy`, it runs one `find -P <root> -user <worker> ...` per root, as the worker's
+  user, over each `[backends.agy].write_roots` directory and the task's sidecar
+  directory: `chmod g+w` on each regular file the worker owns that lacks it, `chmod g+wx`
+  on each such directory. Links are not followed and the operator's files are not
+  touched; the paths are arguments, never part of a shell line. Each `find` is bounded by
+  a 60 s timeout.
+- A failure (a `sudo` that refuses or times out, a `find` or `chmod` that fails, or any
+  error in the backend) is logged as a WARNING and never changes the run's outcome.
+- `agy_access` warns about worker-owned files under those directories that the operator
+  cannot write by the ACL or mode they have now, with a count, up to three names and the
+  `find` to run by hand.
+
+**Reversibility.** Returning `[]` from `repair_after_run` stops the repair; files it
+repaired keep group write, which the default ACL had meant them to have.

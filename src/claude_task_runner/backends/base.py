@@ -253,6 +253,15 @@ class Backend(Protocol):
         clears it."""
         ...
 
+    def repair_after_run(
+        self, task_id: str, queue_dir: Path, linux_user: str | None, settings: Settings | None
+    ) -> list[str]:
+        """Put right, as the worker's user, what the worker left that the operator cannot use
+        (for ``agy``, the group write its file tool leaves off), after every run that is
+        recorded. Returns what could not be done, which the caller logs; it never changes
+        the run's outcome, and it never raises."""
+        ...
+
     def doctor_checks(self, settings: Settings, queue_dir: Path) -> list[Callable[[], Any]]:
         """Zero-argument doctor checks for this backend, in the order to run them.
         ``queue_dir`` is the queue the doctor was asked about, which may not exist."""
@@ -285,6 +294,7 @@ def check_backend(backend: object, *, source: str) -> Backend:
             "pools",
             "capabilities",
             "after_run",
+            "repair_after_run",
             "doctor_checks",
             "settings_model",
             "requires_linux_user",

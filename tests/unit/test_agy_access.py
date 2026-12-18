@@ -578,7 +578,7 @@ class TestAclPermits:
     def test_an_acl_that_cannot_be_read_is_not_a_pass(
         self, world: dict[str, Path], monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        def unsupported(path: str, name: str) -> bytes:
+        def unsupported(path: str, name: str, **kwargs: Any) -> bytes:
             raise OSError(errno.EOPNOTSUPP, "Operation not supported")
 
         monkeypatch.setattr(os, "getxattr", unsupported)
@@ -661,3 +661,88 @@ class TestTheAclReader:
 
 def test_the_check_is_named_in_the_module_exports() -> None:
     assert "check_agy_access" in doctor_mod.__all__
+
+
+class TestFilesTheOperatorCannotWrite:
+    """The worker's files under the shared directories, judged by the ACL each has now.
+    Here the test's own uid stands for the worker, which owns what the test makes, and the
+    operator is another uid that the default ACLs name."""
+
+    OPERATOR = 99999
+
+    @pytest.fixture
+    def swapped(self, world: dict[str, Path], monkeypatch: pytest.MonkeyPatch) -> None:
+        real_uid, real_getpwuid, real_getpwnam = os.getuid(), pwd.getpwuid, pwd.getpwnam
+        for path in (world["sidecar"], world["task"], world["reports"]):
+            _setfacl("-b", str(path))
+            _setfacl("-m", f"d:u:{self.OPERATOR}:rwx,d:u:{real_uid}:rwx", str(path))
+        monkeypatch.setattr(os, "getuid", lambda: self.OPERATOR)
+        monkeypatch.setattr(os, "getgroups", lambda: [])
+        monkeypatch.setattr(os, "getegid", lambda: -1)
+        monkeypatch.setattr(
+            pwd,
+            "getpwuid",
+            lambda uid: (
+                pwd.struct_passwd((ME, "x", uid, uid, "", "/", "/bin/sh"))
+                if uid == self.OPERATOR
+                else real_getpwuid(uid)
+            ),
+        )
+        monkeypatch.setattr(
+            pwd,
+            "getpwnam",
+            lambda name: (
+                pwd.struct_passwd(("agyuser", "x", real_uid, 4242, "", "/", "/bin/sh"))
+                if name == "agyuser"
+                else real_getpwnam(name)
+            ),
+        )
+
+    @staticmethod
+    def _made_0644(path: Path) -> Path:
+        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
+        return path
+
+    def test_none_left_unwritable_passes(self, world: dict[str, Path], swapped: None) -> None:
+        got = _check(world)
+        assert got.status is CheckStatus.PASS, got.remediation
+
+    def test_files_made_0644_are_counted_and_named_with_the_repair(
+        self, world: dict[str, Path], swapped: None
+    ) -> None:
+        made = [self._made_0644(world["reports"] / f"r{i}.md") for i in range(5)]
+        got = _check(world)
+        assert got.status is CheckStatus.WARN
+        line = next(ln for ln in got.remediation.splitlines() if "cannot be written" in ln)
+        assert line.startswith(f"5 file(s) agyuser owns under {world['reports']} cannot be ")
+        named = [str(p) for p in made if str(p) in line]
+        assert len(named) == 3
+        assert (
+            f"sudo -u agyuser find -P {world['reports']} -user agyuser -type f ! -perm -g+w "
+            "-exec chmod g+w -- {} +" in line
+        )
+
+    def test_the_sidecar_s_task_directories_are_looked_at_too(
+        self, world: dict[str, Path], swapped: None
+    ) -> None:
+        self._made_0644(world["task"] / "request-001.json")
+        got = _check(world)
+        assert got.status is CheckStatus.WARN
+        assert f"1 file(s) agyuser owns under {world['sidecar']} cannot be written" in (
+            got.remediation
+        )
+
+    def test_once_repaired_they_pass(self, world: dict[str, Path], swapped: None) -> None:
+        made = self._made_0644(world["reports"] / "r.md")
+        made.chmod(0o664)
+        assert _check(world).status is CheckStatus.PASS
+
+    def test_a_link_to_such_a_file_is_not_followed(
+        self, world: dict[str, Path], swapped: None, tmp_path: Path
+    ) -> None:
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        _setfacl("-m", f"d:u:{self.OPERATOR}:rwx", str(outside))
+        target = self._made_0644(outside / "x.md")
+        (world["reports"] / "link.md").symlink_to(target)
+        assert _check(world).status is CheckStatus.PASS

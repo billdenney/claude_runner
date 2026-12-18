@@ -1388,3 +1388,49 @@ def test_running_writes_write_nothing_once_closed(queue_dir: Path) -> None:
     writes.session("sess-2")
 
     assert load_state(path) == state
+
+
+class TestTheRepairAfterALease:
+    """A run an agent made on a lease, and one a restarted supervisor followed, go through
+    the backend's repair of what the worker left, as the account's user."""
+
+    @pytest.fixture
+    def calls(self, monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, Path, str | None]]:
+        seen: list[tuple[str, Path, str | None]] = []
+
+        def record(
+            self: Any, task_id: str, queue_dir: Path, linux_user: str | None, settings: Any
+        ) -> list[str]:
+            seen.append((task_id, queue_dir, linux_user))
+            return []
+
+        monkeypatch.setattr(_Backend, "repair_after_run", record)
+        return seen
+
+    def test_a_leased_run_is_repaired(
+        self, queue_dir: Path, workdir: Path, config_dir: Path, calls: list[Any]
+    ) -> None:
+        table = _table(queue_dir)
+
+        def script(agent: ScriptedAgent, grant: Any) -> None:
+            agent.renew(_init(), _assistant())
+            agent.renew(_result())
+            agent.result(exit_code=0)
+            agent.push("nothing")
+
+        agent = ScriptedAgent(table, script).start()
+        _dispatch(table, queue_dir, workdir, config_dir)
+        agent.join()
+        assert calls == [("t1", queue_dir, USER)]
+
+    def test_a_followed_lease_is_repaired(
+        self, queue_dir: Path, workdir: Path, config_dir: Path, calls: list[Any]
+    ) -> None:
+        table, agent, state = _restarted(queue_dir, workdir, phase_after=lambda agent: None)
+        agent.table = table
+        table.hello(AGENT, HelloRequest(agent=AGENT, accounts=[ACCOUNT], slots=1))
+        agent.renew(_assistant(), _result())
+        agent.result()
+        agent.push("nothing")
+        _follow(table, queue_dir, workdir, config_dir, state)
+        assert calls == [("t1", queue_dir, USER)]

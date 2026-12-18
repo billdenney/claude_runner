@@ -424,6 +424,12 @@ class ClaudeBackend:
         operator's own ``settings.json``."""
         return None
 
+    def repair_after_run(
+        self, task_id: str, queue_dir: Path, linux_user: str | None, settings: Settings | None
+    ) -> list[str]:
+        """Nothing: a ``claude`` worker's files are made with the operator's own umask."""
+        return []
+
     def pools(self, table: Mapping[str, Any]) -> list[str]:
         """``claude`` has one quota per account."""
         return []

@@ -844,10 +844,14 @@ supervisor):
     with its maker as owner and the maker's group (the directory's, when it is setgid), so
     the owner entry never shares it: it takes a named user entry or a group entry, through
     the mask, and your groups are those the running doctor has. Run as root, the doctor
-    judges no ACL and warns. The check shows the default ACLs and the directories are
-    right, not the mode a tool asks for when it makes a file, which still caps the file's
-    mask: `agy`'s file tool makes files `0644`, so you can read what it writes but not
-    write it. Name every directory the queue's tasks write reports
+    judges no ACL and warns. `agy`'s file tool makes files `0644`, and the mode a tool
+    asks for still caps a new file's ACL mask, so you could read what it writes but not
+    write it; after every `agy` run the runner gives the worker's own files under
+    `write_roots` and the task's sidecar directory group write (and its directories
+    group write and search), as the worker. The check warns, with a count, a few names and
+    the command to run by hand, about worker files you still cannot write: ones made
+    before this, or by a run whose repair failed (the supervisor's log has a WARNING for
+    that). Name every directory the queue's tasks write reports
     to in `write_roots`: left empty, the reports are not checked, and the
     check is a WARN. Then `account list` shows both pool accounts and their backend.
 
