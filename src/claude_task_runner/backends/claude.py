@@ -413,7 +413,7 @@ class ClaudeBackend:
             return Refusal(code, str(exc))
         return ModelResolution(model=model, effort=effort)
 
-    def check_task(self, task: Task) -> Refusal | None:
+    def check_task(self, task: Task, settings: Settings) -> Refusal | None:
         """``claude`` takes every field a task has."""
         return None
 

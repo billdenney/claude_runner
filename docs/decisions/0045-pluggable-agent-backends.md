@@ -351,7 +351,9 @@ A backend reports `Capabilities` per account, and the dispatcher checks the
 task's `needs_capabilities` against it **before** the spawn. A missing capability is
 `Refusal(capability_missing)`; the task is not run degraded, on any backend.
 `Task.allowed_tools` (Claude tool names) has no meaning for another backend and
-is `unsupported_task_field` there; it is never ignored.
+is `unsupported_task_field` there; it is never ignored. *For `agy`, see the
+2026-12-18 amendment: the names are honoured through an operator table, and a name
+outside it is still refused.*
 
 **An `agy` worker runs as its own Linux user (operator's decision, 2026-12-12).** An
 `[[accounts]]` block that names `agy` and no `linux_user` is refused when the
@@ -830,3 +832,62 @@ logic and an account with no `backend` key was always `claude`. The snapshot
 schema bump is the one-way part, and ADR-0007 already treats the snapshot as
 disposable. `Task.needs_capabilities` and `[[accounts]].backend` are optional keys that older
 files do not carry.
+
+## Amendment (2026-12-18) — `agy` honours `allowed_tools` through an operator table
+
+**What happened.** In the live nlmixr2lib queue on 2026-12-18, 9,882 of 9,883 tasks set
+`allowed_tools: [Read, Edit, Write, Bash, Grep, Glob, WebFetch, AskUserQuestion]`.
+`agy` refused every one (`unsupported_task_field`), so the two `agy` pool accounts
+took nothing. The field cannot simply be dropped: for a `claude` worker the bare
+`Bash` grants every shell command, and that queue's last 60 runs made 3,062 `Bash` calls,
+mostly `cat`, `grep`, `sed`, `python3`, `curl`, `pdftoppm` and `timeout`, outside
+the runner's own `Bash(git *)`, `Rscript`, `R` and `make`. The user decided that
+`agy` honours the field, through a table the operator controls, and that a name
+outside the table is still refused.
+
+**Change.**
+
+- `[backends.agy].claude_tools` maps each Claude Code tool name to the `agy` tools
+  that do the same job. Defaults ship for the eight names above:
+  `Read` (`read_file`, `view_file`, `list_dir`), `Grep` (`grep_search`), `Glob`
+  (`find_by_name`, `list_dir`), `Edit` (`edit_file`, `replace_file_content`,
+  `multi_replace_file_content`, `sed_file`), `Write` (`write_file`), `Bash`
+  (`run_command`, `command_status`), and `WebFetch` and `AskUserQuestion` to
+  nothing. An operator's row adds to or replaces a default. A row that names a
+  tool outside `guard_allowed_tools` is refused when the settings load, since the
+  guard would deny it. The default rows are not checked then, so a narrowed guard
+  still loads; instead a task listing a name whose tools the guard lets none of
+  through is refused (`unsupported_task_field`, naming it), since its worker would be
+  denied every call it made with it.
+- An empty row is the operator's explicit statement that the tool is not
+  available on `agy`. `WebFetch` is empty because `agy`'s `read_url_content` needs a
+  `read_url(<domain>)` grant per domain, `agy`'s own guidance advises against a
+  wildcard there, and the guard has no rules for its arguments; a worker with
+  `Bash` can still fetch with `curl`, which the guard and `git-guard.sh` judge.
+  `AskUserQuestion` has no meaning in a headless run, for `claude` either.
+- `check_task` refuses only a name with no row (`unsupported_task_field`, naming
+  it). It now takes the settings (`Backend.check_task(task, settings)`), since the
+  table is the backend's settings.
+- **Same meaning as Claude's `--allowedTools`: grants are added, never subtracted.**
+  The task's names add their grants to the worker's own. An `agy` tool that a headless
+  worker needs a `permissions.allow` rule for gets one: `run_command` gets
+  `command(*)`, which grants any command (checked against `agy` 1.5.29: `python3`
+  ran under `command(*)` and was refused under `command(git)` alone). The file and
+  search tools need no rule under `--mode accept-edits`. The rules go into that
+  dispatch's `--settings` after `allow_commands`. **A task's grants add to
+  `allow_commands` and never narrow it**, which is Claude's meaning, and so a
+  per-task guard root is not needed.
+- **The guard is unchanged and still bounds everything.** Its config is per
+  account (`.agents/guard.json` in the hook root), and its allow list already
+  holds every mapped tool, so a task's grants need no root of their own and no
+  rebuild. Every command still goes through the guard and the operator's
+  `git-guard.sh`: `git rebase` stays denied under `command(*)` (a unit test, and a
+  live test as the worker's user).
+
+**Cost.** A task that lists `Bash` runs any command on `agy`, as it does on
+`claude`. The barrier is unchanged: the worker's own Linux user, and the guard's
+protected paths and git rules.
+
+**Reversibility.** Setting every default row to `[]`
+(`[backends.agy.claude_tools] Bash = []` and so on) grants nothing beyond
+`allow_commands`. A runner from before this change refuses such tasks again.

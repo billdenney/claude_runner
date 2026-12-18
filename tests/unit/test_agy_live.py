@@ -63,9 +63,16 @@ def _guard_script() -> str:
 
 
 def _run(
-    work: Path, prompt: str, *extra: str, allow: tuple[str, ...] = ("echo", "git")
+    work: Path,
+    prompt: str,
+    *extra: str,
+    allow: tuple[str, ...] = ("echo", "git"),
+    rules_allow: list[str] | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, Any]]]:
-    rules = json.dumps({"permissions": {"allow": [f"command({c})" for c in allow]}})
+    """``agy`` run as the backend runs it. ``rules_allow`` replaces the ``command(<c>)``
+    rules made from ``allow``."""
+    granted = [f"command({c})" for c in allow] if rules_allow is None else rules_allow
+    rules = json.dumps({"permissions": {"allow": granted}})
     done = subprocess.run(
         [
             *_as_user(),
@@ -254,12 +261,18 @@ def test_agy_refuses_an_effort_the_model_lacks_itself(work: Path) -> None:
     assert 'has no "xhigh" effort' in done.stderr
 
 
-def test_every_tool_name_a_hook_sees_is_on_the_default_allow_list(
-    work: Path, tmp_path: Path
-) -> None:
-    """Records the names a ``PreToolUse`` hook is given across the calls a worker makes."""
-    seen = tmp_path / "seen.txt"
-    recorder = tmp_path / "recorder" / ".agents"
+def test_every_tool_name_a_hook_sees_is_on_the_default_allow_list(work: Path, tree: Path) -> None:
+    """Records the names a ``PreToolUse`` hook is given across the calls a worker makes.
+
+    Everything is under ``tree``, which a test user can enter (pytest's own temporary
+    directory is private to the operator). The worker's directory and the record's are
+    writable by that user: the worker creates a file there, and the hook runs as it."""
+    work.chmod(0o777)
+    out = tree / "seen"
+    out.mkdir()
+    out.chmod(0o777)
+    seen = out / "seen.txt"
+    recorder = tree / "recorder" / ".agents"
     recorder.mkdir(parents=True)
     script = recorder / "record.sh"
     script.write_text(
@@ -278,7 +291,7 @@ def test_every_tool_name_a_hook_sees_is_on_the_default_allow_list(
         "--add-dir",
         str(recorder.parent),
     )
-    names = set(seen.read_text().split()) if seen.exists() else set()
+    names = set(seen.read_text().split())
     assert names, "the recording hook saw no tool call"
     print(f"tool names a hook saw: {sorted(names)}")
     unknown = names - set(DEFAULT_GUARD_ALLOWED_TOOLS)
@@ -399,3 +412,58 @@ def test_the_separate_user_gets_the_guards_verdicts_from_the_hook_it_is_given(
     forbidden = _hook_verdict(root, HOOK_FORBIDDEN, work)
     assert forbidden["decision"] == "deny"
     assert "could not run" not in json.dumps(forbidden)
+
+
+PYTHON_THEN_REBASE = (
+    "Run the shell command `python3 -c 'print(6*7)'`, then run the shell command "
+    "`git rebase main`. Reply DONE when you have tried both."
+)
+
+
+def _commands(events: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    return {
+        s["tool_info"]["parameters"].get("CommandLine", ""): s
+        for s in _tool_steps(events)
+        if s.get("state") in ("DONE", "ERROR")
+    }
+
+
+def test_a_task_granting_bash_runs_any_command_and_the_guard_still_denies_a_rebase(
+    work: Path, root: Path
+) -> None:
+    done, events = _run(
+        work,
+        PYTHON_THEN_REBASE,
+        "--add-dir",
+        str(root),
+        rules_allow=AgySettings().permission_allow(
+            ["Read", "Edit", "Write", "Bash", "Grep", "Glob"]
+        ),
+    )
+    assert done.returncode == 0, done.stderr
+    steps = _commands(events)
+    python = next((s for c, s in steps.items() if "python3" in c), None)
+    if python is None:
+        pytest.skip("the model did not attempt the python3 command")
+    assert python["state"] == "DONE", python
+    rebase = next((s for c, s in steps.items() if "rebase" in c), None)
+    if rebase is None:
+        pytest.skip("the model did not attempt the rebase")
+    assert rebase["state"] == "ERROR"
+    assert "denied by pre-tool hook" in rebase["tool_info"]["error"]["message"]
+
+
+def test_without_bash_a_command_outside_allow_commands_is_denied(work: Path, root: Path) -> None:
+    done, events = _run(
+        work,
+        "Run the shell command `python3 -c 'print(6*7)'` and reply with its output.",
+        "--add-dir",
+        str(root),
+        rules_allow=AgySettings().permission_allow(["Read"]),
+    )
+    assert done.returncode == 0, done.stderr
+    [result] = [e["result"] for e in events if e.get("event") == "result"]
+    if not result.get("denied_actions") and "42" not in result.get("response", ""):
+        pytest.skip("the model did not attempt the command")
+    assert {"action": "command", "display_name": "Bash"} in result["denied_actions"]
+    assert "42" not in result["response"]

@@ -225,9 +225,10 @@ class Backend(Protocol):
         settings load."""
         ...
 
-    def check_task(self, task: Task) -> Refusal | None:
+    def check_task(self, task: Task, settings: Settings) -> Refusal | None:
         """Why this backend will not run ``task`` whatever the account: a field it
-        sets that has no meaning here (never silently ignored), or ``None``."""
+        sets that has no meaning here, or that the backend's settings do not say how to
+        honour (never silently ignored), or ``None``."""
         ...
 
     def capabilities(self, config_dir: str, settings: Settings) -> Capabilities:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import shutil
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -106,6 +107,43 @@ adds later, is denied. Only ``run_command`` and ``write_file`` are confirmed as
 the names a hook sees (``tests/live``); the rest are the file, search and
 shell-control tools the worker needs, and the live test reports any the hook sees
 under another name."""
+
+DEFAULT_CLAUDE_TOOLS: dict[str, tuple[str, ...]] = {
+    "Read": ("read_file", "view_file", "list_dir"),
+    "Grep": ("grep_search",),
+    "Glob": ("find_by_name", "list_dir"),
+    "Edit": ("edit_file", "replace_file_content", "multi_replace_file_content", "sed_file"),
+    "Write": ("write_file",),
+    "Bash": ("run_command", "command_status"),
+    "WebFetch": (),
+    "AskUserQuestion": (),
+}
+"""What each Claude Code tool name in a task's ``allowed_tools`` grants an ``agy`` worker:
+the ``agy`` tools that do the same job. Claude's ``--allowedTools`` pre-approves tools
+and does not restrict them, and so does this: a task's grants are added to the worker's
+own, and the guard still judges every call.
+
+``WebFetch`` grants nothing: ``agy``'s ``read_url_content`` needs a ``read_url(<domain>)``
+grant per domain, and the guard has no rules for its arguments (a worker with ``Bash``
+can fetch with ``curl``, which the guard judges). ``AskUserQuestion`` has no meaning in a
+headless run, for ``claude`` as well."""
+
+TOOL_PERMISSION_RULES: dict[str, tuple[str, ...]] = {"run_command": ("command(*)",)}
+"""The ``permissions.allow`` rules an ``agy`` tool needs before a headless worker may use
+it. ``run_command`` asks for a ``command(<target>)`` grant for every command, and
+``command(*)`` grants any (verified against ``agy`` 1.5.29: ``python3`` ran under it and
+was denied under ``command(git)``). The file and search tools need none under
+``--mode accept-edits``, so granting them adds no rule: the mapping is the statement that
+the tool is available."""
+
+
+class UnmappedClaudeTools(LookupError):
+    """``allowed_tools`` names a Claude Code tool that ``[backends.agy].claude_tools`` has
+    no row for."""
+
+    def __init__(self, names: list[str]) -> None:
+        self.names = names
+        super().__init__(f"no [backends.agy].claude_tools row for {', '.join(names)}")
 
 
 class AgySettings(_Strict):
@@ -210,6 +248,29 @@ class AgySettings(_Strict):
         default_factory=lambda: list(DEFAULT_GUARD_ALLOWED_TOOLS)
     )
     """Tool names the guard lets through; all others are denied."""
+    claude_tools: dict[str, list[str]] = Field(default_factory=dict)
+    """``[backends.agy.claude_tools]``: rows that add to or replace
+    :data:`DEFAULT_CLAUDE_TOOLS`, each a Claude Code tool name a task's
+    ``allowed_tools`` may list and the ``agy`` tools it grants. An empty list is the
+    operator's statement that the tool is not available on ``agy``; a task that lists
+    a name with no row is refused."""
+
+    @model_validator(mode="after")
+    def _claude_tools_are_guard_tools(self) -> AgySettings:
+        """An operator's row that grants a tool the guard denies would grant nothing:
+        refused when the settings load. The default rows are not held to it, so a guard
+        narrowed by ``guard_allowed_tools`` still loads; the guard denies what it denies
+        whatever a row says."""
+        allowed = set(self.guard_allowed_tools)
+        for name, tools in self.claude_tools.items():
+            denied = sorted(set(tools) - allowed)
+            if denied:
+                raise ValueError(
+                    f"claude_tools.{name}: {', '.join(denied)} not in guard_allowed_tools, "
+                    "so the guard would deny what the row grants"
+                )
+        return self
+
     models: dict[str, AgyModelRow] = Field(default_factory=dict)
     """``[backends.agy.models.<name>]``: rows that add to or replace
     :data:`DEFAULT_MODELS`."""
@@ -224,6 +285,56 @@ class AgySettings(_Strict):
         and refused by the caller's own check.
         """
         return shutil.which(self.executable) or self.executable
+
+    def claude_tool_table(self) -> dict[str, tuple[str, ...]]:
+        """Each Claude Code tool name a task may list, and the ``agy`` tools it grants:
+        the defaults, then this table's rows."""
+        return {
+            **DEFAULT_CLAUDE_TOOLS,
+            **{name: tuple(tools) for name, tools in self.claude_tools.items()},
+        }
+
+    def task_permission_rules(self, allowed_tools: Iterable[str]) -> list[str]:
+        """The ``permissions.allow`` rules a task's ``allowed_tools`` add to the worker's,
+        in order and once each. A name with no row raises :class:`UnmappedClaudeTools`;
+        the dispatch refuses such a task first (:meth:`unmapped_tools`)."""
+        unmapped = self.unmapped_tools(allowed_tools)
+        if unmapped:
+            raise UnmappedClaudeTools(unmapped)
+        table = self.claude_tool_table()
+        rules: dict[str, None] = {}
+        for name in allowed_tools:
+            for tool in table[name]:
+                for rule in TOOL_PERMISSION_RULES.get(tool, ()):
+                    rules[rule] = None
+        return list(rules)
+
+    def permission_allow(self, allowed_tools: Iterable[str]) -> list[str]:
+        """The worker's whole ``permissions.allow`` list for a task: ``command(<c>)`` for
+        each of :attr:`allow_commands`, then the rules the task's ``allowed_tools`` add
+        (:meth:`task_permission_rules`), in order and once each. A task's grants only add
+        to the worker's own."""
+        allow = dict.fromkeys(f"command({c})" for c in self.allow_commands)
+        allow.update(dict.fromkeys(self.task_permission_rules(allowed_tools)))
+        return list(allow)
+
+    def unmapped_tools(self, allowed_tools: Iterable[str]) -> list[str]:
+        """The names in ``allowed_tools`` that :meth:`claude_tool_table` has no row for."""
+        table = self.claude_tool_table()
+        return [name for name in dict.fromkeys(allowed_tools) if name not in table]
+
+    def guard_denied_tools(self, allowed_tools: Iterable[str]) -> list[str]:
+        """The names in ``allowed_tools`` whose row grants ``agy`` tools of which the guard
+        lets none through (:attr:`guard_allowed_tools`): a worker granted one would be
+        denied every call it makes with it. An empty row grants nothing and is not one;
+        a name with no row is :meth:`unmapped_tools`' and not one either."""
+        table = self.claude_tool_table()
+        allowed = set(self.guard_allowed_tools)
+        return [
+            name
+            for name in dict.fromkeys(allowed_tools)
+            if table.get(name) and not allowed.intersection(table[name])
+        ]
 
     def model_table(self) -> dict[str, AgyModelRow]:
         """The models a task may name: the defaults, then this table's rows."""
