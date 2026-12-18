@@ -841,8 +841,12 @@ The defaults cover `Read`, `Edit`, `Write`, `Bash`, `Grep`, `Glob`, `WebFetch` a
   guard and your `git-guard.sh`, so `git rebase` and a force-push stay denied.
 - `Read`, `Grep`, `Glob`, `Edit` and `Write` map to `agy`'s file and search tools, which
   need no rule.
-- `WebFetch` and `AskUserQuestion` map to nothing: they are not available on `agy` (a
-  worker with `Bash` fetches with `curl`).
+- `WebFetch` maps to nothing. `agy`'s URL tool (`read_url_content`) needs a
+  `read_url(<domain>)` grant for each domain, `agy`'s own guidance is never to grant it
+  with a wildcard, and the guard has no rules for its arguments. A worker with `Bash` can
+  still fetch with `curl`, which the guard and `git-guard.sh` judge like any command.
+- `AskUserQuestion` maps to nothing: it has no meaning in a headless run, on `claude`
+  either.
 
 A row of your own replaces that name's default, and `[]` says the tool is not available
 on `agy`:

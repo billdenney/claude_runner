@@ -858,8 +858,9 @@ outside the table is still refused.
   guard would deny it.
 - An empty row is the operator's explicit statement that the tool is not
   available on `agy`. `WebFetch` is empty because `agy`'s `read_url_content` needs a
-  `read_url(<domain>)` grant per domain and the guard has no rules for its
-  arguments; a worker with `Bash` fetches with `curl`, which the guard judges.
+  `read_url(<domain>)` grant per domain, `agy`'s own guidance advises against a
+  wildcard there, and the guard has no rules for its arguments; a worker with
+  `Bash` can still fetch with `curl`, which the guard and `git-guard.sh` judge.
   `AskUserQuestion` has no meaning in a headless run, for `claude` either.
 - `check_task` refuses only a name with no row (`unsupported_task_field`, naming
   it). It now takes the settings (`Backend.check_task(task, settings)`), since the
@@ -870,7 +871,9 @@ outside the table is still refused.
   `command(*)`, which grants any command (checked against `agy` 1.5.29: `python3`
   ran under `command(*)` and was refused under `command(git)` alone). The file and
   search tools need no rule under `--mode accept-edits`. The rules go into that
-  dispatch's `--settings` after `allow_commands`.
+  dispatch's `--settings` after `allow_commands`. **A task's grants add to
+  `allow_commands` and never narrow it**, which is Claude's meaning, and so a
+  per-task guard root is not needed.
 - **The guard is unchanged and still bounds everything.** Its config is per
   account (`.agents/guard.json` in the hook root), and its allow list already
   holds every mapped tool, so a task's grants need no root of their own and no
