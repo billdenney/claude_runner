@@ -48,6 +48,15 @@ hold:
 sidecar_refile_count: 1
 next_eligible_at: '2026-09-25T21:05:01.543428Z'
 deferred_reason: 'readiness hold: inputs/smith_2021.pdf missing'
+provider_refusals:
+- backend: agy
+  pool: 3p
+  model: claude-opus-5-5
+  refused_at: '2026-09-25T20:58:12.104233Z'
+  error: 'agent executor error: generating and executing: A response attempt was blocked
+    by content safety filters
+
+    Output retries exhausted after 4 attempts'
 runs:
 - schema_version: 3
   attempt: 1
