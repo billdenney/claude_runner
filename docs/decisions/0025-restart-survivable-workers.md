@@ -588,7 +588,8 @@ would have run beside attempt 4, in the same workspace, on the same session.
    attempt's `running` state, so a refused start writes nothing: the task
    keeps the state the dispatch found, and the next supervisor selects it
    afresh. Anything that raises between that write and the worker's start
-   leaves the gate and puts the state back. A lease offer holds the gate until
+   leaves the gate, withdraws an offer no agent has taken, and puts the state
+   back. A lease offer holds the gate until
    an agent takes it or none does, and one still untaken when the stop comes is
    withdrawn within `supervisor.leases.STOP_CHECK_INTERVAL_S` (0.25 s), with the
    state put back, so no agent takes it after the supervisor has gone. A
@@ -597,7 +598,9 @@ would have run beside attempt 4, in the same workspace, on the same session.
 3. *A forced request is never lost to a stop.* `tick_consume` claims the
    request on the gate (`SpawnGate.claim`) before it consumes it. The dispatch
    thread's own entry into the gate takes the claim over; any other end of the
-   thread drops it, after filing the request again when the stop refused it. A
+   thread drops it, after filing the request again when the stop refused it; a
+   thread that reaches the gate after it closed hands the claim over before it
+   parks, so the stop does not wait for it. A
    refile for a stop does not count toward
    `[dispatch].force_dispatch_max_refiles`. The stop waits for claims as for
    starts, and files again, from the stopping thread, every request whose
