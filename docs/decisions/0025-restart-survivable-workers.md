@@ -587,10 +587,22 @@ would have run beside attempt 4, in the same workspace, on the same session.
    `runner.lease_dispatch.dispatch_by_lease` enter it before they write the
    attempt's `running` state, so a refused start writes nothing: the task
    keeps the state the dispatch found, and the next supervisor selects it
-   afresh. A lease offer holds the gate until an agent takes it or none does.
-   A thread inside the gate when the stop comes still records its pid, and the
+   afresh. Anything that raises between that write and the worker's start
+   leaves the gate and puts the state back. A lease offer holds the gate until
+   an agent takes it or none does, and one still untaken when the stop comes is
+   withdrawn within `supervisor.leases.STOP_CHECK_INTERVAL_S` (0.25 s), with the
+   state put back, so no agent takes it after the supervisor has gone. A
+   thread inside the gate when the stop comes still records its pid, and the
    stop waits for it, as before.
-3. *`reconcile_orphans` records a run that ended during startup.* An orphan it
+3. *A forced request is never lost to a stop.* `tick_consume` claims the
+   request on the gate (`SpawnGate.claim`) before it consumes it. The dispatch
+   thread's own entry into the gate takes the claim over; any other end of the
+   thread drops it, after filing the request again when the stop refused it. A
+   refile for a stop does not count toward
+   `[dispatch].force_dispatch_max_refiles`. The stop waits for claims as for
+   starts, and files again, from the stopping thread, every request whose
+   thread had not settled it by the end of the wait.
+4. *`reconcile_orphans` records a run that ended during startup.* An orphan it
    would demote, whose recorded worker has exited and left a log, is first
    offered to `supervisor.adoption.record_if_exited`, the exited-worker pass's
    own step for one state, outside the state's lock, since recording takes
