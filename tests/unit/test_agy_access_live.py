@@ -117,5 +117,8 @@ def test_a_reports_directory_shared_only_by_its_mode_bits_is_a_fail(
     got = check_agy_access(_settings(queue_tree), queue_tree["queue"])
     assert got.status is CheckStatus.FAIL
     assert f"{TEST_USER} cannot create a file in {queue_tree['reports']}" in got.remediation
-    assert f"{queue_tree['reports']} has no default ACL entry" in got.remediation
+    assert (
+        f"{queue_tree['reports']} has no default ACL giving {TEST_USER} and {ME} rwx"
+        in got.remediation
+    )
     assert _probes(queue_tree) == []

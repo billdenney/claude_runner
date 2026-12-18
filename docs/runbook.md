@@ -832,13 +832,17 @@ supervisor):
     in `operator_repos` (which must not be empty), and cannot read your credentials. A
     check that could not be made is a FAIL, not a warning. It also runs `agy_access`, which
     checks what you and the user share. As the supervisor, it lists the directory that
-    holds the workspaces (`workspace_template`) and each workspace in it, and names a
-    group you joined that the running supervisor does not have. As the user, it writes and
-    removes a file in the queue's sidecar directory and in each directory named in
-    `[backends.agy].write_roots` (a real write, never `test -w`). It also checks that each
-    of those directories, and each task directory under the sidecar directory, has default
-    ACL entries giving the user and you `rwx`. Name every directory the queue's tasks
-    write reports to in `write_roots`: left empty, the reports are not checked, and the
+    holds the workspaces (`workspace_template`) and each workspace in it. When one cannot
+    be listed, it names the directory on the way that refused, with the ACL its owner can
+    set, and a group you joined that the running supervisor does not have. With no
+    `workspace_template` this part does not apply. As the user, it writes and removes a
+    file in the queue's sidecar directory, in one task directory under it, and in each
+    directory named in `[backends.agy].write_roots` (a real write, never `test -w`); a
+    probe that cannot be run is a FAIL. It also checks that each of those directories,
+    and each task directory under the sidecar directory, has a default ACL giving the
+    user and you `rwx`, through a named user entry, a group either is in, or the owner
+    entry for the directory's owner. Name every directory the queue's tasks write reports
+    to in `write_roots`: left empty, the reports are not checked, and the
     check is a WARN. Then `account list` shows both pool accounts and their backend.
 
 **What a task needs, and why one is refused.** `account list` and the dispatch log say
