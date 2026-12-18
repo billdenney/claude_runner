@@ -121,6 +121,12 @@ class ResultEvent:
     """``None`` when the line carried a cost the runner cannot use; see
     :attr:`StreamSummary.unusable_values`. 0.0 when it carried none."""
     final_usage: TokenUsage
+    provider_refusal: str | None = None
+    """The provider's own refusal of the task, as the backend's stream reports it (a
+    content filter that blocked the response), or ``None``. Such a run ended because the
+    provider will not take the prompt, so the same provider would refuse it again
+    (ADR-0045, update of 2026-12-18). Only a backend whose stream names such a refusal
+    sets it."""
 
 
 @dataclass

@@ -717,7 +717,14 @@ supervisor):
      directory under it, and `--x` on each directory above it. That is more than
      `<queue>/reports` when tasks write elsewhere too (one queue also writes to
      `refharvest/reports` and to a `reports` directory deep under `from_people/`); check
-     the `reports` paths the queue's prompts name.
+     the `reports` paths the queue's prompts name. List each, as an absolute path, in
+     `[backends.agy].write_roots`, so `doctor`'s `agy_access` check (step 11) writes in it
+     as the user and judges its default ACL:
+
+     ```toml
+     [backends.agy]
+     write_roots = ["/home/me/queue/reports", "/home/me/refharvest/reports"]
+     ```
 
    - **Check with a real write.** `sudo -u agy-worker test -w <dir>` can report false for
      a directory the ACL makes writable. Write a file and remove it instead:
@@ -867,8 +874,26 @@ supervisor):
     hook roots and cannot write them or any directory above them up to `/`, the
     interpreter, shell and `agy` binary the hook runs, or anything under the repositories
     in `operator_repos` (which must not be empty), and cannot read your credentials. A
-    check that could not be made is a FAIL, not a warning. Then `account list` shows both
-    pool accounts and their backend.
+    check that could not be made is a FAIL, not a warning. It also runs `agy_access`, which
+    checks what you and the user share. As the supervisor, it lists the directory that
+    holds the workspaces (`workspace_template`) and each workspace in it. When one cannot
+    be listed, it names the directory on the way that refused, with the ACL its owner can
+    set, and a group you joined that the running supervisor does not have. With no
+    `workspace_template` this part does not apply. As the user, it writes and removes a
+    file in the queue's sidecar directory, in its newest task directory, and in each
+    directory named in `[backends.agy].write_roots` (a real write, never `test -w`); a
+    probe that cannot be run is a FAIL. It also checks that each of those directories,
+    and each task directory under the sidecar directory, has a default ACL that lets each
+    of you read, write and enter what the other makes there. A file gets the default ACL
+    with its maker as owner and the maker's group (the directory's, when it is setgid), so
+    the owner entry never shares it: it takes a named user entry or a group entry, through
+    the mask, and your groups are those the running doctor has. Run as root, the doctor
+    judges no ACL and warns. The check shows the default ACLs and the directories are
+    right, not the mode a tool asks for when it makes a file, which still caps the file's
+    mask: `agy`'s file tool makes files `0644`, so you can read what it writes but not
+    write it. Name every directory the queue's tasks write reports
+    to in `write_roots`: left empty, the reports are not checked, and the
+    check is a WARN. Then `account list` shows both pool accounts and their backend.
 
 **What a task needs, and why one is refused.** `account list` and the dispatch log say
 why an account was not used for a task:
@@ -915,6 +940,17 @@ through: with `run_command` and `command_status` taken out of `guard_allowed_too
 task listing `Bash` is refused rather than started to have every shell call denied.
 
 **Pinning.** `account: work-agy.3p` in a task pins it to that pool's account.
+
+**A task the provider's content filter blocks.** When `agy` ends a run with `A response
+attempt was blocked by content safety filters`, the provider refused the prompt, and it
+would refuse it again. The run is recorded as `provider_refused` and does not count
+toward the circuit breaker; the task goes back to `pending` with no session (the
+blocked conversation is never resumed), and its state records the refusal under
+`provider_refusals`: the backend, the account's quota pool and the model. Routing then
+gives the task to no account with that backend, pool and model, so it goes to another
+pool or to a `claude` account its tier names. When none is left it is deferred
+(`no backend can serve this task:`, naming each refusal); see "A task stays
+`deferred`". `claude-task-runner queue forget-refusals <task_id>` forgets them.
 
 **Limits.** A skill written for Claude Code may name Claude's tools. The backend
 delivers the skills and the hook; whether a skill behaves the same in another
@@ -1229,7 +1265,13 @@ task that does not run.
      (ADR-0045). The task is never run without it. Give the capability to the
      backend, or set `needs_capabilities` in the task file to what it really
      needs (an empty list for a task that needs neither). It goes back to
-     `pending` on the next tick.
+     `pending` on the next tick. When the reason names a refusal (`agy pool
+     '3p' refused model 'claude-opus-5-5' at ...`), a provider's content filter
+     blocked the task, and every account its tier or pin could reach uses a
+     provider that refused it (see "Adding an `agy` account"). Add a tier row on
+     another provider, change the task's prompt, or run `claude-task-runner queue
+     forget-refusals <task_id>` to let those providers try again; the task goes
+     back to `pending` on the next tick.
    - `missing dependency:` — the task's `depends_on` names a task id that
      has no task file in `todo/` and whose state is not `completed`,
      `running` or `possibly_hung`, so it can never complete (ADR-0036).

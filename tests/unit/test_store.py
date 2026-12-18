@@ -25,6 +25,7 @@ from claude_task_runner.queue import store as store_mod
 from claude_task_runner.queue.schema import (
     CURRENT_SCHEMA_VERSION,
     InputFingerprint,
+    ProviderRefusal,
     ReadinessRequirement,
     RunRecord,
     Task,
@@ -542,6 +543,7 @@ class TestQueueFixtures:
         assert set(state["hold"]) == set(TaskHold.model_fields)
         assert [set(f) for f in state["hold"]["inputs"]] == [set(InputFingerprint.model_fields)] * 2
         assert [set(run) for run in state["runs"]] == [set(RunRecord.model_fields)] * 2
+        assert [set(r) for r in state["provider_refusals"]] == [set(ProviderRefusal.model_fields)]
         assert [set(run["usage"]) for run in state["runs"]] == [set(TokenUsage.model_fields)] * 2
 
     def test_runner_written_task_decodes_escapes(self) -> None:

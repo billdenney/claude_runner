@@ -28,6 +28,7 @@ from claude_task_runner.agent.protocol import (
     RestartRequest,
     ResultRequest,
 )
+from claude_task_runner.backends.base import Backend
 from claude_task_runner.backends.claude import ClaudeBackend
 from claude_task_runner.clock import RealClock
 from claude_task_runner.config.schema import (
@@ -35,6 +36,7 @@ from claude_task_runner.config.schema import (
     AgentEntry,
     FailureClassifierSettings,
     HookSettings,
+    Settings,
     TaskCapsSettings,
 )
 from claude_task_runner.queue.schema import Task, TaskState
@@ -55,6 +57,8 @@ from claude_task_runner.supervisor.leases import (
     lease_is_live,
     lease_path,
 )
+
+from ._agy_refusal import BLOCKED_LINES, AgyLinesBackend, settings_on_pool
 
 AGENT = "picasso"
 ACCOUNT = "agy1"
@@ -179,6 +183,8 @@ def _dispatch(
     state: TaskState | None = None,
     plan: SpawnPlan | None = None,
     task: Task | None = None,
+    backend: Backend | None = None,
+    backend_settings: Settings | None = None,
     **extra: Any,
 ) -> dispatcher_mod.DispatchOutcome:
     return dispatch_by_lease(
@@ -197,8 +203,8 @@ def _dispatch(
         claude_config_dir=str(config_dir),
         linux_user=USER,
         account=ACCOUNT,
-        backend=_Backend(),
-        backend_settings=None,
+        backend=backend or _Backend(),
+        backend_settings=backend_settings,
         **extra,
     )
 
@@ -1388,3 +1394,218 @@ def test_running_writes_write_nothing_once_closed(queue_dir: Path) -> None:
     writes.session("sess-2")
 
     assert load_state(path) == state
+
+
+def test_a_leased_run_its_provider_refused_records_the_refusal_on_the_accounts_pool(
+    queue_dir: Path, workdir: Path, config_dir: Path, tmp_path: Path
+) -> None:
+    """ADR-0045, update of 2026-12-18: the lease path reads the refusal through the
+    backend's own parser, and keys it on the account's quota pool."""
+    from claude_task_runner.backends.base import ModelResolution
+    from claude_task_runner.backends.routing import Serving
+    from claude_task_runner.backends.tiers import Ask
+
+    table = _table(queue_dir)
+    asked = Serving(
+        tier=None,
+        ask=Ask("claude-opus-5-5", "medium", backend="agy"),
+        resolution=ModelResolution("claude-opus-5-5", "medium"),
+        backend="agy",
+    )
+
+    def script(agent: ScriptedAgent, grant: Any) -> None:
+        agent.renew(*BLOCKED_LINES)
+        agent.result(exit_code=1)
+        agent.push("nothing")
+
+    agent = ScriptedAgent(table, script).start()
+    outcome = _dispatch(
+        table,
+        queue_dir,
+        workdir,
+        config_dir,
+        asked=asked,
+        backend=AgyLinesBackend(),
+        backend_settings=settings_on_pool(tmp_path, ACCOUNT),
+    )
+    agent.join()
+
+    on_disk = load_state(state_path_for(queue_dir, "t1"))
+    assert outcome.run_record.stop_reason == "provider_refused"
+    assert on_disk.status == "pending"
+    assert [(r.backend, r.pool, r.model) for r in on_disk.provider_refusals] == [
+        ("agy", "3p", "claude-opus-5-5")
+    ]
+    assert (on_disk.session_id, on_disk.session_account) == (None, None)
+
+
+def test_a_followed_lease_its_provider_refused_records_the_refusal_on_the_accounts_pool(
+    queue_dir: Path, workdir: Path, config_dir: Path, tmp_path: Path
+) -> None:
+    table, agent, state = _restarted(queue_dir, workdir, phase_after=lambda agent: None)
+    agent.table = table
+    state = state.model_copy(update={"backend": "agy", "model": "claude-opus-5-5"})
+    write_state_atomic(state, state_path_for(queue_dir, "t1"))
+    table.hello(AGENT, HelloRequest(agent=AGENT, accounts=[ACCOUNT], slots=1))
+    agent.renew(*BLOCKED_LINES)
+    agent.result(exit_code=1)
+    agent.push("nothing")
+
+    outcome = follow_lease(
+        table=table,
+        task=_task(workdir),
+        state=state,
+        queue_dir=queue_dir,
+        clock=RealClock(),
+        settings_caps=_caps(),
+        settings_hooks=_HOOKS,
+        settings_failure_classifier=_CLASSIFIER,
+        settings_dispatch=None,
+        claude_config_dir=str(config_dir),
+        linux_user=USER,
+        account=ACCOUNT,
+        backend=AgyLinesBackend(),
+        backend_settings=settings_on_pool(tmp_path, ACCOUNT),
+    )
+
+    assert outcome.run_record.stop_reason == "provider_refused"
+    assert outcome.new_state.status == "pending"
+    assert [(r.backend, r.pool, r.model) for r in outcome.new_state.provider_refusals] == [
+        ("agy", "3p", "claude-opus-5-5")
+    ]
+
+
+def test_a_stopping_supervisor_offers_nothing_and_leaves_the_state_as_it_was(
+    queue_dir: Path, workdir: Path, config_dir: Path
+) -> None:
+    """The stop arrives while the dispatch prepares (its pre-dispatch hook, say):
+    the gate refuses the attempt before its running write, so no lease is offered
+    and the state is the one the dispatch was handed."""
+    from claude_task_runner.runner.spawn_gate import SpawnGate
+
+    table = _table(queue_dir, offer_timeout_s=0.2)
+    table.hello(AGENT, HelloRequest(agent=AGENT, accounts=[ACCOUNT], slots=1))
+    before = TaskState(task_id="t1", status="failed", attempts=2, stop_reason="orphaned")
+    write_state_atomic(before, state_path_for(queue_dir, "t1"))
+    flag = {"stop": True}
+    gate = SpawnGate(stopping=lambda: flag["stop"])
+
+    with pytest.raises(
+        dispatcher_mod.StartRefused,
+        match=r"^the supervisor is stopping; task t1 not started; its state is left as it is$",
+    ):
+        _dispatch(table, queue_dir, workdir, config_dir, state=before, spawn_gate=gate)
+
+    assert load_state(state_path_for(queue_dir, "t1")) == before
+    assert table.phase("t1") is None
+    assert gate.close(0.0) == []
+
+
+def test_an_offer_holds_the_gate_until_it_is_settled(
+    queue_dir: Path, workdir: Path, config_dir: Path
+) -> None:
+    """An offer no agent takes leaves the gate when it is settled, so a stop
+    does not wait for it afterwards."""
+    from claude_task_runner.runner.spawn_gate import SpawnGate
+
+    table = _table(queue_dir, offer_timeout_s=0.2)
+    table.hello(AGENT, HelloRequest(agent=AGENT, accounts=[ACCOUNT], slots=1))
+    gate = SpawnGate()
+
+    outcome = _dispatch(table, queue_dir, workdir, config_dir, spawn_gate=gate)
+
+    assert outcome.new_state.status == "deferred"
+    assert gate.close(0.0) == []
+
+
+def test_a_monitor_that_fails_to_start_leaves_the_gate_and_puts_the_state_back(
+    queue_dir: Path, workdir: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A thread start can fail under load. Between the running write and the offer
+    that leaves the gate (or the stop would wait its whole bound for it) and puts back
+    the state the dispatch was handed (or the task would sit running with no lease)."""
+    from claude_task_runner.runner import lease_dispatch as lease_dispatch_mod
+    from claude_task_runner.runner.spawn_gate import SpawnGate
+
+    def failing_start(self: object) -> None:
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(lease_dispatch_mod._DispatcherAliveMonitor, "start", failing_start)
+    table = _table(queue_dir, offer_timeout_s=0.2)
+    table.hello(AGENT, HelloRequest(agent=AGENT, accounts=[ACCOUNT], slots=1))
+    before = TaskState(task_id="t1", status="failed", attempts=2, stop_reason="orphaned")
+    write_state_atomic(before, state_path_for(queue_dir, "t1"))
+    gate = SpawnGate()
+
+    with pytest.raises(RuntimeError, match=r"^can't start new thread$"):
+        _dispatch(table, queue_dir, workdir, config_dir, state=before, spawn_gate=gate)
+
+    assert gate.close(0.0) == []
+    assert load_state(state_path_for(queue_dir, "t1")) == before
+    assert table.phase("t1") is None
+
+
+def test_a_stop_while_the_attempt_is_on_offer_withdraws_it_at_once(
+    queue_dir: Path, workdir: Path, config_dir: Path
+) -> None:
+    """No agent has taken the offer when the stop comes: it is withdrawn within a
+    check interval, not after offer_timeout_s, so no agent can take it once the
+    supervisor has gone. Nothing is recorded: the state is put back as the dispatch
+    found it, and the start is refused, as a start refused at the gate is."""
+    from claude_task_runner.runner.spawn_gate import SpawnGate
+
+    table = _table(queue_dir, offer_timeout_s=60.0)
+    table.hello(AGENT, HelloRequest(agent=AGENT, accounts=[ACCOUNT], slots=1))
+    before = TaskState(task_id="t1", status="failed", attempts=2, stop_reason="orphaned")
+    write_state_atomic(before, state_path_for(queue_dir, "t1"))
+    flag = {"stop": False}
+    gate = SpawnGate(stopping=lambda: flag["stop"])
+
+    def stop_once_offered() -> None:
+        deadline = time.monotonic() + 30
+        while table.phase("t1") is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        flag["stop"] = True
+
+    stopper = threading.Thread(target=stop_once_offered, daemon=True)
+    stopper.start()
+    began = time.monotonic()
+    with pytest.raises(
+        dispatcher_mod.StartRefused,
+        match=r"^the supervisor is stopping; task t1's offer was withdrawn before an agent "
+        r"took it; its state is put back as it was$",
+    ):
+        _dispatch(table, queue_dir, workdir, config_dir, state=before, spawn_gate=gate)
+    stopper.join(timeout=5)
+
+    assert time.monotonic() - began < 5.0
+    assert table.phase("t1") is None
+    assert load_state(state_path_for(queue_dir, "t1")) == before
+    assert gate.close(0.0) == []
+
+
+def test_a_raise_while_on_offer_withdraws_the_offer_and_puts_the_state_back(
+    queue_dir: Path, workdir: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Something raises while the attempt waits for an agent: the offer still
+    standing is withdrawn, so no agent takes it for a task that is not running."""
+    from claude_task_runner.runner.spawn_gate import SpawnGate
+
+    table = _table(queue_dir, offer_timeout_s=60.0)
+    table.hello(AGENT, HelloRequest(agent=AGENT, accounts=[ACCOUNT], slots=1))
+    before = TaskState(task_id="t1", status="failed", attempts=2, stop_reason="orphaned")
+    write_state_atomic(before, state_path_for(queue_dir, "t1"))
+
+    def interrupted(_task_id: str, stopping: object = None) -> bool:
+        raise RuntimeError("interrupted")
+
+    monkeypatch.setattr(table, "wait_taken", interrupted)
+    gate = SpawnGate()
+
+    with pytest.raises(RuntimeError, match=r"^interrupted$"):
+        _dispatch(table, queue_dir, workdir, config_dir, state=before, spawn_gate=gate)
+
+    assert table.phase("t1") is None
+    assert table.take(AGENT, 0) is None
+    assert load_state(state_path_for(queue_dir, "t1")) == before
+    assert gate.close(0.0) == []

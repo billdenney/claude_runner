@@ -65,7 +65,7 @@ from claude_task_runner.backends.routing import (
     request_refusal,
 )
 from claude_task_runner.config.loader import AccountResolution, resolve_accounts
-from claude_task_runner.queue.schema import Task, TaskState
+from claude_task_runner.queue.schema import ProviderRefusal, Task, TaskState
 from claude_task_runner.queue.store import (
     load_state,
     load_task,
@@ -78,7 +78,7 @@ from claude_task_runner.runner import readiness
 from claude_task_runner.runner.account_dispatch import account_in_flight_count, dispatch_headroom
 from claude_task_runner.runner.in_flight import DispatchSlot, to_in_flight_records
 from claude_task_runner.runner.session import SessionLookupError, plan_next_spawn
-from claude_task_runner.runner.spawn_gate import SpawnGate
+from claude_task_runner.runner.spawn_gate import SpawnGate, StopRequested
 from claude_task_runner.supervisor.states import InFlightRecord
 
 if TYPE_CHECKING:
@@ -344,6 +344,7 @@ def _pick_account(
     in_flight: Sequence[InFlightRecord] = (),
     settings: Settings | None = None,
     session: SessionRun | None = None,
+    refused: Sequence[ProviderRefusal] = (),
 ) -> _AccountPick:
     """Session affinity, then ``task.account`` pinning, then a free account.
 
@@ -372,7 +373,9 @@ def _pick_account(
     by_name = {acct.name: acct for acct in resolution.accounts}
     broken = {b.name: b for b in resolution.broken}
     serves, rank = (
-        account_filters(task, settings, session=session) if settings is not None else (None, None)
+        account_filters(task, settings, session=session, refused=refused)
+        if settings is not None
+        else (None, None)
     )
     if serves is not None:
         # The account the request is bound to: the session's host account, whose session
@@ -448,7 +451,8 @@ def tick_consume(
     Force-dispatched tasks honour ``task.account`` pinning when set;
     otherwise they route to the first configured account that exists.
     ``spawn_gate``, ``on_park`` and ``lease_table`` go to each dispatch thread, as in
-    :func:`runner.orchestrator.tick_dispatch`.
+    :func:`runner.orchestrator.tick_dispatch`. Once ``spawn_gate`` says the supervisor
+    is stopping, no request is consumed and the rest stay for the next supervisor.
 
     ``prior_in_flight`` is the in-flight list the last tick persisted
     (``SupervisorSnapshot.in_flight``). Its records for tasks with no slot
@@ -469,6 +473,10 @@ def tick_consume(
     configured = settings.concurrency.max_concurrency
 
     for req in requests:
+        if spawn_gate is not None and spawn_gate.stopping():
+            # Left in place for the next supervisor, like a request with no free slot.
+            logger.info("force-dispatch: the supervisor is stopping; leaving the requests")
+            break
         task_path = task_path_for(queue_dir, req.task_id)
         if not task_path.exists():
             logger.warning(
@@ -627,7 +635,13 @@ def tick_consume(
         #   request bound to one waits.
         affined = state.session_host_account() if state is not None else None
         pick = _pick_account(
-            task, affined, resolution, in_flight, settings, session=SessionRun.of(state)
+            task,
+            affined,
+            resolution,
+            in_flight,
+            settings,
+            session=SessionRun.of(state),
+            refused=state.provider_refusals if state is not None else (),
         )
         if pick.account is None:
             if pick.drop:
@@ -638,34 +652,70 @@ def tick_consume(
             continue
         picked = pick.account
 
-        consume_request(queue_dir, task.id)
         refiled = threading.Event()
-        _spawn_dispatch_thread(
-            task=task,
-            queue_dir=queue_dir,
-            settings=settings,
-            clock=clock,
-            claude_executable=claude_executable,
-            in_flight_slots=in_flight_slots,
-            claude_config_dir=picked.config_dir,
-            linux_user=picked.linux_user,
-            account=picked.name,
-            spawn_gate=spawn_gate,
-            allow_live_worker=req.allow_live_worker,
-            on_park=on_park,
-            lease_table=lease_table,
-            on_start_refused=functools.partial(
-                _refile, queue_dir, req, refiled, settings.dispatch.force_dispatch_max_refiles
-            ),
-            refiled=refiled,
+        on_stop = functools.partial(
+            _refile,
+            queue_dir,
+            req,
+            refiled,
+            settings.dispatch.force_dispatch_max_refiles,
+            counted=False,
         )
+        if spawn_gate is not None:
+            # Held until the thread's dispatch enters the gate or settles the request,
+            # so a stop meanwhile files it again instead of losing it.
+            try:
+                spawn_gate.claim(task.id, on_stop)
+            except StopRequested:
+                logger.info("force-dispatch: the supervisor is stopping; leaving the requests")
+                break
+        try:
+            consume_request(queue_dir, task.id)
+        except BaseException:
+            # The request is still on file: nothing to file again, and no thread to
+            # settle the claim.
+            if spawn_gate is not None:
+                spawn_gate.release_claim(task.id)
+            raise
+        try:
+            _spawn_dispatch_thread(
+                task=task,
+                queue_dir=queue_dir,
+                settings=settings,
+                clock=clock,
+                claude_executable=claude_executable,
+                in_flight_slots=in_flight_slots,
+                claude_config_dir=picked.config_dir,
+                linux_user=picked.linux_user,
+                account=picked.name,
+                spawn_gate=spawn_gate,
+                allow_live_worker=req.allow_live_worker,
+                on_park=on_park,
+                lease_table=lease_table,
+                on_start_refused=functools.partial(
+                    _refile, queue_dir, req, refiled, settings.dispatch.force_dispatch_max_refiles
+                ),
+                on_stopped=on_stop,
+                refiled=refiled,
+            )
+        except BaseException:
+            # No thread runs to settle the request: file it again here.
+            if spawn_gate is not None:
+                spawn_gate.release_claim(task.id)
+            on_stop()
+            raise
         dispatched += 1
 
     return dispatched
 
 
 def _refile(
-    queue_dir: Path, req: ForceDispatchRequest, refiled: threading.Event, max_refiles: int
+    queue_dir: Path,
+    req: ForceDispatchRequest,
+    refiled: threading.Event,
+    max_refiles: int,
+    *,
+    counted: bool = True,
 ) -> None:
     """File ``req`` again, in its place in the order, after its dispatch refused
     to start (:class:`runner.dispatcher.StartRefused`): the request was consumed
@@ -678,8 +728,13 @@ def _refile(
     and is left as it is. After ``max_refiles`` re-files in a row the request
     is dropped with an ERROR: a start refused every time (a pre-dispatch hook
     that writes its own task's state, say) would run the hook every tick for
-    ever. A request that cannot be written is logged at ERROR."""
-    if req.refiles >= max_refiles:
+    ever. A request that cannot be written is logged at ERROR.
+
+    ``counted`` false files it again for a stop (the supervisor stopped before the
+    dispatch started, :mod:`runner.spawn_gate`): that says nothing about the task,
+    so it neither counts toward ``max_refiles`` nor is dropped by it."""
+    refiles = req.refiles + 1 if counted else req.refiles
+    if counted and req.refiles >= max_refiles:
         logger.error(
             "force-dispatch %s: its start was refused %d time(s) in a row, as its state "
             "changed under each dispatch (a pre-dispatch hook that writes its own task's "
@@ -697,7 +752,7 @@ def _refile(
             allow_over_limit=req.allow_over_limit,
             allow_live_worker=req.allow_live_worker,
             requested_at=req.requested_at,
-            refiles=req.refiles + 1,
+            refiles=refiles,
             exclusive=True,
         )
     except FileExistsError:
@@ -714,10 +769,17 @@ def _refile(
             exc,
         )
         return
+    if not counted:
+        logger.info(
+            "force-dispatch %s: the supervisor stopped before its dispatch started; request "
+            "filed again for the next supervisor",
+            req.task_id,
+        )
+        return
     logger.info(
         "force-dispatch %s: its start was refused; request filed again (%d of %d)",
         req.task_id,
-        req.refiles + 1,
+        refiles,
         max_refiles,
     )
 
@@ -738,6 +800,7 @@ def _spawn_dispatch_thread(
     on_park: ParkCallback | None = None,
     lease_table: LeaseTable | None = None,
     on_start_refused: Callable[[], None] | None = None,
+    on_stopped: Callable[[], None] | None = None,
     refiled: threading.Event | None = None,
 ) -> None:
     """Spawn the same shape of dispatch thread the orchestrator does.
@@ -768,6 +831,7 @@ def _spawn_dispatch_thread(
             "on_park": on_park,
             "lease_table": lease_table,
             "on_start_refused": on_start_refused,
+            "on_stopped": on_stopped,
         },
         name=f"force-dispatch-{task.id}",
         # ADR-0025: match the orchestrator's thread lifetime — daemon when
@@ -858,6 +922,7 @@ def dispatch_synchronously(
         resolve_accounts(settings),
         settings=settings,
         session=session,
+        refused=state.provider_refusals,
     )
     if pick.account is None:
         raise ForceDispatchError(f"task {task.id}: {pick.reason}")
@@ -878,6 +943,7 @@ def dispatch_synchronously(
         pool=picked.pool,
         config_dir=picked.config_dir,
         session=session if session is not None and session.account == picked.name else None,
+        refused=state.provider_refusals,
     )
     if isinstance(served, Refusal):
         raise ForceDispatchError(f"task {task.id}: {served}")

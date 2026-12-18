@@ -193,6 +193,12 @@ class AgySettings(_Strict):
     read_roots: list[str] = Field(default_factory=list)
     """Directories the guard lets the read tools read besides the workspace and the
     directories added to it."""
+    write_roots: list[str] = Field(default_factory=list)
+    """Directories the queue's tasks write to outside the workspace and the sidecar
+    directory, such as each ``reports`` directory the prompts name. The doctor's
+    ``agy_access`` check writes a file in each as the ``agy`` user and checks the default
+    ACL that lets the supervisor and the worker share what is made there. It grants
+    nothing: the Unix permissions on each directory do."""
     root_retention_s: int = Field(default=7 * 86400, ge=60)
     """A hook root other than the current one is removed once it is this old."""
     unreadable_paths: list[str] = Field(
@@ -211,7 +217,7 @@ class AgySettings(_Strict):
     worker could run code as the operator. Name every repository the operator works in;
     empty is a FAIL of the doctor's ``agy_isolation`` check, since it would check none."""
 
-    @field_validator("unreadable_paths", "operator_repos", "read_roots")
+    @field_validator("unreadable_paths", "operator_repos", "read_roots", "write_roots")
     @classmethod
     def _entries_can_be_expanded(cls, value: list[str], info: Any) -> list[str]:
         """An entry whose ``~user`` names no user, or that holds a NUL, names no path: it is

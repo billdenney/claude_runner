@@ -20,6 +20,8 @@ Subcommands:
                                     available account (ADR-0024 escape hatch).
 * ``queue release``               — release a hold the pre-dispatch hook asked for
                                     (a review hold, or an input hold) (ADR-0042).
+* ``queue forget-refusals ID``    — forget the providers that refused a task, so
+                                    routing may give it to them again (ADR-0045).
 * ``queue force-dispatch``        — bypass throttle gates and dispatch one task now.
 * ``queue template``              — print an annotated example Task YAML
                                     (``--reference`` prints the field table).
@@ -1377,6 +1379,78 @@ def _release_error(msg: str, *, json: bool, console: Console, code: int = 1) -> 
     else:
         console.print(literal(msg, style="bold red"), soft_wrap=True)
     return typer.Exit(code=code)
+
+
+@app.command("forget-refusals")
+def forget_refusals(
+    task_id: str = typer.Argument(..., help="Task id whose provider refusals to forget."),
+    *,
+    queue_dir: Path = typer.Option(
+        Path.cwd, "--queue", help="Queue directory.", show_default=CWD_DEFAULT_LABEL
+    ),
+    json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+) -> None:
+    """Forget every provider refusal recorded for a task.
+
+    A provider whose content filter blocked a task is recorded on its state
+    (ADR-0045, update of 2026-12-18), and routing then gives the task to no account
+    with that backend, quota pool and model. Run this once the prompt has changed,
+    or to let the task try those providers again. A task deferred because every
+    provider it can reach refused it (``no backend can serve this task``) is released
+    by the supervisor at its next check, once some account may take it.
+
+    \b
+    Exit codes:
+      0  forgotten, or the task has none (reported as a no-op)
+      1  the task has no state, or its state does not load
+      2  --queue is not an existing directory, another writer holds the task's state
+         lock, or the task is running or possibly_hung (its worker writes its state,
+         refusals included, when it finishes); nothing changed
+    """
+    console = cli_console()
+    qd = require_queue_option(queue_dir, console, json=json)
+    path = state_file_path(qd, task_id)
+    if not path.exists():
+        raise _release_error(f"no state for task {task_id!r} ({path})", json=json, console=console)
+    with try_state_write_lock(path) as lock_exc:
+        if lock_exc is not None:
+            raise _release_error(
+                _lock_refused(task_id, lock_exc), json=json, console=console, code=2
+            )
+        try:
+            state = load_state(path)
+        except (QueueIOError, QueueSchemaError) as exc:
+            raise _release_error(
+                f"cannot read the state of task {task_id!r}: {exc}", json=json, console=console
+            ) from exc
+        if state.status not in _RESTART_FRESH_ALLOWED:
+            raise _release_error(
+                f"task {task_id!r} is {state.status}: its worker may still be running and "
+                "would write its refusals back when it finishes. Wait for it to finish, "
+                "then run forget-refusals again.",
+                json=json,
+                console=console,
+                code=2,
+            )
+        forgotten = [r.describe() for r in state.provider_refusals]
+        if forgotten:
+            write_state_atomic(state.model_copy(update={"provider_refusals": []}), path)
+    if json:
+        print(
+            _json.dumps(
+                {"ok": True, "noop": not forgotten, "task_id": task_id, "forgotten": forgotten}
+            )
+        )
+    elif not forgotten:
+        console.print(literal(f"task {task_id} has no provider refusals.", style="dim"))
+    else:
+        console.print(
+            literal(
+                styled(f"forgot {len(forgotten)} provider refusal(s) of task {task_id}:", "green"),
+                " " + "; ".join(forgotten),
+            ),
+            soft_wrap=True,
+        )
 
 
 @app.command("release")

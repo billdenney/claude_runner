@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, ClassVar
 
@@ -54,7 +55,7 @@ def _settings(*backends: str, executable: str = "no-such-claude-zz9") -> Setting
 
 
 def _names(settings: Settings) -> list[str]:
-    return [check().name for check in _backend_checks(settings)]
+    return [check().name for check in _backend_checks(settings, Path("/nonexistent-queue"))]
 
 
 def test_a_claude_only_queue_on_a_fresh_install_gets_the_checks_it_always_had(

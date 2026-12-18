@@ -25,6 +25,7 @@ import os
 import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -1010,3 +1011,128 @@ def test_the_supervisor_hands_adoption_the_previous_in_flight_list(
         max_ticks=0,
     )
     assert seen == [prior]
+
+
+# ---------------------------------------------------------------------------
+# A worker that exits during startup, between the finalize pass and adoption
+# ---------------------------------------------------------------------------
+
+
+def _late_exit_recorder(
+    queue_dir: Path, notes: list[tuple[str, str]], events: list[tuple[str, dict[str, object]]]
+) -> Any:
+    import functools
+
+    from claude_task_runner.supervisor import daemon as daemon_mod
+
+    return functools.partial(
+        daemon_mod._record_late_exit,
+        queue_dir=queue_dir,
+        settings=_settings(),
+        clock=FakeClock(_NOW),
+        prior_accounts={},
+        notify_callback=lambda level, msg: notes.append((level, msg)),
+        event_callback=lambda kind, payload: events.append((kind, payload)),
+    )
+
+
+def test_a_worker_that_exits_between_finalize_and_adoption_has_its_run_recorded(
+    queue_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The startup passes in their order: the finalize pass finds the worker
+    alive and leaves it, the worker then exits with a result in its log, and
+    adoption finds it dead and leaves it too. reconcile_orphans records its run
+    from the log, as the finalize pass would have, instead of demoting it and
+    losing the run."""
+    alive = {"worker": True}
+    monkeypatch.setattr(dispatcher_mod, "_pid_alive", lambda _pid: alive["worker"])
+    state = _seed_exited(queue_dir, "500-late")
+    slots: dict[str, DispatchSlot] = {}
+
+    assert finalize_exited_workers(queue_dir, settings=_settings(), clock=FakeClock(_NOW)) == []
+    alive["worker"] = False
+    assert (
+        adopt_running_workers(
+            queue_dir, settings=_settings(), clock=FakeClock(_NOW), in_flight_slots=slots
+        )
+        == []
+    )
+    notes: list[tuple[str, str]] = []
+    events: list[tuple[str, dict[str, object]]] = []
+    _snap, demoted, parked = reconcile_orphans(
+        queue_dir,
+        _snapshot(),
+        adopted_ids=set(),
+        record_exited=_late_exit_recorder(queue_dir, notes, events),
+    )
+
+    assert (demoted, parked) == ([], [])
+    reloaded = load_state(state_path_for(queue_dir, "500-late"))
+    assert (reloaded.status, reloaded.stop_reason, reloaded.pid, reloaded.log_path) == (
+        "completed",
+        "end_turn",
+        None,
+        None,
+    )
+    assert [(r.attempt, r.pid, r.stop_reason) for r in reloaded.runs] == [
+        (1, _WORKER_PID, "end_turn")
+    ]
+    assert events == [
+        (
+            "exited_worker_finalized",
+            {
+                "task_id": "500-late",
+                "pid": _WORKER_PID,
+                "log_path": state.log_path,
+                "status": "completed",
+                "stop_reason": "end_turn",
+            },
+        )
+    ]
+    assert [level for level, _ in notes] == ["info"]
+
+
+def test_a_worker_that_exits_during_startup_with_no_result_is_still_demoted(
+    queue_dir: Path, dead_worker: None
+) -> None:
+    """A dead worker whose log has no result event crashed: nothing is
+    recorded, and reconcile_orphans demotes it for a session resume as before."""
+    _seed_exited(queue_dir, "501-crashed", result=False)
+    notes: list[tuple[str, str]] = []
+    events: list[tuple[str, dict[str, object]]] = []
+
+    _snap, demoted, _parked = reconcile_orphans(
+        queue_dir,
+        _snapshot(),
+        adopted_ids=set(),
+        record_exited=_late_exit_recorder(queue_dir, notes, events),
+    )
+
+    assert demoted == ["501-crashed"]
+    reloaded = load_state(state_path_for(queue_dir, "501-crashed"))
+    assert (reloaded.status, reloaded.stop_reason, reloaded.runs) == (
+        "failed",
+        ORPHAN_STOP_REASON,
+        [],
+    )
+    assert (notes, events) == ([], [])
+
+
+def test_a_live_worker_is_parked_not_recorded_or_demoted(
+    queue_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A worker still running at reconcile, unadopted, is parked possibly_hung;
+    the recorder is not asked about it."""
+    monkeypatch.setattr(dispatcher_mod, "_pid_alive", lambda _pid: True)
+    _seed_exited(queue_dir, "502-live")
+    asked: list[str] = []
+
+    _snap, demoted, parked = reconcile_orphans(
+        queue_dir,
+        _snapshot(),
+        adopted_ids=set(),
+        record_exited=lambda state: asked.append(state.task_id) or False,
+    )
+
+    assert (demoted, [p.task_id for p in parked], asked) == ([], ["502-live"], [])
+    assert load_state(state_path_for(queue_dir, "502-live")).stop_reason == LIVE_WORKER_STOP_REASON

@@ -18,7 +18,7 @@ from claude_task_runner.backends.tiers import (
 
 if TYPE_CHECKING:
     from claude_task_runner.config.schema import ResolvedAccount, Settings
-    from claude_task_runner.queue.schema import Task, TaskState
+    from claude_task_runner.queue.schema import ProviderRefusal, Task, TaskState
 
 _PAIR_REFUSALS = frozenset({RefusalCode.MODEL_UNSUPPORTED, RefusalCode.EFFORT_UNSUPPORTED})
 """The refusals that say the task's (model, effort) pair is wrong, as opposed to the
@@ -248,6 +248,7 @@ def backend_serving(
     pool: str | None,
     config_dir: str,
     session: SessionRun | None = None,
+    refused: Sequence[ProviderRefusal] = (),
 ) -> Serving | Refusal:
     """How ``backend``, for an account on quota pool ``pool`` whose state root is
     ``config_dir``, serves ``task``, or why it may not.
@@ -261,10 +262,14 @@ def backend_serving(
     ``session`` is the run that made the task's session on this account: a tiered task
     resumes it only with that run's (model, effort). A task that asks for one model runs
     the model and effort it asks for now, as before tiers.
+
+    ``refused`` is what providers already refused of the task
+    (``TaskState.provider_refusals``): a row whose model this backend runs on ``pool``
+    and one of them names is skipped, as :attr:`RefusalCode.PROVIDER_REFUSED`.
     """
-    refused = data_rule_refusal(task, backend.data_egress, settings)
-    if refused is not None:
-        return refused
+    by_rule = data_rule_refusal(task, backend.data_egress, settings)
+    if by_rule is not None:
+        return by_rule
     request = resolve_request(task, settings)
     if isinstance(request, Refusal):
         return request
@@ -297,6 +302,18 @@ def backend_serving(
                 )
             )
             continue
+        refusal = next((r for r in refused if r.matches(backend.name, pool, ask.model)), None)
+        if refusal is not None:
+            refusals.append(
+                (
+                    ask.describe(),
+                    Refusal(
+                        RefusalCode.PROVIDER_REFUSED,
+                        f"{refusal.describe()} (queue forget-refusals clears it)",
+                    ),
+                )
+            )
+            continue
         capability = capability_refusal(backend, task, config_dir, settings)
         if capability is not None:
             return capability
@@ -305,10 +322,16 @@ def backend_serving(
 
 
 def account_serving(
-    task: Task, account: str, settings: Settings, *, session: SessionRun | None = None
+    task: Task,
+    account: str,
+    settings: Settings,
+    *,
+    session: SessionRun | None = None,
+    refused: Sequence[ProviderRefusal] = (),
 ) -> Serving | Refusal:
     """How the configured account named ``account`` serves ``task``, or why it may not
-    (:func:`backend_serving`). ``session`` counts only when it is on this account."""
+    (:func:`backend_serving`). ``session`` counts only when it is on this account;
+    ``refused`` is what providers already refused of the task."""
     try:
         backend = backend_of(settings, account)
     except BackendLoadError as exc:
@@ -321,17 +344,23 @@ def account_serving(
         pool=declared.pool,
         config_dir=declared.config_dir,
         session=session if session is not None and session.account == account else None,
+        refused=refused,
     )
 
 
 def account_refusal(
-    task: Task, account: str, settings: Settings, *, session: SessionRun | None = None
+    task: Task,
+    account: str,
+    settings: Settings,
+    *,
+    session: SessionRun | None = None,
+    refused: Sequence[ProviderRefusal] = (),
 ) -> Refusal | None:
     """Why the account named ``account`` may not take ``task``, or ``None``
     (:func:`account_serving`). This is the account-level half of routing (ADR-0045 §7):
     throttle state, caps and pauses say whether an account *can* take a task now, this
     says whether it *may*."""
-    served = account_serving(task, account, settings, session=session)
+    served = account_serving(task, account, settings, session=session, refused=refused)
     return served if isinstance(served, Refusal) else None
 
 
@@ -407,6 +436,7 @@ def hold_reason(
     broken: Collection[str] = (),
     affined: str | None = None,
     session: SessionRun | None = None,
+    refused: Sequence[ProviderRefusal] = (),
 ) -> str | None:
     """The ``deferred_reason`` to park ``task`` with when no account may take it, or ``None``.
 
@@ -424,7 +454,9 @@ def hold_reason(
     a tiered task), and then its own pin (``task.account``) does. An account that must
     take the task and may not is a hold that names it and why, instead of a decline
     repeated every tick. With no account left the task is not held: routing says why
-    nothing takes it.
+    nothing takes it. ``refused`` is what providers already refused of the task: an
+    account that would run only those is one that may not take it, so a task every
+    provider it can reach refused is held, with each refusal named.
     """
     from claude_task_runner.runner import effort_levels as effort_levels_mod
 
@@ -443,7 +475,7 @@ def hold_reason(
     reachable = [a.name for a in settings.accounts if a.name not in broken]
     for kind, name in (("session host", affined), ("pinned", task.account)):
         if name is not None and name in reachable:
-            why = account_refusal(task, name, settings, session=session)
+            why = account_refusal(task, name, settings, session=session, refused=refused)
             if why is None:
                 return None
             return (
@@ -454,7 +486,7 @@ def hold_reason(
         return None
     refusals: list[tuple[str, Refusal]] = []
     for name in reachable:
-        why = account_refusal(task, name, settings)
+        why = account_refusal(task, name, settings, refused=refused)
         if why is None:
             return None
         refusals.append((name, why))
@@ -491,7 +523,11 @@ def all_claude(settings: Settings) -> bool:
 
 
 def account_filters(
-    task: Task, settings: Settings, *, session: SessionRun | None = None
+    task: Task,
+    settings: Settings,
+    *,
+    session: SessionRun | None = None,
+    refused: Sequence[ProviderRefusal] = (),
 ) -> tuple[
     Callable[[ResolvedAccount], Refusal | None] | None,
     Callable[[ResolvedAccount], tuple[int, int]] | None,
@@ -507,15 +543,18 @@ def account_filters(
 
     A plain task (:func:`is_plain`) on a queue whose accounts all use ``claude`` gets
     neither: ``claude`` gives every capability and the selector has already checked the
-    pair, so its routing needs no filter.
+    pair, so its routing needs no filter. A task a provider refused
+    (``refused``) is filtered all the same.
     """
-    if all_claude(settings) and is_plain(task, settings):
+    if all_claude(settings) and is_plain(task, settings) and not refused:
         return None, None
     served: dict[str, Serving | Refusal] = {}
 
     def serving(account: ResolvedAccount) -> Serving | Refusal:
         if account.name not in served:
-            served[account.name] = account_serving(task, account.name, settings, session=session)
+            served[account.name] = account_serving(
+                task, account.name, settings, session=session, refused=refused
+            )
         return served[account.name]
 
     def serves(account: ResolvedAccount) -> Refusal | None:

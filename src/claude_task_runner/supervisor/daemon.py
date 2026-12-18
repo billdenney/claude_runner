@@ -61,6 +61,7 @@ from claude_task_runner.config.schema import (
     WorktreeReclaimSettings,
 )
 from claude_task_runner.queue import store as store_mod
+from claude_task_runner.queue.schema import TaskState
 from claude_task_runner.runner import force_dispatch as fd_mod
 from claude_task_runner.runner import orchestrator as orch_mod
 from claude_task_runner.runner.account_dispatch import QueueCeiling
@@ -799,6 +800,63 @@ def sleep_between_ticks(
     return refill.snapshot
 
 
+def _report_exited(
+    ex: adoption_mod.ExitedWorkerResult,
+    notify_callback: Callable[[str, str], None] | None,
+    event_callback: Callable[[str, dict[str, object]], None] | None,
+) -> None:
+    """Tell the operator that an exited worker's run was recorded from its log."""
+    if notify_callback is not None:
+        notify_callback(
+            "info",
+            f"recorded exited worker for task {ex.task_id} from its log "
+            f"(pid={ex.pid}): status={ex.status} stop_reason={ex.stop_reason}",
+        )
+    if event_callback is not None:
+        event_callback(
+            "exited_worker_finalized",
+            {
+                "task_id": ex.task_id,
+                "pid": ex.pid,
+                "log_path": ex.log_path,
+                "status": ex.status,
+                "stop_reason": ex.stop_reason,
+            },
+        )
+
+
+def _record_late_exit(
+    state: TaskState,
+    *,
+    queue_dir: Path,
+    settings: Settings,
+    clock: Clock,
+    prior_accounts: Mapping[str, str],
+    notify_callback: Callable[[str, str], None] | None,
+    event_callback: Callable[[str, dict[str, object]], None] | None,
+) -> bool:
+    """``reconcile_orphans``' ``record_exited``: record the run of ``state``'s
+    worker from its log as the startup finalize pass does, report it, and say
+    whether it was recorded."""
+    ex = adoption_mod.record_if_exited(
+        queue_dir, state, settings=settings, clock=clock, prior_accounts=prior_accounts
+    )
+    if ex is None:
+        return False
+    logger.info(
+        "recorded the run of task %s's worker pid=%s, which exited during startup",
+        ex.task_id,
+        ex.pid,
+    )
+    _report_exited(ex, notify_callback, event_callback)
+    return True
+
+
+def _stop_requested(stop_flag: Mapping[str, bool]) -> bool:
+    """Whether SIGTERM or SIGINT asked the supervisor to stop."""
+    return stop_flag["stop"]
+
+
 def _stopping(stop_flag: Mapping[str, bool], drain_flag: Mapping[str, bool]) -> bool:
     """Whether the supervisor is stopping or draining, so it starts nothing new."""
     return stop_flag["stop"] or drain_flag["draining"]
@@ -1125,8 +1183,18 @@ and it keeps the exit well inside the systemd unit's ``TimeoutStopSec``."""
 
 def _wait_for_worker_starts(gate: SpawnGate) -> None:
     """Close ``gate``, wait for the workers being started, and log any that
-    still have no pid on record when the wait ends."""
+    still have no pid on record when the wait ends. A forced request whose
+    dispatch had not started is filed again from this thread
+    (:meth:`runner.spawn_gate.SpawnGate.refile_claims`)."""
     starting = gate.close(WORKER_START_WAIT_S)
+    refiled = gate.refile_claims()
+    if refiled:
+        logger.info(
+            "supervisor exiting: %d forced request(s) whose dispatch had not started are "
+            "on file again for the next supervisor: %s",
+            len(refiled),
+            refiled,
+        )
     if starting:
         logger.error(
             "supervisor exiting with %d worker(s) still starting after %g s and "
@@ -1292,8 +1360,10 @@ def start_daemon(
     # :class:`InFlightRecord` rebuilds each tick.
     in_flight_slots: dict[str, DispatchSlot] = {}
     # Every dispatch thread this run starts holds this gate while it starts
-    # a worker; the exit below waits for them (runner.spawn_gate).
-    spawn_gate = SpawnGate()
+    # a worker; the exit below waits for them (runner.spawn_gate). Once a
+    # stop is asked for, the gate admits no more, so no dispatch starts a
+    # worker after the signal, wherever it was when the signal came.
+    spawn_gate = SpawnGate(stopping=functools.partial(_stop_requested, stop_flag))
     # Remembers the last "no eligible tasks" summary across ticks so a
     # drained queue logs it once per change, not once per tick.
     idle_log = orch_mod.IdleDispatchLog()
@@ -1411,23 +1481,7 @@ def start_daemon(
                 prior_in_flight=snapshot.in_flight,
             )
             for ex in exited:
-                if notify_callback is not None:
-                    notify_callback(
-                        "info",
-                        f"recorded exited worker for task {ex.task_id} from its log "
-                        f"(pid={ex.pid}): status={ex.status} stop_reason={ex.stop_reason}",
-                    )
-                if event_callback is not None:
-                    event_callback(
-                        "exited_worker_finalized",
-                        {
-                            "task_id": ex.task_id,
-                            "pid": ex.pid,
-                            "log_path": ex.log_path,
-                            "status": ex.status,
-                            "stop_reason": ex.stop_reason,
-                        },
-                    )
+                _report_exited(ex, notify_callback, event_callback)
             if exited:
                 logger.info(
                     "recorded %d worker(s) that exited while no supervisor ran: %s",
@@ -1535,8 +1589,26 @@ def start_daemon(
             # have time to mark possibly_hung). Adopted tasks (ADR-0025)
             # are shielded — they have a live worker + monitor thread — and
             # one whose worker still runs unadopted is parked possibly_hung.
+            # A worker can exit after the finalize pass above found it running
+            # and before adoption looked: its run is recorded from its log here,
+            # not lost to a demotion.
             snapshot, orphan_ids, parked = reconcile_mod.reconcile_orphans(
-                queue_dir, snapshot, adopted_ids=adopted_ids
+                queue_dir,
+                snapshot,
+                adopted_ids=adopted_ids,
+                record_exited=functools.partial(
+                    _record_late_exit,
+                    queue_dir=queue_dir,
+                    settings=settings,
+                    clock=clk,
+                    prior_accounts=adoption_mod.accounts_in_flight_before(
+                        settings, snapshot.in_flight
+                    ),
+                    notify_callback=notify_callback,
+                    event_callback=event_callback,
+                )
+                if settings.supervisor.adopt_workers
+                else None,
             )
             for p in parked:
                 reconcile_mod.report_park(p, notify_callback, event_callback)
