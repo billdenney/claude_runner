@@ -197,9 +197,7 @@ def _dispatch(
         claude_config_dir=str(config_dir),
         linux_user=USER,
         account=ACCOUNT,
-        backend=_Backend(),
-        backend_settings=None,
-        **extra,
+        **{"backend": _Backend(), "backend_settings": None, **extra},
     )
 
 
@@ -1388,3 +1386,109 @@ def test_running_writes_write_nothing_once_closed(queue_dir: Path) -> None:
     writes.session("sess-2")
 
     assert load_state(path) == state
+
+
+_BLOCKED_LINES = (
+    (Path(__file__).parent.parent / "fixtures" / "agy" / "content_filter_blocked.ndjson")
+    .read_text()
+    .splitlines()
+)
+"""The stream of a live agy attempt the provider's content filter blocked."""
+
+
+class _AgyLinesBackend(_Backend):
+    """The test backend reading its worker's lines as agy's, so a run can end in a
+    provider's refusal."""
+
+    name = "agy"
+
+    def parse_lines(self, lines: Any, *, summary: Any = None) -> Any:
+        from claude_task_runner.backends.agy.stream import parse_lines
+
+        return parse_lines(lines, summary=summary)
+
+
+def _pool_3p() -> Any:
+    """Settings that put the account on quota pool ``3p``: the refusal is keyed on it."""
+    from types import SimpleNamespace
+
+    return SimpleNamespace(pool_of=lambda account: "3p" if account == ACCOUNT else None)
+
+
+def test_a_leased_run_its_provider_refused_records_the_refusal_on_the_accounts_pool(
+    queue_dir: Path, workdir: Path, config_dir: Path
+) -> None:
+    """ADR-0045, update of 2026-12-18: the lease path reads the refusal through the
+    backend's own parser, and keys it on the account's quota pool."""
+    from claude_task_runner.backends.base import ModelResolution
+    from claude_task_runner.backends.routing import Serving
+    from claude_task_runner.backends.tiers import Ask
+
+    table = _table(queue_dir)
+    asked = Serving(
+        tier=None,
+        ask=Ask("claude-opus-5-5", "medium", backend="agy"),
+        resolution=ModelResolution("claude-opus-5-5", "medium"),
+        backend="agy",
+    )
+
+    def script(agent: ScriptedAgent, grant: Any) -> None:
+        agent.renew(*_BLOCKED_LINES)
+        agent.result(exit_code=1)
+        agent.push("nothing")
+
+    agent = ScriptedAgent(table, script).start()
+    outcome = _dispatch(
+        table,
+        queue_dir,
+        workdir,
+        config_dir,
+        asked=asked,
+        backend=_AgyLinesBackend(),
+        backend_settings=_pool_3p(),
+    )
+    agent.join()
+
+    on_disk = load_state(state_path_for(queue_dir, "t1"))
+    assert outcome.run_record.stop_reason == "provider_refused"
+    assert on_disk.status == "pending"
+    assert [(r.backend, r.pool, r.model) for r in on_disk.provider_refusals] == [
+        ("agy", "3p", "claude-opus-5-5")
+    ]
+    assert (on_disk.session_id, on_disk.session_account) == (None, None)
+
+
+def test_a_followed_lease_its_provider_refused_records_the_refusal_on_the_accounts_pool(
+    queue_dir: Path, workdir: Path, config_dir: Path
+) -> None:
+    table, agent, state = _restarted(queue_dir, workdir, phase_after=lambda agent: None)
+    agent.table = table
+    state = state.model_copy(update={"backend": "agy", "model": "claude-opus-5-5"})
+    write_state_atomic(state, state_path_for(queue_dir, "t1"))
+    table.hello(AGENT, HelloRequest(agent=AGENT, accounts=[ACCOUNT], slots=1))
+    agent.renew(*_BLOCKED_LINES)
+    agent.result(exit_code=1)
+    agent.push("nothing")
+
+    outcome = follow_lease(
+        table=table,
+        task=_task(workdir),
+        state=state,
+        queue_dir=queue_dir,
+        clock=RealClock(),
+        settings_caps=_caps(),
+        settings_hooks=_HOOKS,
+        settings_failure_classifier=_CLASSIFIER,
+        settings_dispatch=None,
+        claude_config_dir=str(config_dir),
+        linux_user=USER,
+        account=ACCOUNT,
+        backend=_AgyLinesBackend(),
+        backend_settings=_pool_3p(),
+    )
+
+    assert outcome.run_record.stop_reason == "provider_refused"
+    assert outcome.new_state.status == "pending"
+    assert [(r.backend, r.pool, r.model) for r in outcome.new_state.provider_refusals] == [
+        ("agy", "3p", "claude-opus-5-5")
+    ]

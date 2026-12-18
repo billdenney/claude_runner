@@ -485,3 +485,29 @@ class TestForgetRefusals:
     def test_a_task_with_no_state_is_an_error(self, queue_dir: Path) -> None:
         result = self._invoke(queue_dir)
         assert result.exit_code == 1
+
+
+def test_a_claude_only_queue_still_skips_a_refused_model(tmp_path: Path) -> None:
+    """A plain task on a queue of claude accounts takes no routing filter, unless a
+    provider refused it."""
+    from claude_task_runner.backends.routing import account_filters
+    from claude_task_runner.config.loader import load_defaults
+    from claude_task_runner.queue.schema import DEFAULT_MODEL
+
+    data = load_defaults()
+    data["accounts"] = [{"name": "native", "config_dir": str(tmp_path)}]
+    settings = Settings.model_validate(data)
+    task = _task()
+    assert account_filters(task, settings) == (None, None)
+    refusal = REFUSED_3P.model_copy(
+        update={"backend": "claude", "pool": None, "model": DEFAULT_MODEL}
+    )
+    serves, _rank = account_filters(task, settings, refused=[refusal])
+    assert serves is not None
+    (native,) = resolve_accounts(settings).accounts
+    why = serves(native)
+    assert why is not None
+    assert (why.code, why.detail) == (
+        RefusalCode.PROVIDER_REFUSED,
+        f"{refusal.describe()} (queue forget-refusals clears it)",
+    )
