@@ -500,11 +500,11 @@ ACL_ACCESS_XATTR = "system.posix_acl_access"
 """The extended attribute the kernel keeps a file's own (access) ACL in."""
 
 UNWRITABLE_EXAMPLES = 3
-"""How many of the worker's files the operator cannot write the doctor names."""
+"""How many of the worker's files the operator cannot read and write the doctor names."""
 
 UNWRITABLE_SCAN_LIMIT = 20_000
 """How many files under one shared directory the doctor looks at for ones the operator
-cannot write; past it the count is a lower bound and the detail says so."""
+cannot read and write; past it the count is a lower bound and the detail says so."""
 
 _ACL_VERSION = 2
 _ACL_USER_OBJ = 0x01
@@ -812,7 +812,7 @@ def _unwritable_files(
     root: str, worker_uid: int, operator: _Sharer, *, limit: int | None = None
 ) -> tuple[int, list[str], bool]:
     """How many regular files under ``root`` that ``worker_uid`` owns the operator cannot
-    write, by the ACL or mode each has now, the first few of them, and whether every file
+    both read and write, by the ACL or mode each has now, the first few of them, and whether every file
     was looked at (``False`` once ``limit`` files, by default :data:`UNWRITABLE_SCAN_LIMIT`,
     have been). Symbolic links are not followed; a file or directory that cannot be looked
     at is passed over."""
@@ -834,7 +834,7 @@ def _unwritable_files(
             except (OSError, AclUnreadable):
                 continue
             if not acl_permits(
-                entries, operator.uid, set(operator.groups), st.st_uid, st.st_gid, os.W_OK
+                entries, operator.uid, set(operator.groups), st.st_uid, st.st_gid, os.R_OK | os.W_OK
             ):
                 count += 1
                 if len(examples) < UNWRITABLE_EXAMPLES:
@@ -855,7 +855,8 @@ def _group_members(gid: int) -> set[str] | None:
 
 def _broad_setgid_group(root: str, sharers: set[str]) -> str | None:
     """A warning when ``root`` is setgid to a group with members beyond ``sharers``: what
-    is made there takes that group, and the group write the runner gives the worker's files
+    is made there takes that group, and the group read and write the runner gives the
+    worker's files
     after each run reaches every member where a file has no ACL of its own."""
     try:
         st = os.stat(root)
@@ -867,7 +868,7 @@ def _broad_setgid_group(root: str, sharers: set[str]) -> str | None:
     if members is None:
         return (
             f"{root} is setgid to group {st.st_gid}, which this host cannot list: the group "
-            "write the runner gives the agy user's files there reaches all its members"
+            "read and write the runner gives the agy user's files there reach all its members"
         )
     others = sorted(members - sharers)
     if not others:
@@ -878,7 +879,7 @@ def _broad_setgid_group(root: str, sharers: set[str]) -> str | None:
         name = str(st.st_gid)
     return (
         f"{root} is setgid to group {name}, which also holds {', '.join(others)}: the group "
-        "write the runner gives the agy user's files there reaches them too; make the "
+        "read and write the runner gives the agy user's files there reach them too; make the "
         f"directory not setgid (chmod g-s {shlex.quote(root)}) or its group one only the "
         "operator and the agy user are in"
     )
@@ -903,12 +904,13 @@ def check_agy_access(
       named user, a group either is in, or the owner entry for the directory's owner), so
       what one of them makes there the other can still write.
 
-    * The files the user owns there can be written by the operator, by the ACL or mode
-      each has now. ``agy``'s file tool makes files ``0644``, which caps a new file's ACL
-      mask at read whatever the default ACL grants; the runner gives the worker's files
-      group write after every run (:meth:`AgyBackend.repair_after_run`), so a file left
-      unwritable is one made before that, or by a run whose repair failed: a WARN that
-      counts them, names a few, and gives the repair to run by hand.
+    * The files the user owns there can be read and written by the operator, by the ACL
+      or mode each has now. The mode a file is made with caps its ACL mask whatever the
+      default ACL grants: ``0644`` (``agy``'s file tool) at read, ``0600`` (a file renamed
+      into place from a temporary file) at nothing. The runner gives the worker's files
+      group read and write after every run (:meth:`AgyBackend.repair_after_run`), so a
+      file left closed to the operator is one made before that, or by a run whose repair
+      failed: a WARN that counts them, names a few, and gives the repair to run by hand.
 
     A FAIL names each problem; a probe that could not be run is one, since then nothing was
     checked. What could not be looked at (no ACL support, a sidecar directory not made yet,
@@ -1050,7 +1052,7 @@ def check_agy_access(
             if count:
                 warnings.append(
                     f"{'' if complete else 'at least '}{count} file(s) {user} owns under "
-                    f"{root} cannot be written by {me}, by their ACL mask or mode (for example "
+                    f"{root} cannot be read and written by {me}, by their ACL mask or mode (for example "
                     f"{', '.join(examples)}"
                     + (
                         ""

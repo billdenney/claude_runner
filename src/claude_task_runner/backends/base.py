@@ -263,7 +263,7 @@ class Backend(Protocol):
         started_at: datetime | None,
     ) -> list[str]:
         """Put right, as the worker's user, what the worker left that the operator cannot use
-        (for ``agy``, the group write its file tool leaves off), after every run that is
+        (for ``agy``, the group read and write its tools leave off), after every run that is
         recorded; ``started_at`` is when the run began, before which the worker made
         nothing. Returns what could not be done, which the caller logs; it never changes
         the run's outcome, and it never raises."""

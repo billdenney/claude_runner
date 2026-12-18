@@ -98,6 +98,20 @@ def test_a_report_the_worker_made_0644_is_writable_by_the_operator_after_the_rep
     (nested / "mine.md").write_text("")
 
 
+def test_a_request_the_worker_made_0600_is_readable_by_the_operator_after_the_repair(
+    shared: Path,
+) -> None:
+    request = shared / "request-001.json"
+    _as_worker(_MAKE_0644.replace("0o644", "0o600"), str(request))
+    with pytest.raises(PermissionError):
+        request.read_text()
+
+    assert repair_modes(str(TEST_USER), [str(shared)]) == []
+
+    assert request.read_text() == ""
+    assert _can_append(request)
+
+
 def test_the_operator_s_own_file_and_a_link_out_are_left_alone(shared: Path) -> None:
     mine = shared / "operators.md"
     mine.write_text("")

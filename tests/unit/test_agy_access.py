@@ -716,7 +716,7 @@ class TestFilesTheOperatorCannotWrite:
         made = [self._made_0644(world["reports"] / f"r{i}.md") for i in range(5)]
         got = _check(world)
         assert got.status is CheckStatus.WARN
-        line = next(ln for ln in got.remediation.splitlines() if "cannot be written" in ln)
+        line = next(ln for ln in got.remediation.splitlines() if "cannot be read and written" in ln)
         assert line.startswith(f"5 file(s) agyuser owns under {world['reports']} cannot be ")
         named = [str(p) for p in made if str(p) in line]
         assert len(named) == 3
@@ -731,7 +731,7 @@ class TestFilesTheOperatorCannotWrite:
         self._made_0644(world["task"] / "request-001.json")
         got = _check(world)
         assert got.status is CheckStatus.WARN
-        assert f"1 file(s) agyuser owns under {world['sidecar']} cannot be written" in (
+        assert f"1 file(s) agyuser owns under {world['sidecar']} cannot be read and written" in (
             got.remediation
         )
 
@@ -740,6 +740,17 @@ class TestFilesTheOperatorCannotWrite:
         made.chmod(0o664)
         assert _check(world).status is CheckStatus.PASS
 
+    def test_a_file_the_operator_can_write_but_not_read_is_counted(
+        self, world: dict[str, Path], swapped: None
+    ) -> None:
+        made = self._made_0644(world["reports"] / "r.md")
+        made.chmod(0o620)
+        got = _check(world)
+        assert got.status is CheckStatus.WARN
+        assert f"1 file(s) agyuser owns under {world['reports']} cannot be read and written" in (
+            got.remediation
+        )
+
     def test_past_the_scan_limit_the_count_is_a_lower_bound_and_says_so(
         self, world: dict[str, Path], swapped: None, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -747,7 +758,7 @@ class TestFilesTheOperatorCannotWrite:
         for i in range(4):
             self._made_0644(world["reports"] / f"r{i}.md")
         got = _check(world)
-        line = next(ln for ln in got.remediation.splitlines() if "cannot be written" in ln)
+        line = next(ln for ln in got.remediation.splitlines() if "cannot be read and written" in ln)
         assert line.startswith(f"at least 2 file(s) agyuser owns under {world['reports']}")
         assert "the doctor stopped after 2 files" in line
 
@@ -797,7 +808,7 @@ class TestARootThatWidensTheRepair:
         assert got.status is CheckStatus.WARN, got.remediation
         assert (
             f"{world['reports']} is setgid to group staff, which also holds carol: the group "
-            "write the runner gives the agy user's files there reaches them too"
+            "read and write the runner gives the agy user's files there reach them too"
         ) in got.remediation
 
     def test_a_setgid_root_whose_group_is_only_the_two_is_not(

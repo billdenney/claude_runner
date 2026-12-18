@@ -324,10 +324,11 @@ class AgyBackend:
         settings: Settings | None,
         started_at: datetime | None,
     ) -> list[str]:
-        """Group write, as the worker's user, for the files and directories it owns under
-        each ``[backends.agy].write_roots`` directory and the task's sidecar directory
-        (:mod:`agy.modes`): ``agy``'s file tool makes files ``0644``, which caps their ACL
-        mask at read. Only what changed status since about ``started_at`` is touched, and
+        """Group read and write, as the worker's user, for the files and directories it owns
+        under each ``[backends.agy].write_roots`` directory and the task's sidecar directory
+        (:mod:`agy.modes`): a file made ``0644`` (``agy``'s file tool) or ``0600`` (one
+        renamed into place from a temporary file) has its ACL mask capped at read or at
+        nothing. Only what changed status since about ``started_at`` is touched, and
         all the roots share one time limit. A run without a separate user, or without the
         settings, has nothing to repair."""
         if settings is None or not linux_user or not needs_sudo(linux_user):

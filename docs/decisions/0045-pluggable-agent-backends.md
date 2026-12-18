@@ -894,12 +894,14 @@ protected paths and git rules.
 (`[backends.agy.claude_tools] Bash = []` and so on) grants nothing beyond
 `allow_commands`. A runner from before this change refuses such tasks again.
 
-## Amendment (2026-12-18) — the runner restores group write on an `agy` worker's files
+## Amendment (2026-12-18) — the runner restores group read and write on an `agy` worker's files
 
 **What happened.** `agy`'s file tool makes files with mode `0644`. In a directory with
 a default ACL the umask is not applied, but the mode a call asks for still caps the new
 file's ACL mask, so every report the worker wrote on the live queue had `mask::r--`, and
-the operator could not write it although the default ACL named them `rwx`. The doctor's
+the operator could not write it although the default ACL named them `rwx`. Sidecar
+requests written through a temporary file and renamed into place were `0600`, so their
+mask was `---` and the runner could not even read the question. The doctor's
 `agy_access` check, which proves the default ACLs and directories right, cannot see the
 mode a tool asks for.
 
@@ -913,8 +915,8 @@ mode a tool asks for.
   which is how reconcile records a run from its log. `claude` repairs nothing.
 - For `agy`, it runs one `find -P <root> -user <worker> ...` per root, as the worker's
   user, over each `[backends.agy].write_roots` directory and the task's sidecar
-  directory: `chmod g+w` on each regular file the worker owns that lacks it, `chmod g+wx`
-  on each such directory. Links are not followed and the operator's files are not
+  directory: `chmod g+rw` on each regular file the worker owns that lacks group read or
+  write, `chmod g+rwx` on each such directory. Links are not followed and the operator's files are not
   touched; the paths are arguments, never part of a shell line, and must be absolute
   (the settings refuse a relative `write_roots` entry, so none can read as an option).
   Each `find` touches only what changed status from a minute before the run's start
@@ -926,17 +928,17 @@ mode a tool asks for.
   its result is only logged, but a thread per run would need its own lifetime and
   shutdown handling, and with the ctime floor the cost is a walk of the shared
   directories, bounded at 60 s.
-- Group write reaches every member of a file's owning group where the file has no ACL
-  of its own. The owning group of each `write_roots` directory must therefore hold only
+- Group read and write reach every member of a file's owning group where the file has
+  no ACL of its own. The owning group of each `write_roots` directory must therefore hold only
   the operator and the worker, or the directory must not be setgid; `agy_access` warns
   about a setgid one whose group holds anyone else, and fails a `write_roots` entry that
   is a symbolic link, which the repair does not follow.
 - A failure (a `sudo` that refuses or times out, a `find` or `chmod` that fails, or any
   error in the backend) is logged as a WARNING and never changes the run's outcome.
 - `agy_access` warns about worker-owned files under those directories that the operator
-  cannot write by the ACL or mode they have now, with a count, up to three names and the
+  cannot both read and write by the ACL or mode they have now, with a count, up to three names and the
   `find` to run by hand (the same command the runner runs, without the time floor); it
   looks at up to 20000 files per directory and says when it stopped.
 
 **Reversibility.** Returning `[]` from `repair_after_run` stops the repair; files it
-repaired keep group write, which the default ACL had meant them to have.
+repaired keep group read and write, which the default ACL had meant them to have.

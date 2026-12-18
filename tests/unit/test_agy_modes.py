@@ -85,17 +85,22 @@ def shared(tmp_path: Path) -> Path:
     return path
 
 
-def _made_as_agy_makes_it(path: Path) -> Path:
-    """A file made with mode 0644, as ``agy``'s file tool makes one."""
-    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+def _made_as_agy_makes_it(path: Path, mode: int = 0o644) -> Path:
+    """A file made with ``mode``: 0644 as ``agy``'s file tool makes one, 0600 as one renamed
+    into place from a :class:`tempfile.NamedTemporaryFile`."""
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode)
     os.close(fd)
     return path
 
 
-def _operator_may_write(path: Path) -> bool:
+def _operator_may(path: Path, want: int) -> bool:
     st = os.lstat(path)
     entries = access_acl(str(path), st.st_mode)
-    return acl_permits(entries, OPERATOR_UID, set(), st.st_uid, st.st_gid, os.W_OK)
+    return acl_permits(entries, OPERATOR_UID, set(), st.st_uid, st.st_gid, want)
+
+
+def _operator_may_write(path: Path) -> bool:
+    return _operator_may(path, os.R_OK | os.W_OK)
 
 
 class TestTheRepair:
@@ -107,12 +112,25 @@ class TestTheRepair:
         assert repair_modes(ME, [str(shared)], run=_Local()) == []
         assert _operator_may_write(report)
 
-    def test_directories_get_group_write_and_search(self, shared: Path) -> None:
+    def test_a_file_made_0600_is_closed_even_to_reading_until_repaired(self, shared: Path) -> None:
+        request = _made_as_agy_makes_it(shared / "request-001.json", 0o600)
+        assert not _operator_may(request, os.R_OK)
+        assert repair_modes(ME, [str(shared)], run=_Local()) == []
+        assert _operator_may(request, os.R_OK | os.W_OK)
+
+    def test_a_file_with_group_write_but_not_read_gets_read(self, shared: Path) -> None:
+        odd = _made_as_agy_makes_it(shared / "odd.md", 0o620)
+        assert _operator_may(odd, os.W_OK) and not _operator_may(odd, os.R_OK)
+        repair_modes(ME, [str(shared)], run=_Local())
+        assert _operator_may(odd, os.R_OK | os.W_OK)
+
+    @pytest.mark.parametrize("mode", [0o700, 0o730])
+    def test_directories_get_group_read_write_and_search(self, shared: Path, mode: int) -> None:
         sub = shared / "sub"
         sub.mkdir()
-        sub.chmod(0o700)
+        sub.chmod(mode)
         repair_modes(ME, [str(shared)], run=_Local())
-        assert sub.stat().st_mode & 0o070 == 0o030
+        assert sub.stat().st_mode & 0o070 == 0o070
 
     def test_a_symbolic_link_is_not_followed(self, shared: Path, tmp_path: Path) -> None:
         outside = tmp_path / "outside.txt"

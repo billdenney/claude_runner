@@ -1,11 +1,13 @@
-"""Group write for what an ``agy`` worker made where the operator shares its files.
+"""Group read and write for what an ``agy`` worker made where the operator shares its files.
 
-``agy``'s file tool asks for mode ``0644`` when it makes a file. In a directory with a
-default ACL the umask is not applied, but the mode asked for still caps the new file's
-ACL mask, so the file gets ``mask::r--`` and every named entry of the default ACL, the
-operator's included, is cut to read. After each run the worker's user gives its own files
-group write and its own directories group write and search, which restores the mask to
-what the default ACL grants; the operator's files are left as they are.
+In a directory with a default ACL the umask is not applied, but the mode a call asks for
+still caps the new file's ACL mask. ``agy``'s file tool asks for ``0644``, which gives
+``mask::r--``; a file written through :class:`tempfile.NamedTemporaryFile` and renamed
+into place is ``0600``, which gives ``mask::---``. Either way every named entry of the
+default ACL, the operator's included, is cut down by the mask. After each run the
+worker's user gives its own files group read and write and its own directories group
+read, write and search, which restores the mask to what the default ACL grants; the
+operator's files are left as they are.
 """
 
 from __future__ import annotations
@@ -31,7 +33,8 @@ before the run began is left to the doctor's full scan."""
 def repair_argv(user: str, root: str, *, since: int | None = None) -> list[str]:
     """``find`` over ``root``, never following a symbolic link (``-P``, and ``-type f`` and
     ``-type d`` are false for one), giving each regular file ``user`` owns that lacks group
-    write ``g+w``, and each such directory that lacks group write or search ``g+wx``.
+    read or write ``g+rw``, and each such directory that lacks group read, write or search
+    ``g+rwx``.
 
     With ``since`` (seconds since the epoch) only what changed status at or after it is
     touched (GNU ``-newerct``), so a run's repair costs a walk of the tree but a ``chmod``
@@ -53,10 +56,10 @@ def repair_argv(user: str, root: str, *, since: int | None = None) -> list[str]:
         "f",
         "!",
         "-perm",
-        "-g+w",
+        "-g+rw",
         "-exec",
         "chmod",
-        "g+w",
+        "g+rw",
         "--",
         "{}",
         "+",
@@ -67,10 +70,10 @@ def repair_argv(user: str, root: str, *, since: int | None = None) -> list[str]:
         "d",
         "!",
         "-perm",
-        "-g+wx",
+        "-g+rwx",
         "-exec",
         "chmod",
-        "g+wx",
+        "g+rwx",
         "--",
         "{}",
         "+",
