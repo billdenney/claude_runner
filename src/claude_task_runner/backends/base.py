@@ -81,6 +81,11 @@ class RefusalCode(StrEnum):
     """A data rule that governs the task does not allow the account's provider
     (ADR-0047 section 4)."""
 
+    PROVIDER_REFUSED = "provider_refused"
+    """The account's backend, quota pool and model already refused the task: its
+    provider's content filter blocked it (``TaskState.provider_refusals``, ADR-0045
+    update of 2026-12-18)."""
+
 
 @dataclass(frozen=True)
 class Refusal:

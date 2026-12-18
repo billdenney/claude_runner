@@ -960,6 +960,17 @@ task listing `Bash` is refused rather than started to have every shell call deni
 
 **Pinning.** `account: work-agy.3p` in a task pins it to that pool's account.
 
+**A task the provider's content filter blocks.** When `agy` ends a run with `A response
+attempt was blocked by content safety filters`, the provider refused the prompt, and it
+would refuse it again. The run is recorded as `provider_refused` and does not count
+toward the circuit breaker; the task goes back to `pending` with no session (the
+blocked conversation is never resumed), and its state records the refusal under
+`provider_refusals`: the backend, the account's quota pool and the model. Routing then
+gives the task to no account with that backend, pool and model, so it goes to another
+pool or to a `claude` account its tier names. When none is left it is deferred
+(`no backend can serve this task:`, naming each refusal); see "A task stays
+`deferred`". `claude-task-runner queue forget-refusals <task_id>` forgets them.
+
 **Limits.** A skill written for Claude Code may name Claude's tools. The backend
 delivers the skills and the hook; whether a skill behaves the same in another
 harness is for the skill's author. A script file a worker writes and runs is judged by
@@ -1273,7 +1284,13 @@ task that does not run.
      (ADR-0045). The task is never run without it. Give the capability to the
      backend, or set `needs_capabilities` in the task file to what it really
      needs (an empty list for a task that needs neither). It goes back to
-     `pending` on the next tick.
+     `pending` on the next tick. When the reason names a refusal (`agy pool
+     '3p' refused model 'claude-opus-5-5' at ...`), a provider's content filter
+     blocked the task, and every account its tier or pin could reach uses a
+     provider that refused it (see "Adding an `agy` account"). Add a tier row on
+     another provider, change the task's prompt, or run `claude-task-runner queue
+     forget-refusals <task_id>` to let those providers try again; the task goes
+     back to `pending` on the next tick.
    - `missing dependency:` — the task's `depends_on` names a task id that
      has no task file in `todo/` and whose state is not `completed`,
      `running` or `possibly_hung`, so it can never complete (ADR-0036).

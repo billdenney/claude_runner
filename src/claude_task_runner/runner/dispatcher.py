@@ -96,6 +96,7 @@ from claude_task_runner.file_mtime import file_mtime_utc
 from claude_task_runner.once import first_time
 from claude_task_runner.queue.schema import (
     DEFAULT_MODEL,
+    ProviderRefusal,
     RunRecord,
     Task,
     TaskState,
@@ -122,7 +123,7 @@ from claude_task_runner.runner.session import (
     ResumeStrategy,
     SpawnPlan,
 )
-from claude_task_runner.runner.spawn_gate import SpawnGate
+from claude_task_runner.runner.spawn_gate import SpawnGate, StopRequested
 from claude_task_runner.runner.stream import (
     StreamSummary,
     parse_lines,
@@ -162,6 +163,13 @@ class StartRefused(DispatchError):
 WORKSPACE_GIT_STOP_REASON = "workspace_git_failed"
 """The ``stop_reason`` of a run whose workspace could not be inspected afterwards
 (:class:`WorkspaceGitError`)."""
+
+PROVIDER_REFUSED_STOP_REASON = "provider_refused"
+"""The ``stop_reason`` of a run its provider refused (ADR-0045, update of 2026-12-18): the
+backend's stream named a refusal of the prompt (``ResultEvent.provider_refusal``). The
+task goes back to ``pending`` with no session and the refusal recorded
+(``TaskState.provider_refusals``), so routing gives it to another backend, pool or model;
+the run does not count toward the circuit breaker."""
 
 LEASE_ENDED_STOP_REASON = "lease_ended"
 """The ``stop_reason`` of a run whose worker an agent ran (ADR-0048) and which has no
@@ -2685,6 +2693,7 @@ def _finish_attempt(
         pushed=pushed,
         # Every attempt recorded here started a worker, its own or an agent's.
         started=True,
+        pool=None if backend_settings is None else backend_settings.pool_of(account),
     )
 
     if has_open_sidecar:
@@ -2954,18 +2963,6 @@ def dispatch(
         ask=ask,
         workspace=prepared.workspace,
     )
-    if persist_state:
-        _write_start_state(state, new_state, state_path_for(queue_dir, task.id))
-
-    logger.info(
-        "[dispatch] task_id=%s model=%s effort=%s attempt=%d add_dirs=%s",
-        task.id,
-        ask.model,
-        ask.effort,
-        new_state.attempts,
-        _truncate_paths_for_log(resolved_add_dirs),
-    )
-
     # ADR-0025: file-backed output. When adoption is on (and we have a
     # state YAML to record the log path on), redirect the worker's
     # stdout/stderr to per-attempt files so the worker is independent of
@@ -2988,10 +2985,32 @@ def dispatch(
     stderr_sink: IO[bytes] | int = subprocess.PIPE
 
     # From here until the pid is on record, a stopping supervisor waits for
-    # this thread (runner.spawn_gate). A daemon thread that gets here after
-    # the stop began waits instead, and opens and starts nothing.
-    if spawn_gate is not None:
-        spawn_gate.enter(task.id)
+    # this thread (runner.spawn_gate). Once the stop is asked for, the gate
+    # refuses instead, before anything is written: the task stays as the
+    # dispatch found it, and the next supervisor selects it afresh. Anything
+    # that raises before the worker's start below leaves the gate, and puts
+    # the state back when the running write was made.
+    _enter_spawn_gate(spawn_gate, task.id)
+    written = False
+    try:
+        if persist_state:
+            _write_start_state(state, new_state, state_path_for(queue_dir, task.id))
+            written = True
+        logger.info(
+            "[dispatch] task_id=%s model=%s effort=%s attempt=%d add_dirs=%s",
+            task.id,
+            ask.model,
+            ask.effort,
+            new_state.attempts,
+            _truncate_paths_for_log(resolved_add_dirs),
+        )
+    except BaseException:
+        if written:
+            _put_back(state, new_state, state_path_for(queue_dir, task.id))
+        if spawn_gate is not None:
+            spawn_gate.leave(task.id)
+        raise
+
     try:
         if use_files:
             stdout_log_path, stderr_log_path = _attempt_log_paths(
@@ -3775,6 +3794,26 @@ def _write_unless_finalized(
         return _recheck_and_write(state, state_path, worker_pid=worker_pid)
 
 
+def _enter_spawn_gate(spawn_gate: SpawnGate | None, task_id: str) -> None:
+    """Enter ``spawn_gate`` for ``task_id``'s start, or raise :class:`StartRefused`
+    when the supervisor is stopping (:class:`runner.spawn_gate.StopRequested`)."""
+    if spawn_gate is None:
+        return
+    try:
+        spawn_gate.enter(task_id)
+    except StopRequested as exc:
+        raise StartRefused(f"{exc}; its state is left as it is") from exc
+
+
+def _put_back(before: TaskState, on_disk: TaskState, state_path: Path) -> TaskState:
+    """Write ``before``, the state a dispatch was handed, over its own ``running``
+    write, ``on_disk``, when the attempt did not start after all (the supervisor
+    stopped while it was on offer, or something raised before its worker or lease
+    began); a state another writer put there meanwhile stands
+    (:func:`_write_record_state`). Returns what the file holds afterwards."""
+    return _write_record_state(on_disk, before, state_path, "the state it had before its start")
+
+
 def _write_dispatch_state(seen: TaskState, state: TaskState, state_path: Path, what: str) -> None:
     """Write ``state``, built from ``seen``, the dispatch's own start, under
     the state file's lock (:func:`queue.store.state_write_lock`), so no other
@@ -4099,6 +4138,7 @@ def _finalize_adopted(
         settings_dispatch=settings_dispatch if commit_evidence_known else None,
         git_user=_git_user(backend, linux_user),
         clock=clock,
+        pool=None if backend_settings is None else backend_settings.pool_of(account),
     )
 
     if has_open_sidecar:
@@ -4221,10 +4261,15 @@ def _count_trailing_failures(runs: list[RunRecord]) -> int:
     Mirrors the criteria in `_finalize_state` for "completed" via the
     shared :data:`_SUCCESS_STOP_REASONS` set: empty error AND a clean
     stop_reason. Anything else is a failure for circuit-breaker
-    accounting purposes.
+    accounting purposes, except a run its provider refused
+    (:data:`PROVIDER_REFUSED_STOP_REASON`), which is passed over: it neither
+    counts nor resets the count.
     """
     n = 0
     for record in reversed(runs):
+        if record.stop_reason == PROVIDER_REFUSED_STOP_REASON:
+            # A provider's refusal says nothing of the task: routing sends it elsewhere.
+            continue
         is_success = record.error is None and record.stop_reason in _SUCCESS_STOP_REASONS
         if is_success:
             break
@@ -4249,9 +4294,16 @@ def _finalize_state(
     clock: Clock | None = None,
     pushed: str | None = None,
     started: bool | None = None,
+    pool: str | None = None,
 ) -> tuple[TaskState, RunRecord]:
     """Apply a RunRecord to a TaskState, returning the post-attempt state
     and the (possibly amended) RunRecord.
+
+    A run whose provider refused it (``summary.final_result.provider_refusal``)
+    is recorded as :data:`PROVIDER_REFUSED_STOP_REASON` against its backend, its
+    account's quota pool ``pool`` and its model: the task goes back to
+    ``pending``, with no session to resume, and that refusal on
+    :attr:`TaskState.provider_refusals` (:func:`_provider_refusal`).
 
     ``started`` says whether the attempt started a worker; ``None`` takes it from the
     run's pid. A worker an agent ran on a lease has no pid, so its finalize says so.
@@ -4410,6 +4462,15 @@ def _finalize_state(
                 "workspace": prior.workspace,
             }
         )
+    refusal = _provider_refusal(prior.task_id, run, summary, cap_violation, pool)
+    if refusal is not None:
+        new_status = "pending"
+        run = run.model_copy(
+            update={
+                "stop_reason": PROVIDER_REFUSED_STOP_REASON,
+                "error": f"{refusal.describe()}: {refusal.error}",
+            }
+        )
     new_runs = [*prior.runs, run]
 
     # Trip the circuit breaker on consecutive failures so we don't
@@ -4491,7 +4552,49 @@ def _finalize_state(
             "pre_dispatch_sha": None,
         }
     )
+    if refusal is not None:
+        # The refused conversation must not be resumed anywhere, and no session
+        # affinity may pull the task back to the account that ran it.
+        new_state = new_state.without_session().model_copy(
+            update={"provider_refusals": [*prior.provider_refusals, refusal]}
+        )
     return new_state, run
+
+
+def _provider_refusal(
+    task_id: str,
+    run: RunRecord,
+    summary: StreamSummary,
+    cap_violation: caps_mod.CapViolation | None,
+    pool: str | None,
+) -> ProviderRefusal | None:
+    """The refusal to record when the run's provider refused it, or ``None``.
+
+    The run's stream named the refusal (``ResultEvent.provider_refusal``, which only
+    a backend whose stream names one sets) and no cap stopped it first. It is keyed
+    on the run's backend, the account's quota ``pool`` and the model it asked for;
+    a run that records no model is an ordinary failure, with a WARNING, since its
+    refusal could not be told apart from any other model's.
+    """
+    final = summary.final_result
+    if final is None or final.provider_refusal is None or cap_violation is not None:
+        return None
+    if run.model is None:
+        logger.warning(
+            "task %s: its provider refused attempt %d (%s), but the run records no model; "
+            "it is recorded as a failure",
+            task_id,
+            run.attempt,
+            final.provider_refusal,
+        )
+        return None
+    return ProviderRefusal(
+        backend=run.backend or "claude",
+        pool=pool,
+        model=run.model,
+        refused_at=run.finished_at,
+        error=final.provider_refusal,
+    )
 
 
 def _hand_over_secrets(process: subprocess.Popen[str], text: str) -> None:

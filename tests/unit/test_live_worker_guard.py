@@ -117,6 +117,7 @@ def _settings() -> Any:
         concurrency=SimpleNamespace(initial_concurrency=None, max_concurrency=None),
         task_caps=load_settings(None).task_caps,
         agent_of=lambda _account: None,
+        pool_of=lambda _account: None,
         session=SimpleNamespace(),
         effort_levels=load_defaults()["effort_levels"],
         **ROUTING,

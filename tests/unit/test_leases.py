@@ -1288,3 +1288,47 @@ def test_a_stop_survives_a_supervisor_restart(clock: FakeClock, tmp_path: Path) 
     assert _renew(reloaded, token) is RenewStatus.STOP
     with pytest.raises(LeaseError, match="asked for the worker to stop"):
         _restart(reloaded, token)
+
+
+# -- withdrawing an offer: on a stop, or when its dispatch fails --
+
+
+def test_wait_taken_withdraws_an_untaken_offer_once_the_supervisor_is_stopping() -> None:
+    table = _table(RealClock(), offer_timeout_s=60)
+    _hello(table)
+    table.offer(_offer())
+    calls = {"n": 0}
+
+    def stopping() -> bool:
+        calls["n"] += 1
+        return calls["n"] >= 2  # the stop comes during the wait
+
+    began = time.monotonic()
+    assert table.wait_taken("t1", stopping=stopping) is False
+    assert time.monotonic() - began < 2.0
+    assert table.phase("t1") is None
+    assert table.take("picasso", 0) is None
+
+
+def test_wait_taken_returns_true_for_a_taken_offer_even_while_stopping(
+    clock: FakeClock,
+) -> None:
+    """Once taken, the attempt is the agent's: a stop does not undo it."""
+    table = _table(clock)
+    _hello(table)
+    _granted(table)
+    assert table.wait_taken("t1", stopping=lambda: True) is True
+    assert table.phase("t1") is not None
+
+
+def test_withdraw_offer_removes_only_an_untaken_offer(clock: FakeClock) -> None:
+    table = _table(clock)
+    _hello(table)
+    assert table.withdraw_offer("t1") is False
+    table.offer(_offer())
+    assert table.withdraw_offer("t1") is True
+    assert table.phase("t1") is None
+    assert table.take("picasso", 0) is None
+    _granted(table)
+    assert table.withdraw_offer("t1") is False
+    assert table.phase("t1") is not None

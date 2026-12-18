@@ -329,6 +329,32 @@ class TaskHold(_StrictBase):
         return self
 
 
+class ProviderRefusal(_StrictBase):
+    """A provider's refusal of a task (ADR-0045, update of 2026-12-18): its content
+    filter blocked the response, so the same provider would refuse the same prompt
+    again. Routing skips every (account, tier row) with this backend, quota pool and
+    model."""
+
+    backend: str
+    pool: str | None
+    """The quota pool of the account that ran it; ``None`` for an account on none."""
+    model: str
+    """The model the attempt asked for (:attr:`RunRecord.model`)."""
+    refused_at: datetime
+    """When the run that was refused finished."""
+    error: str
+    """The provider's words, as the backend's stream reported them."""
+
+    def matches(self, backend: str, pool: str | None, model: str) -> bool:
+        """Whether this refusal covers running ``model`` on ``backend`` and ``pool``."""
+        return (self.backend, self.pool, self.model) == (backend, pool, model)
+
+    def describe(self) -> str:
+        """The refusal for the operator: what refused, and when."""
+        where = self.backend if self.pool is None else f"{self.backend} pool {self.pool!r}"
+        return f"{where} refused model {self.model!r} at {self.refused_at.isoformat()}"
+
+
 class Task(_StrictBase):
     """A queued task as authored by the operator.
 
@@ -499,6 +525,7 @@ class TaskState(_StrictBase):
         "session_model",
         "session_effort",
         "workspace",
+        "provider_refusals",
     )
 
     schema_version: Literal[3] = STATE_SCHEMA_VERSION
@@ -677,6 +704,11 @@ class TaskState(_StrictBase):
     pre-dispatch hook's message (its stderr) under a prefix that says which
     kind of deferral or hold it is, or a selector gate's reason. Cleared by
     the ``running`` write. ``None`` when not parked."""
+    provider_refusals: list[ProviderRefusal] = Field(default_factory=list)
+    """Each provider that refused the task (:class:`ProviderRefusal`). Routing gives the
+    task to no account whose backend, quota pool and model one names; with none left
+    the task is deferred. Kept until ``queue forget-refusals``. Empty, and not written,
+    on a task no provider refused."""
     runs: list[RunRecord] = Field(default_factory=list)
 
     SESSION_FIELDS: ClassVar[tuple[str, ...]] = (
