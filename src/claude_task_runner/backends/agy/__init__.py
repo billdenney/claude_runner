@@ -168,14 +168,26 @@ class AgyBackend:
             raise BackendUnavailable(str(exc)) from exc
 
     def check_task(self, task: Task, settings: Settings) -> Refusal | None:
-        """A Claude Code tool name in ``allowed_tools`` that
-        ``[backends.agy].claude_tools`` has no row for: it is refused rather than ignored."""
-        unmapped = self._cfg(settings).unmapped_tools(task.allowed_tools)
+        """Refuse a task whose ``allowed_tools`` names a Claude Code tool the worker could not
+        use: one ``[backends.agy].claude_tools`` has no row for, or one whose row grants only
+        tools the guard denies (``guard_allowed_tools``). Either is refused rather than
+        ignored."""
+        cfg = self._cfg(settings)
+        unmapped = cfg.unmapped_tools(task.allowed_tools)
         if unmapped:
             return Refusal(
                 RefusalCode.UNSUPPORTED_TASK_FIELD,
                 f"task {task.id} sets allowed_tools {', '.join(unmapped)}, which "
                 "[backends.agy].claude_tools does not map to agy tools; it is refused "
+                "rather than ignored",
+            )
+        denied = cfg.guard_denied_tools(task.allowed_tools)
+        if denied:
+            return Refusal(
+                RefusalCode.UNSUPPORTED_TASK_FIELD,
+                f"task {task.id} sets allowed_tools {', '.join(denied)}, which "
+                "[backends.agy].claude_tools maps only to agy tools that "
+                "[backends.agy].guard_allowed_tools does not let through; it is refused "
                 "rather than ignored",
             )
         return None
@@ -260,9 +272,7 @@ class AgyBackend:
         if unsupported is not None:
             raise BackendUnavailable(str(unsupported))
         cfg = self._cfg(settings)
-        allow = [f"command({c})" for c in cfg.allow_commands]
-        allow += [r for r in cfg.task_permission_rules(task.allowed_tools) if r not in allow]
-        rules = {"permissions": {"allow": allow}}
+        rules = {"permissions": {"allow": cfg.permission_allow(task.allowed_tools)}}
         argv = [
             request.executable,
             f"--print={plan.prompt}",

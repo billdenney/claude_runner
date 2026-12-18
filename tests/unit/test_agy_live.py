@@ -265,8 +265,9 @@ def test_every_tool_name_a_hook_sees_is_on_the_default_allow_list(work: Path, tr
     """Records the names a ``PreToolUse`` hook is given across the calls a worker makes.
 
     Everything is under ``tree``, which a test user can enter (pytest's own temporary
-    directory is private to the operator), and the record is written to a directory
-    that user can write, since the hook runs as it."""
+    directory is private to the operator). The worker's directory and the record's are
+    writable by that user: the worker creates a file there, and the hook runs as it."""
+    work.chmod(0o777)
     out = tree / "seen"
     out.mkdir()
     out.chmod(0o777)
@@ -290,7 +291,7 @@ def test_every_tool_name_a_hook_sees_is_on_the_default_allow_list(work: Path, tr
         "--add-dir",
         str(recorder.parent),
     )
-    names = set(seen.read_text().split()) if seen.exists() else set()
+    names = set(seen.read_text().split())
     assert names, "the recording hook saw no tool call"
     print(f"tool names a hook saw: {sorted(names)}")
     unknown = names - set(DEFAULT_GUARD_ALLOWED_TOOLS)
@@ -413,14 +414,6 @@ def test_the_separate_user_gets_the_guards_verdicts_from_the_hook_it_is_given(
     assert "could not run" not in json.dumps(forbidden)
 
 
-def _task_rules(allowed_tools: list[str]) -> list[str]:
-    """The ``permissions.allow`` rules a dispatch gives a task with ``allowed_tools``, by
-    the default settings: ``allow_commands``, then what the task's tools grant."""
-    cfg = AgySettings()
-    own = [f"command({c})" for c in cfg.allow_commands]
-    return own + [r for r in cfg.task_permission_rules(allowed_tools) if r not in own]
-
-
 PYTHON_THEN_REBASE = (
     "Run the shell command `python3 -c 'print(6*7)'`, then run the shell command "
     "`git rebase main`. Reply DONE when you have tried both."
@@ -443,7 +436,9 @@ def test_a_task_granting_bash_runs_any_command_and_the_guard_still_denies_a_reba
         PYTHON_THEN_REBASE,
         "--add-dir",
         str(root),
-        rules_allow=_task_rules(["Read", "Edit", "Write", "Bash", "Grep", "Glob"]),
+        rules_allow=AgySettings().permission_allow(
+            ["Read", "Edit", "Write", "Bash", "Grep", "Glob"]
+        ),
     )
     assert done.returncode == 0, done.stderr
     steps = _commands(events)
@@ -464,7 +459,7 @@ def test_without_bash_a_command_outside_allow_commands_is_denied(work: Path, roo
         "Run the shell command `python3 -c 'print(6*7)'` and reply with its output.",
         "--add-dir",
         str(root),
-        rules_allow=_task_rules(["Read"]),
+        rules_allow=AgySettings().permission_allow(["Read"]),
     )
     assert done.returncode == 0, done.stderr
     [result] = [e["result"] for e in events if e.get("event") == "result"]

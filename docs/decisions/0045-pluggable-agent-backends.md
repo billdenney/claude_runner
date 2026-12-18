@@ -835,11 +835,11 @@ files do not carry.
 
 ## Amendment (2026-12-18) — `agy` honours `allowed_tools` through an operator table
 
-**What happened.** In the live nlmixr2lib queue, 9,882 of 9,883 tasks set
+**What happened.** In the live nlmixr2lib queue on 2026-12-18, 9,882 of 9,883 tasks set
 `allowed_tools: [Read, Edit, Write, Bash, Grep, Glob, WebFetch, AskUserQuestion]`.
 `agy` refused every one (`unsupported_task_field`), so the two `agy` pool accounts
 took nothing. The field cannot simply be dropped: for a `claude` worker the bare
-`Bash` grants every shell command, and the last 60 runs made 3,062 `Bash` calls,
+`Bash` grants every shell command, and that queue's last 60 runs made 3,062 `Bash` calls,
 mostly `cat`, `grep`, `sed`, `python3`, `curl`, `pdftoppm` and `timeout`, outside
 the runner's own `Bash(git *)`, `Rscript`, `R` and `make`. The user decided that
 `agy` honours the field, through a table the operator controls, and that a name
@@ -855,7 +855,10 @@ outside the table is still refused.
   (`run_command`, `command_status`), and `WebFetch` and `AskUserQuestion` to
   nothing. An operator's row adds to or replaces a default. A row that names a
   tool outside `guard_allowed_tools` is refused when the settings load, since the
-  guard would deny it.
+  guard would deny it. The default rows are not checked then, so a narrowed guard
+  still loads; instead a task listing a name whose tools the guard lets none of
+  through is refused (`unsupported_task_field`, naming it), since its worker would be
+  denied every call it made with it.
 - An empty row is the operator's explicit statement that the tool is not
   available on `agy`. `WebFetch` is empty because `agy`'s `read_url_content` needs a
   `read_url(<domain>)` grant per domain, `agy`'s own guidance advises against a

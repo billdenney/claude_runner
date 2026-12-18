@@ -12,13 +12,13 @@ import pytest
 from pydantic import ValidationError
 
 from claude_task_runner.backends.agy import AgyBackend
-from claude_task_runner.backends.agy.guard import GuardConfig, decide
-from claude_task_runner.backends.agy.root import verify_root
+from claude_task_runner.backends.agy.guard import main as guard_main
+from claude_task_runner.backends.agy.root import CONFIG_FILE, verify_root
 from claude_task_runner.backends.agy.settings import (
     AGY_EFFORTS,
     DEFAULT_MODELS,
     AgySettings,
-    agy_settings,
+    UnmappedClaudeTools,
 )
 from claude_task_runner.backends.base import (
     BackendUnavailable,
@@ -295,30 +295,29 @@ class TestArgv:
             }
         }
 
-    def test_bash_grants_an_arbitrary_command_and_git_guard_still_denies_a_rebase(
+    def test_bash_grants_an_arbitrary_command_and_the_dispatch_s_guard_still_judges_it(
         self, tmp_path: Path, home: Path
     ) -> None:
-        settings = _settings(tmp_path)
+        """The grant and the guard come from one dispatch: the argv grants any command,
+        and the hook root that argv adds still denies a rebase, and any command run in a
+        protected directory."""
         task = Task(id="t", title="t", prompt="p", allowed_tools=["Bash"], needs_capabilities=[])
-        argv = AgyBackend().build_argv(_request(settings, home, task=task))
+        argv = AgyBackend().build_argv(_request(_settings(tmp_path), home, task=task))
         assert (
             "command(*)" in json.loads(argv[argv.index("--settings") + 1])["permissions"]["allow"]
         )
-        # The guard config is the account's, the same with or without the task's grants.
-        guard = GuardConfig(
-            allowed_tools=frozenset(agy_settings(settings.backends["agy"]).guard_allowed_tools),
-            protected=(),
-            git_guard=str(tmp_path / "git-guard.sh"),
-        )
+        root = Path(argv[argv.index("--add-dir", argv.index("/queue")) + 1])
 
-        def shell(command: str) -> dict[str, Any]:
-            return {
-                "toolCall": {"id": "t1", "name": "run_command", "args": {"CommandLine": command}}
-            }
+        def hook(command: str, cwd: str = "") -> dict[str, Any]:
+            args = {"CommandLine": command, **({"Cwd": cwd} if cwd else {})}
+            payload = {"toolCall": {"id": "t1", "name": "run_command", "args": args}}
+            return json.loads(guard_main([str(root / CONFIG_FILE)], json.dumps(payload)))
 
-        assert decide(shell("python3 -c 'print(1)'"), guard).allow is True
-        rebase = decide(shell("git rebase main"), guard)
-        assert (rebase.allow, rebase.reason) == (False, "git-guard: no force-push")
+        assert hook("python3 -c 'print(1)'") == {"decision": "allow"}
+        assert hook("git rebase main")["decision"] == "deny"
+        protected = hook("python3 -c 'print(1)'", cwd=str(root))
+        assert protected["decision"] == "deny"
+        assert f"a shell command may not run in {root}" in json.dumps(protected)
 
     def test_tools_that_need_no_rule_add_none(self, tmp_path: Path, home: Path) -> None:
         task = Task(
@@ -485,6 +484,26 @@ class TestCheckTask:
         task = Task(id="t", title="t", prompt="p", allowed_tools=["NotebookEdit"])
         assert AgyBackend().check_task(task, settings) is None
 
+    def test_a_tool_the_narrowed_guard_denies_is_refused_by_name(self, tmp_path: Path) -> None:
+        """A guard narrowed to drop ``run_command`` still loads with the default rows, but a
+        task listing ``Bash`` is refused: its worker would be denied every shell call."""
+        settings = _settings(tmp_path, guard_allowed_tools=["read_file", "view_file", "list_dir"])
+        task = Task(id="t", title="t", prompt="p", allowed_tools=["Read", "Bash", "Write"])
+        refusal = AgyBackend().check_task(task, settings)
+        assert refusal is not None
+        assert refusal.code is RefusalCode.UNSUPPORTED_TASK_FIELD
+        assert refusal.detail == (
+            "task t sets allowed_tools Bash, Write, which [backends.agy].claude_tools maps "
+            "only to agy tools that [backends.agy].guard_allowed_tools does not let through; "
+            "it is refused rather than ignored"
+        )
+        assert (
+            AgyBackend().check_task(
+                Task(id="t", title="t", prompt="p", allowed_tools=["Read", "WebFetch"]), settings
+            )
+            is None
+        )
+
 
 class TestClaudeToolTable:
     def test_the_defaults(self) -> None:
@@ -520,8 +539,38 @@ class TestClaudeToolTable:
             AgySettings(claude_tools={"WebFetch": ["read_url_content"]})
 
     def test_a_narrowed_guard_still_loads_with_the_default_rows(self) -> None:
+        """Only the operator's rows are checked when the settings load; a default row the
+        guard denies is refused per task (:meth:`AgyBackend.check_task`)."""
         cfg = AgySettings(guard_allowed_tools=["read_file"])
-        assert cfg.task_permission_rules(["Bash"]) == ["command(*)"]
+        assert cfg.claude_tool_table()["Bash"] == ("run_command", "command_status")
+        assert cfg.guard_denied_tools(["Read", "Bash", "WebFetch", "Nope"]) == ["Bash"]
+
+    def test_an_unmapped_name_raises_a_typed_error(self) -> None:
+        with pytest.raises(UnmappedClaudeTools) as caught:
+            AgySettings().task_permission_rules(["Read", "NotebookEdit"])
+        assert caught.value.names == ["NotebookEdit"]
+
+
+class TestPermissionAllow:
+    def test_the_worker_s_commands_then_the_task_s_grants_once_each(self) -> None:
+        cfg = AgySettings(allow_commands=["git", "make", "git"])
+        assert cfg.permission_allow(["Bash", "Read", "Bash"]) == [
+            "command(git)",
+            "command(make)",
+            "command(*)",
+        ]
+
+    def test_a_grant_already_in_the_worker_s_own_is_not_repeated(self) -> None:
+        cfg = AgySettings(allow_commands=["*", "git"])
+        assert cfg.permission_allow(["Bash"]) == ["command(*)", "command(git)"]
+
+    def test_no_tools_is_the_worker_s_own(self) -> None:
+        assert AgySettings().permission_allow([]) == [
+            "command(git)",
+            "command(Rscript)",
+            "command(R)",
+            "command(make)",
+        ]
 
 
 class TestCapabilities:
