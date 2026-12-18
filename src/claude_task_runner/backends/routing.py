@@ -172,7 +172,7 @@ def capability_refusal(
     backend cannot give this account is a refusal that names it and says why. The
     task is not run degraded.
     """
-    unsupported = backend.check_task(task)
+    unsupported = backend.check_task(task, settings)
     if unsupported is not None:
         return unsupported
     provided = backend.capabilities(config_dir, settings)

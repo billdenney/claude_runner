@@ -233,12 +233,23 @@ class TestWhatATaskNeeds:
         states = {**ALL_OPEN, "native": _state(state=SupervisorState.THROTTLED_5H)}
         assert _route(settings, _task(model="claude-opus-5-5"), states).account == "ag.3p"
 
-    def test_a_task_with_allowed_tools_is_never_routed_to_agy(self, tmp_path: Path) -> None:
-        task = _task(model="claude-opus-5-5", allowed_tools=["Read"])
+    def test_a_task_with_mapped_allowed_tools_is_routed_to_agy(self, tmp_path: Path) -> None:
+        task = _task(
+            model="claude-opus-5-5",
+            allowed_tools=[
+                *("Read", "Edit", "Write", "Bash", "Grep", "Glob", "WebFetch", "AskUserQuestion")
+            ],
+        )
+        states = {**ALL_OPEN, "native": _state(state=SupervisorState.THROTTLED_5H)}
+        assert _route(_settings(tmp_path), task, states).account == "ag.3p"
+
+    def test_a_task_with_an_unmapped_tool_is_never_routed_to_agy(self, tmp_path: Path) -> None:
+        task = _task(model="claude-opus-5-5", allowed_tools=["Read", "NotebookEdit"])
         states = {**ALL_OPEN, "native": _state(state=SupervisorState.THROTTLED_5H)}
         choice = _route(_settings(tmp_path), task, states)
         assert choice.account is None
         assert "unsupported_task_field" in choice.reason
+        assert "NotebookEdit" in choice.reason
         assert _route(_settings(tmp_path), task, ALL_OPEN).account == "native"
 
 

@@ -827,8 +827,34 @@ why an account was not used for a task:
 | `effort_unsupported` | `agy` serves the model at `low`, `medium` and `high` only (`claude-opus-5-5`, `claude-sonnet-5-5`), and `xhigh`/`max` is never replaced by another effort. | Give the task a served effort, or choose to map it: `[backends.agy.models.claude-opus-5-5.effort_map]` with `xhigh = "high"`. |
 | `model_unsupported` | No row names the model, or the model draws on the other quota pool. | Add a `[backends.agy.models.<name>]` row. |
 | `capability_missing` | The task needs `git_guard` or `skills` (the default is both) and the account cannot give it: no `git_guard` set, a guard that fails its self-test, or a skill missing from `skills_source`. | Fix what the reason names, or set `needs_capabilities: []` in a task that needs neither. |
-| `unsupported_task_field` | The task sets `allowed_tools`, which names Claude Code tools. | Remove it for `agy`; the task still runs on `claude`. |
+| `unsupported_task_field` | The task's `allowed_tools` names a Claude Code tool that `[backends.agy.claude_tools]` has no row for (the reason names it). | Add a row mapping it to `agy` tools, or to `[]` to say it is not available on `agy`; or leave the task to `claude`. |
 | `data_rule_refused` | A data rule on the task (or the queue's default) does not allow the account's provider, or no rule is set and the provider is not `anthropic`. | Name a rule that allows it, or leave the task where it may go. |
+
+**A task's `allowed_tools` on `agy`.** The Claude Code tool names a task lists are
+honoured through `[backends.agy.claude_tools]`, which maps each name to the `agy` tools
+that do the same job. As with `claude`, the names add grants and never take any away.
+The defaults cover `Read`, `Edit`, `Write`, `Bash`, `Grep`, `Glob`, `WebFetch` and
+`AskUserQuestion`:
+
+- `Bash` lets the worker run **any** command (a `command(*)` rule added to that
+  dispatch's `--settings`, after `allow_commands`). Every command still goes through the
+  guard and your `git-guard.sh`, so `git rebase` and a force-push stay denied.
+- `Read`, `Grep`, `Glob`, `Edit` and `Write` map to `agy`'s file and search tools, which
+  need no rule.
+- `WebFetch` and `AskUserQuestion` map to nothing: they are not available on `agy` (a
+  worker with `Bash` fetches with `curl`).
+
+A row of your own replaces that name's default, and `[]` says the tool is not available
+on `agy`:
+
+```toml
+[backends.agy.claude_tools]
+Bash = []                  # no command beyond allow_commands for any task
+NotebookEdit = ["edit_file"]
+```
+
+A row may name only tools in `guard_allowed_tools`, or the settings do not load. A task
+that lists a name with no row is refused (`unsupported_task_field`), never run without it.
 
 **Pinning.** `account: work-agy.3p` in a task pins it to that pool's account.
 

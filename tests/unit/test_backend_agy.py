@@ -9,10 +9,17 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 
 from claude_task_runner.backends.agy import AgyBackend
+from claude_task_runner.backends.agy.guard import GuardConfig, decide
 from claude_task_runner.backends.agy.root import verify_root
-from claude_task_runner.backends.agy.settings import AGY_EFFORTS, DEFAULT_MODELS, AgySettings
+from claude_task_runner.backends.agy.settings import (
+    AGY_EFFORTS,
+    DEFAULT_MODELS,
+    AgySettings,
+    agy_settings,
+)
 from claude_task_runner.backends.base import (
     BackendUnavailable,
     ModelResolution,
@@ -259,10 +266,72 @@ class TestArgv:
         rules = json.loads(argv[argv.index("--settings") + 1])
         assert rules == {"permissions": {"allow": ["command(git)", "command(python3)"]}}
 
-    def test_a_task_with_allowed_tools_is_not_built(self, tmp_path: Path, home: Path) -> None:
-        task = Task(id="t", title="t", prompt="p", allowed_tools=["Bash"], needs_capabilities=[])
-        with pytest.raises(BackendUnavailable, match="unsupported_task_field"):
+    def test_a_task_with_an_unmapped_tool_is_not_built(self, tmp_path: Path, home: Path) -> None:
+        task = Task(
+            id="t", title="t", prompt="p", allowed_tools=["Bash(git *)"], needs_capabilities=[]
+        )
+        with pytest.raises(BackendUnavailable, match=r"unsupported_task_field.*Bash\(git \*\)"):
             AgyBackend().build_argv(_request(_settings(tmp_path), home, task=task))
+
+    def test_bash_adds_any_command_to_the_worker_s_own(self, tmp_path: Path, home: Path) -> None:
+        task = Task(
+            id="t",
+            title="t",
+            prompt="p",
+            allowed_tools=[*LIVE_QUEUE_TOOLS, "Bash"],
+            needs_capabilities=[],
+        )
+        argv = AgyBackend().build_argv(_request(_settings(tmp_path), home, task=task))
+        rules = json.loads(argv[argv.index("--settings") + 1])
+        assert rules == {
+            "permissions": {
+                "allow": [
+                    "command(git)",
+                    "command(Rscript)",
+                    "command(R)",
+                    "command(make)",
+                    "command(*)",
+                ]
+            }
+        }
+
+    def test_bash_grants_an_arbitrary_command_and_git_guard_still_denies_a_rebase(
+        self, tmp_path: Path, home: Path
+    ) -> None:
+        settings = _settings(tmp_path)
+        task = Task(id="t", title="t", prompt="p", allowed_tools=["Bash"], needs_capabilities=[])
+        argv = AgyBackend().build_argv(_request(settings, home, task=task))
+        assert (
+            "command(*)" in json.loads(argv[argv.index("--settings") + 1])["permissions"]["allow"]
+        )
+        # The guard config is the account's, the same with or without the task's grants.
+        guard = GuardConfig(
+            allowed_tools=frozenset(agy_settings(settings.backends["agy"]).guard_allowed_tools),
+            protected=(),
+            git_guard=str(tmp_path / "git-guard.sh"),
+        )
+
+        def shell(command: str) -> dict[str, Any]:
+            return {
+                "toolCall": {"id": "t1", "name": "run_command", "args": {"CommandLine": command}}
+            }
+
+        assert decide(shell("python3 -c 'print(1)'"), guard).allow is True
+        rebase = decide(shell("git rebase main"), guard)
+        assert (rebase.allow, rebase.reason) == (False, "git-guard: no force-push")
+
+    def test_tools_that_need_no_rule_add_none(self, tmp_path: Path, home: Path) -> None:
+        task = Task(
+            id="t", title="t", prompt="p", allowed_tools=["Read", "Edit"], needs_capabilities=[]
+        )
+        argv = AgyBackend().build_argv(_request(_settings(tmp_path), home, task=task))
+        rules = json.loads(argv[argv.index("--settings") + 1])
+        assert rules["permissions"]["allow"] == [
+            "command(git)",
+            "command(Rscript)",
+            "command(R)",
+            "command(make)",
+        ]
 
     def test_it_needs_the_settings(self, tmp_path: Path, home: Path) -> None:
         request = _request(_settings(tmp_path), home)
@@ -384,17 +453,75 @@ class TestPrepare:
         assert verify_root(root) is None
 
 
+LIVE_QUEUE_TOOLS = ["Read", "Edit", "Write", "Bash", "Grep", "Glob", "WebFetch", "AskUserQuestion"]
+"""What nearly every task of the live queue sets."""
+
+
 class TestCheckTask:
-    def test_allowed_tools_is_refused_not_ignored(self) -> None:
+    def test_a_tool_with_no_row_is_refused_by_name(self, tmp_path: Path) -> None:
         refusal = AgyBackend().check_task(
-            Task(id="t", title="t", prompt="p", allowed_tools=["Read"])
+            Task(id="t", title="t", prompt="p", allowed_tools=["Read", "NotebookEdit", "Task"]),
+            _settings(tmp_path),
         )
         assert refusal is not None
         assert refusal.code is RefusalCode.UNSUPPORTED_TASK_FIELD
-        assert "allowed_tools" in refusal.detail
+        assert refusal.detail == (
+            "task t sets allowed_tools NotebookEdit, Task, which [backends.agy].claude_tools "
+            "does not map to agy tools; it is refused rather than ignored"
+        )
 
-    def test_a_task_without_it_is_accepted(self) -> None:
-        assert AgyBackend().check_task(Task(id="t", title="t", prompt="p")) is None
+    def test_every_default_name_is_accepted(self, tmp_path: Path) -> None:
+        task = Task(id="t", title="t", prompt="p", allowed_tools=LIVE_QUEUE_TOOLS)
+        assert AgyBackend().check_task(task, _settings(tmp_path)) is None
+
+    def test_a_task_without_it_is_accepted(self, tmp_path: Path) -> None:
+        assert (
+            AgyBackend().check_task(Task(id="t", title="t", prompt="p"), _settings(tmp_path))
+            is None
+        )
+
+    def test_a_row_the_operator_adds_is_accepted(self, tmp_path: Path) -> None:
+        settings = _settings(tmp_path, claude_tools={"NotebookEdit": []})
+        task = Task(id="t", title="t", prompt="p", allowed_tools=["NotebookEdit"])
+        assert AgyBackend().check_task(task, settings) is None
+
+
+class TestClaudeToolTable:
+    def test_the_defaults(self) -> None:
+        table = AgySettings().claude_tool_table()
+        assert table == {
+            "Read": ("read_file", "view_file", "list_dir"),
+            "Grep": ("grep_search",),
+            "Glob": ("find_by_name", "list_dir"),
+            "Edit": ("edit_file", "replace_file_content", "multi_replace_file_content", "sed_file"),
+            "Write": ("write_file",),
+            "Bash": ("run_command", "command_status"),
+            "WebFetch": (),
+            "AskUserQuestion": (),
+        }
+
+    def test_only_bash_adds_a_rule(self) -> None:
+        cfg = AgySettings()
+        assert cfg.task_permission_rules(LIVE_QUEUE_TOOLS) == ["command(*)"]
+        assert cfg.task_permission_rules([n for n in LIVE_QUEUE_TOOLS if n != "Bash"]) == []
+
+    def test_an_empty_row_is_accepted_and_grants_nothing(self) -> None:
+        cfg = AgySettings(claude_tools={"Bash": []})
+        assert cfg.unmapped_tools(["Bash"]) == []
+        assert cfg.task_permission_rules(["Bash"]) == []
+
+    def test_a_row_replaces_only_its_own_default(self) -> None:
+        table = AgySettings(claude_tools={"Read": ["view_file"]}).claude_tool_table()
+        assert table["Read"] == ("view_file",)
+        assert table["Bash"] == ("run_command", "command_status")
+
+    def test_a_row_granting_a_tool_the_guard_denies_is_refused(self) -> None:
+        with pytest.raises(ValidationError, match=r"claude_tools\.WebFetch: read_url_content"):
+            AgySettings(claude_tools={"WebFetch": ["read_url_content"]})
+
+    def test_a_narrowed_guard_still_loads_with_the_default_rows(self) -> None:
+        cfg = AgySettings(guard_allowed_tools=["read_file"])
+        assert cfg.task_permission_rules(["Bash"]) == ["command(*)"]
 
 
 class TestCapabilities:

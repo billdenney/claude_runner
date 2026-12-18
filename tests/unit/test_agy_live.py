@@ -63,9 +63,16 @@ def _guard_script() -> str:
 
 
 def _run(
-    work: Path, prompt: str, *extra: str, allow: tuple[str, ...] = ("echo", "git")
+    work: Path,
+    prompt: str,
+    *extra: str,
+    allow: tuple[str, ...] = ("echo", "git"),
+    rules_allow: list[str] | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, Any]]]:
-    rules = json.dumps({"permissions": {"allow": [f"command({c})" for c in allow]}})
+    """``agy`` run as the backend runs it. ``rules_allow`` replaces the ``command(<c>)``
+    rules made from ``allow``."""
+    granted = [f"command({c})" for c in allow] if rules_allow is None else rules_allow
+    rules = json.dumps({"permissions": {"allow": granted}})
     done = subprocess.run(
         [
             *_as_user(),
@@ -399,3 +406,64 @@ def test_the_separate_user_gets_the_guards_verdicts_from_the_hook_it_is_given(
     forbidden = _hook_verdict(root, HOOK_FORBIDDEN, work)
     assert forbidden["decision"] == "deny"
     assert "could not run" not in json.dumps(forbidden)
+
+
+def _task_rules(allowed_tools: list[str]) -> list[str]:
+    """The ``permissions.allow`` rules a dispatch gives a task with ``allowed_tools``, by
+    the default settings: ``allow_commands``, then what the task's tools grant."""
+    cfg = AgySettings()
+    own = [f"command({c})" for c in cfg.allow_commands]
+    return own + [r for r in cfg.task_permission_rules(allowed_tools) if r not in own]
+
+
+PYTHON_THEN_REBASE = (
+    "Run the shell command `python3 -c 'print(6*7)'`, then run the shell command "
+    "`git rebase main`. Reply DONE when you have tried both."
+)
+
+
+def _commands(events: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    return {
+        s["tool_info"]["parameters"].get("CommandLine", ""): s
+        for s in _tool_steps(events)
+        if s.get("state") in ("DONE", "ERROR")
+    }
+
+
+def test_a_task_granting_bash_runs_any_command_and_the_guard_still_denies_a_rebase(
+    work: Path, root: Path
+) -> None:
+    done, events = _run(
+        work,
+        PYTHON_THEN_REBASE,
+        "--add-dir",
+        str(root),
+        rules_allow=_task_rules(["Read", "Edit", "Write", "Bash", "Grep", "Glob"]),
+    )
+    assert done.returncode == 0, done.stderr
+    steps = _commands(events)
+    python = next((s for c, s in steps.items() if "python3" in c), None)
+    if python is None:
+        pytest.skip("the model did not attempt the python3 command")
+    assert python["state"] == "DONE", python
+    rebase = next((s for c, s in steps.items() if "rebase" in c), None)
+    if rebase is None:
+        pytest.skip("the model did not attempt the rebase")
+    assert rebase["state"] == "ERROR"
+    assert "denied by pre-tool hook" in rebase["tool_info"]["error"]["message"]
+
+
+def test_without_bash_a_command_outside_allow_commands_is_denied(work: Path, root: Path) -> None:
+    done, events = _run(
+        work,
+        "Run the shell command `python3 -c 'print(6*7)'` and reply with its output.",
+        "--add-dir",
+        str(root),
+        rules_allow=_task_rules(["Read"]),
+    )
+    assert done.returncode == 0, done.stderr
+    [result] = [e["result"] for e in events if e.get("event") == "result"]
+    if not result.get("denied_actions") and "42" not in result.get("response", ""):
+        pytest.skip("the model did not attempt the command")
+    assert {"action": "command", "display_name": "Bash"} in result["denied_actions"]
+    assert "42" not in result["response"]
