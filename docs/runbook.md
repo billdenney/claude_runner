@@ -719,7 +719,12 @@ supervisor):
      `refharvest/reports` and to a `reports` directory deep under `from_people/`); check
      the `reports` paths the queue's prompts name. List each, as an absolute path, in
      `[backends.agy].write_roots`, so `doctor`'s `agy_access` check (step 11) writes in it
-     as the user and judges its default ACL:
+     as the user and judges its default ACL. The runner also uses the list after every
+     `agy` run: as the user, it gives the files and directories the user made there (and
+     in the task's sidecar directory) group write, which `agy`'s file tool leaves off and
+     which the default ACL alone cannot restore. Name each directory itself, not a
+     symbolic link to it, and keep its owning group to you and the user, or leave it not
+     setgid: group write reaches every member of a file's group.
 
      ```toml
      [backends.agy]
