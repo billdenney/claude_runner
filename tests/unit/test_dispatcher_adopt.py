@@ -1800,3 +1800,55 @@ def test_finalize_exited_dates_a_log_mtime_no_datetime_can_hold_now(
         f"{log} has an mtime no datetime can hold (timestamp 253402300800.0 is out of range: "
         "outside the years 1 to 9999); dating the run that wrote it at now"
     ]
+
+
+class _AgyLinesBackend(ClaudeBackend):
+    """A backend reading its worker's log as agy's stream, so a run can end in a
+    provider's refusal."""
+
+    name = "agy"
+
+    def parse_lines(self, lines: Any, *, summary: Any = None) -> Any:
+        from claude_task_runner.backends.agy.stream import parse_lines
+
+        return parse_lines(lines, summary=summary)
+
+
+def test_finalize_exited_records_a_provider_refusal_on_the_accounts_pool(
+    queue_dir: Path,
+) -> None:
+    """ADR-0045, update of 2026-12-18: a worker the provider refused, finished in the
+    restart gap, is recorded against its account's quota pool, as a watched one is."""
+    from types import SimpleNamespace
+
+    fixture = Path(__file__).parent.parent / "fixtures" / "agy" / "content_filter_blocked.ndjson"
+    task = Task(id="026-exited-refused", title="t", prompt="p", working_dir=None)
+    log = _attempt_log(queue_dir, task.id)
+    _write_log(log, fixture.read_text().splitlines())
+    state = _seed_running(queue_dir, task, log_path=log, started_at=_STARTED)
+    state = state.model_copy(update={"backend": "agy", "model": "claude-opus-5-5"})
+    write_state_atomic(state, state_path_for(queue_dir, task.id))
+
+    outcome = finalize_exited_worker(
+        linux_user=None,
+        backend=_AgyLinesBackend(),
+        task=task,
+        state=state,
+        queue_dir=queue_dir,
+        settings_dispatch=_SETTINGS.dispatch,
+        settings_hooks=_SETTINGS.hooks,
+        clock=FakeClock(_RESTART),
+        account="ag.3p",
+        claude_config_dir="",
+        backend_settings=SimpleNamespace(  # type: ignore[arg-type]
+            pool_of=lambda account: "3p" if account == "ag.3p" else None
+        ),
+    )
+
+    assert outcome is not None
+    assert outcome.run_record.stop_reason == "provider_refused"
+    on_disk = load_state(state_path_for(queue_dir, task.id))
+    assert on_disk.status == "pending"
+    assert [(r.backend, r.pool, r.model) for r in on_disk.provider_refusals] == [
+        ("agy", "3p", "claude-opus-5-5")
+    ]
