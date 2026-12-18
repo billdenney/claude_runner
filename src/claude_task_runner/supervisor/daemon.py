@@ -1183,8 +1183,18 @@ and it keeps the exit well inside the systemd unit's ``TimeoutStopSec``."""
 
 def _wait_for_worker_starts(gate: SpawnGate) -> None:
     """Close ``gate``, wait for the workers being started, and log any that
-    still have no pid on record when the wait ends."""
+    still have no pid on record when the wait ends. A forced request whose
+    dispatch had not started is filed again from this thread
+    (:meth:`runner.spawn_gate.SpawnGate.refile_claims`)."""
     starting = gate.close(WORKER_START_WAIT_S)
+    refiled = gate.refile_claims()
+    if refiled:
+        logger.info(
+            "supervisor exiting: %d forced request(s) whose dispatch had not started are "
+            "on file again for the next supervisor: %s",
+            len(refiled),
+            refiled,
+        )
     if starting:
         logger.error(
             "supervisor exiting with %d worker(s) still starting after %g s and "

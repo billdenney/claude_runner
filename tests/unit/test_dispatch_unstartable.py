@@ -786,9 +786,10 @@ def test_a_dispatch_thread_of_a_stopping_supervisor_runs_no_hook_and_writes_noth
         None,
         "work",
         spawn_gate=SpawnGate(stopping=lambda: True),
-        on_start_refused=lambda: refused.append("refiled"),
+        on_start_refused=lambda: refused.append("refiled, counted"),
+        on_stopped=lambda: refused.append("refiled for the stop"),
     )
 
-    assert refused == ["refiled"]
+    assert refused == ["refiled for the stop"]
     assert not ran.exists()
     assert load_state(state_path_for(queue_dir, "t1")) == PRIOR
