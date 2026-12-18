@@ -1473,3 +1473,139 @@ def test_a_followed_lease_its_provider_refused_records_the_refusal_on_the_accoun
     assert [(r.backend, r.pool, r.model) for r in outcome.new_state.provider_refusals] == [
         ("agy", "3p", "claude-opus-5-5")
     ]
+
+
+def test_a_stopping_supervisor_offers_nothing_and_leaves_the_state_as_it_was(
+    queue_dir: Path, workdir: Path, config_dir: Path
+) -> None:
+    """The stop arrives while the dispatch prepares (its pre-dispatch hook, say):
+    the gate refuses the attempt before its running write, so no lease is offered
+    and the state is the one the dispatch was handed."""
+    from claude_task_runner.runner.spawn_gate import SpawnGate
+
+    table = _table(queue_dir, offer_timeout_s=0.2)
+    table.hello(AGENT, HelloRequest(agent=AGENT, accounts=[ACCOUNT], slots=1))
+    before = TaskState(task_id="t1", status="failed", attempts=2, stop_reason="orphaned")
+    write_state_atomic(before, state_path_for(queue_dir, "t1"))
+    flag = {"stop": True}
+    gate = SpawnGate(stopping=lambda: flag["stop"])
+
+    with pytest.raises(
+        dispatcher_mod.StartRefused,
+        match=r"^the supervisor is stopping; task t1 not started; its state is left as it is$",
+    ):
+        _dispatch(table, queue_dir, workdir, config_dir, state=before, spawn_gate=gate)
+
+    assert load_state(state_path_for(queue_dir, "t1")) == before
+    assert table.phase("t1") is None
+    assert gate.close(0.0) == []
+
+
+def test_an_offer_holds_the_gate_until_it_is_settled(
+    queue_dir: Path, workdir: Path, config_dir: Path
+) -> None:
+    """An offer no agent takes leaves the gate when it is settled, so a stop
+    does not wait for it afterwards."""
+    from claude_task_runner.runner.spawn_gate import SpawnGate
+
+    table = _table(queue_dir, offer_timeout_s=0.2)
+    table.hello(AGENT, HelloRequest(agent=AGENT, accounts=[ACCOUNT], slots=1))
+    gate = SpawnGate()
+
+    outcome = _dispatch(table, queue_dir, workdir, config_dir, spawn_gate=gate)
+
+    assert outcome.new_state.status == "deferred"
+    assert gate.close(0.0) == []
+
+
+def test_a_monitor_that_fails_to_start_leaves_the_gate_and_puts_the_state_back(
+    queue_dir: Path, workdir: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A thread start can fail under load. Between the running write and the offer
+    that leaves the gate (or the stop would wait its whole bound for it) and puts back
+    the state the dispatch was handed (or the task would sit running with no lease)."""
+    from claude_task_runner.runner import lease_dispatch as lease_dispatch_mod
+    from claude_task_runner.runner.spawn_gate import SpawnGate
+
+    def failing_start(self: object) -> None:
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(lease_dispatch_mod._DispatcherAliveMonitor, "start", failing_start)
+    table = _table(queue_dir, offer_timeout_s=0.2)
+    table.hello(AGENT, HelloRequest(agent=AGENT, accounts=[ACCOUNT], slots=1))
+    before = TaskState(task_id="t1", status="failed", attempts=2, stop_reason="orphaned")
+    write_state_atomic(before, state_path_for(queue_dir, "t1"))
+    gate = SpawnGate()
+
+    with pytest.raises(RuntimeError, match=r"^can't start new thread$"):
+        _dispatch(table, queue_dir, workdir, config_dir, state=before, spawn_gate=gate)
+
+    assert gate.close(0.0) == []
+    assert load_state(state_path_for(queue_dir, "t1")) == before
+    assert table.phase("t1") is None
+
+
+def test_a_stop_while_the_attempt_is_on_offer_withdraws_it_at_once(
+    queue_dir: Path, workdir: Path, config_dir: Path
+) -> None:
+    """No agent has taken the offer when the stop comes: it is withdrawn within a
+    check interval, not after offer_timeout_s, so no agent can take it once the
+    supervisor has gone. Nothing is recorded: the state is put back as the dispatch
+    found it, and the start is refused, as a start refused at the gate is."""
+    from claude_task_runner.runner.spawn_gate import SpawnGate
+
+    table = _table(queue_dir, offer_timeout_s=60.0)
+    table.hello(AGENT, HelloRequest(agent=AGENT, accounts=[ACCOUNT], slots=1))
+    before = TaskState(task_id="t1", status="failed", attempts=2, stop_reason="orphaned")
+    write_state_atomic(before, state_path_for(queue_dir, "t1"))
+    flag = {"stop": False}
+    gate = SpawnGate(stopping=lambda: flag["stop"])
+
+    def stop_once_offered() -> None:
+        deadline = time.monotonic() + 30
+        while table.phase("t1") is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        flag["stop"] = True
+
+    stopper = threading.Thread(target=stop_once_offered, daemon=True)
+    stopper.start()
+    began = time.monotonic()
+    with pytest.raises(
+        dispatcher_mod.StartRefused,
+        match=r"^the supervisor is stopping; task t1's offer was withdrawn before an agent "
+        r"took it; its state is put back as it was$",
+    ):
+        _dispatch(table, queue_dir, workdir, config_dir, state=before, spawn_gate=gate)
+    stopper.join(timeout=5)
+
+    assert time.monotonic() - began < 5.0
+    assert table.phase("t1") is None
+    assert load_state(state_path_for(queue_dir, "t1")) == before
+    assert gate.close(0.0) == []
+
+
+def test_a_raise_while_on_offer_withdraws_the_offer_and_puts_the_state_back(
+    queue_dir: Path, workdir: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Something raises while the attempt waits for an agent: the offer still
+    standing is withdrawn, so no agent takes it for a task that is not running."""
+    from claude_task_runner.runner.spawn_gate import SpawnGate
+
+    table = _table(queue_dir, offer_timeout_s=60.0)
+    table.hello(AGENT, HelloRequest(agent=AGENT, accounts=[ACCOUNT], slots=1))
+    before = TaskState(task_id="t1", status="failed", attempts=2, stop_reason="orphaned")
+    write_state_atomic(before, state_path_for(queue_dir, "t1"))
+
+    def interrupted(_task_id: str, stopping: object = None) -> bool:
+        raise RuntimeError("interrupted")
+
+    monkeypatch.setattr(table, "wait_taken", interrupted)
+    gate = SpawnGate()
+
+    with pytest.raises(RuntimeError, match=r"^interrupted$"):
+        _dispatch(table, queue_dir, workdir, config_dir, state=before, spawn_gate=gate)
+
+    assert table.phase("t1") is None
+    assert table.take(AGENT, 0) is None
+    assert load_state(state_path_for(queue_dir, "t1")) == before
+    assert gate.close(0.0) == []

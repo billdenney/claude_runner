@@ -678,20 +678,64 @@ supervisor):
    it may be writable by `agy-worker` (the doctor checks).
 6. **Make the workspaces**: a task's `working_dir` must be a **clone** `agy-worker`
    owns, on a path it can reach (for example `/srv/agy-work/<task id>`; `sudo install
-   -d -o agy-worker -g agy-worker -m 750 /srv/agy-work`, and add yourself to its group
-   to read results). It must not be a linked `git worktree` of your repository: a
-   worktree's objects, config and hooks are in your `.git`, so write access to it is
+   -d -o agy-worker -g agy-worker -m 750 /srv/agy-work`). The supervisor must be able
+   to read that directory and every workspace in it: grant that with an ACL that the
+   user, which owns the directory, sets:
+   `sudo -u agy-worker setfacl -m u:me:rx -m d:u:me:rx /srv/agy-work`. Joining the
+   `agy-worker` group is not enough. The supervisor runs under your systemd user
+   manager, which keeps the groups it started with, so a group you join later only
+   reaches it once that manager restarts (logging out completely, or a reboot); until
+   then every `agy` task fails with `the workspace /srv/agy-work/<id> cannot be
+   checked: [Errno 13] Permission denied`.
+   The workspace must not be a linked `git worktree` of your repository: a worktree's objects, config and hooks are in your `.git`, so write access to it is
    write access to your repository, and a hook planted there would run as you. The
    runner refuses to start a worker in a workspace that is in a linked worktree (or a
    subdirectory of one), is not a plain directory, or is not owned by the user, and says
    so. It also refuses the user's own home, a directory that holds it, a place inside
    the home's `.gemini` and the state directory (`/var/lib/claude_task_runner/agy`):
    use a subdirectory, such as `~agy-worker/work/<task id>`.
-   The queue's directory is yours too: give the user only what the sidecar protocol
-   needs, for example `setfacl -m u:agy-worker:rwx <queue>/sidecar <queue>/reports`
-   (and `--x` on each directory above them, which lets it reach those paths without
-   listing the rest), and list your repositories in `[backends.agy].operator_repos`
-   so the doctor checks the user cannot write their `.git`.
+   The queue's directory is yours too: give the user only what its tasks need, and list
+   your repositories in `[backends.agy].operator_repos` so the doctor checks the user
+   cannot write their `.git`.
+
+   - **Sidecars.** The runner keeps them in `<queue>/.claude_task_runner/sidecar/<task
+     id>/`. The user needs `--x` on `<queue>/.claude_task_runner`, on `<queue>` and on
+     each directory above it (which lets it reach those paths without listing the rest),
+     read and write on the sidecar directory and everything in it, and default ACL
+     entries for itself and you on the sidecar directory and every directory under it.
+     The defaults are what let the supervisor write an answer into a task directory the
+     worker created:
+
+     ```bash
+     setfacl -m u:agy-worker:--x <queue> <queue>/.claude_task_runner
+     setfacl -R -m u:agy-worker:rwX <queue>/.claude_task_runner/sidecar
+     find <queue>/.claude_task_runner/sidecar -type d -exec setfacl -d -m u:agy-worker:rwx,u:me:rwx {} +
+     ```
+
+   - **Reports.** Every directory the queue's tasks write reports to needs the same:
+     read and write recursively, default entries for the user and you on it and every
+     directory under it, and `--x` on each directory above it. That is more than
+     `<queue>/reports` when tasks write elsewhere too (one queue also writes to
+     `refharvest/reports` and to a `reports` directory deep under `from_people/`); check
+     the `reports` paths the queue's prompts name. List each, as an absolute path, in
+     `[backends.agy].write_roots`, so `doctor`'s `agy_access` check (step 11) writes in it
+     as the user and judges its default ACL:
+
+     ```toml
+     [backends.agy]
+     write_roots = ["/home/me/queue/reports", "/home/me/refharvest/reports"]
+     ```
+
+   - **Check with a real write.** `sudo -u agy-worker test -w <dir>` can report false for
+     a directory the ACL makes writable. Write a file and remove it instead:
+     `sudo -u agy-worker touch <dir>/.probe && sudo -u agy-worker rm <dir>/.probe`.
+
+   - **R.** A worker that runs R needs a library it can read: set `R_LIBS_USER` in
+     `~agy-worker/.Renviron` (`sudo -u agy-worker -H sh -c 'echo
+     R_LIBS_USER=/home/me/R/library >> ~/.Renviron'`), pointing at, for example, your
+     own library (the first path `Rscript -e '.libPaths()'` prints for you) when it and
+     the directories above it are readable by the user. Without it, the packages you
+     installed for yourself are not found.
 
    **A queue whose tasks name worktrees of your repository** (`queue add`'s
    `[queue].working_dir_template`, `<repo>/.claude/worktrees/<id>`) sets
@@ -830,8 +874,26 @@ supervisor):
     hook roots and cannot write them or any directory above them up to `/`, the
     interpreter, shell and `agy` binary the hook runs, or anything under the repositories
     in `operator_repos` (which must not be empty), and cannot read your credentials. A
-    check that could not be made is a FAIL, not a warning. Then `account list` shows both
-    pool accounts and their backend.
+    check that could not be made is a FAIL, not a warning. It also runs `agy_access`, which
+    checks what you and the user share. As the supervisor, it lists the directory that
+    holds the workspaces (`workspace_template`) and each workspace in it. When one cannot
+    be listed, it names the directory on the way that refused, with the ACL its owner can
+    set, and a group you joined that the running supervisor does not have. With no
+    `workspace_template` this part does not apply. As the user, it writes and removes a
+    file in the queue's sidecar directory, in its newest task directory, and in each
+    directory named in `[backends.agy].write_roots` (a real write, never `test -w`); a
+    probe that cannot be run is a FAIL. It also checks that each of those directories,
+    and each task directory under the sidecar directory, has a default ACL that lets each
+    of you read, write and enter what the other makes there. A file gets the default ACL
+    with its maker as owner and the maker's group (the directory's, when it is setgid), so
+    the owner entry never shares it: it takes a named user entry or a group entry, through
+    the mask, and your groups are those the running doctor has. Run as root, the doctor
+    judges no ACL and warns. The check shows the default ACLs and the directories are
+    right, not the mode a tool asks for when it makes a file, which still caps the file's
+    mask: `agy`'s file tool makes files `0644`, so you can read what it writes but not
+    write it. Name every directory the queue's tasks write reports
+    to in `write_roots`: left empty, the reports are not checked, and the
+    check is a WARN. Then `account list` shows both pool accounts and their backend.
 
 **What a task needs, and why one is refused.** `account list` and the dispatch log say
 why an account was not used for a task:

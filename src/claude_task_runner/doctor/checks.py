@@ -1711,7 +1711,7 @@ def check_backends(settings: Settings) -> CheckResult:
     )
 
 
-def _backend_checks(settings: Settings) -> list[Callable[[], CheckResult]]:
+def _backend_checks(settings: Settings, queue_dir: Path) -> list[Callable[[], CheckResult]]:
     """The checks of each backend an account uses, then the registry check when it has news.
 
     A claude-only queue with a fresh install gets exactly the checks it always had.
@@ -1724,7 +1724,7 @@ def _backend_checks(settings: Settings) -> list[Callable[[], CheckResult]]:
         checks.append(lambda: check_backends(settings))
     for name in in_use:
         try:
-            checks.extend(load_backend(name).doctor_checks(settings))
+            checks.extend(load_backend(name).doctor_checks(settings, queue_dir))
         except BackendLoadError:
             continue  # check_backends reports it
     return checks
@@ -1756,7 +1756,7 @@ def all_checks(
     an empty queue.
     """
     checks: list[Callable[[], CheckResult]] = [
-        *_backend_checks(settings),
+        *_backend_checks(settings, queue_dir),
         lambda: check_accounts(settings),
         lambda: check_data_rules(settings),
         lambda: check_legacy_claude_config_dir(settings),

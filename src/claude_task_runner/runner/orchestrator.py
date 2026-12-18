@@ -86,7 +86,7 @@ from claude_task_runner.runner import readiness as readiness_mod
 from claude_task_runner.runner.block_list import blocked_task_ids
 from claude_task_runner.runner.in_flight import DispatchSlot, to_in_flight_records
 from claude_task_runner.runner.session import SessionLookupError, plan_next_spawn
-from claude_task_runner.runner.spawn_gate import SpawnGate
+from claude_task_runner.runner.spawn_gate import SpawnGate, StopRequested
 from claude_task_runner.runner.turn_backs import TurnBackLog
 from claude_task_runner.supervisor import adoption as adoption_mod
 from claude_task_runner.supervisor import reconcile as reconcile_mod
@@ -358,7 +358,8 @@ def tick_dispatch(
     stop can join them, preserving the historical behaviour exactly.
     ``spawn_gate`` goes to each dispatch thread, so the stop still waits
     for a thread that has started its worker but not yet recorded its pid
-    (see :mod:`runner.spawn_gate`). ``lease_table`` goes to each dispatch thread too,
+    (see :mod:`runner.spawn_gate`). Once the stop is asked for, no further
+    thread is started. ``lease_table`` goes to each dispatch thread too,
     for a task whose account an agent serves (ADR-0048).
 
     Mutates ``in_flight_slots`` in place: removes finished threads,
@@ -541,6 +542,14 @@ def tick_dispatch(
     dispatched = 0
     for task in candidates:
         if dispatched >= available:
+            break
+        if spawn_gate is not None and spawn_gate.stopping():
+            # The stop came while this tick selected (a large queue takes seconds):
+            # start nothing more, and leave the rest to the next supervisor.
+            logger.info(
+                "supervisor is stopping: dispatching nothing more this tick (%d started)",
+                dispatched,
+            )
             break
         # Build the per-tick view of attributed in-flight tasks so
         # choose_account sees each newly-dispatched slot as it lands.
@@ -2387,8 +2396,56 @@ def _dispatch_one_safely(
     on_turned_back: Callable[[str], None] | None = None,
     lease_table: LeaseTable | None = None,
     on_start_refused: Callable[[], None] | None = None,
+    on_stopped: Callable[[], None] | None = None,
 ) -> None:
-    """Thread entrypoint — load state, plan spawn, call dispatch, log errors.
+    """Thread entrypoint: :func:`_dispatch_one`, then, for a forced dispatch (one
+    with ``on_stopped``), drop its request's claim on ``spawn_gate``
+    (:meth:`SpawnGate.claim`) if its dispatch did not enter the gate. ``on_stopped`` files a forced request again when
+    the stop refused its dispatch, before the claim goes, so the stopping
+    supervisor waits for it."""
+    try:
+        _dispatch_one(
+            task,
+            queue_dir,
+            settings,
+            clock,
+            claude_executable,
+            claude_config_dir,
+            linux_user,
+            account,
+            spawn_gate=spawn_gate,
+            allow_live_worker=allow_live_worker,
+            on_park=on_park,
+            on_turned_back=on_turned_back,
+            lease_table=lease_table,
+            on_start_refused=on_start_refused,
+            on_stopped=on_stopped,
+        )
+    finally:
+        # Only a forced dispatch (the one that passes on_stopped) took a claim over;
+        # another thread for the task must not drop it.
+        if spawn_gate is not None and on_stopped is not None:
+            spawn_gate.release_claim(task.id)
+
+
+def _dispatch_one(
+    task: Task,
+    queue_dir: Path,
+    settings: Settings,
+    clock: Clock,
+    claude_executable: str,
+    claude_config_dir: str,
+    linux_user: str | None,
+    account: str,
+    spawn_gate: SpawnGate | None = None,
+    allow_live_worker: bool = False,
+    on_park: ParkCallback | None = None,
+    on_turned_back: Callable[[str], None] | None = None,
+    lease_table: LeaseTable | None = None,
+    on_start_refused: Callable[[], None] | None = None,
+    on_stopped: Callable[[], None] | None = None,
+) -> None:
+    """Load state, plan spawn, call dispatch, log errors (:func:`_dispatch_one_safely`).
 
     ``claude_config_dir`` / ``linux_user`` / ``account`` are resolved
     per-dispatch by the orchestrator via
@@ -2430,8 +2487,16 @@ def _dispatch_one_safely(
 
     ``on_start_refused`` is called when the dispatch refused to start
     (:class:`runner.dispatcher.StartRefused`); a forced dispatch files its
-    request again with it.
+    request again with it. A supervisor that is stopping (``spawn_gate``) refuses
+    every start, here before the pre-dispatch hook runs, and in the dispatch at
+    its gate if the stop comes later; ``on_stopped`` is called then instead, which
+    files a forced request again without counting the refusal.
     """
+    if spawn_gate is not None and spawn_gate.stopping():
+        logger.info("task %s is not dispatched: the supervisor is stopping", task.id)
+        if on_stopped is not None:
+            on_stopped()
+        return
     sp = state_path_for(queue_dir, task.id)
     seen: TaskState | None = None
     unreadable = False
@@ -2543,6 +2608,7 @@ def _dispatch_one_safely(
                 backend_settings=settings,
                 resolution=served.resolution,
                 asked=served,
+                spawn_gate=spawn_gate,
             )
         else:
             outcome = dispatcher_mod.dispatch(
@@ -2586,8 +2652,11 @@ def _dispatch_one_safely(
         # A forced dispatch's request, consumed when this thread was spawned, is
         # filed again.
         logger.warning("%s", exc)
-        if on_start_refused is not None:
-            on_start_refused()
+        # A refusal for a changed state is counted even during a stop.
+        stopped = isinstance(exc.__cause__, StopRequested)
+        callback = on_stopped if stopped else on_start_refused
+        if callback is not None:
+            callback()
         return
     except Exception:
         logger.exception("dispatch failed for task %s", task.id)

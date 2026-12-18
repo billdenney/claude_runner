@@ -1,7 +1,8 @@
 # ADR-0025: Restart-survivable workers (worker adoption)
 
 - **Date:** 2026-06-13
-- **Status:** accepted
+- **Status:** accepted; amended 2026-12-18 (a stopping supervisor starts no
+  dispatch, and a run that ends during startup is recorded)
 - **Related:** ADR-0020 (output-evidence gate), ADR-0024 (multi-account
   session affinity); PR #55/#57/#59 (silent-orphan reaper, three-layer
   heartbeat); supersedes the graceful-drain ExecStop wiring from PR #11.
@@ -109,6 +110,10 @@ Make workers survive a supervisor restart and let a fresh supervisor
      > stays `running` with no pid, and the next supervisor demotes it and
      > dispatches it once. A thread still in its pre-dispatch hook at exit
      > is not waited for, and the hook's process outlives it.
+     >
+     > **Amended (2026-12-18):** the stop now closes admission at once; see
+     > the 2026-12-18 amendment below. A thread refused at the gate writes
+     > nothing, so its task keeps the state it had, not `running`.
 
 Net: `systemctl restart` becomes near-instant *and* loses no in-flight
 work.
@@ -551,3 +556,72 @@ between the attempt's start and now.
   is a `tool_progress` line's, not the agent's. The older heartbeat only
   makes the stuck-sleep-loop check look sooner, and that check acts only
   on a sleep loop under the worker.
+
+## Amendment (2026-12-18) — a stopping supervisor starts nothing, and a run that ends during startup is recorded
+
+**What happened.** On the live queue a tick began choosing candidates at
+02:07:00, and choosing over the large queue took 14 s. SIGTERM came at
+02:07:03. The loop read the stop flag only between its phases, and the spawn
+gate closed only in the exit's `finally`, so at 02:07:14 the tick started a
+dispatch thread, and at 02:07:15 that thread entered the open gate and started
+attempt 3's worker. The stop waited for its pid, as designed, and the
+supervisor exited at 02:07:22. The next supervisor's exited-worker pass found
+the worker alive and left it. The worker then exited at 02:07:35, with a
+`result` in its log. Adoption, at 02:07:39, found it dead and left it too, and
+`reconcile_orphans` demoted the task. Attempt 3's run never reached
+`state.runs`, and attempt 4 did the work again. Had the worker lived on, it
+would have run beside attempt 4, in the same workspace, on the same session.
+
+**Decision.**
+
+1. *The stop flag closes admission at once.* `runner.spawn_gate.SpawnGate`
+   takes a `stopping` predicate, which reads the flag the SIGTERM / SIGINT
+   handler sets without a lock. Once it is set, nothing starts a dispatch:
+   `tick_dispatch` starts no further thread (refill passes go through it),
+   force-dispatch consumes no request, a dispatch thread gives up before its
+   pre-dispatch hook, and the gate refuses a thread that gets past that
+   (`StopRequested`, raised as `runner.dispatcher.StartRefused`; a forced
+   request is filed again). A non-daemon thread (adoption off) reaching a
+   closed gate is refused, not admitted.
+2. *The gate is entered before the running write.* `dispatch()` and
+   `runner.lease_dispatch.dispatch_by_lease` enter it before they write the
+   attempt's `running` state, so a refused start writes nothing: the task
+   keeps the state the dispatch found, and the next supervisor selects it
+   afresh. Anything that raises between that write and the worker's start
+   leaves the gate, withdraws an offer no agent has taken, and puts the state
+   back. A lease offer holds the gate until
+   an agent takes it or none does, and one still untaken when the stop comes is
+   withdrawn within `supervisor.leases.STOP_CHECK_INTERVAL_S` (0.25 s), with the
+   state put back, so no agent takes it after the supervisor has gone. A
+   thread inside the gate when the stop comes still records its pid, and the
+   stop waits for it, as before.
+3. *A forced request is never lost to a stop.* `tick_consume` claims the
+   request on the gate (`SpawnGate.claim`) before it consumes it. The dispatch
+   thread's own entry into the gate takes the claim over; any other end of the
+   thread drops it, after filing the request again when the stop refused it; a
+   thread that reaches the gate after it closed hands the claim over before it
+   parks, so the stop does not wait for it. A
+   refile for a stop does not count toward
+   `[dispatch].force_dispatch_max_refiles`. The stop waits for claims as for
+   starts, and files again, from the stopping thread, every request whose
+   thread had not settled it by the end of the wait.
+4. *`reconcile_orphans` records a run that ended during startup.* An orphan it
+   would demote, whose recorded worker has exited and left a log, is first
+   offered to `supervisor.adoption.record_if_exited`, the exited-worker pass's
+   own step for one state, outside the state's lock, since recording takes
+   it. The task is demoted only when nothing was recorded. Running the
+   exited-worker pass a second time, just before `reconcile_orphans`, would
+   only narrow the window; here the worker is known to be dead when the
+   choice is made, and a dead worker stays dead.
+
+**Consequences.**
+
+- A worker is started after a stop only by a thread that was already inside
+  the gate when the stop came, and that worker's pid is on record before the
+  exit, so the next supervisor adopts it or parks it `possibly_hung`.
+- A task whose dispatch was refused by the stop keeps its state. The
+  pre-dispatch hook may have run already (an `agy` task's clone is made then),
+  and the next dispatch finds what it left.
+- Adoption needed no change. The worker's pid was on record: adoption skipped
+  it only because it had exited, which the exited-worker pass, adoption and
+  now `reconcile_orphans` together cover.

@@ -258,8 +258,9 @@ class Backend(Protocol):
         clears it."""
         ...
 
-    def doctor_checks(self, settings: Settings) -> list[Callable[[], Any]]:
-        """Zero-argument doctor checks for this backend, in the order to run them."""
+    def doctor_checks(self, settings: Settings, queue_dir: Path) -> list[Callable[[], Any]]:
+        """Zero-argument doctor checks for this backend, in the order to run them.
+        ``queue_dir`` is the queue the doctor was asked about, which may not exist."""
         ...
 
 

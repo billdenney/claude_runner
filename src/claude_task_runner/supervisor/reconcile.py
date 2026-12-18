@@ -148,6 +148,7 @@ def reconcile_orphans(
     snapshot: SupervisorSnapshot,
     *,
     adopted_ids: set[str] | None = None,
+    record_exited: Callable[[TaskState], bool] | None = None,
 ) -> tuple[SupervisorSnapshot, list[str], list[ParkedWorker]]:
     """Demote orphan ``"running"`` TaskStates to ``"failed"``.
 
@@ -191,22 +192,28 @@ def reconcile_orphans(
         (the default, and the only possibility when
         ``[supervisor].adopt_workers`` is off) preserves the historical
         demote-every-running-orphan behaviour.
+    record_exited
+        Records the run of an orphan whose worker has exited, from its stream log,
+        and says whether it did (``supervisor.adoption.record_if_exited``). An orphan
+        with a recorded pid and log whose worker is gone is offered to it before it is
+        demoted, outside the state's lock, since recording takes that lock. A worker
+        can exit after ``finalize_exited_workers`` found it running and before
+        adoption looked; without this its finished run would be lost and its work
+        done again. ``None`` demotes as before.
     """
     shielded = adopted_ids or set()
     orphan_ids: list[str] = []
     parked: list[ParkedWorker] = []
     for state_path in list_state_files(queue_dir):
-        with try_state_write_lock(state_path) as lock_exc:
-            if lock_exc is not None:
-                logger.error(
-                    "reconcile_orphans: could not lock %s (%s); reconciling it without the lock",
-                    state_path,
-                    lock_exc,
-                )
-            outcome = _reconcile_one(queue_dir, state_path, shielded)
+        outcome = _locked_reconcile(queue_dir, state_path, shielded, demote=record_exited is None)
+        if isinstance(outcome, _Exited):
+            assert record_exited is not None  # only returned when demote is False
+            if record_exited(outcome.state):
+                continue
+            outcome = _locked_reconcile(queue_dir, state_path, shielded, demote=True)
         if isinstance(outcome, ParkedWorker):
             parked.append(outcome)
-        elif outcome is not None:
+        elif isinstance(outcome, str):
             orphan_ids.append(outcome)
 
     # Clear the stale in-flight list. The previous supervisor's view
@@ -225,12 +232,36 @@ def reconcile_orphans(
     return new_snapshot, orphan_ids, parked
 
 
+@dataclass(frozen=True)
+class _Exited:
+    """An orphan :func:`_reconcile_one` would demote whose recorded worker has
+    exited and left a log: its run may be recorded from the log instead."""
+
+    state: TaskState
+
+
+def _locked_reconcile(
+    queue_dir: Path, state_path: Path, shielded: set[str], *, demote: bool
+) -> ParkedWorker | _Exited | str | None:
+    """:func:`_reconcile_one` under the state file's lock."""
+    with try_state_write_lock(state_path) as lock_exc:
+        if lock_exc is not None:
+            logger.error(
+                "reconcile_orphans: could not lock %s (%s); reconciling it without the lock",
+                state_path,
+                lock_exc,
+            )
+        return _reconcile_one(queue_dir, state_path, shielded, demote=demote)
+
+
 def _reconcile_one(
-    queue_dir: Path, state_path: Path, shielded: set[str]
-) -> ParkedWorker | str | None:
+    queue_dir: Path, state_path: Path, shielded: set[str], *, demote: bool = True
+) -> ParkedWorker | _Exited | str | None:
     """:func:`reconcile_orphans` for one state file: the task id when it was
     demoted, its :class:`ParkedWorker` when it was parked with its worker
-    still running, ``None`` when it was left as it is."""
+    still running, ``None`` when it was left as it is. With ``demote`` false,
+    an orphan whose recorded worker has exited and left a log is returned as
+    :class:`_Exited`, unwritten."""
     try:
         state = load_state(state_path)
     except Exception as exc:
@@ -266,6 +297,8 @@ def _reconcile_one(
             return None
         assert live.pid is not None  # live_worker_record records a pid
         return ParkedWorker(live.task_id, live.pid, live.log_path, _UNADOPTED)
+    if not demote and state.pid is not None and state.log_path is not None:
+        return _Exited(state)
     demoted = state.model_copy(
         update={
             "status": "failed",
