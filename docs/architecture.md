@@ -350,7 +350,13 @@ These properties are never violated; tests and assertions enforce them.
    recorded pid is still its worker.
    Before a stopping supervisor releases its lock, it waits, briefly, for any
    dispatch thread that has started a worker to record its pid
-   (`runner.spawn_gate`), so a restart can find every worker.
+   (`runner.spawn_gate`), so a restart can find every worker. Once SIGTERM or
+   SIGINT has arrived it starts no new dispatch: not from the tick's selection,
+   a forced request, a refill or a lease, and a dispatch thread already past
+   selection is refused at the gate before it writes anything. A worker that
+   exits while the restart is under way, after the exited-worker pass found it
+   running and before adoption looked, has its run recorded from its log by
+   `reconcile_orphans`, not demoted.
 3. *(Retired 2026-09-25.)* This slot said a utilization decrease without a
    detected reset is `UsageFormatDrift`. Nothing ever enforced that: the check
    was written but never called, and it has been removed. Each reading is used

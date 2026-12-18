@@ -37,6 +37,7 @@ from claude_task_runner.queue.store import (
     write_task_atomic,
 )
 from claude_task_runner.runner import dispatcher as dispatcher_mod
+from claude_task_runner.runner import orchestrator as orch_mod
 from claude_task_runner.runner.spawn_gate import SpawnGate
 from claude_task_runner.supervisor import daemon as daemon_mod
 from claude_task_runner.supervisor.daemon import start_daemon
@@ -169,8 +170,14 @@ def _run(queue_dir: Path, fire: Callable[[], None]) -> float:
         thread.join(timeout=60)
 
 
-def _dispatch_thread() -> threading.Thread:
-    (thread,) = [t for t in threading.enumerate() if t.name == f"dispatch-{TASK_ID}"]
+def _dispatch_threads(since: frozenset[threading.Thread] = frozenset()) -> list[threading.Thread]:
+    """The task's dispatch threads, except those in ``since``: a thread parked
+    at a closed gate by an earlier test lives until the process exits."""
+    return [t for t in threading.enumerate() if t.name == f"dispatch-{TASK_ID}" and t not in since]
+
+
+def _dispatch_thread(since: frozenset[threading.Thread] = frozenset()) -> threading.Thread:
+    (thread,) = _dispatch_threads(since)
     return thread
 
 
@@ -244,10 +251,10 @@ def test_a_stop_gives_up_on_a_worker_start_after_the_bound_and_says_which(
 def test_a_dispatch_thread_that_reaches_the_gate_after_the_stop_starts_no_worker(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Held before the gate while the supervisor stops: the stop does not
-    wait for it, and once let go it starts nothing. Its task stays
-    ``running`` with no pid, which the next supervisor demotes and
-    dispatches again, once."""
+    """Held in its preparation while the supervisor stops: the stop does not
+    wait for it, and once let go it is refused at the gate, before its running
+    write, so it starts and writes nothing. The task has no state, as before
+    the dispatch, and the next supervisor dispatches it once."""
     queue_dir = _queue(tmp_path)
     popen = _hold_popen(monkeypatch)
     popen.release.set()
@@ -275,7 +282,83 @@ def test_a_dispatch_thread_that_reaches_the_gate_after_the_stop_starts_no_worker
     assert "stop" in sent, "the dispatch thread never got near the gate"
     assert returned_at - sent["stop"] < 5.0
     assert popen.started == []
-    state = load_state(state_path_for(queue_dir, TASK_ID))
-    assert (state.status, state.attempts, state.pid, state.log_path) == ("running", 1, None, None)
-    # Parked at the closed gate until the process exits.
-    assert _dispatch_thread().is_alive()
+    assert not state_path_for(queue_dir, TASK_ID).exists()
+
+
+def test_a_stop_while_a_thread_is_held_before_the_gate_refuses_it_there(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """As above, but let go at once, while the supervisor is still stopping:
+    the gate is open yet refuses it, the thread ends, and nothing is written."""
+    queue_dir = _queue(tmp_path)
+    popen = _hold_popen(monkeypatch)
+    popen.release.set()
+    before_gate = threading.Event()
+    let_go = threading.Event()
+    real_pre_sha = dispatcher_mod._snapshot_pre_dispatch_sha
+
+    def held_pre_sha(working_dir: Path | None, *, git_user: str | None = None) -> str | None:
+        before_gate.set()
+        let_go.wait(timeout=60)
+        return real_pre_sha(working_dir, git_user=git_user)
+
+    monkeypatch.setattr(dispatcher_mod, "_snapshot_pre_dispatch_sha", held_pre_sha)
+    real_close = SpawnGate.close
+    earlier = frozenset(threading.enumerate())
+
+    def close_after_the_thread(self: SpawnGate, timeout_s: float) -> list[str]:
+        # The thread is let go and finishes before the gate closes.
+        let_go.set()
+        _dispatch_thread(earlier).join(timeout=30)
+        return real_close(self, timeout_s)
+
+    monkeypatch.setattr(SpawnGate, "close", close_after_the_thread)
+    sent: dict[str, float] = {}
+
+    def fire() -> None:
+        if before_gate.wait(timeout=30):
+            _stop(sent)
+
+    with caplog.at_level(logging.WARNING, logger="claude_task_runner.runner.orchestrator"):
+        _run(queue_dir, fire)
+
+    assert "stop" in sent, "the dispatch thread never got near the gate"
+    assert [t.is_alive() for t in _dispatch_threads(earlier)] == []
+    assert popen.started == []
+    assert not state_path_for(queue_dir, TASK_ID).exists()
+    assert "the supervisor is stopping; task t1 not started; its state is left as it is" in [
+        r.getMessage() for r in caplog.records
+    ]
+
+
+def test_a_stop_during_candidate_selection_dispatches_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The restart of 2026-12-18: selection over a large queue took 14 s, the
+    SIGTERM came during it, and the tick went on to start a dispatch thread
+    whose worker the next supervisor lost. Now the tick starts no thread once
+    the stop is asked for, and the task is left for the next supervisor."""
+    queue_dir = _queue(tmp_path)
+    popen = _hold_popen(monkeypatch)
+    popen.release.set()
+    real_select = orch_mod._eligible_candidates
+    sent: dict[str, float] = {}
+
+    def select_while_stopping(*args: Any, **kwargs: Any) -> Any:
+        _stop(sent)
+        time.sleep(0.2)  # the handler runs here, in this (the main) thread
+        return real_select(*args, **kwargs)
+
+    monkeypatch.setattr(orch_mod, "_eligible_candidates", select_while_stopping)
+    earlier = frozenset(threading.enumerate())
+
+    with caplog.at_level(logging.INFO, logger="claude_task_runner.runner.orchestrator"):
+        _run(queue_dir, lambda: None)
+
+    assert "stop" in sent, "the tick never selected"
+    assert _dispatch_threads(earlier) == []
+    assert popen.started == []
+    assert not state_path_for(queue_dir, TASK_ID).exists()
+    assert "supervisor is stopping: dispatching nothing more this tick (0 started)" in [
+        r.getMessage() for r in caplog.records
+    ]
