@@ -11,7 +11,9 @@ import errno
 import grp
 import os
 import pwd
+import shlex
 import shutil
+import stat
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -29,6 +31,7 @@ from claude_task_runner.backends.agy.doctor import (
     default_acl,
     parse_posix_acl,
 )
+from claude_task_runner.backends.agy.modes import repair_argv
 from claude_task_runner.config import linux_user as linux_user_mod
 from claude_task_runner.config.loader import load_defaults
 from claude_task_runner.config.schema import Settings
@@ -578,7 +581,7 @@ class TestAclPermits:
     def test_an_acl_that_cannot_be_read_is_not_a_pass(
         self, world: dict[str, Path], monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        def unsupported(path: str, name: str) -> bytes:
+        def unsupported(path: str, name: str, **kwargs: Any) -> bytes:
             raise OSError(errno.EOPNOTSUPP, "Operation not supported")
 
         monkeypatch.setattr(os, "getxattr", unsupported)
@@ -661,3 +664,172 @@ class TestTheAclReader:
 
 def test_the_check_is_named_in_the_module_exports() -> None:
     assert "check_agy_access" in doctor_mod.__all__
+
+
+class TestFilesTheOperatorCannotWrite:
+    """The worker's files under the shared directories, judged by the ACL each has now.
+    Here the test's own uid stands for the worker, which owns what the test makes, and the
+    operator is another uid that the default ACLs name."""
+
+    OPERATOR = 99999
+
+    @pytest.fixture
+    def swapped(self, world: dict[str, Path], monkeypatch: pytest.MonkeyPatch) -> None:
+        real_uid, real_getpwuid, real_getpwnam = os.getuid(), pwd.getpwuid, pwd.getpwnam
+        for path in (world["sidecar"], world["task"], world["reports"]):
+            _setfacl("-b", str(path))
+            _setfacl("-m", f"d:u:{self.OPERATOR}:rwx,d:u:{real_uid}:rwx", str(path))
+        monkeypatch.setattr(os, "getuid", lambda: self.OPERATOR)
+        monkeypatch.setattr(os, "getgroups", lambda: [])
+        monkeypatch.setattr(os, "getegid", lambda: -1)
+        monkeypatch.setattr(
+            pwd,
+            "getpwuid",
+            lambda uid: (
+                pwd.struct_passwd((ME, "x", uid, uid, "", "/", "/bin/sh"))
+                if uid == self.OPERATOR
+                else real_getpwuid(uid)
+            ),
+        )
+        monkeypatch.setattr(
+            pwd,
+            "getpwnam",
+            lambda name: (
+                pwd.struct_passwd(("agyuser", "x", real_uid, 4242, "", "/", "/bin/sh"))
+                if name == "agyuser"
+                else real_getpwnam(name)
+            ),
+        )
+
+    @staticmethod
+    def _made_0644(path: Path) -> Path:
+        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
+        return path
+
+    def test_none_left_unwritable_passes(self, world: dict[str, Path], swapped: None) -> None:
+        got = _check(world)
+        assert got.status is CheckStatus.PASS, got.remediation
+
+    def test_files_made_0644_are_counted_and_named_with_the_repair(
+        self, world: dict[str, Path], swapped: None
+    ) -> None:
+        made = [self._made_0644(world["reports"] / f"r{i}.md") for i in range(5)]
+        got = _check(world)
+        assert got.status is CheckStatus.WARN
+        line = next(ln for ln in got.remediation.splitlines() if "cannot be read and written" in ln)
+        assert line.startswith(f"5 file(s) agyuser owns under {world['reports']} cannot be ")
+        named = [str(p) for p in made if str(p) in line]
+        assert len(named) == 3
+        assert line.endswith(
+            "; to repair them: "
+            + shlex.join(["sudo", "-u", "agyuser", *repair_argv("agyuser", str(world["reports"]))])
+        )
+
+    def test_the_sidecar_s_task_directories_are_looked_at_too(
+        self, world: dict[str, Path], swapped: None
+    ) -> None:
+        self._made_0644(world["task"] / "request-001.json")
+        got = _check(world)
+        assert got.status is CheckStatus.WARN
+        assert f"1 file(s) agyuser owns under {world['sidecar']} cannot be read and written" in (
+            got.remediation
+        )
+
+    def test_once_repaired_they_pass(self, world: dict[str, Path], swapped: None) -> None:
+        made = self._made_0644(world["reports"] / "r.md")
+        made.chmod(0o664)
+        assert _check(world).status is CheckStatus.PASS
+
+    def test_a_file_the_operator_can_write_but_not_read_is_counted(
+        self, world: dict[str, Path], swapped: None
+    ) -> None:
+        made = self._made_0644(world["reports"] / "r.md")
+        made.chmod(0o620)
+        got = _check(world)
+        assert got.status is CheckStatus.WARN
+        assert f"1 file(s) agyuser owns under {world['reports']} cannot be read and written" in (
+            got.remediation
+        )
+
+    def test_past_the_scan_limit_the_count_is_a_lower_bound_and_says_so(
+        self, world: dict[str, Path], swapped: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(doctor_mod, "UNWRITABLE_SCAN_LIMIT", 2)
+        for i in range(4):
+            self._made_0644(world["reports"] / f"r{i}.md")
+        got = _check(world)
+        line = next(ln for ln in got.remediation.splitlines() if "cannot be read and written" in ln)
+        assert line.startswith(f"at least 2 file(s) agyuser owns under {world['reports']}")
+        assert "the doctor stopped after 2 files" in line
+
+    def test_a_link_to_such_a_file_is_not_followed(
+        self, world: dict[str, Path], swapped: None, tmp_path: Path
+    ) -> None:
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        _setfacl("-m", f"d:u:{self.OPERATOR}:rwx", str(outside))
+        target = self._made_0644(outside / "x.md")
+        (world["reports"] / "link.md").symlink_to(target)
+        assert _check(world).status is CheckStatus.PASS
+
+
+class TestTheScanIsCapped:
+    def test_the_whole_tree_is_counted_under_the_limit(self, tmp_path: Path) -> None:
+        from claude_task_runner.backends.agy.doctor import _Sharer, _unwritable_files
+
+        for i in range(3):
+            (tmp_path / f"f{i}").write_text("")
+            (tmp_path / f"f{i}").chmod(0o600)
+        operator = _Sharer("op", 99999, 99999, frozenset())
+        assert _unwritable_files(str(tmp_path), os.getuid(), operator, limit=3)[::2] == (3, True)
+        assert _unwritable_files(str(tmp_path), os.getuid(), operator, limit=2)[::2] == (2, False)
+
+
+class TestARootThatWidensTheRepair:
+    def test_a_symlinked_write_root_fails(self, world: dict[str, Path], tmp_path: Path) -> None:
+        link = tmp_path / "reports-link"
+        link.symlink_to(world["reports"])
+        got = _check(world, write_roots=[str(link)])
+        assert got.status is CheckStatus.FAIL
+        assert (
+            f"[backends.agy].write_roots names {link}, a symbolic link, which the repair after "
+            f"each run does not follow: name {os.path.realpath(link)} instead"
+        ) in got.remediation
+
+    def test_a_setgid_root_whose_group_has_others_is_warned_of(
+        self, world: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        world["reports"].chmod(world["reports"].stat().st_mode | stat.S_ISGID)
+        monkeypatch.setattr(doctor_mod, "_group_members", lambda g: {ME, "agyuser", "carol"})
+        monkeypatch.setattr(
+            doctor_mod.grp, "getgrgid", lambda g: grp.struct_group(("staff", "x", g, []))
+        )
+        got = _check(world)
+        assert got.status is CheckStatus.WARN, got.remediation
+        assert (
+            f"{world['reports']} is setgid to group staff, which also holds carol: the group "
+            "read and write the runner gives the agy user's files there reach them too"
+        ) in got.remediation
+
+    def test_a_setgid_root_whose_group_is_only_the_two_is_not(
+        self, world: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        world["reports"].chmod(world["reports"].stat().st_mode | stat.S_ISGID)
+        monkeypatch.setattr(doctor_mod, "_group_members", lambda g: {ME, "agyuser"})
+        assert "is setgid" not in (_check(world).remediation or "")
+
+    def test_group_members_include_those_whose_primary_group_it_is(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            doctor_mod.grp, "getgrgid", lambda g: grp.struct_group(("staff", "x", g, ["a"]))
+        )
+        monkeypatch.setattr(
+            doctor_mod.pwd,
+            "getpwall",
+            lambda: [
+                pwd.struct_passwd(("b", "x", 1, 500, "", "/", "/bin/sh")),
+                pwd.struct_passwd(("c", "x", 2, 501, "", "/", "/bin/sh")),
+            ],
+        )
+        assert doctor_mod._group_members(500) == {"a", "b"}

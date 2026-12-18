@@ -719,7 +719,13 @@ supervisor):
      `refharvest/reports` and to a `reports` directory deep under `from_people/`); check
      the `reports` paths the queue's prompts name. List each, as an absolute path, in
      `[backends.agy].write_roots`, so `doctor`'s `agy_access` check (step 11) writes in it
-     as the user and judges its default ACL:
+     as the user and judges its default ACL. The runner also uses the list after every
+     `agy` run: as the user, it gives the files and directories the user made there (and
+     in the task's sidecar directory) group read and write, which the modes its tools
+     make files with leave off (`0644` from `agy`'s file tool, `0600` from a file renamed
+     into place) and which the default ACL alone cannot restore. Name each directory
+     itself, not a symbolic link to it, and keep its owning group to you and the user, or
+     leave it not setgid: group read and write reach every member of a file's group.
 
      ```toml
      [backends.agy]
@@ -888,12 +894,25 @@ supervisor):
     with its maker as owner and the maker's group (the directory's, when it is setgid), so
     the owner entry never shares it: it takes a named user entry or a group entry, through
     the mask, and your groups are those the running doctor has. Run as root, the doctor
-    judges no ACL and warns. The check shows the default ACLs and the directories are
-    right, not the mode a tool asks for when it makes a file, which still caps the file's
-    mask: `agy`'s file tool makes files `0644`, so you can read what it writes but not
-    write it. Name every directory the queue's tasks write reports
-    to in `write_roots`: left empty, the reports are not checked, and the
-    check is a WARN. Then `account list` shows both pool accounts and their backend.
+    judges no ACL and warns. The mode a tool asks for still caps a new file's ACL mask:
+    `agy`'s file tool makes files `0644`, which you could read but not write, and a file
+    renamed into place from a temporary file (as a sidecar request can be) is `0600`,
+    which you could not even read. After every `agy` run the runner gives the worker's own
+    files under `write_roots` and the task's sidecar directory that changed since the run
+    began group read and write (and its directories group read, write and search), as the
+    worker, within 60 s for all of them. The check warns, with a count, a few names and
+    the command to run by hand, about worker files you still cannot read and write: ones made before this, or by a run whose
+    repair failed or ran out of time (the supervisor's log has a WARNING for that); it
+    looks at up to 20000 files per directory and says when it stopped. Name every
+    directory the queue's tasks write reports to in `write_roots`, each as an absolute
+    path to the directory itself, not a symbolic link to it (the check fails a link): left
+    empty, the reports are not checked, and the check is a WARN.
+
+    Group read and write reach every member of a file's owning group where the file has no
+    ACL of its own. So the owning group of each `write_roots` directory must hold only you
+    and the `agy` user, or the directory must not be setgid (then what the worker makes
+    there takes the worker's own group). The check warns about a setgid directory whose
+    group has anyone else in it. Then `account list` shows both pool accounts and their backend.
 
 **What a task needs, and why one is refused.** `account list` and the dispatch log say
 why an account was not used for a task:

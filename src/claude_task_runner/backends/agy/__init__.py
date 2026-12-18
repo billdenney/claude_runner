@@ -29,12 +29,14 @@ import json
 import logging
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from claude_task_runner import path_stat
 from claude_task_runner.as_user import can
 from claude_task_runner.backends.agy.guard import self_test
+from claude_task_runner.backends.agy.modes import repair_modes
 from claude_task_runner.backends.agy.root import (
     RootError,
     _skill_files,
@@ -72,6 +74,7 @@ from claude_task_runner.config.paths import (
     expand_config_dir,
     expand_task_path,
 )
+from claude_task_runner.queue.store import runtime_path
 from claude_task_runner.runner.session import ResumeStrategy
 from claude_task_runner.runner.stream import StreamSummary
 
@@ -312,6 +315,39 @@ class AgyBackend:
         except RootError as exc:
             return f"the hook root cannot be checked: {exc}"
         return verify_account(accounts)
+
+    def repair_after_run(
+        self,
+        task_id: str,
+        queue_dir: Path,
+        linux_user: str | None,
+        settings: Settings | None,
+        started_at: datetime | None,
+    ) -> list[str]:
+        """Group read and write, as the worker's user, for the files and directories it owns
+        under each ``[backends.agy].write_roots`` directory and the task's sidecar directory
+        (:mod:`agy.modes`): a file made ``0644`` (``agy``'s file tool) or ``0600`` (one
+        renamed into place from a temporary file) has its ACL mask capped at read or at
+        nothing. Only what changed status since about ``started_at`` is touched, and
+        all the roots share one time limit. A run without a separate user, or without the
+        settings, has nothing to repair."""
+        if settings is None or not linux_user or not needs_sudo(linux_user):
+            return []
+        cfg = self._cfg(settings)
+        roots: list[str] = []
+        failures: list[str] = []
+        for entry in cfg.write_roots:
+            try:
+                roots.append(str(expand_task_path(entry, "[backends.agy].write_roots")))
+            except ValueError as exc:
+                failures.append(str(exc))
+        try:
+            sidecar = runtime_path(queue_dir) / "sidecar" / task_id
+        except OSError:
+            sidecar = None
+        if sidecar is not None and sidecar.is_dir():
+            roots.append(str(sidecar))
+        return failures + repair_modes(linux_user, roots, started_at=started_at)
 
     def parse_lines(
         self, lines: Iterable[str | bytes], *, summary: StreamSummary | None = None

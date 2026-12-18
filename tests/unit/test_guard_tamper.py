@@ -269,3 +269,98 @@ class TestAWorkerThatSurvivedARestart:
         )
         assert outcome.run_record.stop_reason == GUARD_TAMPERED_STOP_REASON
         assert paused_names(queue_dir) == frozenset({"acct"})
+
+
+class Repairing(RecordingBackend):
+    """Records each call of :meth:`repair_after_run`, and fails it as ``fails`` says:
+    ``None`` returns nothing, a list returns those lines, an exception is raised."""
+
+    fails: ClassVar[list[str] | Exception | None] = None
+    calls: ClassVar[list[tuple[str, Path, str | None]]] = []
+    started: ClassVar[list[Any]] = []
+
+    def repair_after_run(
+        self,
+        task_id: str,
+        queue_dir: Path,
+        linux_user: str | None,
+        settings: Any,
+        started_at: Any,
+    ) -> list[str]:
+        self.calls.append((task_id, queue_dir, linux_user))
+        self.started.append(started_at)
+        if isinstance(self.fails, Exception):
+            raise self.fails
+        return list(self.fails or [])
+
+
+class TestTheRepairAfterEveryRun:
+    """The backend's repair of what the worker left runs on every path that records a
+    worker's run, and whatever happens to it the run is recorded as it would have been."""
+
+    @pytest.fixture(autouse=True)
+    def _reset(self) -> None:
+        Repairing.calls = []
+        Repairing.started = []
+        Repairing.fails = None
+
+    def test_an_owned_worker_s_run_is_repaired(self, queue_dir: Path) -> None:
+        outcome = _dispatch(queue_dir, Repairing())
+        assert Repairing.calls == [("t", queue_dir, None)]
+        assert Repairing.started == [outcome.run_record.started_at]
+
+    def test_a_worker_that_finished_in_the_gap_is_repaired(self, queue_dir: Path) -> None:
+        outcome = TestAWorkerThatSurvivedARestart()._finalize(queue_dir, Repairing())
+        assert Repairing.calls == [("020-adopted", queue_dir, None)]
+        assert Repairing.started == [outcome.run_record.started_at]
+
+    def test_an_adopted_worker_is_repaired(
+        self, queue_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from claude_task_runner.clock import FakeClock
+        from claude_task_runner.runner import dispatcher as dispatcher_mod
+        from claude_task_runner.runner.dispatcher import adopt_worker
+
+        from .test_dispatcher_adopt import _RESTART, _SETTINGS, _caps
+
+        task, state = TestAWorkerThatSurvivedARestart._seed(queue_dir)
+        monkeypatch.setattr(dispatcher_mod, "_pid_alive", lambda _pid: False)
+        adopt_worker(
+            linux_user=None,
+            backend=Repairing(),
+            task=task,
+            state=state,
+            queue_dir=queue_dir,
+            clock=FakeClock(_RESTART),
+            settings_caps=_caps(),
+            settings_dispatch=_SETTINGS.dispatch,
+            settings_hooks=_SETTINGS.hooks,
+            account="acct",
+            sleep_fn=lambda _s: None,
+            claude_config_dir="/home/agyuser",
+            backend_settings=None,
+        )
+        assert Repairing.calls == [("020-adopted", queue_dir, None)]
+
+    @pytest.mark.parametrize(
+        "fails",
+        [["/q/reports: find as agyuser exited 1: chmod: Operation not permitted"], OSError("boom")],
+        ids=["reported", "raised"],
+    )
+    def test_a_repair_that_fails_is_a_warning_and_the_run_is_recorded_as_before(
+        self, queue_dir: Path, fails: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        Repairing.fails = fails
+        with caplog.at_level("WARNING"):
+            outcome = _dispatch(queue_dir, Repairing())
+        assert outcome.run_record.stop_reason == "end_turn"
+        assert outcome.run_record.error is None
+        assert outcome.new_state.status == "completed"
+        warned = [r for r in caplog.records if "file modes could not be repaired" in r.message]
+        assert [r.levelname for r in warned] == ["WARNING"]
+        assert ("chmod: Operation not permitted" if isinstance(fails, list) else "boom") in (
+            warned[0].getMessage()
+        )
+
+    def test_claude_repairs_nothing(self, tmp_path: Path) -> None:
+        assert ClaudeBackend().repair_after_run("t", tmp_path, "someone", None, None) == []

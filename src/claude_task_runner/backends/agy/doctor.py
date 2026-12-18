@@ -8,6 +8,7 @@ import grp
 import os
 import pwd
 import re
+import shlex
 import shutil
 import stat
 import struct
@@ -20,6 +21,7 @@ from typing import TYPE_CHECKING
 
 from claude_task_runner.as_user import AS_USER_TIMEOUT_S, AsUserError, Runner, can, run_as_user
 from claude_task_runner.backends.agy import guard as guard_module
+from claude_task_runner.backends.agy.modes import repair_argv
 from claude_task_runner.backends.agy.root import RootError, account_dir, state_root
 from claude_task_runner.backends.agy.settings import AgySettings, agy_settings, workspace_for
 from claude_task_runner.backends.agy.workdir import empty_workdir
@@ -494,6 +496,16 @@ def check_agy_isolation(settings: Settings, *, run: Runner | None = None) -> Che
 ACL_DEFAULT_XATTR = "system.posix_acl_default"
 """The extended attribute the kernel keeps a directory's default ACL in."""
 
+ACL_ACCESS_XATTR = "system.posix_acl_access"
+"""The extended attribute the kernel keeps a file's own (access) ACL in."""
+
+UNWRITABLE_EXAMPLES = 3
+"""How many of the worker's files the operator cannot read and write the doctor names."""
+
+UNWRITABLE_SCAN_LIMIT = 20_000
+"""How many files under one shared directory the doctor looks at for ones the operator
+cannot read and write; past it the count is a lower bound and the detail says so."""
+
 _ACL_VERSION = 2
 _ACL_USER_OBJ = 0x01
 _ACL_USER = 0x02
@@ -542,11 +554,29 @@ def parse_posix_acl(blob: bytes) -> dict[tuple[int, int], int]:
 def default_acl(path: str) -> dict[tuple[int, int], int]:
     """The default ACL of the directory ``path`` (:func:`parse_posix_acl`), ``{}`` when it
     has none. Raises :class:`AclUnreadable` when it cannot be read."""
+    return _read_acl(path, ACL_DEFAULT_XATTR)
+
+
+def access_acl(path: str, mode: int) -> dict[tuple[int, int], int]:
+    """The ACL that decides access to ``path``, whose mode is ``mode``: its own ACL, or,
+    when it has none, the three entries its mode bits stand for. Raises
+    :class:`AclUnreadable` when it cannot be read."""
+    entries = _read_acl(path, ACL_ACCESS_XATTR)
+    if entries:
+        return entries
+    return {
+        (_ACL_USER_OBJ, -1): (mode >> 6) & 0o7,
+        (_ACL_GROUP_OBJ, -1): (mode >> 3) & 0o7,
+        (_ACL_OTHER, -1): mode & 0o7,
+    }
+
+
+def _read_acl(path: str, xattr: str) -> dict[tuple[int, int], int]:
     getxattr = getattr(os, "getxattr", None)
     if getxattr is None:
         raise AclUnreadable("this platform has no extended attributes")
     try:
-        blob = getxattr(path, ACL_DEFAULT_XATTR)
+        blob = getxattr(path, xattr, follow_symlinks=False)
     except OSError as exc:
         if exc.errno == errno.ENODATA:
             return {}
@@ -778,6 +808,83 @@ def _supervisor_lists(directory: Path, me: str) -> list[tuple[str, str | None]]:
     return [r for p in inside if (r := _cannot_list(p, me, holds_workspaces=False)) is not None]
 
 
+def _unwritable_files(
+    root: str, worker_uid: int, operator: _Sharer, *, limit: int | None = None
+) -> tuple[int, list[str], bool]:
+    """How many regular files under ``root`` that ``worker_uid`` owns the operator cannot
+    both read and write, by the ACL or mode each has now, the first few of them, and whether every file
+    was looked at (``False`` once ``limit`` files, by default :data:`UNWRITABLE_SCAN_LIMIT`,
+    have been). Symbolic links are not followed; a file or directory that cannot be looked
+    at is passed over."""
+    limit = UNWRITABLE_SCAN_LIMIT if limit is None else limit
+    count = 0
+    seen = 0
+    examples: list[str] = []
+    for top, _dirs, files in os.walk(root, followlinks=False):
+        for name in files:
+            if seen >= limit:
+                return count, examples, False
+            seen += 1
+            path = os.path.join(top, name)
+            try:
+                st = os.lstat(path)
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != worker_uid:
+                    continue
+                entries = access_acl(path, st.st_mode)
+            except (OSError, AclUnreadable):
+                continue
+            if not acl_permits(
+                entries, operator.uid, set(operator.groups), st.st_uid, st.st_gid, os.R_OK | os.W_OK
+            ):
+                count += 1
+                if len(examples) < UNWRITABLE_EXAMPLES:
+                    examples.append(path)
+    return count, examples, True
+
+
+def _group_members(gid: int) -> set[str] | None:
+    """The users in group ``gid``, by the group database and each user's primary group;
+    ``None`` when the group is not known."""
+    try:
+        members = set(grp.getgrgid(gid).gr_mem)
+    except KeyError:
+        return None
+    members |= {login.pw_name for login in pwd.getpwall() if login.pw_gid == gid}
+    return members
+
+
+def _broad_setgid_group(root: str, sharers: set[str]) -> str | None:
+    """A warning when ``root`` is setgid to a group with members beyond ``sharers``: what
+    is made there takes that group, and the group read and write the runner gives the
+    worker's files
+    after each run reaches every member where a file has no ACL of its own."""
+    try:
+        st = os.stat(root)
+    except OSError:
+        return None
+    if not st.st_mode & stat.S_ISGID:
+        return None
+    members = _group_members(st.st_gid)
+    if members is None:
+        return (
+            f"{root} is setgid to group {st.st_gid}, which this host cannot list: the group "
+            "read and write the runner gives the agy user's files there reach all its members"
+        )
+    others = sorted(members - sharers)
+    if not others:
+        return None
+    try:
+        name = grp.getgrgid(st.st_gid).gr_name
+    except KeyError:
+        name = str(st.st_gid)
+    return (
+        f"{root} is setgid to group {name}, which also holds {', '.join(others)}: the group "
+        "read and write the runner gives the agy user's files there reach them too; make the "
+        f"directory not setgid (chmod g-s {shlex.quote(root)}) or its group one only the "
+        "operator and the agy user are in"
+    )
+
+
 def check_agy_access(
     settings: Settings, queue_dir: Path, *, run: Runner | None = None
 ) -> CheckResult:
@@ -797,10 +904,13 @@ def check_agy_access(
       named user, a group either is in, or the owner entry for the directory's owner), so
       what one of them makes there the other can still write.
 
-    This shows the default ACLs and the directories are right, not the mode a tool asks for
-    when it makes a file: that mode still caps the new file's mask, so a file made with
-    ``0644`` (as ``agy``'s file tool does) gives the other user read access only, whatever
-    the default ACL says.
+    * The files the user owns there can be read and written by the operator, by the ACL
+      or mode each has now. The mode a file is made with caps its ACL mask whatever the
+      default ACL grants: ``0644`` (``agy``'s file tool) at read, ``0600`` (a file renamed
+      into place from a temporary file) at nothing. The runner gives the worker's files
+      group read and write after every run (:meth:`AgyBackend.repair_after_run`), so a
+      file left closed to the operator is one made before that, or by a run whose repair
+      failed: a WARN that counts them, names a few, and gives the repair to run by hand.
 
     A FAIL names each problem; a probe that could not be run is one, since then nothing was
     checked. What could not be looked at (no ACL support, a sidecar directory not made yet,
@@ -822,6 +932,7 @@ def check_agy_access(
         )
     problems: list[str] = []
     unchecked: list[str] = []
+    warnings: list[str] = []
     fixes: list[str] = []
     passed: list[str] = []
     me = pwd.getpwuid(os.getuid()).pw_name
@@ -860,7 +971,12 @@ def check_agy_access(
         except ValueError as exc:
             problems.append(f"a [backends.agy].write_roots entry cannot be resolved: {exc}")
             continue
-        if Path(path).is_dir():
+        if Path(path).is_symlink():
+            problems.append(
+                f"[backends.agy].write_roots names {path}, a symbolic link, which the repair "
+                f"after each run does not follow: name {os.path.realpath(path)} instead"
+            )
+        elif Path(path).is_dir():
             roots.append(("a write root", path))
         else:
             problems.append(f"[backends.agy].write_roots names {path}, which is not a directory")
@@ -929,6 +1045,23 @@ def check_agy_access(
                 else:
                     problems += judged[0]
                     fixes += judged[1]
+            broad = _broad_setgid_group(root, {me, user})
+            if broad is not None:
+                warnings.append(broad)
+            count, examples, complete = _unwritable_files(root, worker.uid, operator)
+            if count:
+                warnings.append(
+                    f"{'' if complete else 'at least '}{count} file(s) {user} owns under "
+                    f"{root} cannot be read and written by {me}, by their ACL mask or mode (for example "
+                    f"{', '.join(examples)}"
+                    + (
+                        ""
+                        if complete
+                        else f"; the doctor stopped after {UNWRITABLE_SCAN_LIMIT} files"
+                    )
+                    + "); to repair them: "
+                    + shlex.join(["sudo", "-u", user, *repair_argv(user, root)])
+                )
         if written:
             passed.append(
                 f"{user} wrote {written} shared director{'y' if written == 1 else 'ies'}"
@@ -947,6 +1080,7 @@ def check_agy_access(
     if problems:
         lines = (
             problems
+            + warnings
             + [f"not checked: {note}" for note in unchecked]
             + (["To fix:", *fixes] if fixes else [])
         )
@@ -955,6 +1089,15 @@ def check_agy_access(
             status=CheckStatus.FAIL,
             detail=f"{len(problems)} place(s) the supervisor and the agy user cannot share",
             remediation="\n".join(lines) + "\n" + see,
+        )
+    if warnings:
+        return CheckResult(
+            name="agy_access",
+            status=CheckStatus.WARN,
+            detail=f"{len(warnings)} warning(s) about what the agy user and the operator share",
+            remediation="\n".join(warnings + [f"not checked: {note}" for note in unchecked])
+            + "\n"
+            + see,
         )
     if unchecked:
         return CheckResult(

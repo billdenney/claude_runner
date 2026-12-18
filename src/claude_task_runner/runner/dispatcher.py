@@ -2350,11 +2350,24 @@ def _after_run(
     run_record: RunRecord,
     task_id: str,
     queue_dir: Path,
+    linux_user: str | None,
 ) -> RunRecord:
     """``run_record``, failed as :data:`GUARD_TAMPERED_STOP_REASON` when the backend finds the
     guard the worker ran under is not as it was built (ADR-0045 section 8), and the account
     paused until the operator clears it. Every path that records a worker's run applies it:
-    an owned worker, one adopted after a restart, and one that finished in the gap."""
+    an owned worker, one an agent ran on a lease, one adopted after a restart, and one that
+    finished in the gap (which is how reconcile records one from its log).
+
+    It is also where the backend repairs what the worker left that the operator cannot use
+    (:meth:`Backend.repair_after_run`); a failure there is a warning and changes nothing of
+    the run."""
+    try:
+        for failure in backend.repair_after_run(
+            task_id, queue_dir, linux_user, backend_settings, run_record.started_at
+        ):
+            logger.warning("task %s: the file modes could not be repaired: %s", task_id, failure)
+    except Exception as exc:
+        logger.warning("task %s: the file modes could not be repaired: %s", task_id, exc)
     tampered = backend.after_run(config_dir, account, backend_settings)
     if tampered is None:
         return run_record
@@ -2648,6 +2661,7 @@ def _finish_attempt(
         run_record=run_record,
         task_id=task.id,
         queue_dir=queue_dir,
+        linux_user=linux_user,
     )
 
     # Detect open sidecar once and thread it through finalization. The
@@ -4089,6 +4103,7 @@ def _finalize_adopted(
         run_record=run_record,
         task_id=task.id,
         queue_dir=queue_dir,
+        linux_user=linux_user,
     )
 
     has_open_sidecar = any(tid == task.id for tid, _seq, _path in list_open_sidecars(queue_dir))

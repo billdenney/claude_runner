@@ -234,6 +234,16 @@ class AgySettings(_Strict):
     """The skills copied, read-only, into the per-account root ``agy`` loads: each the name
     of one directory of :attr:`skills_source`."""
 
+    @field_validator("write_roots")
+    @classmethod
+    def _write_roots_are_absolute(cls, value: list[str]) -> list[str]:
+        """The runner hands each to ``find`` after each run: a relative one would be read
+        against whatever directory that runs in, and one starting with ``-`` as an option."""
+        for entry in value:
+            if not expand_task_path(entry, "[backends.agy].write_roots").is_absolute():
+                raise ValueError(f"write_roots: {entry!r} is not an absolute path")
+        return value
+
     @field_validator("skills")
     @classmethod
     def _skills_are_single_names(cls, value: list[str]) -> list[str]:
