@@ -830,8 +830,16 @@ supervisor):
     hook roots and cannot write them or any directory above them up to `/`, the
     interpreter, shell and `agy` binary the hook runs, or anything under the repositories
     in `operator_repos` (which must not be empty), and cannot read your credentials. A
-    check that could not be made is a FAIL, not a warning. Then `account list` shows both
-    pool accounts and their backend.
+    check that could not be made is a FAIL, not a warning. It also runs `agy_access`, which
+    checks what you and the user share. As the supervisor, it lists the directory that
+    holds the workspaces (`workspace_template`) and each workspace in it, and names a
+    group you joined that the running supervisor does not have. As the user, it writes and
+    removes a file in the queue's sidecar directory and in each directory named in
+    `[backends.agy].write_roots` (a real write, never `test -w`). It also checks that each
+    of those directories, and each task directory under the sidecar directory, has default
+    ACL entries giving the user and you `rwx`. Name every directory the queue's tasks
+    write reports to in `write_roots`: left empty, the reports are not checked, and the
+    check is a WARN. Then `account list` shows both pool accounts and their backend.
 
 **What a task needs, and why one is refused.** `account list` and the dispatch log say
 why an account was not used for a task:

@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import glob
+import grp
 import os
+import pwd
 import re
 import shutil
 import stat
+import struct
 import subprocess
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -15,11 +21,12 @@ from typing import TYPE_CHECKING
 from claude_task_runner.as_user import AS_USER_TIMEOUT_S, AsUserError, Runner, can, run_as_user
 from claude_task_runner.backends.agy import guard as guard_module
 from claude_task_runner.backends.agy.root import RootError, account_dir, state_root
-from claude_task_runner.backends.agy.settings import AgySettings, agy_settings
+from claude_task_runner.backends.agy.settings import AgySettings, agy_settings, workspace_for
 from claude_task_runner.backends.agy.workdir import empty_workdir
 from claude_task_runner.config.linux_user import SudoUnavailable, needs_sudo, sudo_command
 from claude_task_runner.config.paths import ConfigDirError, expand_config_dir, expand_task_path
 from claude_task_runner.process_output import said
+from claude_task_runner.queue.store import runtime_path
 
 if TYPE_CHECKING:
     from claude_task_runner.config.schema import Settings
@@ -484,18 +491,329 @@ def check_agy_isolation(settings: Settings, *, run: Runner | None = None) -> Che
     return CheckResult(name="agy_isolation", status=CheckStatus.PASS, detail=detail)
 
 
-def agy_checks(settings: Settings) -> list[Callable[[], CheckResult]]:
+ACL_DEFAULT_XATTR = "system.posix_acl_default"
+"""The extended attribute the kernel keeps a directory's default ACL in."""
+
+_ACL_VERSION = 2
+_ACL_USER = 0x02
+_ACL_MASK = 0x10
+_ACL_HEADER = struct.Struct("<I")
+_ACL_ENTRY = struct.Struct("<HHI")
+
+PROBE_PREFIX = ".ctr-doctor-probe-"
+"""The name a probe file starts with; the rest is random, so two doctors never meet."""
+
+_PROBE_SCRIPT = (
+    'p="$1/$2"; trap \'rm -f -- "$p"\' EXIT; '
+    'if (set -C; : > "$p"); then if rm -- "$p"; then echo yes; else echo kept; fi; '
+    "else echo no; fi"
+)
+"""Create ``$1/$2`` (never one that is there), remove it, and say ``yes``; ``no`` when it
+could not be created, ``kept`` when it could not be removed. The trap removes it on every
+other way out of the script."""
+
+
+class AclUnreadable(Exception):
+    """The default ACL of a directory could not be read (no ACL support, or no access)."""
+
+
+def parse_posix_acl(blob: bytes) -> dict[tuple[int, int], int]:
+    """The entries of a POSIX ACL in the kernel's xattr form, ``{(tag, id): perm}``; the id
+    is ``-1`` for an entry that names no user or group. Raises :class:`ValueError` for
+    another version or a truncated blob."""
+    if len(blob) < _ACL_HEADER.size or (len(blob) - _ACL_HEADER.size) % _ACL_ENTRY.size:
+        raise ValueError(f"an ACL of {len(blob)} bytes is not whole entries")
+    (version,) = _ACL_HEADER.unpack_from(blob)
+    if version != _ACL_VERSION:
+        raise ValueError(f"ACL version {version} is not {_ACL_VERSION}")
+    entries: dict[tuple[int, int], int] = {}
+    for offset in range(_ACL_HEADER.size, len(blob), _ACL_ENTRY.size):
+        tag, perm, ident = _ACL_ENTRY.unpack_from(blob, offset)
+        entries[(tag, -1 if ident == 0xFFFFFFFF else ident)] = perm
+    return entries
+
+
+def default_acl(path: str) -> dict[tuple[int, int], int]:
+    """The default ACL of the directory ``path`` (:func:`parse_posix_acl`), ``{}`` when it
+    has none. Raises :class:`AclUnreadable` when it cannot be read."""
+    getxattr = getattr(os, "getxattr", None)
+    if getxattr is None:
+        raise AclUnreadable("this platform has no extended attributes")
+    try:
+        blob = getxattr(path, ACL_DEFAULT_XATTR)
+    except OSError as exc:
+        if exc.errno == errno.ENODATA:
+            return {}
+        raise AclUnreadable(f"{path}: {exc.strerror or exc}") from exc
+    try:
+        return parse_posix_acl(blob)
+    except ValueError as exc:
+        raise AclUnreadable(f"{path}: {exc}") from exc
+
+
+def _acl_lacks(path: str, users: dict[str, int]) -> list[str] | None:
+    """The names in ``users`` (name to uid) the default ACL of ``path`` does not give
+    ``rwx``, its mask counted; ``None`` when that cannot be read."""
+    try:
+        entries = default_acl(path)
+    except AclUnreadable:
+        return None
+    mask = entries.get((_ACL_MASK, -1), 0o7)
+    return [name for name, uid in users.items() if (entries.get((_ACL_USER, uid), 0) & mask) != 0o7]
+
+
+def _write_probe(user: str, directory: str, run: Runner | None) -> str | None:
+    """Why ``user`` cannot create and remove a file in ``directory``, ``None`` when it can,
+    or the text ``"could not ask"`` prefixed. A real write: ``test -w`` can say no for a
+    directory an ACL lets the user write. The probe is removed in the same call, and on a
+    timeout or a failure to remove it the doctor tries again, as the user, and reports a
+    probe it could not remove."""
+    name = f"{PROBE_PREFIX}{uuid.uuid4().hex}"
+    probe = os.path.join(directory, name)
+    try:
+        done = run_as_user(user, ["sh", "-c", _PROBE_SCRIPT, "sh", directory, name], run=run)
+    except AsUserError as exc:
+        return _left_behind(user, probe, run) or f"could not ask: {exc.__cause__ or exc}"
+    answer = (done.stdout or "").strip()
+    if done.returncode == 0 and answer == "yes":
+        return None
+    if done.returncode == 0 and answer == "no":
+        why = (done.stderr or "").strip()[:200]
+        return f"{user} cannot create a file in {directory}" + (f": {why}" if why else "")
+    left = _left_behind(user, probe, run)
+    if answer == "kept":
+        return left or f"{user} can create a file in {directory} but not remove it"
+    return left or (
+        f"could not ask: the probe as {user} exited {done.returncode}: "
+        f"{said(done.stdout, done.stderr)[:200] or '(no message)'}"
+    )
+
+
+def _left_behind(user: str, probe: str, run: Runner | None) -> str | None:
+    """Remove ``probe`` as ``user`` when it is there; a problem naming it when it stays."""
+    if not os.path.lexists(probe):
+        return None
+    with contextlib.suppress(AsUserError):
+        run_as_user(user, ["rm", "-f", "--", probe], run=run)
+    if os.path.lexists(probe):
+        return f"the doctor's probe {probe} could not be removed; remove it by hand"
+    return None
+
+
+def _workspace_parent(template: str) -> Path | None:
+    """The directory that holds every workspace ``template`` makes: the deepest one whose
+    path does not depend on the task. ``None`` for an empty template."""
+    marker = f"ctr-doctor-{uuid.uuid4().hex}"
+    path = workspace_for(template, marker)
+    if path is None:
+        return None
+    while marker in str(path):
+        path = path.parent
+    return path
+
+
+def _group_note(directory: str) -> str:
+    """Why the supervisor may lack access that its user has: the directory's group is one
+    the user belongs to and the running process does not, which happens when the user
+    joined it after the process's session (its systemd user manager) started."""
+    try:
+        gid = os.stat(directory).st_gid
+        group = grp.getgrgid(gid)
+        me = pwd.getpwuid(os.getuid())
+    except (OSError, KeyError):
+        return ""
+    if gid in os.getgroups() or gid == os.getegid():
+        return ""
+    if me.pw_name in group.gr_mem or me.pw_gid == gid:
+        return (
+            f"; {me.pw_name} is in its group {group.gr_name} but the running process is not "
+            "(a group joined after the systemd user manager started reaches it only after a "
+            "full logout or a reboot), so use the ACL"
+        )
+    return ""
+
+
+def _supervisor_lists(directory: Path) -> list[str]:
+    """What the supervisor cannot list: ``directory`` and each directory in it (each a
+    workspace), by a real listing, as the dispatch does before it starts a worker."""
+    cannot: list[str] = []
+    try:
+        with os.scandir(directory) as entries:
+            inside = [Path(e.path) for e in entries if e.is_dir(follow_symlinks=False)]
+    except OSError as exc:
+        return [f"{directory}: {exc.strerror or exc}{_group_note(str(directory))}"]
+    for path in sorted(inside):
+        try:
+            with os.scandir(path) as entries:
+                next(entries, None)
+        except OSError as exc:
+            cannot.append(f"{path}: {exc.strerror or exc}{_group_note(str(path))}")
+    return cannot
+
+
+def check_agy_access(
+    settings: Settings, queue_dir: Path, *, run: Runner | None = None
+) -> CheckResult:
+    """The supervisor and each ``agy`` account's user can reach what they share.
+
+    * As the supervisor (this process, with the groups it really has): the directory that
+      holds the workspaces (``workspace_template``) and each workspace in it can be listed.
+      A group the operator joined after the supervisor's session started does not count,
+      and the detail says so.
+    * As each user: a file can be created and removed in the queue's sidecar directory and
+      in each ``[backends.agy].write_roots`` directory, by a real write, never ``test -w``.
+    * Each of those directories, and each task directory under the sidecar directory, has
+      default ACL entries giving the user and the operator ``rwx``, so what one of them
+      makes there the other can still write.
+
+    A FAIL names each problem. What could not be checked (no ACL support, a sidecar
+    directory not made yet, no ``write_roots``) is a WARN, never a PASS.
+    """
+    from claude_task_runner.doctor.checks import CheckResult, CheckStatus
+
+    cfg = agy_settings(settings.backends.get("agy"))
+    users = sorted(
+        {
+            a.linux_user
+            for a in settings.accounts
+            if a.backend == "agy" and a.linux_user and needs_sudo(a.linux_user)
+        }
+    )
+    if not users:
+        return CheckResult(
+            name="agy_access", status=CheckStatus.PASS, detail="no agy account runs as another user"
+        )
+    problems: list[str] = []
+    unchecked: list[str] = []
+    fixes: list[str] = []
+    me = pwd.getpwuid(os.getuid()).pw_name
+
+    try:
+        parent = _workspace_parent(cfg.workspace_template)
+    except ValueError as exc:
+        problems.append(f"[backends.agy].workspace_template cannot be resolved: {exc}")
+        parent = None
+    if parent is None:
+        unchecked.append("no workspace_template: the workspaces are the tasks' own directories")
+    else:
+        for line in _supervisor_lists(parent):
+            problems.append(f"the supervisor cannot list {line}")
+        if problems:
+            fixes.append(f"sudo -u {users[0]} setfacl -m u:{me}:rx -m d:u:{me}:rx {parent}")
+
+    roots: list[tuple[str, str]] = []
+    try:
+        sidecar = runtime_path(queue_dir) / "sidecar"
+    except OSError:
+        unchecked.append(f"the queue directory {queue_dir} is not there, so no sidecar was checked")
+    else:
+        if sidecar.is_dir():
+            roots.append(("the sidecar directory", str(sidecar)))
+        else:
+            unchecked.append(
+                f"{sidecar} does not exist yet (the supervisor makes it when it starts)"
+            )
+    for entry in cfg.write_roots:
+        try:
+            path = str(expand_task_path(entry, "[backends.agy].write_roots"))
+        except ValueError as exc:
+            problems.append(f"a [backends.agy].write_roots entry cannot be resolved: {exc}")
+            continue
+        if Path(path).is_dir():
+            roots.append(("a write root", path))
+        else:
+            problems.append(f"[backends.agy].write_roots names {path}, which is not a directory")
+    if not cfg.write_roots:
+        unchecked.append(
+            "[backends.agy].write_roots is empty, so no directory the tasks write reports to "
+            "was checked"
+        )
+
+    for user in users:
+        broken = _canary(user, run)
+        if broken is not None:
+            problems.append(f"{user}: {broken}; nothing was written as it")
+            continue
+        try:
+            uid = pwd.getpwnam(user).pw_uid
+        except KeyError:
+            problems.append(f"{user} is not a user on this host")
+            continue
+        sharers = {user: uid, me: os.getuid()}
+        for what, root in roots:
+            why = _write_probe(user, root, run)
+            if why is not None and why.startswith("could not ask"):
+                unchecked.append(f"{user} in {root}: {why}")
+            elif why is not None:
+                problems.append(f"{why} ({what})")
+            dirs = [root]
+            if what == "the sidecar directory":
+                try:
+                    with os.scandir(root) as entries:
+                        dirs += sorted(e.path for e in entries if e.is_dir(follow_symlinks=False))
+                except OSError as exc:
+                    unchecked.append(f"the task directories in {root}: {exc.strerror or exc}")
+            for path in dirs:
+                lacks = _acl_lacks(path, sharers)
+                if lacks is None:
+                    unchecked.append(f"the default ACL of {path} could not be read")
+                elif lacks:
+                    problems.append(
+                        f"{path} has no default ACL entry giving {' and '.join(lacks)} rwx, so "
+                        "what one of them makes there the other cannot write"
+                    )
+                    fixes.append(f"setfacl -d -m u:{user}:rwx,u:{me}:rwx {path}")
+
+    problems = list(dict.fromkeys(problems))
+    unchecked = list(dict.fromkeys(unchecked))
+    fixes = list(dict.fromkeys(fixes))
+    see = "See docs/runbook.md, Adding an agy account, step 6."
+    if problems:
+        lines = (
+            problems
+            + [f"not checked: {note}" for note in unchecked]
+            + (["To fix:", *fixes] if fixes else [])
+        )
+        return CheckResult(
+            name="agy_access",
+            status=CheckStatus.FAIL,
+            detail=f"{len(problems)} place(s) the supervisor and the agy user cannot share",
+            remediation="\n".join(lines) + "\n" + see,
+        )
+    if unchecked:
+        return CheckResult(
+            name="agy_access",
+            status=CheckStatus.WARN,
+            detail=f"{len(unchecked)} access check(s) could not be made",
+            remediation="\n".join(f"not checked: {note}" for note in unchecked)
+            + "\nName the directories the tasks write reports to in [backends.agy].write_roots. "
+            + see,
+        )
+    return CheckResult(
+        name="agy_access",
+        status=CheckStatus.PASS,
+        detail=(
+            f"the supervisor lists the workspaces in {parent}; {', '.join(users)} writes "
+            f"{len(roots)} shared director{'y' if len(roots) == 1 else 'ies'}, each with "
+            "default ACL entries for it and the operator"
+        ),
+    )
+
+
+def agy_checks(settings: Settings, queue_dir: Path) -> list[Callable[[], CheckResult]]:
     """The checks, in the order to run them."""
     return [
         lambda: check_agy_binary(settings),
         lambda: check_agy_models(settings),
         lambda: check_agy_guard(settings),
         lambda: check_agy_isolation(settings),
+        lambda: check_agy_access(settings, queue_dir),
     ]
 
 
 __all__ = [
     "agy_checks",
+    "check_agy_access",
     "check_agy_binary",
     "check_agy_guard",
     "check_agy_isolation",

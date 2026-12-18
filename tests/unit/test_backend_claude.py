@@ -299,7 +299,10 @@ class TestDoctor:
                 "claude": _settings().claude.model_copy(update={"executable": "no-such-exe-zz9"})
             }
         )
-        names: list[Any] = [check().name for check in ClaudeBackend().doctor_checks(settings)]
+        names: list[Any] = [
+            check().name
+            for check in ClaudeBackend().doctor_checks(settings, Path("/nonexistent-queue"))
+        ]
         assert names == ["claude_binary", "effort_levels_cli"]
 
 
