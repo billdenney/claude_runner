@@ -799,6 +799,11 @@ def sleep_between_ticks(
     return refill.snapshot
 
 
+def _stop_requested(stop_flag: Mapping[str, bool]) -> bool:
+    """Whether SIGTERM or SIGINT asked the supervisor to stop."""
+    return stop_flag["stop"]
+
+
 def _stopping(stop_flag: Mapping[str, bool], drain_flag: Mapping[str, bool]) -> bool:
     """Whether the supervisor is stopping or draining, so it starts nothing new."""
     return stop_flag["stop"] or drain_flag["draining"]
@@ -1292,8 +1297,10 @@ def start_daemon(
     # :class:`InFlightRecord` rebuilds each tick.
     in_flight_slots: dict[str, DispatchSlot] = {}
     # Every dispatch thread this run starts holds this gate while it starts
-    # a worker; the exit below waits for them (runner.spawn_gate).
-    spawn_gate = SpawnGate()
+    # a worker; the exit below waits for them (runner.spawn_gate). Once a
+    # stop is asked for, the gate admits no more, so no dispatch starts a
+    # worker after the signal, wherever it was when the signal came.
+    spawn_gate = SpawnGate(stopping=functools.partial(_stop_requested, stop_flag))
     # Remembers the last "no eligible tasks" summary across ticks so a
     # drained queue logs it once per change, not once per tick.
     idle_log = orch_mod.IdleDispatchLog()

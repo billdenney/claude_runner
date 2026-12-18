@@ -457,7 +457,8 @@ def tick_consume(
     Force-dispatched tasks honour ``task.account`` pinning when set;
     otherwise they route to the first configured account that exists.
     ``spawn_gate``, ``on_park`` and ``lease_table`` go to each dispatch thread, as in
-    :func:`runner.orchestrator.tick_dispatch`.
+    :func:`runner.orchestrator.tick_dispatch`. Once ``spawn_gate`` says the supervisor
+    is stopping, no request is consumed and the rest stay for the next supervisor.
 
     ``prior_in_flight`` is the in-flight list the last tick persisted
     (``SupervisorSnapshot.in_flight``). Its records for tasks with no slot
@@ -478,6 +479,10 @@ def tick_consume(
     configured = settings.concurrency.max_concurrency
 
     for req in requests:
+        if spawn_gate is not None and spawn_gate.stopping():
+            # Left in place for the next supervisor, like a request with no free slot.
+            logger.info("force-dispatch: the supervisor is stopping; leaving the requests")
+            break
         task_path = task_path_for(queue_dir, req.task_id)
         if not task_path.exists():
             logger.warning(

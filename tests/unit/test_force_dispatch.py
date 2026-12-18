@@ -186,6 +186,27 @@ class TestTickConsume:
         assert n == 0
         assert in_flight == {}
 
+    def test_a_stopping_supervisor_consumes_no_request(self, queue_dir: Path) -> None:
+        """The stop came during the tick: the request stays for the next
+        supervisor, and no dispatch thread starts."""
+        from claude_task_runner.runner.spawn_gate import SpawnGate
+
+        _make_task(queue_dir, "t1")
+        fd_mod.write_request(queue_dir, "t1")
+        in_flight: dict[str, DispatchSlot] = {}
+
+        with patch("claude_task_runner.runner.orchestrator.dispatcher_mod.dispatch") as dispatch:
+            n = fd_mod.tick_consume(
+                queue_dir=queue_dir,
+                settings=_make_settings(max_c=2),
+                clock=RealClock(),
+                in_flight_slots=in_flight,
+                spawn_gate=SpawnGate(stopping=lambda: True),
+            )
+
+        assert (n, in_flight, dispatch.call_count) == (0, {}, 0)
+        assert fd_mod.request_path(queue_dir, "t1").exists()
+
     def test_dispatches_pending_task(self, queue_dir: Path) -> None:
         _make_task(queue_dir, "t1")
         fd_mod.write_request(queue_dir, "t1")

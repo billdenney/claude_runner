@@ -122,7 +122,7 @@ from claude_task_runner.runner.session import (
     ResumeStrategy,
     SpawnPlan,
 )
-from claude_task_runner.runner.spawn_gate import SpawnGate
+from claude_task_runner.runner.spawn_gate import SpawnGate, StopRequested
 from claude_task_runner.runner.stream import (
     StreamSummary,
     parse_lines,
@@ -2940,8 +2940,18 @@ def dispatch(
         ask=ask,
         workspace=prepared.workspace,
     )
+    # From here until the pid is on record, a stopping supervisor waits for
+    # this thread (runner.spawn_gate). Once the stop is asked for, the gate
+    # refuses instead, before anything is written: the task stays as the
+    # dispatch found it, and the next supervisor selects it afresh.
+    _enter_spawn_gate(spawn_gate, task.id)
     if persist_state:
-        _write_start_state(state, new_state, state_path_for(queue_dir, task.id))
+        try:
+            _write_start_state(state, new_state, state_path_for(queue_dir, task.id))
+        except BaseException:
+            if spawn_gate is not None:
+                spawn_gate.leave(task.id)
+            raise
 
     logger.info(
         "[dispatch] task_id=%s model=%s effort=%s attempt=%d add_dirs=%s",
@@ -2973,11 +2983,6 @@ def dispatch(
     stdout_sink: IO[bytes] | int = subprocess.PIPE
     stderr_sink: IO[bytes] | int = subprocess.PIPE
 
-    # From here until the pid is on record, a stopping supervisor waits for
-    # this thread (runner.spawn_gate). A daemon thread that gets here after
-    # the stop began waits instead, and opens and starts nothing.
-    if spawn_gate is not None:
-        spawn_gate.enter(task.id)
     try:
         if use_files:
             stdout_log_path, stderr_log_path = _attempt_log_paths(
@@ -3759,6 +3764,17 @@ def _write_unless_finalized(
                 exc,
             )
         return _recheck_and_write(state, state_path, worker_pid=worker_pid)
+
+
+def _enter_spawn_gate(spawn_gate: SpawnGate | None, task_id: str) -> None:
+    """Enter ``spawn_gate`` for ``task_id``'s start, or raise :class:`StartRefused`
+    when the supervisor is stopping (:class:`runner.spawn_gate.StopRequested`)."""
+    if spawn_gate is None:
+        return
+    try:
+        spawn_gate.enter(task_id)
+    except StopRequested as exc:
+        raise StartRefused(f"{exc}; its state is left as it is") from exc
 
 
 def _write_dispatch_state(seen: TaskState, state: TaskState, state_path: Path, what: str) -> None:

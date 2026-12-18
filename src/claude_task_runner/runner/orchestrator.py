@@ -358,7 +358,8 @@ def tick_dispatch(
     stop can join them, preserving the historical behaviour exactly.
     ``spawn_gate`` goes to each dispatch thread, so the stop still waits
     for a thread that has started its worker but not yet recorded its pid
-    (see :mod:`runner.spawn_gate`). ``lease_table`` goes to each dispatch thread too,
+    (see :mod:`runner.spawn_gate`). Once the stop is asked for, no further
+    thread is started. ``lease_table`` goes to each dispatch thread too,
     for a task whose account an agent serves (ADR-0048).
 
     Mutates ``in_flight_slots`` in place: removes finished threads,
@@ -541,6 +542,14 @@ def tick_dispatch(
     dispatched = 0
     for task in candidates:
         if dispatched >= available:
+            break
+        if spawn_gate is not None and spawn_gate.stopping():
+            # The stop came while this tick selected (a large queue takes seconds):
+            # start nothing more, and leave the rest to the next supervisor.
+            logger.info(
+                "supervisor is stopping: dispatching nothing more this tick (%d started)",
+                dispatched,
+            )
             break
         # Build the per-tick view of attributed in-flight tasks so
         # choose_account sees each newly-dispatched slot as it lands.
@@ -2429,8 +2438,15 @@ def _dispatch_one_safely(
 
     ``on_start_refused`` is called when the dispatch refused to start
     (:class:`runner.dispatcher.StartRefused`); a forced dispatch files its
-    request again with it.
+    request again with it. A supervisor that is stopping (``spawn_gate``) refuses
+    every start, here before the pre-dispatch hook runs, and in the dispatch at
+    its gate if the stop comes later.
     """
+    if spawn_gate is not None and spawn_gate.stopping():
+        logger.info("task %s is not dispatched: the supervisor is stopping", task.id)
+        if on_start_refused is not None:
+            on_start_refused()
+        return
     sp = state_path_for(queue_dir, task.id)
     seen: TaskState | None = None
     unreadable = False
@@ -2541,6 +2557,7 @@ def _dispatch_one_safely(
                 backend_settings=settings,
                 resolution=served.resolution,
                 asked=served,
+                spawn_gate=spawn_gate,
             )
         else:
             outcome = dispatcher_mod.dispatch(

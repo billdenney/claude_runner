@@ -1388,3 +1388,46 @@ def test_running_writes_write_nothing_once_closed(queue_dir: Path) -> None:
     writes.session("sess-2")
 
     assert load_state(path) == state
+
+
+def test_a_stopping_supervisor_offers_nothing_and_leaves_the_state_as_it_was(
+    queue_dir: Path, workdir: Path, config_dir: Path
+) -> None:
+    """The stop arrives while the dispatch prepares (its pre-dispatch hook, say):
+    the gate refuses the attempt before its running write, so no lease is offered
+    and the state is the one the dispatch was handed."""
+    from claude_task_runner.runner.spawn_gate import SpawnGate
+
+    table = _table(queue_dir, offer_timeout_s=0.2)
+    table.hello(AGENT, HelloRequest(agent=AGENT, accounts=[ACCOUNT], slots=1))
+    before = TaskState(task_id="t1", status="failed", attempts=2, stop_reason="orphaned")
+    write_state_atomic(before, state_path_for(queue_dir, "t1"))
+    flag = {"stop": True}
+    gate = SpawnGate(stopping=lambda: flag["stop"])
+
+    with pytest.raises(
+        dispatcher_mod.StartRefused,
+        match=r"^the supervisor is stopping; task t1 not started; its state is left as it is$",
+    ):
+        _dispatch(table, queue_dir, workdir, config_dir, state=before, spawn_gate=gate)
+
+    assert load_state(state_path_for(queue_dir, "t1")) == before
+    assert table.phase("t1") is None
+    assert gate.close(0.0) == []
+
+
+def test_an_offer_holds_the_gate_until_it_is_settled(
+    queue_dir: Path, workdir: Path, config_dir: Path
+) -> None:
+    """An offer no agent takes leaves the gate when it is settled, so a stop
+    does not wait for it afterwards."""
+    from claude_task_runner.runner.spawn_gate import SpawnGate
+
+    table = _table(queue_dir, offer_timeout_s=0.2)
+    table.hello(AGENT, HelloRequest(agent=AGENT, accounts=[ACCOUNT], slots=1))
+    gate = SpawnGate()
+
+    outcome = _dispatch(table, queue_dir, workdir, config_dir, spawn_gate=gate)
+
+    assert outcome.new_state.status == "deferred"
+    assert gate.close(0.0) == []

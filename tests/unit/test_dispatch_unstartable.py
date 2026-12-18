@@ -750,3 +750,45 @@ def test_a_worker_that_fails_to_start_after_the_running_write_counts_on(
         f"cannot start the worker: [Errno 2] No such file or directory: '{missing}'"
     )
     assert outcome.new_state.next_eligible_at == NOW + timedelta(seconds=COOLDOWN_S)
+
+
+# ---------------------------------------------------------------------------
+# A stopping supervisor's dispatch thread
+# ---------------------------------------------------------------------------
+
+
+def test_a_dispatch_thread_of_a_stopping_supervisor_runs_no_hook_and_writes_nothing(
+    queue_dir: Path, tmp_path: Path
+) -> None:
+    """A thread started just before the stop (or a forced dispatch's) gives up
+    before the pre-dispatch hook, which for an agy task makes a clone and takes
+    seconds; a forced request is filed again for the next supervisor."""
+    write_state_atomic(PRIOR, state_path_for(queue_dir, "t1"))
+    ran = tmp_path / "hook-ran"
+    settings = load_settings(None)
+    settings = settings.model_copy(
+        update={
+            "accounts": [AccountSettings(name="work", config_dir="")],
+            "hooks": settings.hooks.model_copy(
+                update={"pre_dispatch_command": f"shell:touch {ran}"}
+            ),
+        }
+    )
+    refused: list[str] = []
+
+    orchestrator_mod._dispatch_one_safely(
+        _task(),
+        queue_dir,
+        settings,
+        FakeClock(NOW),
+        "claude",
+        "",
+        None,
+        "work",
+        spawn_gate=SpawnGate(stopping=lambda: True),
+        on_start_refused=lambda: refused.append("refiled"),
+    )
+
+    assert refused == ["refiled"]
+    assert not ran.exists()
+    assert load_state(state_path_for(queue_dir, "t1")) == PRIOR

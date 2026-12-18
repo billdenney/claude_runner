@@ -9,42 +9,72 @@ the next supervisor can neither adopt it nor see it, demotes the task and
 dispatches it again, and two workers run the same task.
 
 A :class:`SpawnGate` covers that window. :func:`runner.dispatcher.dispatch`
-calls :meth:`SpawnGate.enter` just before it opens the attempt's log files
-and starts the worker, and :meth:`SpawnGate.leave` once the pid is
-recorded. :func:`supervisor.daemon.start_daemon` makes one gate per run
-and calls :meth:`SpawnGate.close` before it releases the supervisor lock.
-That waits, for at most a bound, for every thread inside the window, and
+calls :meth:`SpawnGate.enter` just before it writes the attempt's ``running``
+state and starts the worker, and :meth:`SpawnGate.leave` once the pid is
+recorded (:func:`runner.lease_dispatch.dispatch_by_lease` likewise, around its
+running write and offer). :func:`supervisor.daemon.start_daemon` makes one gate
+per run and calls :meth:`SpawnGate.close` before it releases the supervisor
+lock. That waits, for at most a bound, for every thread inside the window, and
 a daemon thread that reaches the gate afterwards starts nothing.
+
+The gate is also where a stop is seen. Its ``stopping`` predicate reads the
+supervisor's stop flag, set by the SIGTERM / SIGINT handler: from then on
+:meth:`SpawnGate.enter` refuses (:class:`StopRequested`), so a dispatch thread
+already past selection writes nothing and starts nothing, and
+:meth:`SpawnGate.stopping` tells the dispatch loops to start no thread. A
+thread inside the window when the stop arrives finishes recording its pid,
+and the stop waits for it.
 """
 
 from __future__ import annotations
 
 import math
 import threading
+from collections.abc import Callable
+
+
+class StopRequested(Exception):
+    """The supervisor is stopping: the dispatch starts no worker and writes nothing."""
+
+
+def _never() -> bool:
+    return False
 
 
 class SpawnGate:
-    """Counts the dispatch threads that are starting a worker, per task."""
+    """Counts the dispatch threads that are starting a worker, per task.
 
-    def __init__(self) -> None:
+    ``stopping`` says whether the supervisor has been asked to stop. It is read
+    without a lock, so a signal handler may set what it reads.
+    """
+
+    def __init__(self, stopping: Callable[[], bool] = _never) -> None:
         self._cond = threading.Condition()
         self._starting: dict[str, int] = {}
         self._closed = False
+        self._stopping = stopping
+
+    def stopping(self) -> bool:
+        """Whether no new worker may start: the stop was asked for, or the gate closed."""
+        return self._closed or self._stopping()
 
     def enter(self, task_id: str) -> None:
         """Record that this thread is starting ``task_id``'s worker.
 
-        After :meth:`close`, a daemon thread waits here until the process
-        exits, so it never starts its worker. Its task stays ``running``
-        with no pid, which the next supervisor demotes and dispatches
-        again, and nothing runs twice. A non-daemon thread
-        (``adopt_workers`` off) goes on: the interpreter joins it at exit,
+        Once the stop is asked for (``stopping``) it raises
+        :class:`StopRequested` instead, and the caller writes and starts
+        nothing. After :meth:`close`, a daemon thread waits here until the
+        process exits, so it does not even report the refusal: the supervisor
+        lock may already be another supervisor's. A non-daemon thread
+        (``adopt_workers`` off) is refused: the interpreter joins it at exit,
         and would wait forever for one parked here.
         """
         with self._cond:
             if self._closed and threading.current_thread().daemon:
                 while True:
                     self._cond.wait()
+            if self.stopping():
+                raise StopRequested(f"the supervisor is stopping; task {task_id} not started")
             self._starting[task_id] = self._starting.get(task_id, 0) + 1
 
     def leave(self, task_id: str) -> None:

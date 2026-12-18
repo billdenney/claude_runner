@@ -3,7 +3,8 @@
 The gate counts the dispatch threads that have started a worker but not
 yet recorded its pid. A stopping supervisor closes it: that waits, for at
 most a bound, for the threads inside, and a daemon thread that reaches it
-afterwards starts nothing. ``test_dispatcher_spawn_gate`` checks where
+afterwards starts nothing. Once the supervisor's stop flag is set, it admits no
+thread at all. ``test_dispatcher_spawn_gate`` checks where
 ``dispatch()`` enters and leaves it, and ``test_stop_waits_for_worker_start``
 checks the supervisor's side.
 """
@@ -16,7 +17,7 @@ import time
 
 import pytest
 
-from claude_task_runner.runner.spawn_gate import SpawnGate
+from claude_task_runner.runner.spawn_gate import SpawnGate, StopRequested
 
 # How long a test watches for something that must not happen.
 _WATCH_S = 0.5
@@ -97,18 +98,55 @@ def test_a_daemon_thread_reaching_a_closed_gate_never_gets_in() -> None:
     assert gate.close(0.0) == []
 
 
-def test_a_non_daemon_thread_reaching_a_closed_gate_goes_on() -> None:
+def test_a_non_daemon_thread_reaching_a_closed_gate_is_refused() -> None:
     """With adoption off, dispatch threads are non-daemon, and the
-    interpreter joins them at exit; parking one would hang the exit."""
+    interpreter joins them at exit; parking one would hang the exit, so it is
+    refused and starts nothing."""
     gate = SpawnGate()
     assert gate.close(0.0) == []
+    refused: list[BaseException] = []
 
-    entered = _enter_in_thread(gate, "late", daemon=False)
+    def run() -> None:
+        try:
+            gate.enter("late")
+        except StopRequested as exc:
+            refused.append(exc)
 
-    assert entered.wait(5.0)
-    assert gate.close(0.0) == ["late"]
-    gate.leave("late")
+    thread = threading.Thread(target=run, daemon=False, name="enter-late")
+    thread.start()
+    thread.join(5.0)
+
+    assert [str(e) for e in refused] == ["the supervisor is stopping; task late not started"]
     assert gate.close(0.0) == []
+
+
+def test_once_the_stop_is_asked_for_the_gate_admits_nothing() -> None:
+    """The supervisor's SIGTERM handler sets the flag ``stopping`` reads. From
+    then on a dispatch thread already past selection is refused at the gate,
+    whether or not the gate has closed yet, so it writes and starts nothing."""
+    flag = {"stop": False}
+    gate = SpawnGate(stopping=lambda: flag["stop"])
+    assert not gate.stopping()
+    gate.enter("before")
+
+    flag["stop"] = True
+
+    assert gate.stopping()
+    with pytest.raises(
+        StopRequested, match=r"^the supervisor is stopping; task after not started$"
+    ):
+        gate.enter("after")
+    # The thread inside when the stop came is still waited for.
+    assert gate.close(0.0) == ["before"]
+    gate.leave("before")
+    assert gate.close(0.0) == []
+
+
+def test_a_closed_gate_says_it_is_stopping() -> None:
+    gate = SpawnGate()
+    assert not gate.stopping()
+    gate.close(0.0)
+    assert gate.stopping()
 
 
 @pytest.mark.parametrize("timeout_s", [-1.0, math.nan, math.inf])
