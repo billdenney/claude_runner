@@ -341,18 +341,32 @@ def _python_in(path: Path) -> list[tuple[int, str]]:
     ]
 
 
-def test_no_writer_in_src_makes_a_private_temporary_file() -> None:
-    """``mkstemp`` and ``NamedTemporaryFile`` make ``0o600`` files; a file meant to be
-    replaced whole goes through :mod:`claude_task_runner.atomic_file` instead. The
-    skills an agent follows count too."""
-    found = [
-        f"{path.relative_to(SRC)}:{start + line - 1}"
-        for path in sorted(SRC.rglob("*"))
+def _gate(root: Path) -> list[str]:
+    """Every use :func:`_private_tempfile_uses` finds under ``root``, as ``file:line``."""
+    return [
+        f"{path.relative_to(root)}:{start + line - 1}"
+        for path in sorted(root.rglob("*"))
         if path.suffix in {".py", ".md"}
         for start, source in _python_in(path)
         for line in _private_tempfile_uses(source)
     ]
-    assert found == []
+
+
+def test_no_writer_in_src_makes_a_private_temporary_file() -> None:
+    """``mkstemp`` and ``NamedTemporaryFile`` make ``0o600`` files; a file meant to be
+    replaced whole goes through :mod:`claude_task_runner.atomic_file` instead. The
+    skills an agent follows count too."""
+    assert _gate(SRC) == []
+
+
+def test_the_gate_reads_a_skills_python_blocks(tmp_path: Path) -> None:
+    skill = tmp_path / "skills" / "s" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text(
+        "# A skill\n\nWrite it:\n\n```python\nimport tempfile\n\n"
+        "tmp = tempfile.NamedTemporaryFile(delete=False)\n```\n"
+    )
+    assert _gate(tmp_path) == ["skills/s/SKILL.md:8"]
 
 
 def test_the_gate_reads_the_skill_python_blocks() -> None:
