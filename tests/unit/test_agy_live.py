@@ -261,12 +261,17 @@ def test_agy_refuses_an_effort_the_model_lacks_itself(work: Path) -> None:
     assert 'has no "xhigh" effort' in done.stderr
 
 
-def test_every_tool_name_a_hook_sees_is_on_the_default_allow_list(
-    work: Path, tmp_path: Path
-) -> None:
-    """Records the names a ``PreToolUse`` hook is given across the calls a worker makes."""
-    seen = tmp_path / "seen.txt"
-    recorder = tmp_path / "recorder" / ".agents"
+def test_every_tool_name_a_hook_sees_is_on_the_default_allow_list(work: Path, tree: Path) -> None:
+    """Records the names a ``PreToolUse`` hook is given across the calls a worker makes.
+
+    Everything is under ``tree``, which a test user can enter (pytest's own temporary
+    directory is private to the operator), and the record is written to a directory
+    that user can write, since the hook runs as it."""
+    out = tree / "seen"
+    out.mkdir()
+    out.chmod(0o777)
+    seen = out / "seen.txt"
+    recorder = tree / "recorder" / ".agents"
     recorder.mkdir(parents=True)
     script = recorder / "record.sh"
     script.write_text(
