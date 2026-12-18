@@ -200,3 +200,38 @@ class TestRobustness:
         assert isinstance(next(stream), SystemInitEvent)
         assert summary.session_id == CONVERSATION
         assert summary.final_result is None
+
+
+def test_a_response_the_content_filter_blocked_is_a_provider_refusal() -> None:
+    """Captured from a real run that the provider's content safety filter refused on its
+    first response; the result's error is the refusal, word for word."""
+    _events, summary = _parse("content_filter_blocked.ndjson")
+    assert summary.final_result is not None
+    assert summary.final_result.is_error
+    assert summary.final_result.provider_refusal == (
+        "agent executor error: generating and executing: A response attempt was blocked "
+        "by content safety filters\nOutput retries exhausted after 4 attempts"
+    )
+    stderr = (FIXTURES / "content_filter_blocked.stderr.txt").read_text()
+    assert '"retryable":false' in stderr
+
+
+@pytest.mark.parametrize(
+    "name", ["error_invalid_model.ndjson", "permission_denied.ndjson", "reply_ok.ndjson"]
+)
+def test_other_results_are_no_provider_refusal(name: str) -> None:
+    _events, summary = _parse(name)
+    assert summary.final_result is not None
+    assert summary.final_result.provider_refusal is None
+
+
+def test_a_successful_result_naming_the_filter_is_no_refusal() -> None:
+    line = json.dumps(
+        {
+            "event": "result",
+            "result": {"status": "SUCCESS", "error": "blocked by content safety filters"},
+        }
+    )
+    events = list(parse_lines([line]))
+    assert isinstance(events[0], ResultEvent)
+    assert events[0].provider_refusal is None

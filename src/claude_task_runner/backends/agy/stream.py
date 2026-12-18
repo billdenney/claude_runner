@@ -12,7 +12,12 @@ ones captured from ``agy`` 1.5.29 (``tests/fixtures/agy``):
   of ``output_tokens`` (``total_tokens`` is input plus output), so it is not
   added again. A tool step carries ``tool_name`` and, on ``ERROR``, the reason.
 * ``result`` carries ``status`` (``SUCCESS`` or ``ERROR``), ``response``,
-  ``num_turns`` and the summed ``usage``. ``agy`` reports no cost.
+  ``num_turns`` and the summed ``usage``. ``agy`` reports no cost. An ``ERROR``
+  result carries ``error``; one that names the provider's content safety filter is a
+  refusal of the prompt (:data:`CONTENT_FILTER_MARK`, captured from ``agy`` 1.5.29 in
+  ``tests/fixtures/agy/content_filter_blocked.ndjson``), which ``agy`` itself has
+  already retried and does not retry again (its ``AGY_ERROR`` says
+  ``"retryable":false``).
 
 The mapping to the events the dispatcher ticks its heartbeat on: a tool going
 ``ACTIVE`` and an ``agent_response`` step are model activity
@@ -44,6 +49,12 @@ SUCCESS_STOP_REASON = "end_turn"
 """The ``stop_reason`` of a ``SUCCESS`` result: the one the dispatcher counts as a
 finished run."""
 
+CONTENT_FILTER_MARK = "blocked by content safety filters"
+"""What an ``ERROR`` result's ``error`` says when the provider's content filter blocked
+every response attempt. In full, from ``agy`` 1.5.29: "agent executor error: generating
+and executing: A response attempt was blocked by content safety filters", then a line
+"Output retries exhausted after 4 attempts"."""
+
 _KNOWN_QUIET_STEP_TYPES = frozenset({"user_input"})
 """Step types that are known and carry nothing the runner records."""
 
@@ -59,11 +70,14 @@ def _result_event(result: dict[str, Any], summary: StreamSummary) -> ResultEvent
         count_unusable(summary, "result.status")
         status = None
     succeeded = status == "SUCCESS"
+    error = result.get("error")
+    refused = not succeeded and isinstance(error, str) and CONTENT_FILTER_MARK in error
     return ResultEvent(
         stop_reason=SUCCESS_STOP_REASON if succeeded else (status or "unknown").lower(),
         is_error=not succeeded,
         cost_usd=0.0,
         final_usage=coerce_token_usage(result.get("usage"), summary, "result"),
+        provider_refusal=error if refused else None,
     )
 
 
