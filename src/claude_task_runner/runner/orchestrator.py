@@ -654,9 +654,11 @@ def _route(
     a caller that only wants to know where the task would go
     (:func:`preview_selection`).
     """
-    session = _session_run_for_task(queue_dir, task.id)
+    routing_state = _routing_state(queue_dir, task.id)
+    session = SessionRun.of(routing_state)
+    refused = routing_state.provider_refusals if routing_state is not None else ()
     affined = session.account if session is not None else None
-    serves, rank = account_filters(task, settings, session=session)
+    serves, rank = account_filters(task, settings, session=session, refused=refused)
     choice = account_dispatch_mod.choose_account(
         task=task,
         accounts=accounts_by_name,
@@ -672,7 +674,7 @@ def _route(
         if _session_affinity_expired(queue_dir, task.id, now=now, ttl_seconds=ttl):
             if not read_only and not _clear_session_for_fresh_dispatch(queue_dir, task.id):
                 return choice
-            serves, rank = account_filters(task, settings)
+            serves, rank = account_filters(task, settings, refused=refused)
             choice = account_dispatch_mod.choose_account(
                 task=task,
                 accounts=accounts_by_name,
@@ -1063,17 +1065,18 @@ def _affined_account_for_task(queue_dir: Path, task_id: str) -> str | None:
     return state.session_host_account()
 
 
-def _session_run_for_task(queue_dir: Path, task_id: str) -> SessionRun | None:
-    """The account and (model, effort) of the run that made ``task_id``'s session, or
-    ``None`` on the same terms as :func:`_affined_account_for_task`."""
+def _routing_state(queue_dir: Path, task_id: str) -> TaskState | None:
+    """``task_id``'s state as routing reads it: the session it resumes
+    (:meth:`SessionRun.of`) and what providers refused of it; ``None`` when it has no
+    state file or the file does not load, on the same terms as
+    :func:`_affined_account_for_task`."""
     sp = state_file_path(queue_dir, task_id)
     if not sp.exists():
         return None
     try:
-        state = load_state(sp)
+        return load_state(sp)
     except Exception:
         return None
-    return SessionRun.of(state)
 
 
 def _session_affinity_expired(
@@ -1355,7 +1358,8 @@ def _servable_by(
             assert not isinstance(request, Refusal) and request.exact is not None
             exact = request.exact
             return _pair_hold_reason(exact.model, exact.effort, settings.effort_levels)
-        session = _session_run_for_task(queue_dir, task.id)
+        routing_state = _routing_state(queue_dir, task.id)
+        session = SessionRun.of(routing_state)
         if session is not None and _session_affinity_expired(
             queue_dir, task.id, now=now, ttl_seconds=ttl
         ):
@@ -1366,6 +1370,7 @@ def _servable_by(
             broken=broken,
             affined=session.account if session is not None else None,
             session=session,
+            refused=routing_state.provider_refusals if routing_state is not None else (),
         )
 
     return reason
@@ -2307,7 +2312,12 @@ def preview_selection(
         )
         routes[task.id] = choice.account
         if choice.account is None and _affined_account_for_task(queue_dir, task.id):
-            serves, rank = account_filters(task, settings)
+            routing_state = _routing_state(queue_dir, task.id)
+            serves, rank = account_filters(
+                task,
+                settings,
+                refused=routing_state.provider_refusals if routing_state is not None else (),
+            )
             free = account_dispatch_mod.choose_account(
                 task=task,
                 accounts=accounts_by_name,
@@ -2354,15 +2364,6 @@ def _monitored_task_ids(queue_dir: Path, in_flight: Sequence[InFlightRecord]) ->
         if not parked:
             ids.add(record.task_id)
     return ids
-
-
-def _account_pool(settings: Settings, account: str | None) -> str | None:
-    """The quota pool of the configured account named ``account``; ``None`` for no
-    account, one no longer configured, and one of a backend with one quota."""
-    for declared in settings.accounts:
-        if declared.name == account:
-            return declared.pool
-    return None
 
 
 def _backstop_hold_reason(task: Task, settings: Settings, refusal: Refusal) -> str:
@@ -2542,9 +2543,10 @@ def _dispatch_one(
         task,
         backend,
         settings,
-        pool=_account_pool(settings, account),
+        pool=settings.pool_of(account),
         config_dir=claude_config_dir,
         session=session if session is not None and session.account == account else None,
+        refused=state.provider_refusals,
     )
     if isinstance(served, Refusal):
         reason = _backstop_hold_reason(task, settings, served)

@@ -65,6 +65,7 @@ from claude_task_runner.runner.dispatcher import (
     park_live_worker,
 )
 
+from ._agy_refusal import BLOCKED_LINES, AgyLinesBackend, settings_on_pool
 from ._git_world import git, isolate_git
 from ._sidecar_files import make_request, write_request
 from ._worker_probe_stubs import fake_proc
@@ -1799,4 +1800,39 @@ def test_finalize_exited_dates_a_log_mtime_no_datetime_can_hold_now(
     assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == [
         f"{log} has an mtime no datetime can hold (timestamp 253402300800.0 is out of range: "
         "outside the years 1 to 9999); dating the run that wrote it at now"
+    ]
+
+
+def test_finalize_exited_records_a_provider_refusal_on_the_accounts_pool(
+    queue_dir: Path, tmp_path: Path
+) -> None:
+    """ADR-0045, update of 2026-12-18: a worker the provider refused, finished in the
+    restart gap, is recorded against its account's quota pool, as a watched one is."""
+    task = Task(id="026-exited-refused", title="t", prompt="p", working_dir=None)
+    log = _attempt_log(queue_dir, task.id)
+    _write_log(log, BLOCKED_LINES)
+    state = _seed_running(queue_dir, task, log_path=log, started_at=_STARTED)
+    state = state.model_copy(update={"backend": "agy", "model": "claude-opus-5-5"})
+    write_state_atomic(state, state_path_for(queue_dir, task.id))
+
+    outcome = finalize_exited_worker(
+        linux_user=None,
+        backend=AgyLinesBackend(),
+        task=task,
+        state=state,
+        queue_dir=queue_dir,
+        settings_dispatch=_SETTINGS.dispatch,
+        settings_hooks=_SETTINGS.hooks,
+        clock=FakeClock(_RESTART),
+        account="ag.3p",
+        claude_config_dir="",
+        backend_settings=settings_on_pool(tmp_path, "ag.3p"),
+    )
+
+    assert outcome is not None
+    assert outcome.run_record.stop_reason == "provider_refused"
+    on_disk = load_state(state_path_for(queue_dir, task.id))
+    assert on_disk.status == "pending"
+    assert [(r.backend, r.pool, r.model) for r in on_disk.provider_refusals] == [
+        ("agy", "3p", "claude-opus-5-5")
     ]
