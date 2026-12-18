@@ -1497,3 +1497,30 @@ def test_a_stop_while_the_attempt_is_on_offer_withdraws_it_at_once(
     assert table.phase("t1") is None
     assert load_state(state_path_for(queue_dir, "t1")) == before
     assert gate.close(0.0) == []
+
+
+def test_a_raise_while_on_offer_withdraws_the_offer_and_puts_the_state_back(
+    queue_dir: Path, workdir: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Something raises while the attempt waits for an agent: the offer still
+    standing is withdrawn, so no agent takes it for a task that is not running."""
+    from claude_task_runner.runner.spawn_gate import SpawnGate
+
+    table = _table(queue_dir, offer_timeout_s=60.0)
+    table.hello(AGENT, HelloRequest(agent=AGENT, accounts=[ACCOUNT], slots=1))
+    before = TaskState(task_id="t1", status="failed", attempts=2, stop_reason="orphaned")
+    write_state_atomic(before, state_path_for(queue_dir, "t1"))
+
+    def interrupted(_task_id: str, stopping: object = None) -> bool:
+        raise RuntimeError("interrupted")
+
+    monkeypatch.setattr(table, "wait_taken", interrupted)
+    gate = SpawnGate()
+
+    with pytest.raises(RuntimeError, match=r"^interrupted$"):
+        _dispatch(table, queue_dir, workdir, config_dir, state=before, spawn_gate=gate)
+
+    assert table.phase("t1") is None
+    assert table.take(AGENT, 0) is None
+    assert load_state(state_path_for(queue_dir, "t1")) == before
+    assert gate.close(0.0) == []

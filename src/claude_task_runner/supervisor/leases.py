@@ -541,6 +541,18 @@ class LeaseTable:
             lease = self._leases.get(task_id)
             return None if lease is None else lease.phase
 
+    def withdraw_offer(self, task_id: str) -> bool:
+        """Withdraw ``task_id``'s offer if no agent has taken it yet, and say whether
+        it did. ``False`` when there is no offer (none was made, or it is gone) or an
+        agent took it first."""
+        with self._cond:
+            lease = self._leases.get(task_id)
+            if lease is None or lease.phase is not Phase.OFFERED:
+                return False
+            del self._leases[task_id]
+            self._cond.notify_all()
+            return True
+
     def forget(self, task_id: str) -> None:
         """Drop an ended lease (done or released) and its file. A lease in its grace or
         held for an unstoppable worker stays."""

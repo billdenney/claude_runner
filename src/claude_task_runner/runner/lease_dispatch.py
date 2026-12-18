@@ -73,7 +73,7 @@ from claude_task_runner.runner.dispatcher import (
     _write_start_state,
 )
 from claude_task_runner.runner.session import SpawnPlan
-from claude_task_runner.runner.spawn_gate import SpawnGate
+from claude_task_runner.runner.spawn_gate import SpawnGate, StopRequested
 from claude_task_runner.runner.stream import StreamSummary
 from claude_task_runner.supervisor.leases import (
     EventKind,
@@ -308,6 +308,7 @@ def dispatch_by_lease(
     _enter_spawn_gate(spawn_gate, task.id)
     written: _RunningWrites | None = None
     alive_monitor: _DispatcherAliveMonitor | None = None
+    offered = False
     taken = False
     try:
         _write_start_state(state, running, state_path)
@@ -330,6 +331,7 @@ def dispatch_by_lease(
             session_id=state.session_id,
             start_sha=prepared.pre_sha,
         )
+        offered = True  # from here an offer may stand, until it is settled
         try:
             table.offer(offer)
         except (LeaseBusy, LeaseError) as exc:
@@ -348,7 +350,7 @@ def dispatch_by_lease(
                 raise StartRefused(
                     f"the supervisor is stopping; task {task.id}'s offer was withdrawn "
                     "before an agent took it; its state is put back as it was"
-                )
+                ) from StopRequested(f"the supervisor is stopping; task {task.id} not started")
             taken = True
             return _defer_unstartable(
                 prepared.unstartable,
@@ -360,6 +362,11 @@ def dispatch_by_lease(
         if not taken:
             if alive_monitor is not None:
                 alive_monitor.stop()
+            # An offer still standing is withdrawn, so no agent takes it for a task
+            # that is not running; one an agent took meanwhile runs, and its running
+            # state stays for the reapers.
+            if offered and not table.withdraw_offer(task.id) and table.phase(task.id):
+                raise
             if written is not None:
                 _put_back(state, written.close(), state_path)
         raise
