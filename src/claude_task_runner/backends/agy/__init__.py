@@ -68,6 +68,7 @@ from claude_task_runner.backends.base import (
 from claude_task_runner.capabilities import Capability
 from claude_task_runner.clock import RealClock
 from claude_task_runner.config.linux_user import needs_sudo
+from claude_task_runner.config.loader import PER_ACCOUNT_TOML_NAME
 from claude_task_runner.config.paths import (
     ConfigDirError,
     TaskPathError,
@@ -356,18 +357,32 @@ class AgyBackend:
         return parse_agy_lines(lines, summary=summary)
 
     def policy_dir(self, account: AccountSettings, settings: Settings) -> str:
-        """``<state_dir>/<account name>``: the operator's, not the worker's home.
+        """Where this account's ``runner-account.toml`` lives: the operator's, not the
+        worker's home.
 
         An ``agy`` account's ``config_dir`` is its worker's home, which the supervisor may
         not be able to enter and which the worker could write, so the policy that throttles
-        it is not kept there. The pool accounts of one ``[[accounts]]`` block share the
-        block's name and so one file. ``""`` (the defaults) when the directory is not
-        there: nothing has to be created for an account that wants the defaults.
+        it is not kept there. Resolution order under ``<state_dir>``:
+
+        1. ``<state_dir>/<account name>`` (for example ``.../agy.gemini``) when that
+           directory exists and holds ``runner-account.toml``. Testing for the file, not
+           just the directory, matters because each pool account's directory already exists
+           to hold its hook roots, so returning one without ``runner-account.toml`` would
+           silently drop a policy written in the block directory.
+        2. ``<state_dir>/<block name>`` (the account name with its ``.<pool>`` suffix
+           removed) when that directory exists, shared across the block's pool accounts.
+        3. ``""`` (the defaults) otherwise, or when ``state_dir`` is unusable: nothing has
+           to be created for an account that wants the defaults.
         """
         block = account.name.removesuffix(f".{account.pool}") if account.pool else account.name
         try:
-            directory = state_root(self._cfg(settings)) / block
-            return str(directory) if directory.is_dir() else ""
+            root = state_root(self._cfg(settings))
+            if account.pool and block != account.name:
+                own = root / account.name
+                if path_stat.is_dir(own) and path_stat.is_file(own / PER_ACCOUNT_TOML_NAME):
+                    return str(own)
+            directory = root / block
+            return str(directory) if path_stat.is_dir(directory) else ""
         except (RootError, OSError):
             return ""  # an unusable state_dir is reported by the doctor and by the root build
 
