@@ -5,6 +5,7 @@ ADR-0045 section 8.
 
 from __future__ import annotations
 
+import os
 import shutil
 import stat
 import subprocess
@@ -640,7 +641,8 @@ def test_no_agy_account_has_nothing_to_check(tmp_path: Path) -> None:
 class TestThePolicyFileIsTheOperators:
     """An agy worker's home may be one the supervisor cannot enter, and the worker could
     write the policy that throttles it: ``runner-account.toml`` is read from below the
-    operator-owned state directory, one file for the pool accounts of a block."""
+    operator-owned state directory, preferring each pool account's own file and falling
+    back to the block directory."""
 
     def test_the_pool_accounts_of_a_block_read_the_blocks_directory(self, tmp_path: Path) -> None:
         from claude_task_runner.config.loader import account_policy_dir, resolve_accounts
@@ -655,6 +657,189 @@ class TestThePolicyFileIsTheOperators:
         got = resolve_accounts(settings)
         assert got.broken == ()
         assert [a.policy.concurrency.max_concurrency for a in got.accounts] == [3, 3]
+
+    def test_pool_account_with_own_policy_file_overrides_block_directory(
+        self, tmp_path: Path
+    ) -> None:
+        from claude_task_runner.config.loader import account_policy_dir, resolve_accounts
+        from claude_task_runner.doctor.checks import check_account_policies
+
+        settings = _settings(tmp_path)
+        block_dir = tmp_path / "state" / "ag"
+        block_dir.mkdir(parents=True)
+        (block_dir / "runner-account.toml").write_text(
+            "[concurrency]\nmax_concurrency = 3\n", encoding="utf-8"
+        )
+        gemini_dir = tmp_path / "state" / "ag.gemini"
+        gemini_dir.mkdir(parents=True)
+        (gemini_dir / "runner-account.toml").write_text(
+            "[concurrency]\nmax_concurrency = 2\n", encoding="utf-8"
+        )
+
+        by_name = {a.name: a for a in settings.accounts}
+        assert AgyBackend().policy_dir(by_name["ag.gemini"], settings) == str(gemini_dir)
+        assert AgyBackend().policy_dir(by_name["ag.3p"], settings) == str(block_dir)
+        assert account_policy_dir(settings, "ag.gemini") == str(gemini_dir)
+        assert account_policy_dir(settings, "ag.3p") == str(block_dir)
+
+        got = resolve_accounts(settings)
+        assert got.broken == ()
+        assert [(a.name, a.policy.concurrency.max_concurrency) for a in got.accounts] == [
+            ("ag.3p", 3),
+            ("ag.gemini", 2),
+        ]
+
+        doctor = check_account_policies(settings)
+        assert doctor.status is CheckStatus.PASS
+        assert doctor.detail == (
+            "ag.3p: max_concurrency=3, day=inherit/inherit, "
+            "night=inherit/inherit@[inherit-inherit], week early=inherit/eow=inherit@inherit "
+            f"({block_dir / 'runner-account.toml'}) | "
+            "ag.gemini: max_concurrency=2, day=inherit/inherit, "
+            "night=inherit/inherit@[inherit-inherit], week early=inherit/eow=inherit@inherit "
+            f"({gemini_dir / 'runner-account.toml'})"
+        )
+
+    def test_pool_account_with_own_policy_file_without_block_directory(
+        self, tmp_path: Path
+    ) -> None:
+        from claude_task_runner.config.loader import resolve_accounts
+
+        settings = _settings(tmp_path)
+        gemini_dir = tmp_path / "state" / "ag.gemini"
+        gemini_dir.mkdir(parents=True)
+        (gemini_dir / "runner-account.toml").write_text(
+            "[concurrency]\nmax_concurrency = 2\n", encoding="utf-8"
+        )
+
+        by_name = {a.name: a for a in settings.accounts}
+        assert AgyBackend().policy_dir(by_name["ag.gemini"], settings) == str(gemini_dir)
+        assert AgyBackend().policy_dir(by_name["ag.3p"], settings) == ""
+
+        got = resolve_accounts(settings)
+        assert got.broken == ()
+        assert [(a.name, a.policy.concurrency.max_concurrency) for a in got.accounts] == [
+            ("ag.3p", 1),
+            ("ag.gemini", 2),
+        ]
+
+    def test_pool_account_with_own_directory_but_no_file_falls_back_to_block(
+        self, tmp_path: Path
+    ) -> None:
+        from claude_task_runner.config.loader import resolve_accounts
+
+        settings = _settings(tmp_path)
+        gemini_dir = tmp_path / "state" / "ag.gemini"
+        (gemini_dir / "root-0123456789abcdef").mkdir(parents=True)
+        by_name = {a.name: a for a in settings.accounts}
+
+        # Own directory exists without runner-account.toml and no block directory -> defaults.
+        assert AgyBackend().policy_dir(by_name["ag.gemini"], settings) == ""
+
+        # Once the block directory holds a policy, the pool account falls back to it.
+        block_dir = tmp_path / "state" / "ag"
+        block_dir.mkdir(parents=True)
+        (block_dir / "runner-account.toml").write_text(
+            "[concurrency]\nmax_concurrency = 4\n", encoding="utf-8"
+        )
+        assert AgyBackend().policy_dir(by_name["ag.gemini"], settings) == str(block_dir)
+        got = resolve_accounts(settings)
+        assert got.broken == ()
+        assert [(a.name, a.policy.concurrency.max_concurrency) for a in got.accounts] == [
+            ("ag.3p", 4),
+            ("ag.gemini", 4),
+        ]
+
+    def test_pool_account_with_no_own_directory(self, tmp_path: Path) -> None:
+        settings = _settings(tmp_path)
+        by_name = {a.name: a for a in settings.accounts}
+        state = tmp_path / "state"
+        state.mkdir()
+
+        assert not (state / "ag.3p").exists()
+        assert AgyBackend().policy_dir(by_name["ag.3p"], settings) == ""
+
+        block_dir = state / "ag"
+        block_dir.mkdir()
+        assert AgyBackend().policy_dir(by_name["ag.3p"], settings) == str(block_dir)
+
+    def test_account_with_no_pool_is_unaffected(self, tmp_path: Path) -> None:
+        from claude_task_runner.config.schema import AccountSettings
+
+        settings = _settings(tmp_path)
+        unpooled = AccountSettings(
+            name="ag",
+            backend="agy",
+            config_dir=str(tmp_path / "agyhome"),
+            linux_user="agyuser",
+            pool=None,
+        )
+        block_dir = tmp_path / "state" / "ag"
+
+        assert AgyBackend().policy_dir(unpooled, settings) == ""
+        block_dir.mkdir(parents=True)
+        assert AgyBackend().policy_dir(unpooled, settings) == str(block_dir)
+        (block_dir / "runner-account.toml").write_text(
+            "[concurrency]\nmax_concurrency = 5\n", encoding="utf-8"
+        )
+        assert AgyBackend().policy_dir(unpooled, settings) == str(block_dir)
+
+    def test_missing_state_directory_returns_empty(self, tmp_path: Path) -> None:
+        settings = _settings(tmp_path)
+        assert not (tmp_path / "state").exists()
+        assert [AgyBackend().policy_dir(a, settings) for a in settings.accounts] == ["", ""]
+
+    def test_unusable_state_directory_returns_empty(self, tmp_path: Path) -> None:
+        # Unexpandable ~user path (RootError).
+        data = load_defaults()
+        data["accounts"] = [
+            {
+                "name": "ag",
+                "backend": "agy",
+                "config_dir": str(tmp_path / "agyhome"),
+                "linux_user": "agyuser",
+            }
+        ]
+        data["backends"] = {
+            "agy": {
+                "enabled": True,
+                "state_dir": "~no-such-user-zz9/state",
+            }
+        }
+        bad_user_settings = Settings.model_validate(data)
+        assert [
+            AgyBackend().policy_dir(a, bad_user_settings) for a in bad_user_settings.accounts
+        ] == ["", ""]
+
+        # state_dir is a regular file, not a directory.
+        file_state = tmp_path / "state"
+        file_state.write_text("not a directory", encoding="utf-8")
+        file_settings = _settings(tmp_path)
+        assert [AgyBackend().policy_dir(a, file_settings) for a in file_settings.accounts] == [
+            "",
+            "",
+        ]
+
+        # state_dir is a directory the supervisor cannot search (PermissionError).
+        if os.geteuid() != 0:
+            locked = tmp_path / "locked_state"
+            (locked / "ag").mkdir(parents=True)
+            (locked / "ag" / "runner-account.toml").write_text(
+                "[concurrency]\nmax_concurrency = 3\n", encoding="utf-8"
+            )
+            (locked / "ag.gemini").mkdir(parents=True)
+            (locked / "ag.gemini" / "runner-account.toml").write_text(
+                "[concurrency]\nmax_concurrency = 2\n", encoding="utf-8"
+            )
+            data["backends"]["agy"]["state_dir"] = str(locked)
+            locked_settings = Settings.model_validate(data)
+            locked.chmod(0o000)
+            try:
+                assert [
+                    AgyBackend().policy_dir(a, locked_settings) for a in locked_settings.accounts
+                ] == ["", ""]
+            finally:
+                locked.chmod(0o755)
 
     def test_the_workers_home_is_not_read(self, tmp_path: Path) -> None:
         from claude_task_runner.config.loader import resolve_accounts

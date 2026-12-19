@@ -804,11 +804,19 @@ supervisor):
    ```
 
    **The account's throttle policy** (`runner-account.toml`: its `max_concurrency` and
-   `[dispatch_pct.*]` overrides) is read from `<state_dir>/work-agy/runner-account.toml`,
-   one file for the block's two pool accounts, in the directory you own, not from the
-   user's home: that home may be one the supervisor cannot enter, and the worker should not
-   be able to write the policy that throttles it. Without the directory or the file the
-   defaults apply (`max_concurrency` 1).
+   `[dispatch_pct.*]` overrides) is read from below `<state_dir>`, in the directory you
+   own, not from the user's home: that home may be one the supervisor cannot enter, and the
+   worker should not be able to write the policy that throttles it. Each pool account looks
+   first for its own file (`<state_dir>/work-agy.gemini/runner-account.toml`,
+   `<state_dir>/work-agy.3p/runner-account.toml`), and falls back to the block's shared
+   file (`<state_dir>/work-agy/runner-account.toml`) when its own directory has no
+   `runner-account.toml`; without either file, the defaults apply (`max_concurrency` 1).
+   For example, to give the Gemini pool its own concurrency cap while leaving `work-agy.3p`
+   on the shared block file or defaults:
+
+   ```sh
+   printf '[concurrency]\nmax_concurrency = 2\n' > /var/lib/claude_task_runner/agy/work-agy.gemini/runner-account.toml
+   ```
 
 8. **Change the queue's pre-dispatch hook** to make a clone, not a worktree, for an `agy`
    task. The runner gives the hook the environment `TASK_ID`, `TASK_WORKING_DIR` (where

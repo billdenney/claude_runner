@@ -296,12 +296,19 @@ and it costs the operator nothing, since the block is still one block.
   `ERROR_DRIFT`); a binary that will not start or a slow run are the existing
   spawn and timeout errors.
 - **Concurrency, pause, affinity.** Each pool account has its own `max_concurrency`
-  (both share the file `<state_dir>/<block name>/runner-account.toml`, the operator's, not the worker's home) and its own pause marker;
+  (read from below `<state_dir>`, the operator's directory, not the worker's home) and
+  its own pause marker;
   `account pause` names a pool account. A session is affined to the pool account that
   made it. Resuming on the other pool of the same login would work (verified: a
   conversation resumes with another model), but the affinity gate does not know that, so
   a task whose session was made on one pool waits for that pool or is released by the
   affinity TTL. A pin names a pool account: `account: work-agy.3p`.
+
+  > **Amended (2026-12-19):** the pool accounts of one block no longer share one policy
+  > file. Each looks first for `<state_dir>/<account name>/runner-account.toml` and falls
+  > back to the block's `<state_dir>/<block name>/runner-account.toml` when its own
+  > directory holds none, so one pool can carry its own `max_concurrency` and
+  > `[dispatch_pct.*]` while the other keeps the block's.
 - **Cost.** A pool that is throttled because of other users' demand (the five-hour limit
   "depends on global demand") is throttled with no work of ours behind it; that is the
   existing throttle behaviour.
