@@ -73,7 +73,7 @@ def _thread_settings() -> Any:
         pool_of=lambda _account: None,
         hooks=SimpleNamespace(),
         failure_classifier=None,
-        dispatch=SimpleNamespace(),
+        dispatch=SimpleNamespace(worker_preamble=False, worker_preamble_text=None),
         accounts=[
             AccountSettings(name="personal", config_dir=""),
             AccountSettings(name="default", config_dir=""),
@@ -226,7 +226,9 @@ class TestBothEntryPointsGiveDispatchTheSameDispatchSettings:
         task = Task(id="t", title="t", prompt="p")
         write_state_atomic(TaskState(task_id="t", status="failed"), state_path_for(queue_dir, "t"))
         settings = _thread_settings()
-        settings.dispatch = SimpleNamespace(marker="the queue's [dispatch]")
+        settings.dispatch = SimpleNamespace(
+            marker="the queue's [dispatch]", worker_preamble=False, worker_preamble_text=None
+        )
         seen: list[Any] = []
 
         def fake_dispatch(**kwargs: Any) -> Any:

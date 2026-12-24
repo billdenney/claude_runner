@@ -63,7 +63,9 @@ def _settings() -> Any:
         effort_levels=load_defaults()["effort_levels"],
         hooks=SimpleNamespace(),
         failure_classifier=None,
-        dispatch=SimpleNamespace(auto_detect_paths_in_prompt=False),
+        dispatch=SimpleNamespace(
+            auto_detect_paths_in_prompt=False, worker_preamble=False, worker_preamble_text=None
+        ),
         backends={},
         claude=SimpleNamespace(config_dir=""),
         accounts=[AccountSettings(name="personal", config_dir="")],

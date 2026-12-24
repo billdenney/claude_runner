@@ -1133,6 +1133,30 @@ class DispatchSettings(_StrictModel):
     task's prompt text and add the ones that resolve to existing
     directories to the per-dispatch ``--add-dir`` list. Off by default."""
 
+    worker_preamble: bool = False
+    """Prepend the runner's standard operational block to every FRESH
+    dispatched prompt.
+
+    A worker's prompt is otherwise exactly ``task.prompt``, so what a
+    worker knows about the runner's own environment -- that its worktree
+    already exists, how to handle a previous attempt's leftovers, not to
+    background-and-poll -- has to be restated by whatever generated the
+    task. That put the same paragraph in thousands of generated prompts
+    and in a domain skill, each copy frozen at its author's wording.
+
+    Off by default: turning it on changes the text of every dispatched
+    prompt in the queue, which is a decision for the operator of that
+    queue rather than a silent upgrade. See
+    ``runner.preamble.WORKER_PREAMBLE`` for the text.
+
+    RESUME dispatches are unaffected -- the session already carries it."""
+
+    worker_preamble_text: str | None = None
+    """Override for ``worker_preamble``'s text. ``None`` uses the
+    built-in block. Set this only to say something the built-in cannot;
+    a queue-specific instruction belongs in that queue's task prompts, so
+    that every queue keeps getting the built-in block as it improves."""
+
     dispatch_block_file: str | None = None
     """Opt-in dispatch block-list, relative to the queue dir (ADR-0029).
 

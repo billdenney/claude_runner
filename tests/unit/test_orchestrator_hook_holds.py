@@ -313,7 +313,7 @@ def _settings() -> Any:
         pool_of=lambda _account: None,
         hooks=SimpleNamespace(),
         failure_classifier=None,
-        dispatch=SimpleNamespace(),
+        dispatch=SimpleNamespace(worker_preamble=False, worker_preamble_text=None),
         accounts=[AccountSettings(name="default", config_dir="")],
         backends={},
     )

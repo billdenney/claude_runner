@@ -77,6 +77,7 @@ from claude_task_runner.runner import dispatcher as dispatcher_mod
 from claude_task_runner.runner import readiness
 from claude_task_runner.runner.account_dispatch import account_in_flight_count, dispatch_headroom
 from claude_task_runner.runner.in_flight import DispatchSlot, to_in_flight_records
+from claude_task_runner.runner.preamble import worker_preamble
 from claude_task_runner.runner.session import SessionLookupError, plan_next_spawn
 from claude_task_runner.runner.spawn_gate import SpawnGate, StopRequested
 from claude_task_runner.supervisor.states import InFlightRecord
@@ -956,6 +957,7 @@ def dispatch_synchronously(
             session_exists=lambda session_id: backend.session_exists(
                 session_id, picked.config_dir, picked.linux_user
             ),
+            preamble=worker_preamble(settings.dispatch),
         )
     except SessionLookupError as exc:
         raise ForceDispatchError(f"task {task.id}: {exc}") from exc
