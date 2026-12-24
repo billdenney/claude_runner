@@ -233,6 +233,12 @@ exists to repair. Repair, then regenerate.
    - `buildModelDb()` writes the registry blob (`data/modeldb.rda` plus
      whichever of `inst/modeldb.rds` / `inst/modeldb.qs2` the package
      currently ships) and refreshes the pkgdown navbar.
+   - The script exports `NLMIXR2LIB_MODELDB_RECHECK_ALL=1` for this run.
+     nlmixr2lib shares one `buildModelDb()` cache between worktrees, and a
+     cached model keeps the convention verdict it was checked against, so a
+     one-paper extraction re-checks only the models it changed. This run is
+     where every model is re-checked against the merged registers — the same
+     role it already plays for vignettes, which it re-renders in full.
    - `document()` regenerates `man/*.Rd`.
 
    **Do not hardcode the artifact list when staging.** The script stages
