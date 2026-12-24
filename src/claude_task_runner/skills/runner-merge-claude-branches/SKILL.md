@@ -659,6 +659,16 @@ exists to repair. Repair, then regenerate.
    it reported those two blocks and nothing else; the hand-repaired branch
    passes it.
 
+   `--accept-reverts` accepts what it reports and lets the run go on, writing
+   the blocks into the hand-union report so the PR still carries them. It is
+   for a rewording the check cannot recognise as deliberate: `excused()`
+   forgives a removal only when a merge-set member's own fork-to-merged diff
+   removed that same atom, so it misses both an edit committed straight onto
+   the consolidation and one from a branch cut from a base whose wording
+   differs. Before giving it, diff the base's wording against the result's
+   word by word and confirm the result is a superset -- the flag is not a way
+   past a real `-X theirs` clobber.
+
    Regression tests: `tests/unit/test_verify_no_base_reverts.py`.
 
 8. **`devtools::check` pre-push gate**:
