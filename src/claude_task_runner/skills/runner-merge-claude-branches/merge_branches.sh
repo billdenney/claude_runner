@@ -1244,6 +1244,12 @@ run_regen() {  # step 7: regenerate the registry artifacts and commit them
   run_precheck
   echo
   echo "==> Regenerating registry artifacts (Rscript)"
+  # nlmixr2lib shares one buildModelDb cache between worktrees, and a cached
+  # model keeps the convention verdict it was checked against: an extraction
+  # re-checks only the models it changed, so a register edit elsewhere leaves
+  # the rest unchecked. This is the run that closes that gap, as it is already
+  # the run that re-renders every vignette.
+  export NLMIXR2LIB_MODELDB_RECHECK_ALL=1
   if ! Rscript -e '
     suppressPackageStartupMessages(library(devtools))
     cat("--- load_all ---\n")
