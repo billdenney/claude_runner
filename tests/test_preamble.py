@@ -1,0 +1,85 @@
+"""The dispatch preamble.
+
+What these pin: enabling the feature is the ONLY thing that may alter a
+dispatched prompt, it alters FRESH only, and the built-in text stays
+queue-agnostic so every queue can use it unchanged.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from claude_task_runner.config.schema import DispatchSettings
+from claude_task_runner.runner.preamble import (
+    WORKER_PREAMBLE,
+    apply_preamble,
+    worker_preamble,
+)
+
+
+def test_disabled_by_default() -> None:
+    """Off by default: an existing queue's prompts do not change on upgrade."""
+    assert worker_preamble(DispatchSettings()) is None
+
+
+def test_enabled_returns_builtin() -> None:
+    assert worker_preamble(DispatchSettings(worker_preamble=True)) == WORKER_PREAMBLE
+
+
+def test_text_override_replaces_builtin() -> None:
+    settings = DispatchSettings(worker_preamble=True, worker_preamble_text="CUSTOM")
+    assert worker_preamble(settings) == "CUSTOM"
+
+
+def test_override_ignored_while_disabled() -> None:
+    """The bool is the switch; text alone must not turn it on."""
+    settings = DispatchSettings(worker_preamble_text="CUSTOM")
+    assert worker_preamble(settings) is None
+
+
+@pytest.mark.parametrize("blank", [None, "", "   ", "\n\n"])
+def test_blank_preamble_leaves_prompt_identical(blank: str | None) -> None:
+    """Byte-identical, not merely equal-after-strip."""
+    assert apply_preamble("do the thing", blank) == "do the thing"
+
+
+def test_apply_prepends_with_blank_line() -> None:
+    assert apply_preamble("TASK", "RULES") == "RULES\n\nTASK"
+
+
+def test_apply_normalises_trailing_whitespace_once() -> None:
+    """The built-in ends in a newline; the join must not stack blank lines."""
+    assert apply_preamble("TASK", "RULES\n\n\n") == "RULES\n\nTASK"
+
+
+def test_prompt_body_is_preserved_verbatim() -> None:
+    prompt = "line1\n\n  indented\ttab\n"
+    assert apply_preamble(prompt, "R").endswith(prompt)
+
+
+def test_builtin_is_queue_agnostic() -> None:
+    """The block must name no repository, path, language or domain, or it
+    stops being correct for the next queue that enables it."""
+    lowered = WORKER_PREAMBLE.lower()
+    for leak in (
+        "nlmixr2",
+        "pharmacometric",
+        "vignette",
+        "/home/",
+        "rscript",
+        "modeldb",
+        "poppk",
+    ):
+        assert leak not in lowered, f"preamble leaked queue-specific token {leak!r}"
+
+
+def test_builtin_covers_the_three_things_a_worker_cannot_infer() -> None:
+    """Regression guard for the content, not its wording: the worktree
+    already exists, a prior attempt may have left work, and a wait loop
+    gets the task killed."""
+    lowered = WORKER_PREAMBLE.lower()
+    assert "git branch --show-current" in lowered
+    assert "git status -s" in lowered
+    assert "git restore . && git clean -fd" in lowered
+    assert "agent-bash-patterns" in lowered
+    assert "never push to the default branch" in lowered

@@ -26,6 +26,7 @@ from enum import StrEnum
 
 from claude_task_runner.config.schema import SessionSettings
 from claude_task_runner.queue.schema import Task, TaskState
+from claude_task_runner.runner.preamble import apply_preamble
 
 
 class ResumeStrategy(StrEnum):
@@ -89,6 +90,7 @@ def plan_next_spawn(
     settings: SessionSettings,
     session_exists: Callable[[str], bool],
     extra_args: list[str] | None = None,
+    preamble: str | None = None,
 ) -> SpawnPlan:
     """Decide whether the next attempt resumes or starts fresh.
 
@@ -103,6 +105,12 @@ def plan_next_spawn(
     There is no fast fall-through: a ``--resume`` that fails counts
     toward the cap like any other, and the next attempt is planned here.
 
+    ``preamble`` is the runner's operational block
+    (:func:`runner.preamble.worker_preamble`), prepended to the prompt on
+    FRESH only. RESUME sends a continuation marker to a session that was
+    started with it, so prepending again would repeat it mid-conversation.
+    ``None`` leaves ``task.prompt`` byte-identical.
+
     ``session_exists`` is the backend's answer, for the account the attempt is
     dispatched through (:meth:`backends.base.Backend.session_exists`): a session
     lives where its own account keeps it, and the planner has no default place
@@ -114,7 +122,7 @@ def plan_next_spawn(
     fresh = SpawnPlan(
         strategy=ResumeStrategy.FRESH,
         session_id=None,
-        prompt=task.prompt,
+        prompt=apply_preamble(task.prompt, preamble),
         extra_args=args,
     )
 

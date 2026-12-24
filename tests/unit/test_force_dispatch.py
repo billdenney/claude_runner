@@ -71,7 +71,12 @@ def _make_settings(*, initial: int = 1, max_c: int = 2) -> Any:
         failure_classifier=None,
         backends={},
         claude=SimpleNamespace(executable="claude", config_dir=""),
-        dispatch=SimpleNamespace(auto_detect_paths_in_prompt=False, force_dispatch_max_refiles=3),
+        dispatch=SimpleNamespace(
+            auto_detect_paths_in_prompt=False,
+            force_dispatch_max_refiles=3,
+            worker_preamble=False,
+            worker_preamble_text=None,
+        ),
         accounts=[AccountSettings(name="default", config_dir="")],
     )
 
@@ -857,7 +862,12 @@ def _make_multi_account_settings(queue_dir: Path, *, max_c: int = 2) -> Any:
         failure_classifier=None,
         backends={},
         claude=SimpleNamespace(executable="claude", config_dir=""),
-        dispatch=SimpleNamespace(auto_detect_paths_in_prompt=False, force_dispatch_max_refiles=3),
+        dispatch=SimpleNamespace(
+            auto_detect_paths_in_prompt=False,
+            force_dispatch_max_refiles=3,
+            worker_preamble=False,
+            worker_preamble_text=None,
+        ),
         accounts=[
             AccountSettings(name="personal", config_dir=str(queue_dir.parent / ".claude_personal")),
             AccountSettings(name="work", config_dir=str(queue_dir.parent / ".claude_work")),
