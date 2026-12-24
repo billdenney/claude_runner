@@ -23,7 +23,8 @@
 #      hand-union report and stops the run before the push, unless
 #      --accept-line-losses (verify_added_lines.py). Then the revert check:
 #      register content the base has that the merge lost and no merged branch
-#      removed stops the run (verify_no_base_reverts.py)
+#      removed stops the run, unless --accept-reverts
+#      (verify_no_base_reverts.py)
 #   7. R-side registry regeneration (buildModelDb + document), after a
 #      pre-check that stops the run early on what buildModelDb would stop
 #      on: a canonical registered twice in any register, or a convention
@@ -114,6 +115,14 @@
 #   --accept-line-losses    Accept the lines a merged branch added that the line
 #                           check reports missing from a register or NEWS.md,
 #                           as --accept-verifier-losses does for the verifier's.
+#   --accept-reverts        Accept the base register content the revert check
+#                           reports the merge lost. For a deliberate rewording
+#                           made on the consolidation, or by a branch cut from a
+#                           base whose wording differs, which the check cannot
+#                           tell from an -X theirs clobber: it excuses a removal
+#                           only when a merge-set member's own fork-to-merged
+#                           diff removed that same atom. The content goes into
+#                           the hand-union report, so the PR still carries it.
 #   --skip-r-regen          Skip step 7 (the pre-check, buildModelDb and
 #                           document). Use when merging into a repo that
 #                           doesn't have these.
@@ -350,6 +359,7 @@ VIGNETTE_LIBS_GIVEN=0
 SKIP_PUSH=0
 ACCEPT_VERIFIER_LOSSES=0
 ACCEPT_LINE_LOSSES=0
+ACCEPT_REVERTS=0
 FINISH=0
 FOLD_IN=0
 DRY_RUN=0
@@ -775,6 +785,7 @@ given_flags() {  # the --finish flags given here, for a command printed to resum
   if (( HAND_UNION_DONE )); then flags+=" --hand-union-done"; fi
   if (( ACCEPT_VERIFIER_LOSSES )); then flags+=" --accept-verifier-losses"; fi
   if (( ACCEPT_LINE_LOSSES )); then flags+=" --accept-line-losses"; fi
+  if (( ACCEPT_REVERTS )); then flags+=" --accept-reverts"; fi
   echo "$flags"
 }
 
@@ -907,6 +918,22 @@ record_line_losses() {  # <line check output>: into the hand-union report
   } >> "$HAND_UNION_REPORT"
 }
 
+record_reverts() {  # <revert check output>: into the hand-union report
+  {
+    echo "# Base register content the merge result lacks"
+    echo
+    echo "The revert check reports each block below as holding content the base has"
+    echo "that the merge result does not. --accept-reverts was given, so the run went"
+    echo "on. Confirm each is a deliberate rewording -- compare the base's wording with"
+    echo "the result's, word by word -- and restore anything that was lost by accident."
+    echo
+    echo '````'
+    cat "$1"
+    echo '````'
+    echo
+  } >> "$HAND_UNION_REPORT"
+}
+
 verify_lines() {  # <run|finish>: every line a merged branch added to a register or NEWS.md is in the result
   local mode=$1 rc=0 out path files=()
   out="$(git rev-parse --path-format=absolute --git-path line-check-output.txt)"
@@ -939,7 +966,7 @@ verify_lines() {  # <run|finish>: every line a merged branch added to a register
 }
 
 revert_check() {  # gate: register content the base has that the merge, or a hand edit, lost
-  local rf targets=() revert_rc=0
+  local rf targets=() revert_rc=0 out
   for rf in "$UNION_FILE" "${REGISTER_FILES[@]:-}"; do
     [[ -n "$rf" ]] || continue
     [[ " ${targets[*]:-} " == *" $rf "* ]] && continue
@@ -953,10 +980,17 @@ revert_check() {  # gate: register content the base has that the merge, or a han
   fi
   echo
   echo "==> Checking the registers for base content the merge reverted"
+  out="$(git rev-parse --path-format=absolute --git-path revert-check-output.txt)"
   "$PYTHON3" "$SCRIPT_DIR/verify_no_base_reverts.py" \
     --repo "$REPO" --branch "$BRANCH_NAME" --base "$BASE" --pattern "$PATTERN" \
-    "${EXTRA_REF_ARGS[@]}" ${RECORD_ARGS[@]+"${RECORD_ARGS[@]}"} "${targets[@]}" || revert_rc=$?
-  if (( revert_rc == 1 )); then
+    "${EXTRA_REF_ARGS[@]}" ${RECORD_ARGS[@]+"${RECORD_ARGS[@]}"} "${targets[@]}" \
+    | tee "$out" || revert_rc=$?
+  if (( revert_rc == 1 && ACCEPT_REVERTS )); then
+    record_reverts "$out"
+    echo "WARNING: the revert check reported base register content missing from the result."
+    echo "         --accept-reverts: the run goes on, and the content is in the hand-union"
+    echo "         report. Confirm each is a deliberate rewording before opening the PR."
+  elif (( revert_rc == 1 )); then
     {
       echo "ERROR: the merge reverted register content $BASE has (listed above). Nothing"
       echo "  was repaired: restore it by hand in $WT_ABS and commit, then run"
@@ -1530,6 +1564,7 @@ while [[ $# -gt 0 ]]; do
     --no-register-files) REGISTER_FILES=(); REGISTERS_GIVEN=1; shift ;;
     --accept-verifier-losses) ACCEPT_VERIFIER_LOSSES=1; shift ;;
     --accept-line-losses) ACCEPT_LINE_LOSSES=1; shift ;;
+    --accept-reverts) ACCEPT_REVERTS=1; shift ;;
     --forbid-path)
       need_value "$@"
       if [[ -z "$2" ]]; then FORBID_PATHS=(); else
