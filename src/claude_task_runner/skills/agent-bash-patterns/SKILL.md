@@ -73,6 +73,25 @@ process group (SIGTERM → SIGKILL → verify) with stop_reason
 the broad fallback), but a killed task is still a failed task.
 **Prevention beats detection: don't write the loop.**
 
+## The other cost — polling a command that really is running
+
+The reaper only fires on a *silent* loop. A poll that keeps your agent
+chatty escapes it and is still expensive, because every poll re-reads the
+whole accumulated context. Reading a growing log across tool calls
+(`cat …log`, `tail -f`, repeated `Read`s) is the usual shape.
+
+A single 3-model vignette render on nlmixr2lib_ingestion did exactly
+this: one backgrounded render polled ~98 times across ~250 turns, for
+71M cache-read tokens and ~$42 on one task — about 25x a normal
+extraction, all of it spent waiting rather than working.
+
+So the rule is not "poll quietly enough to survive the reaper". It is:
+don't wait on a command at all. If something is too slow to run
+synchronously, **make it faster** — shrink the work — rather than
+arranging a more patient wait. A render that needs a smaller cohort, a
+build that needs fewer models, a check that needs a narrower scope: fix
+the command, don't supervise it.
+
 ## Use one of these instead
 
 ### Pattern A — synchronous with timeout (preferred for almost everything)
@@ -118,7 +137,7 @@ call is a fresh bounded wait. Never poll on `pgrep`; poll on the artifact.
 
 ```bash
 timeout 600 Rscript -e 'devtools::load_all("."); nlmixr2lib:::buildModelDb()' \
-  && ls -la data/modeldb.rda inst/modeldb.qs2 \
+  && ls -la data/modeldb.rda inst/modeldb.rds \
   && echo BUILD_DONE_AND_VERIFIED
 ```
 
