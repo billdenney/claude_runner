@@ -389,10 +389,11 @@ Unix permissions, and so the separate user:
 - the `agy` user cannot read the operator's home, so the credentials in it
   (`~/.claude*/.credentials.json`, `oauth-token`, `~/.config/hp-llm`, `~/.ssh`) never
   reach a prompt that is sent to Google;
-- the supervisor's environment does not cross `sudo`: the worker gets `HOME` and
-  nothing else (no `GITLAB_PAT`, `GH_TOKEN`, `ANTHROPIC_*`, `CLAUDE_CODE_OAUTH_TOKEN`,
-  no `hp-llm` key), and the same holds for `agy usage` and `agy models`, which run
-  as that user;
+- the supervisor's environment does not cross `sudo`: the worker gets only `HOME`,
+  `TASK_ID`, and its per-task on-disk `TMPDIR`/`TMP`/`TEMP` under the worker's work root
+  (or home) so R / `rxode2` temp files never fill a small `/tmp` tmpfs (no `GITLAB_PAT`,
+  `GH_TOKEN`, `ANTHROPIC_*`, `CLAUDE_CODE_OAUTH_TOKEN`, no `hp-llm` key), and `agy usage`
+  and `agy models` get only `HOME`;
 - the worker's workspace is **a clone its user owns, not a linked worktree**. A
   `git worktree` has no repository of its own: its objects, refs, `config` and `hooks/`
   are in the operator's `.git`, so write access to it is write access to the

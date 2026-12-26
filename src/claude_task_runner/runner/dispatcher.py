@@ -128,6 +128,12 @@ from claude_task_runner.runner.stream import (
     StreamSummary,
     parse_lines,
 )
+from claude_task_runner.runner.worker_tmpdir import (
+    create_worker_tmpdir,
+    remove_worker_tmpdir,
+    tmpdir_env,
+    worker_tmpdir_path,
+)
 from claude_task_runner.runner.workspace import attempt_workspace
 from claude_task_runner.supervisor import account_pause as account_pause_mod
 
@@ -2400,6 +2406,8 @@ class _Prepared:
     """That workspace, recorded on the running state; ``None`` for the task's own."""
     source_working_dir: Path | None
     """The task's own ``working_dir`` (the hooks' ``TASK_SOURCE_WORKING_DIR``)."""
+    worker_tmpdir: Path | None = None
+    """Per-task on-disk temp directory for a worker run as another Linux user."""
 
 
 def _prepare_attempt(
@@ -2468,12 +2476,26 @@ def _prepare_attempt(
     # The account's checks run before the pre-dispatch hook, so an account
     # that cannot start a worker does not run the hook for every task.
     spawn_env: dict[str, str] | None
+    worker_tmpdir: Path | None = None
     try:
         if for_agent:
-            spawn_env, sudo_prefix, secret_stdin = _agent_env(backend, claude_config_dir, task.id)
+            spawn_env, sudo_prefix, secret_stdin = _agent_env(
+                backend,
+                claude_config_dir,
+                task.id,
+                working_dir=task.working_dir,
+                linux_user=linux_user,
+            )
         else:
             spawn_env, sudo_prefix, secret_stdin = _account_spawn(
-                backend, claude_config_dir, linux_user, task.id
+                backend,
+                claude_config_dir,
+                linux_user,
+                task.id,
+                working_dir=task.working_dir,
+            )
+            worker_tmpdir = _resolve_worker_tmpdir(
+                backend, claude_config_dir, linux_user, task.id, task.working_dir
             )
     except Exception as exc:
         return _defer_unstartable(unstartable, exc)
@@ -2578,6 +2600,7 @@ def _prepare_attempt(
         task=task,
         workspace=workspace,
         source_working_dir=source_working_dir,
+        worker_tmpdir=worker_tmpdir,
     )
 
 
@@ -2610,6 +2633,7 @@ def _finish_attempt(
     pre_sha: str | None,
     alive_monitor: _DispatcherAliveMonitor | None,
     source_working_dir: Path | None,
+    worker_tmpdir: Path | None = None,
 ) -> DispatchOutcome:
     """Record an attempt whose worker has exited: its run, the guard check, the
     output-evidence gates, an open sidecar, the final write and the post-dispatch hook.
@@ -2726,6 +2750,9 @@ def _finish_attempt(
         model=new_state.model,
         source_working_dir=source_working_dir,
     )
+
+    if worker_tmpdir is not None and linux_user:
+        remove_worker_tmpdir(linux_user, worker_tmpdir)
 
     return DispatchOutcome(
         run_record=run_record,
@@ -3005,7 +3032,11 @@ def dispatch(
             spawn_gate.leave(task.id)
         raise
 
+    tmpdir_created = False
     try:
+        if prepared.worker_tmpdir is not None and linux_user:
+            create_worker_tmpdir(linux_user, prepared.worker_tmpdir)
+            tmpdir_created = True
         if use_files:
             stdout_log_path, stderr_log_path = _attempt_log_paths(
                 queue_dir, task.id, new_state.attempts
@@ -3046,11 +3077,15 @@ def dispatch(
         # No worker started: a working_dir that is not there, a log file
         # that cannot be opened (OSError), an argument Popen refuses
         # (ValueError). The deferral replaces the ``running`` write.
+        if tmpdir_created and prepared.worker_tmpdir is not None and linux_user:
+            remove_worker_tmpdir(linux_user, prepared.worker_tmpdir)
         if spawn_gate is not None:
             spawn_gate.leave(task.id)
         return _defer_unstartable(unstartable, exc, on_disk=new_state)
     except BaseException:
         # No worker started, so there is no pid to wait for.
+        if tmpdir_created and prepared.worker_tmpdir is not None and linux_user:
+            remove_worker_tmpdir(linux_user, prepared.worker_tmpdir)
         if spawn_gate is not None:
             spawn_gate.leave(task.id)
         raise
@@ -3336,6 +3371,7 @@ def dispatch(
             pre_sha=pre_sha,
             alive_monitor=alive_monitor,
             source_working_dir=prepared.source_working_dir,
+            worker_tmpdir=prepared.worker_tmpdir,
         )
     finally:
         # Every way out of the dispatch stops the ticks; after a
@@ -4178,6 +4214,12 @@ def _finalize_adopted(
         source_working_dir=source_working_dir,
     )
 
+    adopted_tmpdir = _resolve_worker_tmpdir_best_effort(
+        backend, claude_config_dir, linux_user, task.id, task.working_dir
+    )
+    if adopted_tmpdir is not None and linux_user:
+        remove_worker_tmpdir(linux_user, adopted_tmpdir)
+
     return DispatchOutcome(
         run_record=run_record,
         new_state=final_state,
@@ -4632,28 +4674,93 @@ def _worker_env(
     return additions, worker_env, secrets
 
 
+def _resolve_worker_tmpdir(
+    backend: Backend,
+    config_dir: str,
+    linux_user: str | None,
+    task_id: str,
+    working_dir: Path | None,
+) -> Path | None:
+    """The per-task disk temp directory for a worker run as another Linux user, or ``None``
+    when the worker runs as the supervisor's own user."""
+    if not (linux_user and _resolve_self_user() != linux_user):
+        return None
+    additions = backend.account_env(config_dir)
+    worker_home = additions.get("HOME")
+    if worker_home is None:
+        worker_home = str(user_home(linux_user))
+    return worker_tmpdir_path(
+        task_id,
+        working_dir=working_dir,
+        worker_home=worker_home,
+        linux_user=linux_user,
+    )
+
+
+def _resolve_worker_tmpdir_best_effort(
+    backend: Backend,
+    config_dir: str,
+    linux_user: str | None,
+    task_id: str,
+    working_dir: Path | None,
+) -> Path | None:
+    """Best-effort :func:`_resolve_worker_tmpdir` for post-restart adoption/finalization."""
+    try:
+        return _resolve_worker_tmpdir(backend, config_dir, linux_user, task_id, working_dir)
+    except Exception as exc:
+        logger.debug("could not resolve worker tmpdir for %s: %s", task_id, exc)
+        return None
+
+
 def _agent_env(
-    backend: Backend, config_dir: str, task_id: str
+    backend: Backend,
+    config_dir: str,
+    task_id: str,
+    *,
+    working_dir: Path | None = None,
+    linux_user: str | None = None,
 ) -> tuple[dict[str, str], list[str], None]:
     """The environment of a worker an agent starts (ADR-0048), in :func:`_account_spawn`'s
     shape with no ``sudo`` prefix and no standard input.
 
     The agent runs the worker as the account's user itself, so ``HOME`` is that user's
-    and is left out. The rest travels in the lease (on disk, and on the agent's command
-    line), so an account whose backend hands its worker a secret is refused
-    (:class:`DispatchError`), never sent.
+    and is left out. ``TMPDIR``, ``TMP`` and ``TEMP`` are pinned to a per-task disk
+    directory under the worker's work root (or home) so the worker never fills ``/tmp``.
+    The rest travels in the lease (on disk, and on the agent's command line), so an
+    account whose backend hands its worker a secret is refused (:class:`DispatchError`),
+    never sent.
     """
-    _additions, worker_env, secrets = _worker_env(backend, config_dir, task_id)
+    additions, worker_env, secrets = _worker_env(backend, config_dir, task_id)
     if secrets:
         raise DispatchError(
             f"the {backend.name} backend hands its workers a secret ({', '.join(sorted(secrets))}), "
             "which a lease cannot carry: this account cannot be served by an agent"
         )
-    return {k: v for k, v in worker_env.items() if k != "HOME"}, [], None
+    env = {k: v for k, v in worker_env.items() if k != "HOME"}
+    worker_home: str | None = additions.get("HOME")
+    if worker_home is None and linux_user:
+        try:
+            worker_home = str(user_home(linux_user))
+        except ConfigDirError:
+            worker_home = None
+    if working_dir is not None or worker_home is not None:
+        tmpdir = worker_tmpdir_path(
+            task_id,
+            working_dir=working_dir,
+            worker_home=worker_home,
+            linux_user=linux_user,
+        )
+        env.update(tmpdir_env(tmpdir))
+    return env, [], None
 
 
 def _account_spawn(
-    backend: Backend, config_dir: str, linux_user: str | None, task_id: str
+    backend: Backend,
+    config_dir: str,
+    linux_user: str | None,
+    task_id: str,
+    *,
+    working_dir: Path | None = None,
 ) -> tuple[dict[str, str] | None, list[str], str | None]:
     """The worker's environment (``None``: the one ``sudo`` builds), the ``sudo`` prefix of
     its command line (empty: none), and what goes on its standard input (``None``: nothing),
@@ -4719,7 +4826,16 @@ def _account_spawn(
                 worker_home = str(user_home(linux_user))
             except ConfigDirError as exc:
                 raise DispatchError(str(exc)) from exc
-        env_pairs = {k: v for k, v in worker_env.items() if k != "HOME"}
+        worker_tmpdir = worker_tmpdir_path(
+            task_id,
+            working_dir=working_dir,
+            worker_home=worker_home,
+            linux_user=linux_user,
+        )
+        env_pairs = {
+            **{k: v for k, v in worker_env.items() if k != "HOME"},
+            **tmpdir_env(worker_tmpdir),
+        }
         try:
             command = sudo_command(linux_user, [], home=worker_home, env=env_pairs, secrets=secrets)
         except (SudoUnavailable, ValueError) as exc:

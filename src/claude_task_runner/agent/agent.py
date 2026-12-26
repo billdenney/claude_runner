@@ -104,6 +104,7 @@ from claude_task_runner.agent.worker_files import (
 )
 from claude_task_runner.as_user import AsUserError, Runner, can, run_as_user, run_as_user_ok
 from claude_task_runner.clock import boot_id
+from claude_task_runner.runner.worker_tmpdir import remove_worker_tmpdir
 
 logger = logging.getLogger(__name__)
 
@@ -483,6 +484,8 @@ class Agent:
         timer = deadline_unit(entry.unit, int(timed_from * 1000))
         try:
             self._as_worker(["mkdir", "-p", "-m", "2750", entry.run_dir])
+            if tmpdir := grant.env.get("TMPDIR"):
+                self._as_worker(["mkdir", "-p", "-m", "700", tmpdir])
             self._units.arm_deadline(entry.unit, self._left(entry), timer=timer)
         except (UnitError, AsUserError, OSError) as exc:
             logger.error("task %s: its worker could not be prepared: %s", grant.task_id, exc)
@@ -579,8 +582,14 @@ class Agent:
         except (AgentApiError, AgentLinkError) as exc:
             logger.error("task %s: could not release its lease: %s", entry.task_id, exc)
         if reason != "terminate_failed":
+            self._remove_tmpdir(held)
             self._journal.remove(entry.task_id)
             self._held.pop(entry.task_id, None)
+
+    def _remove_tmpdir(self, held: _Held) -> None:
+        """Remove the worker's per-task disk tmpdir when the grant carried one."""
+        if tmpdir := held.env.get("TMPDIR"):
+            remove_worker_tmpdir(self._config.worker_user, Path(tmpdir), run=self._run_worker)
 
     def _cancel_push(self, task_id: str) -> None:
         """End the push of a lease the agent no longer holds: it has no time left."""
@@ -806,6 +815,7 @@ class Agent:
                 # agent's to report. Its worker has exited; its workspace is left.
                 logger.error("task %s: its result was refused: %s", entry.task_id, exc)
                 self._clear_timers(held)
+                self._remove_tmpdir(held)
                 self._journal.remove(entry.task_id)
                 self._held.pop(entry.task_id, None)
             else:
@@ -847,6 +857,7 @@ class Agent:
         else:
             logger.info("task %s: the worker that could not be stopped is gone", entry.task_id)
         self._clear_timers(held)
+        self._remove_tmpdir(held)
         self._journal.remove(entry.task_id)
         self._held.pop(entry.task_id, None)
 
@@ -966,6 +977,7 @@ class Agent:
             return
         except AgentApiError as exc:
             logger.error("task %s: its push report was refused: %s", entry.task_id, exc)
+        self._remove_tmpdir(held)
         self._journal.remove(entry.task_id)
         self._held.pop(entry.task_id, None)
 

@@ -743,6 +743,22 @@ supervisor):
      the directories above it are readable by the user. Without it, the packages you
      installed for yourself are not found.
 
+   - **Temporary files (`TMPDIR` / `/tmp` tmpfs).** On this host `/tmp` is a small
+     `tmpfs` with a fixed inode ceiling (1,048,576 inodes). A worker that writes R temp
+     files there (for example `rxode2` model builds, which create on the order of 13,000
+     files per `Rtmp*` directory at mode `0700` owned by the worker user) quickly
+     exhausts `/tmp`'s inode table and takes the whole machine down with it: every
+     session on the host loses the ability to spawn shell commands (`ENOSPC`) even with
+     tens of gigabytes free, and the operator cannot enumerate or clean mode-`0700`
+     directories owned by another user without `sudo`. For every pool launched as a
+     different Linux user (`agy.gemini`, `agy.3p`, or any other account with a separate
+     `linux_user`), the runner therefore sets `TMPDIR`, `TMP` and `TEMP` to a per-task
+     on-disk directory under the worker's own work root (`<work_root>/.ctr-tmp/<task>`,
+     such as `/srv/agy-work/.ctr-tmp/<task>`, falling back to `<worker_home>/.ctr-tmp/<task>`
+     when the work root is absent, under `/tmp`, or not owned by that user), creates it
+     before launching the worker, and removes it when the worker exits. Keep the work
+     root on a real disk filesystem, never on `/tmp`.
+
    **A queue whose tasks name worktrees of your repository** (`queue add`'s
    `[queue].working_dir_template`, `<repo>/.claude/worktrees/<id>`) sets
    `[backends.agy].workspace_template`, for example `"/srv/agy-work/{task_id}"`. A task
