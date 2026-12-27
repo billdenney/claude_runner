@@ -460,6 +460,12 @@ render_one <- function(rmd) {
         ns <- if (!is.na(pkg)) asNamespace(pkg)
         gated <- !is.null(ns) && exists(".installSolveFailureGate", envir = ns, inherits = FALSE)
         if (gated) get(".installSolveFailureGate", envir = ns)(label)
+        # The render below evaluates the article in globalenv(), so every
+        # function it defines at top level shadows a bare call to a function of
+        # the same name from here on, and fourteen articles define their own
+        # get(). The gate's reader is resolved now, while the environment is
+        # still the worker's own.
+        gateFired <- if (gated) get(".solveFailureGateFired", envir = ns) else NULL
         outfile <- tempfile(fileext = ".html")
         # pkgdown's seed, set immediately before the render; and its
         # environment, which in a fresh worker holds nothing yet. As in
@@ -482,14 +488,21 @@ render_one <- function(rmd) {
         # The article may have caught the gate's error (try(), tryCatch(), a
         # chunk with error = TRUE) and rendered on; it fails all the same,
         # and the message leads with the gate's, which names the subjects.
-        fired <- if (gated) get(".solveFailureGateFired", envir = ns)() else character()
-        if (length(fired)) {
+        # <worker-post-render: the article has run in globalenv() by now, so
+        # every call here names its package; see gateFired above.
+        fired <- if (base::is.null(gateFired)) base::character() else gateFired()
+        if (base::length(fired)) {
           msg <- fired[[1L]]
-          if (!is.null(failed) && !identical(failed, msg)) msg <- paste0(msg, "\n", failed)
-          return(list(ok = FALSE, msg = msg, outfile = NA_character_))
+          if (!base::is.null(failed) && !base::identical(failed, msg)) {
+            msg <- base::paste0(msg, "\n", failed)
+          }
+          return(base::list(ok = FALSE, msg = msg, outfile = NA_character_))
         }
-        if (!is.null(failed)) return(list(ok = FALSE, msg = failed, outfile = NA_character_))
-        list(ok = TRUE, msg = "", outfile = outfile)
+        if (!base::is.null(failed)) {
+          return(base::list(ok = FALSE, msg = failed, outfile = NA_character_))
+        }
+        base::list(ok = TRUE, msg = "", outfile = outfile)
+        # worker-post-render>
       },
       args = list(
         rmd = rmd,

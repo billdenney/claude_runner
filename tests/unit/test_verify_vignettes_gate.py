@@ -12,6 +12,7 @@ reading of the records through the functions the script marks off for it.
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -231,3 +232,36 @@ class TestTheRecordsTheWorkersLeft:
     ) -> None:
         got = _read(tmp_path, [self.OK_A, self.OK_B], ["a.Rmd"])
         assert got["unrecorded"] == []
+
+
+def _worker_post_render_block() -> str:
+    text = SCRIPT.read_text()
+    start = text.index("# <worker-post-render")
+    end = text.index("# worker-post-render>")
+    return text[start:end]
+
+
+def test_gate_reader_is_resolved_before_the_render() -> None:
+    """``.solveFailureGateFired`` is looked up while the worker still owns globalenv().
+
+    The render evaluates the article in ``globalenv()``, so a top-level ``get <- function(...)``
+    in the article -- fourteen of nlmixr2lib's articles define one -- shadows a bare ``get()``
+    called afterwards. Every such article then failed with "unused argument (envir = ns)"
+    instead of its real result.
+    """
+    text = SCRIPT.read_text()
+    assert text.index('get(".solveFailureGateFired"') < text.index("rmarkdown::render(")
+
+
+def test_worker_post_render_calls_name_their_package() -> None:
+    """Nothing after the render resolves a function by bare name.
+
+    A bare call there reaches whatever the article defined. The block is small and fixed, so
+    the cheap guard is to require that every call in it is qualified.
+    """
+    shadowable = ("get", "length", "is.null", "identical", "paste0", "list", "character")
+    block = _worker_post_render_block()
+    body = "\n".join(line for line in block.splitlines() if not line.lstrip().startswith("#"))
+    for name in shadowable:
+        bare = re.findall(rf"(?<![\w.:]){re.escape(name)}\s*\(", body)
+        assert not bare, f"{name}() is called without base:: after the render"
