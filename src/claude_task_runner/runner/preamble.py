@@ -54,6 +54,28 @@ any file, run `git status -s`:
 **Never push to the default branch.** Push your task branch and open a pull
 request.
 
+**Confirm the push from `origin` itself before you report the work done.** Take
+the branch name from git rather than retyping it, and stop if there is none:
+
+```
+BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+test "$BRANCH" != HEAD || { echo "detached HEAD: no branch to verify"; exit 1; }
+git status --porcelain                       # must print NOTHING
+git log "origin/${BRANCH}..HEAD"             # must print NOTHING
+git ls-remote origin "refs/heads/${BRANCH}"  # the tip as origin actually holds it
+git rev-parse HEAD                           # must equal the SHA printed above
+```
+
+Read the tip back with `ls-remote`, not from the local `origin/<branch>` ref:
+that ref is only as fresh as your last fetch, so it agrees with a push that
+never landed. If `ls-remote` prints no line at all, the branch does not exist on
+origin -- that is an unpushed branch, not a clean one.
+
+Set `BRANCH` from git for the same reason the test above exists: an empty or
+mistyped value turns `origin/${BRANCH}..HEAD` into a range git reads
+differently, and a range matching nothing prints nothing, which is exactly what
+this check treats as success.
+
 **Never background a long command and poll for it.** Run it synchronously with
 `timeout`, chain the follow-up with `&&`, or write a marker file you check once.
 A wait loop is not merely slow: any `while`/`until`/`for` loop around a `sleep`
