@@ -265,6 +265,8 @@ def _dispatch_as_bill_work(
         patch("claude_task_runner.runner.dispatcher.shutil.which", side_effect=_which),
         patch("claude_task_runner.runner.dispatcher._resolve_self_user", return_value="bill"),
         patch("claude_task_runner.claude_init.ensure_initialized") as ensure,
+        patch("claude_task_runner.runner.dispatcher.create_worker_tmpdir"),
+        patch("claude_task_runner.runner.dispatcher.remove_worker_tmpdir"),
     ):
         dispatch(
             task=task,
@@ -300,7 +302,8 @@ def test_linux_user_different_wraps_with_sudo(
     argv = _dispatch_as_bill_work(queue_dir, task, task_state, settings_kwargs, str(cfg_dir))
     # Exactly the wrapper, then exactly the executable: an extra pair, or anything that merely
     # contains "claude" in the executable's place, shifts it and fails.
-    assert argv[:9] == [
+    expected_tmp = worker_home / ".ctr-tmp" / "t1"
+    assert argv[:12] == [
         "/usr/bin/sudo",
         "-n",
         "-u",
@@ -309,9 +312,12 @@ def test_linux_user_different_wraps_with_sudo(
         f"HOME={worker_home}",
         "TASK_ID=t1",
         f"CLAUDE_CONFIG_DIR={cfg_dir}",
+        f"TMPDIR={expected_tmp}",
+        f"TMP={expected_tmp}",
+        f"TEMP={expected_tmp}",
         "claude",
     ]
-    assert argv[9] == "--print"
+    assert argv[12] == "--print"
 
 
 def test_the_oauth_token_of_an_account_run_as_another_user_is_not_in_any_command_line(
@@ -333,11 +339,13 @@ def test_the_oauth_token_of_an_account_run_as_another_user_is_not_in_any_command
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in " ".join(argv).replace(
         "IFS= read -r CLAUDE_CODE_OAUTH_TOKEN && export CLAUDE_CODE_OAUTH_TOKEN", ""
     )
-    assert argv[:9] == [
+    expected_tmp = worker_home / ".ctr-tmp" / "t1"
+    assert argv[:12] == [
         "/usr/bin/sudo", "-n", "-u", "bill-work", "env", f"HOME={worker_home}", "TASK_ID=t1",
-        f"CLAUDE_CONFIG_DIR={cfg_dir}", "sh",
+        f"CLAUDE_CONFIG_DIR={cfg_dir}",
+        f"TMPDIR={expected_tmp}", f"TMP={expected_tmp}", f"TEMP={expected_tmp}", "sh",
     ]  # fmt: skip
-    assert argv[9] == "-c" and argv[11] == "sh" and argv[12] == "claude"
+    assert argv[12] == "-c" and argv[14] == "sh" and argv[15] == "claude"
     # The supervisor's environment is not given to the wrapper, and the pipe carries the token.
     assert _FakePopen.captured_env == [None]
     assert _FakePopen.captured_stdin == [subprocess.PIPE]
@@ -370,10 +378,12 @@ def test_linux_user_with_the_default_config_dir_pins_home_and_nothing_else(
     """An empty config_dir exports no CLAUDE_CONFIG_DIR: the worker's claude uses
     $HOME/.claude, which is the pinned home's (what the planner and the readers resolve)."""
     argv = _dispatch_as_bill_work(queue_dir, task, task_state, settings_kwargs, "")
-    assert argv[:7] == [
+    expected_tmp = worker_home / ".ctr-tmp" / "t1"
+    assert argv[:10] == [
         "/usr/bin/sudo", "-n", "-u", "bill-work", "env", f"HOME={worker_home}", "TASK_ID=t1",
+        f"TMPDIR={expected_tmp}", f"TMP={expected_tmp}", f"TEMP={expected_tmp}",
     ]  # fmt: skip
-    assert argv[7] == "claude"
+    assert argv[10] == "claude"
 
 
 def test_a_linux_user_the_host_does_not_have_is_parked(

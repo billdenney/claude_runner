@@ -135,6 +135,7 @@ class TestTheWorkersEnvironment:
         env, prefix, stdin = self._spawn(tmp_path, "agyuser")
         assert env is None
         assert stdin is None
+        expected_tmp = tmp_path / "agyhome" / ".ctr-tmp" / "t1"
         assert prefix == [
             "/usr/bin/sudo",
             "-n",
@@ -143,6 +144,9 @@ class TestTheWorkersEnvironment:
             "env",
             f"HOME={tmp_path / 'agyhome'}",
             "TASK_ID=t1",
+            f"TMPDIR={expected_tmp}",
+            f"TMP={expected_tmp}",
+            f"TEMP={expected_tmp}",
         ]
         everything = " ".join(prefix)
         assert not [v for v in SECRETS.values() if v in everything]

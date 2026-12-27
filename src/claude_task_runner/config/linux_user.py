@@ -43,13 +43,14 @@ class SudoUnavailable(RuntimeError):
     """``sudo`` is not on ``PATH``, so a command cannot be run as another user."""
 
 
-ENV_PAIR_NAMES = frozenset({"HOME", "TASK_ID", "CLAUDE_CONFIG_DIR"})
+ENV_PAIR_NAMES = frozenset({"HOME", "TASK_ID", "CLAUDE_CONFIG_DIR", "TMPDIR", "TMP", "TEMP"})
 """The only names that travel as ``NAME=value`` arguments of the ``env`` wrapper. They are on the
 command line, where ``/proc/<pid>/cmdline`` shows them to every local user for as long as
-``sudo`` runs, so what they hold is a path or an id and never a secret. A name is judged exactly:
-one that merely looks harmless (``MAX_TOKENS``) is refused like one that looks secret, because
-the builder cannot tell from a name what a value is. A backend that needs another one adds it
-here, with the reason."""
+``sudo`` runs, so what they hold is a path or an id and never a secret. ``TMPDIR``, ``TMP`` and
+``TEMP`` carry the worker's per-task on-disk temp directory so workers run as another user never
+exhaust a small ``/tmp`` tmpfs. A name is judged exactly: one that merely looks harmless
+(``MAX_TOKENS``) is refused like one that looks secret, because the builder cannot tell from a
+name what a value is. A backend that needs another one adds it here, with the reason."""
 
 SECRET_NAMES = frozenset({"CLAUDE_CODE_OAUTH_TOKEN", "CTR_PROBE_TOKEN"})
 """The only names a secret is handed over under (``secrets=``). The user's own ``sh`` exports

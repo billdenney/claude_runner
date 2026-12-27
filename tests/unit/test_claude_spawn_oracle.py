@@ -133,14 +133,18 @@ from standard input and runs the command."""
 
 
 def _without_the_pinned_home(result: tuple[str, Any]) -> tuple[str, Any]:
-    """``result`` of ``_account_spawn`` with the ``HOME`` pair that dispatch adds for another
-    user taken out of the sudo prefix (an ``env`` left with nothing after it goes too)."""
+    """``result`` of ``_account_spawn`` with the ``HOME`` and per-task ``TMPDIR``/``TMP``/``TEMP``
+    pairs that dispatch adds for another user taken out of the sudo prefix (an ``env`` left with
+    nothing after it goes too)."""
     kind, value = result
     if kind != "returned":
         return result
     env, prefix, stdin = value
-    if len(prefix) > 5 and prefix[4] == "env" and prefix[5].startswith("HOME="):
-        prefix = [*prefix[:5], *prefix[6:]]
+    if len(prefix) > 5 and prefix[4] == "env":
+        prefix = [
+            *prefix[:5],
+            *(a for a in prefix[5:] if not a.startswith(("HOME=", "TMPDIR=", "TMP=", "TEMP="))),
+        ]
         if prefix[-1] == "env":
             prefix = prefix[:-1]
     return kind, (env, prefix, stdin)
@@ -237,8 +241,10 @@ def test_dispatch_pins_home_for_another_user_before_anything_else_it_exports(
     ]  # fmt: skip
     assert with_dir[7] == f"CLAUDE_CONFIG_DIR={configs['token']}"
     _, default, _ = dispatcher_mod._account_spawn(ClaudeBackend(), "", "bob", "t1")
+    expected_tmp = bob_lives_in / ".ctr-tmp" / "t1"
     assert default == [
         "/usr/bin/sudo", "-n", "-u", "bob", "env", f"HOME={bob_lives_in}", "TASK_ID=t1",
+        f"TMPDIR={expected_tmp}", f"TMP={expected_tmp}", f"TEMP={expected_tmp}",
     ]  # fmt: skip
     # Nothing is pinned for the supervisor's own user, which has its own HOME.
     env, prefix, stdin = dispatcher_mod._account_spawn(ClaudeBackend(), "", "alice", "t1")
@@ -264,6 +270,7 @@ def test_the_supervisors_own_token_does_not_cross_the_sudo_boundary(
     _, old_prefix = old_account_spawn(config, "bob")
     _, new_prefix, new_stdin = dispatcher_mod._account_spawn(ClaudeBackend(), config, "bob", "t1")
     assert "CLAUDE_CODE_OAUTH_TOKEN=the-supervisors-own-token" in old_prefix
+    expected_tmp = bob_lives_in / ".ctr-tmp" / "t1"
     assert new_prefix == [
         "/usr/bin/sudo",
         "-n",
@@ -273,6 +280,9 @@ def test_the_supervisors_own_token_does_not_cross_the_sudo_boundary(
         f"HOME={bob_lives_in}",
         "TASK_ID=t1",
         f"CLAUDE_CONFIG_DIR={config}",
+        f"TMPDIR={expected_tmp}",
+        f"TMP={expected_tmp}",
+        f"TEMP={expected_tmp}",
     ]
     assert new_stdin is None
     # Without sudo the worker inherits the supervisor's environment, and its task id.
@@ -290,6 +300,7 @@ def test_an_account_with_a_token_hands_it_over_on_standard_input_not_in_the_comm
     config = _config_dirs(tmp_path)["token"]
     env, prefix, stdin = dispatcher_mod._account_spawn(ClaudeBackend(), config, "bob", "t1")
     assert env is None
+    expected_tmp = bob_lives_in / ".ctr-tmp" / "t1"
     assert prefix == [
         "/usr/bin/sudo",
         "-n",
@@ -299,6 +310,9 @@ def test_an_account_with_a_token_hands_it_over_on_standard_input_not_in_the_comm
         f"HOME={bob_lives_in}",
         "TASK_ID=t1",
         f"CLAUDE_CONFIG_DIR={config}",
+        f"TMPDIR={expected_tmp}",
+        f"TMP={expected_tmp}",
+        f"TEMP={expected_tmp}",
         *TOKEN_HAND_OFF,
     ]
     assert stdin == "sk-ant-oat01-abc\n"
