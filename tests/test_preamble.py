@@ -78,8 +78,16 @@ def test_builtin_covers_the_three_things_a_worker_cannot_infer() -> None:
     already exists, a prior attempt may have left work, and a wait loop
     gets the task killed."""
     lowered = WORKER_PREAMBLE.lower()
+    text = WORKER_PREAMBLE
     assert "git branch --show-current" in lowered
     assert "git status -s" in lowered
     assert "git restore . && git clean -fd" in lowered
     assert "agent-bash-patterns" in lowered
     assert "never push to the default branch" in lowered
+    # The push gate is only a gate if it reads the remote: a check against the
+    # local origin/<branch> ref passes for a push that never landed. Assert the
+    # command, not the word -- "ls-remote" alone also matches the prose about it.
+    assert 'git ls-remote origin "refs/heads/${BRANCH}"' in text
+    assert "only as fresh as your last fetch" in lowered
+    # An unset BRANCH makes the range vacuous and the gate silently green.
+    assert 'test "$BRANCH" != HEAD' in text
