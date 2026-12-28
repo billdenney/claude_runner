@@ -125,7 +125,7 @@ def dump(entry: Entry) -> str:
 def parse(text: str, where: str) -> Entry:
     try:
         entry = yaml.load(text, Loader=LOADER)
-    except yaml.YAMLError as err:
+    except (yaml.YAMLError, ValueError) as err:
         raise ValueError(f"{where} is not valid YAML: {err}") from err
     if not isinstance(entry, dict):
         raise ValueError(f"{where} is not a YAML mapping")
