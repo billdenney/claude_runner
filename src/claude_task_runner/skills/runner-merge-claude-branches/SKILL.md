@@ -86,6 +86,52 @@ gates again on the branch and every R step that is not up to date, then
 pushes (step 6b). A run that stopped before its repairs completed is re-run
 on a fresh `--branch-name`.
 
+## Registers kept as YAML
+
+When `--base` has `data-raw/registers/` (nlmixr2lib since December 2026),
+each register entry is a file of its own,
+`data-raw/registers/<register>/<name>.yaml`, and the markdown registers in
+`inst/references/` are frozen. The run detects this itself and then:
+
+- **surveys for unconverted branches**: a branch whose own diff edits one of
+  the frozen markdown registers stops the survey (exit 4), since no register
+  the package reads would get its entries. Convert it (merge the base into
+  it, then nlmixr2lib's `data-raw/convert-registers/convert-branch.R`) or
+  `--exclude-ref` it;
+- **resolves a modify/delete conflict on an entry file** rather than failing
+  the branch, because the union below rebuilds the entry;
+- **unions the entries** with `union_register_yaml.py`, in place of steps 6,
+  6b and 6c. `-X theirs` still keeps one side of an entry two branches
+  touched. The helper takes nothing from the merge result: it starts from
+  the base's entry and applies each branch's own change, fork point to merged
+  commit. Names, models and source aliases a branch added are added and
+  those it removed are removed; sentences it added to the prose are
+  appended; a field only one side changed takes that side's value. An entry
+  the base renamed since the branch forked is found under its new path, and
+  a new file whose names another file registers is folded into that file.
+  Where two sides disagree (both reworded one sentence, or set `type` or
+  `units` differently), the entry keeps the base's or the first branch's
+  and the other wording goes to the hand-union report (exit 9, step 6b). Of
+  two descriptions written independently for one new canonical, the longer is
+  kept and the other reported; `notes` keeps both;
+- **checks the entries** with `union_register_yaml.py --check`, on the run
+  and again on `--finish`: every file parses, no name is registered twice in
+  a register, and every model a merged branch filed is still in that
+  register. It does not compare names, so a rename committed after the
+  union (a prefix change applied to the merged result, say) passes. A
+  problem stops the run as the verifier's losses do (exit 9), and
+  `--accept-verifier-losses` accepts it;
+- **compiles the registers** (`buildAllRegisters()` from
+  `data-raw/build-registers.R`) at the start of step 5, before the pre-check,
+  whose convention checks read the compiled `data/*.rda`.
+
+The markdown steps (6, 6b, 6c, 7, 7b, and 6e apart from NEWS.md) then have
+nothing to do and are skipped, unless `--union-file` or `--register-file`
+names a file. The NEWS.md union and every later step are unchanged. The
+helper needs PyYAML in the `python3` on PATH.
+
+Regression tests: `tests/unit/test_union_register_yaml.py`.
+
 ## The merge set
 
 `--pattern` matches more than the branches a run merges: branches left out with

@@ -45,7 +45,7 @@ class TestPackagedSkillsNameNoUsersHome:
         "agent-stop-and-ask": 1,
         "runner-add-task": 1,
         "runner-answer-sidecar": 2,
-        "runner-merge-claude-branches": 15,
+        "runner-merge-claude-branches": 16,
         "runner-status": 3,
         "runner-usage": 1,
     }
