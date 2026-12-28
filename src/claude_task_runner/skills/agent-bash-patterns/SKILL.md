@@ -16,7 +16,8 @@ description: |
   `pytest`, `npm run build`, or any multi-second command split across
   two Bash tool calls. Universally good advice; especially
   load-bearing under claude_task_runner, where a spinning poll loop
-  is a kill-on-sight antipattern.
+  is a kill-on-sight antipattern. Also covers searching for files
+  (`find`, `grep -r`) without saturating the shared disk.
 ---
 
 # /agent-bash-patterns — run long commands without hanging or getting reaped
@@ -143,6 +144,23 @@ timeout 600 Rscript -e 'devtools::load_all("."); nlmixr2lib:::buildModelDb()' \
 
 Composes the command and its post-check in one tool call; the
 post-check runs only if the command exits clean.
+
+## Search files narrowly
+
+Workers share one machine and often one spinning disk. A search over a whole
+tree reads every directory on the way, and a few at once leave the disk too
+busy for any task to make progress.
+
+- Search the folder the task names, never `/`, a home directory or a mount root.
+- Match file names first, with a depth limit, then `grep` only the files found:
+
+  ```bash
+  timeout 60 find <folder> -maxdepth 2 -iname '*smith_2020*'
+  ```
+
+- Inside a git repository use `git ls-files` and `git grep`: they read the index
+  instead of walking the tree.
+- Run one broad search at a time, always under `timeout`.
 
 ## The rule
 
