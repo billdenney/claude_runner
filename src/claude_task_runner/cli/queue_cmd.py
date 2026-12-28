@@ -18,6 +18,9 @@ Subcommands:
 * ``queue restart-fresh``         — abandon a task's current claude session
                                     so the next dispatch starts on any
                                     available account (ADR-0024 escape hatch).
+* ``queue reopen``                — make a finished task dispatchable again,
+                                    keeping its session so it resumes with
+                                    its context instead of starting over.
 * ``queue release``               — release a hold the pre-dispatch hook asked for
                                     (a review hold, or an input hold) (ADR-0042).
 * ``queue forget-refusals ID``    — forget the providers that refused a task, so
@@ -1231,6 +1234,16 @@ def _supervisor_is_alive(queue_dir: Path) -> bool:
 # rewrite. A live worker (``running``, ``possibly_hung``) rewrites the whole
 # file, session fields included, when it finishes. An allow-list, so a new
 # status is refused until it is classified.
+# Terminal statuses `reopen` can bring back. `failed_circuit_breaker` is
+# deliberately absent: reopening it leaves the consecutive-failure count that
+# tripped the breaker, so it would trip again on the next attempt.
+_REOPEN_TERMINAL = frozenset({"completed", "failed"})
+
+# Statuses that are already dispatchable or waiting on something: reopening
+# them changes nothing, so the command reports a noop rather than editing.
+_REOPEN_NOOP = frozenset({"pending", "deferred", "awaiting_sidecar", "weekly_paused"})
+
+
 _RESTART_FRESH_ALLOWED = frozenset(
     {
         "pending",
@@ -1358,6 +1371,161 @@ def restart_fresh(
                 styled(f"cleared session for task {task_id}:", "green"),
                 f" session_id={prior_session!r}, session_account={prior_account!r}. "
                 "Next dispatch starts fresh on any available account.",
+            )
+        )
+
+
+@app.command("reopen")
+def reopen(
+    task_id: str = typer.Argument(..., help="Task id to make dispatchable again."),
+    *,
+    queue_dir: Path = typer.Option(
+        Path.cwd, "--queue", help="Queue directory.", show_default=CWD_DEFAULT_LABEL
+    ),
+    json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+) -> None:
+    """Make a finished task dispatchable again.
+
+    Its session is kept, so the task resumes rather than starting over. The
+    counterpart of ``restart-fresh``. Where that one abandons the session
+    so the task starts over from its prompt, ``reopen`` keeps ``session_id``
+    and ``session_account``, so the next dispatch resumes the task's own
+    session and its context comes back with it. Use it to send work back to the
+    task that did it: a conflict only its author can resolve, a review comment
+    that needs the reasoning behind the change, a branch that needs one more
+    commit.
+
+    ``status`` goes back to ``pending`` and the fields describing the finished
+    attempt are cleared (``stop_reason``, ``error``, ``hold``,
+    ``next_eligible_at``, ``deferred_reason``). ``attempts`` and ``runs`` are
+    kept, so the history of the task is not rewritten.
+
+    Dispatch is the supervisor's as usual: reopening does not jump the queue.
+    Pair it with ``force-dispatch`` to run the task next.
+
+    Exits non-zero when:
+
+    \b
+    * the task has no state YAML, or it cannot be parsed;
+    * its Task YAML is gone from ``todo/`` — there would be nothing to
+      dispatch, which is the state of a task already filed to ``done/``;
+    * its status is ``running`` or ``possibly_hung``: a worker may still be
+      alive and writes its own state when it finishes, which would undo this;
+    * its status is ``failed_circuit_breaker``. Reopening leaves the
+      consecutive-failure count that tripped the breaker, so the next attempt
+      would trip it again. Clear the cause first;
+    * another writer holds the state lock, in which case nothing is changed.
+
+    A task that is already dispatchable or already waiting (``pending``,
+    ``deferred``, ``awaiting_sidecar``, ``weekly_paused``) is left unchanged
+    and reported as ``noop=True``, so scripts can branch.
+
+    The state is read and written under its lock
+    (:func:`queue.store.state_write_lock`).
+    """
+    console = cli_console()
+    qd = require_queue_option(queue_dir, console, json=json)
+
+    def _fail(msg: str) -> None:
+        if json:
+            print(_json.dumps({"ok": False, "error": msg}))
+        else:
+            console.print(literal(msg, style="bold red"))
+        raise typer.Exit(code=2)
+
+    state_path = state_path_for(qd, task_id)
+    if not state_path.exists():
+        _fail(f"no state YAML for task {task_id!r}: {state_path}")
+
+    task_path = task_path_for(qd, task_id)
+    if not task_path.exists():
+        _fail(
+            f"no Task YAML for task {task_id!r}: {task_path}. Reopening its state would "
+            "leave nothing for the supervisor to dispatch. Move the Task YAML back into "
+            "todo/ first (a finished task is usually filed under done/)."
+        )
+
+    with try_state_write_lock(state_path) as lock_exc:
+        if lock_exc is not None:
+            _fail(_lock_refused(task_id, lock_exc))
+        try:
+            state = load_state(state_path)
+        except (QueueIOError, QueueSchemaError) as exc:
+            msg = f"cannot parse state YAML {state_path}: {exc}"
+            if json:
+                print(_json.dumps({"ok": False, "error": msg}))
+            else:
+                console.print(literal(msg, style="bold red"))
+            raise typer.Exit(code=2) from exc
+
+        if state.status == "failed_circuit_breaker":
+            _fail(
+                f"task {task_id!r} is failed_circuit_breaker: reopening keeps the "
+                "consecutive-failure count that tripped the breaker, so the next attempt "
+                "would trip it again. Fix what is failing first; `queue forget-refusals` "
+                "clears recorded provider refusals, and `restart-fresh` abandons the "
+                "session if the session itself is the problem."
+            )
+
+        if state.status not in _REOPEN_TERMINAL and state.status not in _REOPEN_NOOP:
+            _fail(
+                f"task {task_id!r} is {state.status}: its worker may still be running and "
+                "writes its own state when it finishes, which would undo this. Wait for it "
+                "(`supervisor drain` waits for running tasks) or SIGTERM its pid, then "
+                "re-run reopen."
+            )
+
+        if state.status in _REOPEN_NOOP:
+            if json:
+                print(
+                    _json.dumps(
+                        {
+                            "ok": True,
+                            "noop": True,
+                            "task_id": task_id,
+                            "status": state.status,
+                            "reason": "already dispatchable or waiting",
+                        }
+                    )
+                )
+            else:
+                console.print(
+                    literal(
+                        f"task {task_id} is {state.status}; already dispatchable or "
+                        "waiting, nothing to reopen.",
+                        style="dim",
+                    )
+                )
+            return
+
+        prior_status = state.status
+        write_state_atomic(state.reopened(), state_path)
+
+    resumes = state.session_id is not None
+    if json:
+        print(
+            _json.dumps(
+                {
+                    "ok": True,
+                    "noop": False,
+                    "task_id": task_id,
+                    "previous_status": prior_status,
+                    "status": "pending",
+                    "session_id": state.session_id,
+                    "resumes_session": resumes,
+                }
+            )
+        )
+    else:
+        tail = (
+            f"Next dispatch resumes session {state.session_id}."
+            if resumes
+            else "It has no session to resume, so the next dispatch starts from the task prompt."
+        )
+        console.print(
+            literal(
+                styled(f"reopened task {task_id}:", "green"),
+                f" {prior_status} -> pending. {tail}",
             )
         )
 
