@@ -250,8 +250,8 @@ exists to repair. Repair, then regenerate.
    end. Before it starts, the script loads the worktree's package with
    `pkgload::load_all()` and runs, in minutes, the two checks that stop it:
 
-   - the package's own `.referenceDuplicateIssues()` over every
-     `inst/references/*.md`, as `buildModelDb()` runs it: a canonical
+   - in a package that keeps markdown registers, its own
+     `.referenceDuplicateIssues()` over every `inst/references/*.md`, as `buildModelDb()` runs it: a canonical
      registered twice under one `- **Type:**` anywhere in a register. It
      reads each register whole, so it finds a canonical filed under two `##`
      sections (`carboplatin` as a suffix twice), which the per-section dedup

@@ -108,7 +108,7 @@ def package(
         "R/fake.R": r_code,
         **{
             f"inst/references/{name}": text
-            for name, text in (registers or {"a.md": "ok\n"}).items()
+            for name, text in ({"a.md": "### ok\n"} if registers is None else registers).items()
         },
     }
     for rel, text in files.items():
@@ -126,7 +126,7 @@ def precheck(rscript: str, wt: Path, models: list[str], tmp_path: Path) -> tuple
 
 class TestPrecheckScript:
     def test_a_canonical_registered_twice_stops_it(self, rscript: str, tmp_path: Path) -> None:
-        wt = package(tmp_path / "pkg", registers={"a.md": "ok\n", "b.md": "DUPLICATE\n"})
+        wt = package(tmp_path / "pkg", registers={"a.md": "### ok\n", "b.md": "### DUPLICATE\n"})
         code, out = precheck(rscript, wt, [], tmp_path)
         assert code == 1, out
         assert out == (
@@ -206,6 +206,21 @@ class TestPrecheckScript:
             2,
             f"ERROR: (precheck) fakepkg has buildModelDb() but no {missing}(), so the pre-check"
             " cannot run the build's checks\n",
+        )
+
+    @pytest.mark.parametrize(
+        "registers", [{}, {"notes.md": "# Follow-up notes\n"}], ids=["none", "no-entries"]
+    )
+    def test_a_package_without_markdown_registers_needs_no_duplicate_check(
+        self, rscript: str, tmp_path: Path, registers: dict[str, str]
+    ) -> None:
+        """Compiling YAML registers refuses a duplicate, so the package dropped the function."""
+        code = FAKE_R.replace(".referenceDuplicateIssues <- function", "renamed_away <- function")
+        wt = package(tmp_path / "pkg", r_code=code, registers=registers)
+        assert precheck(rscript, wt, [], tmp_path) == (
+            0,
+            "    (precheck) no markdown register to check for duplicates\n"
+            "    (precheck) the merge added or changed no model file\n",
         )
 
     @pytest.mark.parametrize(

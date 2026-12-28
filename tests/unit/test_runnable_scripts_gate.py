@@ -32,6 +32,7 @@ RUN_BY: dict[str, str] = {
     f"{MERGE_SKILL}/restore_dropped_sections.py": "test_restore_dropped_sections_gate.py",
     f"{MERGE_SKILL}/union_merge_lines.py": "test_merge_skill_scripts.py",
     f"{MERGE_SKILL}/union_merge_news.py": "test_union_merge_news.py",
+    f"{MERGE_SKILL}/union_register_yaml.py": "test_union_register_yaml.py",
     f"{MERGE_SKILL}/verify_added_lines.py": "test_verify_added_lines.py",
     f"{MERGE_SKILL}/verify_branch_contributions.sh": "test_merge_skill_scripts.py",
     f"{MERGE_SKILL}/verify_no_base_reverts.py": "test_verify_no_base_reverts.py",
