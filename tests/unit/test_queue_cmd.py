@@ -12,6 +12,7 @@ from typer.testing import CliRunner
 from claude_task_runner.cli.queue_cmd import app
 from claude_task_runner.queue.schema import RunRecord, Task, TaskState
 from claude_task_runner.queue.store import (
+    load_state,
     queue_runtime_dir,
     state_path_for,
     task_path_for,
@@ -1109,3 +1110,94 @@ class TestBackfillWorkingDir:
         # File on disk untouched.
         text = task_path_for(queue_dir, "120-dry").read_text()
         assert "working_dir: null" in text
+
+
+class TestReopen:
+    """``queue reopen`` makes a finished task dispatchable WITHOUT abandoning
+    its session, which is what separates it from ``restart-fresh``."""
+
+    def test_completed_task_becomes_pending_and_keeps_its_session(
+        self, runner: CliRunner, queue_dir: Path
+    ) -> None:
+        _seed_task(queue_dir, "001-a")
+        _seed_state(
+            queue_dir,
+            "001-a",
+            status="completed",
+            session_id="11111111-2222-3333-4444-555555555555",
+            session_account="work",
+            attempts=2,
+            stop_reason="end_turn",
+        )
+        result = runner.invoke(app, ["reopen", "001-a", "--queue", str(queue_dir), "--json"])
+        assert result.exit_code == 0
+        payload = json.loads(result.stdout)
+        assert payload["ok"] is True
+        assert payload["noop"] is False
+        assert payload["previous_status"] == "completed"
+        assert payload["status"] == "pending"
+        assert payload["resumes_session"] is True
+
+        state = load_state(state_path_for(queue_dir, "001-a"))
+        assert state.status == "pending"
+        # The session is the reason to reopen rather than restart fresh.
+        assert state.session_id == "11111111-2222-3333-4444-555555555555"
+        assert state.session_account == "work"
+        # History is not rewritten.
+        assert state.attempts == 2
+        # Fields describing the finished attempt are gone, so the YAML does not
+        # claim the task both ended and is pending.
+        assert state.stop_reason is None
+
+    def test_failed_circuit_breaker_is_refused_and_says_why(
+        self, runner: CliRunner, queue_dir: Path
+    ) -> None:
+        _seed_task(queue_dir, "002-b")
+        _seed_state(queue_dir, "002-b", status="failed_circuit_breaker", session_id="s")
+        result = runner.invoke(app, ["reopen", "002-b", "--queue", str(queue_dir), "--json"])
+        assert result.exit_code == 2
+        assert "breaker" in json.loads(result.stdout)["error"]
+        # Unchanged.
+        assert load_state(state_path_for(queue_dir, "002-b")).status == "failed_circuit_breaker"
+
+    def test_running_task_is_refused(self, runner: CliRunner, queue_dir: Path) -> None:
+        _seed_task(queue_dir, "003-c")
+        _seed_state(queue_dir, "003-c", status="running", session_id="s")
+        result = runner.invoke(app, ["reopen", "003-c", "--queue", str(queue_dir), "--json"])
+        assert result.exit_code == 2
+        assert load_state(state_path_for(queue_dir, "003-c")).status == "running"
+
+    @pytest.mark.parametrize("status", ["pending", "deferred", "awaiting_sidecar", "weekly_paused"])
+    def test_already_dispatchable_is_a_noop(
+        self, runner: CliRunner, queue_dir: Path, status: str
+    ) -> None:
+        _seed_task(queue_dir, "004-d")
+        _seed_state(queue_dir, "004-d", status=status)
+        result = runner.invoke(app, ["reopen", "004-d", "--queue", str(queue_dir), "--json"])
+        assert result.exit_code == 0
+        payload = json.loads(result.stdout)
+        assert payload["noop"] is True
+        assert load_state(state_path_for(queue_dir, "004-d")).status == status
+
+    def test_missing_task_yaml_is_refused(self, runner: CliRunner, queue_dir: Path) -> None:
+        # State but no todo/ entry: reopening would leave nothing to dispatch.
+        _seed_state(queue_dir, "005-e", status="completed", session_id="s")
+        result = runner.invoke(app, ["reopen", "005-e", "--queue", str(queue_dir), "--json"])
+        assert result.exit_code == 2
+        assert "todo" in json.loads(result.stdout)["error"]
+        assert load_state(state_path_for(queue_dir, "005-e")).status == "completed"
+
+    def test_missing_state_yaml_is_refused(self, runner: CliRunner, queue_dir: Path) -> None:
+        _seed_task(queue_dir, "006-f")
+        result = runner.invoke(app, ["reopen", "006-f", "--queue", str(queue_dir), "--json"])
+        assert result.exit_code == 2
+        assert json.loads(result.stdout)["ok"] is False
+
+    def test_reopen_without_a_session_says_it_starts_from_the_prompt(
+        self, runner: CliRunner, queue_dir: Path
+    ) -> None:
+        _seed_task(queue_dir, "007-g")
+        _seed_state(queue_dir, "007-g", status="failed")
+        result = runner.invoke(app, ["reopen", "007-g", "--queue", str(queue_dir), "--json"])
+        assert result.exit_code == 0
+        assert json.loads(result.stdout)["resumes_session"] is False

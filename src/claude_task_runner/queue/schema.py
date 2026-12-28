@@ -733,6 +733,31 @@ class TaskState(_StrictBase):
         cleared and ``resume_attempts`` back to 0, so the next attempt starts fresh."""
         return self.model_copy(update={**dict.fromkeys(self.SESSION_FIELDS), "resume_attempts": 0})
 
+    def reopened(self) -> TaskState:
+        """This state made dispatchable again with its session intact.
+
+        ``status`` goes back to ``pending`` and the fields that describe the
+        finished attempt are cleared, so an operator reading the YAML is not
+        told the task both ended and is pending. ``session_id``,
+        ``session_account``, ``attempts`` and ``runs`` are KEPT: the point of
+        reopening rather than :meth:`without_session` is that the next dispatch
+        resumes the task's own session, so its context comes back with it.
+
+        It does not reset the failure counters the circuit breaker reads, so
+        reopening a ``failed_circuit_breaker`` task would trip it again; the
+        caller refuses that status instead.
+        """
+        return self.model_copy(
+            update={
+                "status": "pending",
+                "stop_reason": None,
+                "error": None,
+                "hold": None,
+                "next_eligible_at": None,
+                "deferred_reason": None,
+            }
+        )
+
     def session_host_account(self) -> str | None:
         """Resolve which account currently hosts the task's session.
 

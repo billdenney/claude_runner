@@ -59,6 +59,7 @@ ARGV: dict[tuple[str, ...], tuple[str, ...]] = {
     ("queue", "release"): ("t1",),
     ("queue", "forget-refusals"): ("t1",),
     ("queue", "restart-fresh"): ("t1",),
+    ("queue", "reopen"): ("t1",),
     ("queue", "show"): ("t1",),
     ("queue", "states"): (),
     ("sidecar", "answer"): (
@@ -128,6 +129,7 @@ OUTCOMES: dict[tuple[str, ...], Outcome] = {
     ("queue", "release"): Outcome(2, REFUSED),
     ("queue", "forget-refusals"): Outcome(2, REFUSED),
     ("queue", "restart-fresh"): Outcome(2, REFUSED),
+    ("queue", "reopen"): Outcome(2, REFUSED),
     ("queue", "show"): Outcome(2, REFUSED),
     ("queue", "states"): Outcome(2, REFUSED),
     # The sidecar commands print their errors on stderr.
@@ -164,6 +166,7 @@ JSON_OUTCOMES: dict[tuple[str, ...], tuple[int, dict[str, object]]] = {
             ("queue", "release"),
             ("queue", "forget-refusals"),
             ("queue", "restart-fresh"),
+            ("queue", "reopen"),
             ("queue", "show"),
             ("queue", "states"),
             ("sidecar", "list"),
