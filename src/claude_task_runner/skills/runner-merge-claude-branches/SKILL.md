@@ -95,9 +95,8 @@ each register entry is a file of its own,
 
 - **surveys for unconverted branches**: a branch whose own diff edits one of
   the frozen markdown registers stops the survey (exit 4), since no register
-  the package reads would get its entries. Convert it (merge the base into
-  it, then nlmixr2lib's `data-raw/convert-registers/convert-branch.R`) or
-  `--exclude-ref` it;
+  the package reads would get its entries. Make its edits in the YAML
+  entries instead and restore the markdown, or `--exclude-ref` it;
 - **resolves a modify/delete conflict on an entry file** rather than failing
   the branch, because the union below rebuilds the entry;
 - **unions the entries** with `union_register_yaml.py`, in place of steps 6,
@@ -107,13 +106,16 @@ each register entry is a file of its own,
   commit. Names, models and source aliases a branch added are added and
   those it removed are removed; sentences it added to the prose are
   appended; a field only one side changed takes that side's value. An entry
-  the base renamed since the branch forked is found under its new path, and
+  the base renamed since the branch forked is found under its new path
+  (printed; similar text alone does not make two entries one), and
   a new file whose names another file registers is folded into that file.
   Where two sides disagree (both reworded one sentence, or set `type` or
   `units` differently), the entry keeps the base's or the first branch's
   and the other wording goes to the hand-union report (exit 9, step 6b). Of
   two descriptions written independently for one new canonical, the longer is
-  kept and the other reported; `notes` keeps both;
+  kept and the other reported, but a text the base has is always kept;
+  `notes` keeps both. A repeated key in an entry stops the run (exit 5), since
+  one of its values would be dropped;
 - **checks the entries** with `union_register_yaml.py --check`, on the run
   and again on `--finish`: every file parses, no name is registered twice in
   a register, and every model a merged branch filed is still in that

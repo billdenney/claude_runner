@@ -238,6 +238,77 @@ def test_a_removed_entry_stays_removed_unless_another_side_changed_it(
     assert f"{COV}/WT.yaml: (whole entry) (origin/claude/a)" in proc.stdout
 
 
+def remove(repo: Path, branch: str, path: str) -> None:
+    git(repo, "checkout", "-q", "-b", branch, "main")
+    git(repo, "rm", "-q", path)
+    git(repo, "commit", "-qm", f"drop {path}")
+    git(repo, "push", "-q", "origin", branch)
+    git(repo, "checkout", "-q", "main")
+
+
+def test_a_removed_entry_is_not_taken_for_one_of_similar_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Git pairs FOO, which the base removed, with BAR, which it added."""
+    foo = entry(names=["FOO"], source_aliases=[], example_models=["Foo_2000_x.R"])
+    bar = entry(names=["BAR"], source_aliases=[], example_models=["Bar_2000_x.R"])
+    repo = make_repo(tmp_path, monkeypatch, **{f"{COV}/FOO.yaml": foo})
+    changed = entry(names=["FOO"], source_aliases=[], example_models=["Foo_2000_x.R", "M_2020_z.R"])
+    push_task_branch(repo, "claude/a", {f"{COV}/FOO.yaml": changed}, "a")
+    git(repo, "rm", "-q", f"{COV}/FOO.yaml")
+    update_main(repo, {f"{COV}/BAR.yaml": bar}, "FOO goes, BAR comes")
+    wt = consolidate(repo, ["origin/claude/a"], "c")
+    proc = union(repo, wt)
+    assert proc.returncode == 0, proc.stderr
+    assert read(wt, f"{COV}/BAR.yaml")["example_models"] in (["Bar_2000_x.R"], "Bar_2000_x.R")
+    assert not (wt / COV / "FOO.yaml").exists()
+    assert f"{COV}/FOO.yaml: (whole entry) (origin/claude/a)" in proc.stdout
+
+
+def test_a_repeated_key_stops_the_union(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = make_repo(tmp_path, monkeypatch)
+    text = "names: X\nexample_models:\n- One_2020_x.R\nexample_models:\n- Two_2020_x.R\n"
+    push_task_branch(repo, "claude/a", {f"{COV}/X.yaml": text}, "a")
+    wt = consolidate(repo, ["origin/claude/a"], "c")
+    for flags in ((), ("--check",)):
+        proc = union(repo, wt, *flags)
+        said = proc.stdout + proc.stderr
+        assert proc.returncode == (1 if flags else 2) or flags, said
+        assert f"{COV}/X.yaml" in said
+        assert "found the key 'example_models' twice" in said
+    assert f"{COV}/X.yaml of origin/claude/a is not valid YAML" in union(repo, wt).stderr
+
+
+def test_a_new_file_folded_into_a_base_entry_leaves_the_bases_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = make_repo(tmp_path, monkeypatch, **{f"{COV}/QT.yaml": entry(names=["QT", "QTC"])})
+    longer = "Fridericia-corrected only, as this one study used it. " * 3
+    added = entry(names=["QTC"], description=longer.strip(), reference_category="x", notes="New.")
+    push_task_branch(repo, "claude/a", {f"{COV}/QTC.yaml": added}, "a")
+    wt = consolidate(repo, ["origin/claude/a"], "c")
+    proc = union(repo, wt)
+    assert proc.returncode == 0, proc.stderr
+    got = read(wt, f"{COV}/QT.yaml")
+    assert got["description"] == WT["description"]
+    assert "reference_category" not in got
+    assert got["notes"] == "Base note. New."
+    assert "2 field(s) set aside" in proc.stdout
+
+
+@pytest.mark.parametrize(("deleter", "editor"), [("a", "b"), ("b", "a")])
+def test_an_edited_entry_outlives_a_removal_whichever_branch_sorts_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deleter: str, editor: str
+) -> None:
+    repo = make_repo(tmp_path, monkeypatch)
+    remove(repo, f"claude/{deleter}", f"{COV}/WT.yaml")
+    push_task_branch(repo, f"claude/{editor}", {f"{COV}/WT.yaml": entry(units="g")}, "edit")
+    proc = merge(repo, "--yes", *NO_R)
+    assert proc.returncode == 9, proc.stdout + proc.stderr
+    assert read(repo / ".worktrees" / "c", f"{COV}/WT.yaml")["units"] == "g"
+    assert f"{COV}/WT.yaml: (whole entry) (origin/claude/{deleter})" in proc.stdout
+
+
 def test_check_reports_a_lost_model_and_a_file_that_does_not_parse(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -263,7 +334,7 @@ def test_a_branch_whose_entry_is_no_mapping_stops_the_union(
     wt = consolidate(repo, ["origin/claude/a"], "c")
     proc = union(repo, wt)
     assert proc.returncode == 2
-    assert f"{COV}/WT.yaml is not" in proc.stderr
+    assert f"{COV}/WT.yaml of origin/claude/a is not" in proc.stderr
 
 
 def test_an_empty_merge_set_is_an_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

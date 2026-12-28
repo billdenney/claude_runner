@@ -628,7 +628,8 @@ use_yaml_registers() {  # a base with YAML registers: no markdown register is un
 }
 
 is_yaml_entry() {  # <path>: a file of the YAML registers, which the union rebuilds
-  (( YAML_REGISTERS )) && [[ "$1" == "$YAML_ROOT"/*.yaml ]]
+  # _schema.yaml and _policies.yaml hold no entry, and the union leaves them.
+  (( YAML_REGISTERS )) && [[ "$1" == "$YAML_ROOT"/*.yaml && "${1##*/}" != _* ]]
 }
 
 union_yaml_registers() {  # every YAML entry a merged branch touched, rebuilt from all branches' changes

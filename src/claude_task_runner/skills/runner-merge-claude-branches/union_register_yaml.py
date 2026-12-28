@@ -25,15 +25,20 @@ base's entry and applies each member's change, fork point to merged commit:
   text: the entry keeps its wording and the member's goes to the report.
   Of two texts written independently for a new entry, ``notes`` keeps every
   sentence of both, and any other field keeps the longer and reports the
-  other.
+  other. Where the base has a text and the branch, which never saw it, wrote
+  its own, the base's is kept and the branch's reported.
 * any other field: a value only one side changed takes that side's. When both
   changed it the entry keeps the base's (or the first member's) and the
   other goes to the report; ``gloss`` and ``section`` only classify and
   title the entry, so for them it is printed, not reported.
 
-An entry file the base has since renamed is found under its new path. One the
-base removed stays removed, and one a member removed is removed unless the
-base or another member changed it; a change dropped either way is reported.
+An entry file the base has since renamed is found under its new path, which is
+printed. Git pairs a removed file with an added one by the similarity of their
+text, and two entries share much of theirs, so a pair counts as a rename only
+when the entries also share a name, an alias or half their example models. An
+entry the base removed stays removed, and one a member removed is removed
+unless the base or another member changed it; a change dropped either way is
+reported.
 A new file whose names another file already registers is folded into that
 file, since the package refuses a name registered twice; a partial overlap is
 reported.
@@ -87,7 +92,7 @@ QUIET_FIELDS = ("gloss", "section")
 NOT_ENTRIES = re.compile(r"^(_schema.*|_policies)\.yaml$")
 # libyaml's, which R's yaml package writes with too, so an entry this script
 # rewrites wraps as R would; the Python ones where PyYAML was built without it.
-LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+LOADER: Any = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 DUMPER = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
 YAML11_BOOLEANS = frozenset(("y", "Y", "n", "N"))
 
@@ -122,9 +127,29 @@ def dump(entry: Entry) -> str:
     return text
 
 
+_Loader: Any = type("_Loader", (LOADER,), {})
+
+
+def _construct_mapping(loader: Any, node: Any) -> dict[Any, Any]:
+    """A mapping, refusing a repeated key as R's yaml reader does; PyYAML keeps
+    the last value and drops the others silently."""
+    pairs = loader.construct_pairs(node, deep=True)
+    out: dict[Any, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise yaml.constructor.ConstructorError(
+                None, None, f"found the key {key!r} twice", node.start_mark
+            )
+        out[key] = value
+    return out
+
+
+_Loader.add_constructor("tag:yaml.org,2002:map", _construct_mapping)
+
+
 def parse(text: str, where: str) -> Entry:
     try:
-        entry = yaml.load(text, Loader=LOADER)
+        entry = yaml.load(text, Loader=_Loader)
     except (yaml.YAMLError, ValueError) as err:
         raise ValueError(f"{where} is not valid YAML: {err}") from err
     if not isinstance(entry, dict):
@@ -252,6 +277,23 @@ class Renames:
         return self.by_fork[fork].get(path)
 
 
+def same_entry(old: Entry, new: Entry) -> bool:
+    """Whether ``new`` is ``old`` renamed, not another entry of similar text."""
+    for key in ("names", "pattern"):
+        if set(map(str, as_list(old.get(key)))) & set(map(str, as_list(new.get(key)))):
+            return True
+    if aliases(old) & aliases(new):
+        return True
+    models = set(map(str, as_list(old.get("example_models"))))
+    kept = models & set(map(str, as_list(new.get("example_models"))))
+    return bool(models) and 2 * len(kept) >= len(models)
+
+
+def aliases(entry: Entry) -> set[str]:
+    items = as_list(entry.get("source_aliases"))
+    return {str(item.get("alias") if isinstance(item, dict) else item) for item in items}
+
+
 def merge_items(current: list[Any], old: list[Any], new: list[Any]) -> list[Any]:
     """``current`` with what ``new`` adds to ``old`` added, and what it removes removed."""
     removed = [item for item in old if item not in new]
@@ -300,6 +342,7 @@ class Union:
 
     def __init__(self) -> None:
         self.result = Result()
+        self.base: dict[str, Entry] = {}
 
     def aside(self, change_path: str, name: str, ref: str, kept: Any, other: Any, why: str) -> None:
         if name in QUIET_FIELDS:
@@ -339,6 +382,15 @@ class Union:
             if before == after:
                 continue
             have = out.get(key)
+            if (
+                key == "reference_category"
+                and have is None
+                and old is None
+                and out.get("type") in ("continuous", "count")
+            ):
+                self.aside(path, key, ref, None, after,
+                           "a continuous or count covariate has no reference category")  # fmt: skip
+                continue
             value = self.value(path, key, have, before, after, ref)
             if value == have:
                 continue
@@ -400,6 +452,10 @@ class Union:
             return after
         if key == "notes":
             return " ".join([have, *extra])
+        if self.base.get(path, {}).get(key) == have:
+            self.aside(path, key, ref, have, after,
+                       "the base has this text and the branch wrote its own")  # fmt: skip
+            return have
         kept, other = (have, after) if len(have) >= len(after) else (after, have)
         self.aside(path, key, ref, kept, other,
                    "two branches wrote this field independently; the longer is kept")  # fmt: skip
@@ -481,6 +537,7 @@ def union(
     base_tree = tree(repo, base, root)
     changes: dict[str, list[Change]] = defaultdict(list)
     unmerged: dict[str, list[str]] = defaultdict(list)
+    renamed: dict[str, str] = {}
     for member in members:
         for path, old, new in own_diff(repo, member, root):
             if not is_entry(path, root):
@@ -490,29 +547,42 @@ def union(
                 ):
                     unmerged[path].append(base)
                 continue
-            before = blobs.entry(old, f"{member.fork}:{path}") if old.strip("0") else None
-            after = blobs.entry(new, f"{member.merged}:{path}") if new.strip("0") else None
+            where = f"{path} of {member.ref}"
+            before = blobs.entry(old, f"{where} at its fork") if old.strip("0") else None
+            after = blobs.entry(new, where) if new.strip("0") else None
             target = path
             if before is not None and path not in base_tree:
-                target = renames.of(member.fork, path) or path
+                moved = renames.of(member.fork, path)
+                if moved is not None and same_entry(
+                    before, blobs.entry(base_tree[moved], f"{base}:{moved}")
+                ):
+                    target = moved
+                    renamed[path] = moved
+                elif moved is not None:
+                    # git merge pairs them too, and writes this branch's edit
+                    # into the other entry; list it, so the base's comes back.
+                    changes.setdefault(moved, [])
             changes[target].append(Change(member.ref, member.fork, path, before, after))
     work = Union()
     entries = work.result.entries
+    for path, moved in sorted(renamed.items()):
+        work.result.printed.append(f"{path}: the base has renamed it to {moved}")
+    blobs.fetch({oid: path for path, oid in base_tree.items() if is_entry(path, root)})
+    work.base = {
+        path: blobs.entry(oid, f"{base}:{path}")
+        for path, oid in base_tree.items()
+        if is_entry(path, root)
+    }
     for path in sorted(changes):
-        entries[path] = (
-            blobs.entry(base_tree[path], f"{base}:{path}") if path in base_tree else None
-        )
-        for change in changes[path]:
+        entries[path] = work.base.get(path)
+        # A removal goes last, so it is dropped whenever another member changed
+        # the entry, whichever branch's name sorts first.
+        for change in sorted(changes[path], key=lambda change: change.new is None):
             # The member's own path goes when the base keeps the entry elsewhere.
             if change.path != path:
                 entries.setdefault(change.path, None)
             work.apply(path, change)
-    blobs.fetch({oid: path for path, oid in base_tree.items() if is_entry(path, root)})
-    others = {
-        path: blobs.entry(oid, f"{base}:{path}")
-        for path, oid in base_tree.items()
-        if path not in entries and is_entry(path, root)
-    }
+    others = {path: entry for path, entry in work.base.items() if path not in entries}
     work.fold_duplicates(others, [path for path in entries if path not in base_tree])
     return work.result, unmerged
 
@@ -559,8 +629,9 @@ def check(repo: Path, worktree: Path, members: Sequence[merge_set.Member], root:
         for path, old, new in own_diff(repo, member, root):
             if not is_entry(path, root) or not new.strip("0"):
                 continue
-            after = blobs.entry(new, f"{member.merged}:{path}")
-            before = blobs.entry(old, f"{member.fork}:{path}") if old.strip("0") else {}
+            where = f"{path} of {member.ref}"
+            after = blobs.entry(new, where)
+            before = blobs.entry(old, f"{where} at its fork") if old.strip("0") else {}
             register = path.split("/")[-2]
             had = as_list(before.get("example_models"))
             for model in map(str, as_list(after.get("example_models"))):
