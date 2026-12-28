@@ -2033,8 +2033,8 @@ if (( YAML_REGISTERS )); then
     unconverted=$((unconverted + 1))
   done
   if (( unconverted > 0 )); then
-    echo "    Convert each branch's entries to $YAML_ROOT and merge the base into it (nlmixr2lib:" >&2
-    echo "    data-raw/convert-registers/convert-branch.R), or --exclude-ref it, then re-run." >&2
+    echo "    Make each branch's edits in the entries of $YAML_ROOT instead and restore the" >&2
+    echo "    markdown, or --exclude-ref it, then re-run." >&2
     exit 4
   fi
 fi
