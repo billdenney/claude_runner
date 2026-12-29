@@ -5846,6 +5846,11 @@ FAKE_SSH = """\
 while [[ "$1" == -o ]]; do shift 2; done
 echo "$1" >> "$FAKE_LOG.hosts"
 shift
+if [[ -n "$FAKE_SHIP_FAIL" && "$*" == *"tar -C"* ]]; then
+  # The transfer starts on the host (its directory is made), then the connection drops.
+  cd "$FAKE_HOME" && HOME="$FAKE_HOME" bash -c "$*"
+  exit 255
+fi
 cd "$FAKE_HOME" && HOME="$FAKE_HOME" exec bash -c "$*"
 """
 FAKE_DOCKER = """\
@@ -6099,6 +6104,16 @@ class TestRemoteVignetteGate:
         sleeper = int(Path(f"{log}.pid").read_text())
         with pytest.raises(ProcessLookupError):
             os.kill(sleeper, 0)
+
+    def test_a_failed_transfer_is_exit_3_and_leaves_nothing(self, tmp_path: Path) -> None:
+        env, log, home = _fake_host(tmp_path, FAKE_SHIP_FAIL="1")
+        wt = _package_tree(tmp_path / "wt")
+        proc = run("bash", REMOTE_GATE, "--worktree", wt, "--results", tmp_path / "r", env=env)
+        assert proc.returncode == 3, proc.stdout + proc.stderr
+        assert f"remote_vignette_gate: could not ship {wt} to banksy:" in proc.stderr
+        assert list((home / "nlmixr2lib-gate" / "runs").iterdir()) == []
+        (removed,) = log.read_text().splitlines()  # no gate ran, only the cleanup
+        assert removed.startswith("docker rm -f nlmixr2lib-gate-")
 
     def test_a_missing_image_is_exit_3_before_anything_ships(self, tmp_path: Path) -> None:
         env, log, home = _fake_host(tmp_path, FAKE_NO_IMAGE="1")

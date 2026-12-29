@@ -202,20 +202,9 @@ RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
 RUN_DIR="$REMOTE_DIR/runs/$RUN_ID"
 CONTAINER="nlmixr2lib-gate-$RUN_ID"
 
-# The worktree, as on disk, minus git's metadata and any nested worktrees. zstd keeps the
-# transfer to a fraction of the tree's size.
-t0=$SECONDS
-tar -C "$WORKTREE" --exclude=./.git --exclude=./.claude/worktrees -cf - . \
-  | zstd -q -T0 -3 \
-  | ssh -o BatchMode=yes "$HOST" "mkdir -p $(printf '%q' "$RUN_DIR")/tree $(printf '%q' "$RUN_DIR")/home \
-      && zstd -q -d | tar -C $(printf '%q' "$RUN_DIR")/tree -xf -" \
-  || die 3 "could not ship $WORKTREE to $HOST:$RUN_DIR"
-ssh -o BatchMode=yes "$HOST" "cat > $(printf '%q' "$RUN_DIR")/verify_vignettes_parallel.R" < "$GATE_R" \
-  || die 3 "could not ship the gate script to $HOST"
-echo "    shipped the tree in $(( SECONDS - t0 ))s to $HOST:$RUN_DIR"
-
 cleanup() {
-  # An interrupted run leaves no container rendering on the host.
+  # Set before anything ships: a failed transfer or an interrupted run leaves neither a run
+  # directory nor a container rendering on the host.
   ssh -o BatchMode=yes "$HOST" "docker rm -f $CONTAINER >/dev/null 2>&1 || true" || true
   if (( ! KEEP )); then
     ssh -o BatchMode=yes "$HOST" "rm -rf $(printf '%q' "$RUN_DIR")" || true
@@ -235,6 +224,18 @@ interrupted() {
 }
 trap cleanup EXIT
 trap interrupted INT TERM HUP
+
+# The worktree, as on disk, minus git's metadata and any nested worktrees. zstd keeps the
+# transfer to a fraction of the tree's size.
+t0=$SECONDS
+tar -C "$WORKTREE" --exclude=./.git --exclude=./.claude/worktrees -cf - . \
+  | zstd -q -T0 -3 \
+  | ssh -o BatchMode=yes "$HOST" "mkdir -p $(printf '%q' "$RUN_DIR")/tree $(printf '%q' "$RUN_DIR")/home \
+      && zstd -q -d | tar -C $(printf '%q' "$RUN_DIR")/tree -xf -" \
+  || die 3 "could not ship $WORKTREE to $HOST:$RUN_DIR"
+ssh -o BatchMode=yes "$HOST" "cat > $(printf '%q' "$RUN_DIR")/verify_vignettes_parallel.R" < "$GATE_R" \
+  || die 3 "could not ship the gate script to $HOST"
+echo "    shipped the tree in $(( SECONDS - t0 ))s to $HOST:$RUN_DIR"
 
 read -r -d '' RUN <<'EOS' || true
 set -uo pipefail
