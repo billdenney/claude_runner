@@ -51,7 +51,7 @@ class SpawnPlan:
         Set on RESUME; ``None`` on FRESH.
     prompt
         The text to pass via ``--print``. For FRESH this is ``task.prompt``;
-        for RESUME a short continuation marker.
+        for RESUME a short continuation marker. Each may follow a preamble.
     extra_args
         Optional list of additional args (e.g. ``--model``,
         ``--allowedTools``) the dispatcher should pass through.
@@ -91,6 +91,7 @@ def plan_next_spawn(
     session_exists: Callable[[str], bool],
     extra_args: list[str] | None = None,
     preamble: str | None = None,
+    resume_preamble: str | None = None,
 ) -> SpawnPlan:
     """Decide whether the next attempt resumes or starts fresh.
 
@@ -110,6 +111,10 @@ def plan_next_spawn(
     FRESH only. RESUME sends a continuation marker to a session that was
     started with it, so prepending again would repeat it mid-conversation.
     ``None`` leaves ``task.prompt`` byte-identical.
+
+    ``resume_preamble`` (:func:`runner.preamble.resume_preamble`) is prepended
+    to that marker on RESUME only: what a session has to do again each time it
+    restarts. ``None`` sends the marker alone.
 
     ``session_exists`` is the backend's answer, for the account the attempt is
     dispatched through (:meth:`backends.base.Backend.session_exists`): a session
@@ -138,6 +143,6 @@ def plan_next_spawn(
     return SpawnPlan(
         strategy=ResumeStrategy.RESUME,
         session_id=state.session_id,
-        prompt=CONTINUATION_PROMPT,
+        prompt=apply_preamble(CONTINUATION_PROMPT, resume_preamble),
         extra_args=args,
     )
