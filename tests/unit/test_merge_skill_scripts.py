@@ -42,6 +42,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from collections import defaultdict
 from collections.abc import Iterator
 from pathlib import Path
@@ -5829,3 +5830,362 @@ class TestVerifyVignettesParallel:
             spec,
         )
         assert (proc.returncode, proc.stdout) == (2, expected + "\n")
+
+
+REMOTE_GATE = SKILL_DIR / "remote_vignette_gate.sh"
+RX_SHA = "66fa3d07258bf3084c9c8064a643c64eeeed401c"
+LC_SHA = "e2db156d4a36d3b8f9d73b54784b860482800f88"
+IMAGE_ID = "f0cad0c723712f2d8ff506a00aa8e7254a2ef53fd8982eeffaad131e87316f12"
+PINNED_LIB = f"rxode2-{RX_SHA[:12]}_lincmt-{LC_SHA[:12]}_img-{IMAGE_ID[:12]}"
+
+# A host reached over ssh, played locally: ssh runs its command under the fake host's $HOME;
+# docker maps the container's paths back to the host's, logs the gate's command line, and
+# writes one record where the gate would; curl answers the r-universe and GitHub queries.
+FAKE_SSH = """\
+#!/bin/bash
+while [[ "$1" == -o ]]; do shift 2; done
+echo "$1" >> "$FAKE_LOG.hosts"
+shift
+cd "$FAKE_HOME" && HOME="$FAKE_HOME" exec bash -c "$*"
+"""
+FAKE_DOCKER = """\
+#!/bin/bash
+case "$1" in
+  image) [[ -z "$FAKE_NO_IMAGE" ]] || exit 1; echo "sha256:$FAKE_IMAGE_ID" ;;
+  rm)
+    echo "docker $*" >> "$FAKE_LOG"
+    # As removing a container stops what runs in it.
+    if [[ -f "$FAKE_LOG.pid" ]]; then kill "$(cat "$FAKE_LOG.pid")" 2>/dev/null; fi ;;
+  run)
+    shift; maps=()
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        -v) maps+=("$2"); shift 2 ;;
+        --name|--user|-e) shift 2 ;;
+        --rm|--init) shift ;;
+        *) break ;;
+      esac
+    done
+    shift
+    args=()
+    for a in "$@"; do
+      for m in "${maps[@]}"; do
+        host=${m%%:*}; rest=${m#*:}; a=${a//${rest%%:*}/$host}
+      done
+      args+=("$a")
+    done
+    printf '%s\\n' "${args[*]}" >> "$FAKE_LOG"
+    if [[ -n "$FAKE_SLEEP" ]]; then
+      sleep "$FAKE_SLEEP" & echo $! > "$FAKE_LOG.pid"; touch "$FAKE_LOG.rendering"; wait
+    fi
+    for ((i = 0; i < ${#args[@]}; i++)); do
+      [[ "${args[i]}" == --results ]] && results=${args[i+1]}
+      [[ "${args[i]}" == --worktree ]] && tree=${args[i+1]}
+    done
+    (cd "$tree" && find . | sort) > "$FAKE_LOG.tree"
+    echo "{\\"ok\\":${FAKE_OK:-true},\\"file\\":\\"a.Rmd\\"}" > "$results"
+    echo "SUMMARY: rendered on the fake host"
+    exit "${FAKE_RC:-0}" ;;
+esac
+"""
+FAKE_CURL = f"""\
+#!/bin/bash
+case "$*" in
+  *r-universe.dev*/rxode2lincmt*) echo '{{"RemoteSha": "{LC_SHA}"}}' ;;
+  *r-universe.dev*/rxode2*) echo '{{"RemoteSha": "{RX_SHA}"}}' ;;
+  *api.github.com*) echo '{{"sha": "{RX_SHA}"}}' ;;
+  *) exit 22 ;;
+esac
+"""
+
+
+def _fake_host(tmp_path: Path, **env: str) -> tuple[dict[str, str], Path, Path]:
+    """(environment, log, the host's $HOME), with the pinned library already built there."""
+    for tool in ("zstd", "jq", "flock", "tar"):
+        if shutil.which(tool) is None:
+            pytest.skip(f"{tool} is not on PATH")
+    home, log = tmp_path / "host-home", tmp_path / "host.log"
+    lib = home / "nlmixr2lib-gate" / "libs" / PINNED_LIB
+    lib.mkdir(parents=True)
+    (lib / "BUILD-INFO").write_text("built\tbefore the test\n")
+    bin_dir = _bin_dir(
+        tmp_path, "host-bin", {"ssh": FAKE_SSH, "docker": FAKE_DOCKER, "curl": FAKE_CURL}
+    )
+    full = {
+        **_env_with_first(bin_dir),
+        "FAKE_HOME": str(home),
+        "FAKE_LOG": str(log),
+        "FAKE_IMAGE_ID": IMAGE_ID,
+        **env,
+    }
+    return full, log, home
+
+
+def _package_tree(root: Path) -> Path:
+    """A worktree holding a package, one article, git metadata and a nested worktree."""
+    for rel, text in {
+        "DESCRIPTION": "Package: gatepkg\nVersion: 0.0.1\n",
+        "vignettes/articles/a.Rmd": "---\ntitle: a\n---\n",
+        ".git": "gitdir: /elsewhere\n",
+        ".claude/worktrees/other/DESCRIPTION": "Package: other\n",
+    }.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text)
+    return root
+
+
+class TestRemoteVignetteGate:
+    """remote_vignette_gate.sh against a host played locally: no network, no container."""
+
+    def test_help(self) -> None:
+        proc = run("bash", REMOTE_GATE, "--help")
+        assert proc.returncode == 0
+        assert proc.stdout.startswith("Run the parallel vignette gate")
+
+    @pytest.mark.parametrize(
+        ("args", "message"),
+        [
+            (["--bogus"], "unknown argument --bogus"),
+            (["--jobs", "0"], "--jobs needs a whole number of at least 1, not '0'"),
+            (["--timeout"], "missing value for --timeout"),
+            (["--rxode2", "xyz"], "--rxode2 needs a commit SHA (7 to 40 hex digits), not 'xyz'"),
+            (
+                ["--remote-dir", "/abs"],
+                "--remote-dir must be a plain path relative to the host's $HOME, not '/abs'",
+            ),
+        ],
+        ids=["unknown", "jobs", "no-value", "sha", "remote-dir"],
+    )
+    def test_bad_arguments_exit_2(self, tmp_path: Path, args: list[str], message: str) -> None:
+        env, log, _ = _fake_host(tmp_path)
+        wt = _package_tree(tmp_path / "wt")
+        proc = run("bash", REMOTE_GATE, "--worktree", wt, *args, env=env)
+        assert (proc.returncode, proc.stderr) == (2, f"remote_vignette_gate: {message}\n")
+        assert not log.exists(), "nothing reaches the host on a usage error"
+
+    def test_ships_the_tree_pins_the_build_and_brings_the_results_back(
+        self, tmp_path: Path
+    ) -> None:
+        """The tree arrives without .git or nested worktrees (.claude itself,
+        which holds skills, ships as the local gate sees it); the gate runs
+        with the pinned library first and --expect-sha naming both commits
+        CI installs; the record comes back to --results; the host is left
+        with nothing of the run but the pinned library."""
+        env, log, home = _fake_host(tmp_path)
+        wt = _package_tree(tmp_path / "wt")
+        results, gate_log = tmp_path / "out" / "results.jsonl", tmp_path / "out" / "gate.log"
+        proc = run(
+            "bash",
+            REMOTE_GATE,
+            "--worktree",
+            wt,
+            "--host",
+            "idlehost",
+            "--jobs",
+            "5",
+            "--only",
+            "a",
+            "--results",
+            results,
+            "--log",
+            gate_log,
+            env=env,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert results.read_text() == '{"ok":true,"file":"a.Rmd"}\n'
+        assert "SUMMARY: rendered on the fake host\n" in proc.stdout
+        assert "SUMMARY: rendered on the fake host\n" in gate_log.read_text()
+        gate_args = log.read_text().splitlines()[0].split()
+        run_dir = Path(gate_args[1]).parent
+        assert gate_args == [
+            "Rscript",
+            str(run_dir / "verify_vignettes_parallel.R"),
+            "--worktree",
+            str(run_dir / "tree"),
+            "--libs",
+            str(home / "nlmixr2lib-gate" / "libs" / PINNED_LIB),
+            "--expect-sha",
+            f"rxode2={RX_SHA},rxode2lincmt={LC_SHA}",
+            "--jobs",
+            "5",
+            "--timeout",
+            "900",
+            "--results",
+            str(run_dir / "results.jsonl"),
+            "--only",
+            "a",
+        ]
+        assert Path(f"{log}.tree").read_text().splitlines() == [
+            ".",
+            "./.claude",
+            "./DESCRIPTION",
+            "./vignettes",
+            "./vignettes/articles",
+            "./vignettes/articles/a.Rmd",
+        ]
+        assert set(Path(f"{log}.hosts").read_text().split()) == {"idlehost"}
+        assert sorted(p.name for p in (home / "nlmixr2lib-gate").iterdir()) == ["libs", "runs"]
+        assert list((home / "nlmixr2lib-gate" / "runs").iterdir()) == []
+
+    def test_keep_leaves_the_run_on_the_host(self, tmp_path: Path) -> None:
+        env, _, home = _fake_host(tmp_path)
+        wt = _package_tree(tmp_path / "wt")
+        proc = run(
+            "bash",
+            REMOTE_GATE,
+            "--worktree",
+            wt,
+            "--keep",
+            "--results",
+            tmp_path / "r.jsonl",
+            env=env,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        (run_dir,) = (home / "nlmixr2lib-gate" / "runs").iterdir()
+        assert (run_dir / "results.jsonl").read_text() == '{"ok":true,"file":"a.Rmd"}\n'
+        assert (run_dir / "tree" / "DESCRIPTION").is_file()
+
+    @pytest.mark.parametrize(("gate_rc", "ok", "expected"), [(1, "false", 1), (2, "false", 2)])
+    def test_the_gates_verdict_is_passed_on(
+        self, tmp_path: Path, gate_rc: int, ok: str, expected: int
+    ) -> None:
+        """A failed article (1) and a setup failure such as --expect-sha's (2)
+        reach the caller as the gate gave them, with the results fetched."""
+        env, _, _ = _fake_host(tmp_path, FAKE_RC=str(gate_rc), FAKE_OK=ok)
+        wt = _package_tree(tmp_path / "wt")
+        results = tmp_path / "r.jsonl"
+        proc = run("bash", REMOTE_GATE, "--worktree", wt, "--results", results, env=env)
+        assert proc.returncode == expected, proc.stdout + proc.stderr
+        assert results.read_text() == '{"ok":false,"file":"a.Rmd"}\n'
+
+    def test_a_killed_container_is_exit_3(self, tmp_path: Path) -> None:
+        """137, the code of a container killed for memory, judged nothing."""
+        env, _, _ = _fake_host(tmp_path, FAKE_RC="137")
+        wt = _package_tree(tmp_path / "wt")
+        proc = run("bash", REMOTE_GATE, "--worktree", wt, "--results", tmp_path / "r", env=env)
+        assert proc.returncode == 3, proc.stdout + proc.stderr
+        assert proc.stderr.endswith(
+            "remote_vignette_gate: the gate on banksy ended with exit 137 (ssh or docker failed,"
+            " or the container was killed)\n"
+        )
+
+    def test_an_interrupt_stops_the_render_and_clears_the_host(self, tmp_path: Path) -> None:
+        """TERM during a render stops it at once (exit 130), rather than once
+        the render ends, and the container and the run directory go."""
+        env, log, home = _fake_host(tmp_path, FAKE_SLEEP="60")
+        wt = _package_tree(tmp_path / "wt")
+        proc = subprocess.Popen(
+            ["bash", str(REMOTE_GATE), "--worktree", str(wt), "--results", str(tmp_path / "r")],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        rendering = Path(f"{log}.rendering")
+        for _ in range(300):
+            if rendering.exists() or proc.poll() is not None:
+                break
+            time.sleep(0.1)
+        assert rendering.exists(), proc.communicate(timeout=10)
+        proc.terminate()
+        _, stderr = proc.communicate(timeout=20)
+        assert proc.returncode == 130, stderr
+        assert any(
+            line.startswith("docker rm -f nlmixr2lib-gate-")
+            for line in log.read_text().splitlines()
+        )
+        assert list((home / "nlmixr2lib-gate" / "runs").iterdir()) == []
+        sleeper = int(Path(f"{log}.pid").read_text())
+        with pytest.raises(ProcessLookupError):
+            os.kill(sleeper, 0)
+
+    def test_a_missing_image_is_exit_3_before_anything_ships(self, tmp_path: Path) -> None:
+        env, log, home = _fake_host(tmp_path, FAKE_NO_IMAGE="1")
+        wt = _package_tree(tmp_path / "wt")
+        proc = run("bash", REMOTE_GATE, "--worktree", wt, "--results", tmp_path / "r", env=env)
+        assert proc.returncode == 3, proc.stdout + proc.stderr
+        assert "image nlmixr2lib-gate:2026-12-24 is not on " in proc.stderr
+        assert not (home / "nlmixr2lib-gate" / "runs").exists()
+        assert not log.exists()
+
+
+class TestVignetteHost:
+    """--vignette-host renders step 9 through remote_vignette_gate.sh, and is
+    recorded with the run's inputs."""
+
+    def test_it_excludes_vignette_libs(self, repo: Path, tmp_path: Path) -> None:
+        (tmp_path / "lib").mkdir()
+        proc = run(
+            "bash",
+            MERGE_BRANCHES,
+            "--repo",
+            repo,
+            "--branch-name",
+            CONSOLIDATION,
+            "--vignette-host",
+            "banksy",
+            "--vignette-libs",
+            tmp_path / "lib",
+            "--yes",
+        )
+        assert (proc.returncode, proc.stderr) == (
+            2,
+            "ERROR: --vignette-libs names a library here and --vignette-host renders elsewhere;"
+            " give one of them\n",
+        )
+
+    def test_a_run_renders_on_the_host_and_finish_refuses_another(
+        self, repo: Path, tmp_path: Path
+    ) -> None:
+        update_main(repo, {"DESCRIPTION": "Package: gatepkg\nVersion: 0.0.1\n"}, "Add DESCRIPTION")
+        env, _, _ = _fake_host(tmp_path)
+        r_log, flags = tmp_path / "r-stages.log", tmp_path / "flags"
+        flags.mkdir()
+        bin_dir = _bin_dir(tmp_path, "bin", {"Rscript": _stub_rscript(r_log, flags)})
+        env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"
+        proc = run(
+            "bash",
+            MERGE_BRANCHES,
+            "--repo",
+            repo,
+            "--branch-name",
+            CONSOLIDATION,
+            "--skip-push",
+            "--yes",
+            "--vignette-host",
+            "idlehost",
+            env=env,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "    host=idlehost  timeout=900s/vignette\n" in proc.stdout
+        assert "vignettes" not in r_log.read_text().split(), "the local validator did not run"
+        wt = repo / ".worktrees" / CONSOLIDATION
+        results = git(
+            wt, "rev-parse", "--path-format=absolute", "--git-path", "vignette-results.jsonl"
+        ).strip()
+        assert Path(results).read_text() == '{"ok":true,"file":"a.Rmd"}\n'
+        inputs = git(wt, "rev-parse", "--path-format=absolute", "--git-path", "merge-inputs")
+        assert "\nvignette-host\tidlehost\n" in Path(inputs.strip()).read_text()
+        assert (
+            "\n- [x] Every vignette under `vignettes/articles/` rendered before the push, on"
+            " `idlehost` against the rxode2 build CI installs (`--vignette-host`)\n"
+        ) in proc.stdout
+        refused = run(
+            "bash",
+            MERGE_BRANCHES,
+            "--repo",
+            repo,
+            "--branch-name",
+            CONSOLIDATION,
+            "--skip-push",
+            "--finish",
+            "--vignette-host",
+            "otherhost",
+            env=env,
+        )
+        assert (refused.returncode, refused.stderr) == (
+            2,
+            "ERROR: --finish uses the run's --vignette-host idlehost; --vignette-host otherhost"
+            " conflicts with it.\n",
+        )

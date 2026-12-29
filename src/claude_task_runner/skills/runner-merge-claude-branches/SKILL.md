@@ -46,8 +46,14 @@ bash "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/runner-merge-claude-branches/me
     --base origin/main \
     --pattern 'origin/claude/*' \
     --exclude-ref origin/claude/<branch-with-its-own-pr> \
+    --vignette-host banksy \
     --branch-name "merge-all-claude-branches-$(date +%F)"
 ```
+
+`--vignette-host banksy` renders the vignette gate (step 8b) on banksy, the idle
+48-core host, against the rxode2 build CI installs; it is the default for a
+consolidation. Leave it off only when banksy is unreachable, and then render
+locally with `--vignette-libs` (step 8b).
 
 That single command runs the entire end-to-end pipeline; branches pushed after
 it are folded into the same branch with `--fold-in` (see "Fold-in rounds"
@@ -348,7 +354,7 @@ exists to repair. Repair, then regenerate.
    names only `--repo`, `--branch-name` and any vignette settings: the run
    records its other inputs
    (`--base`, `--pattern`, `--extra-ref`, the union and register files,
-   `--vignette-libs`, and every ref it merged) in the worktree's git directory, and `--finish` uses
+   `--vignette-libs`, `--vignette-host`, and every ref it merged) in the worktree's git directory, and `--finish` uses
    them, refusing a conflicting one given on its command line (exit 2) and
    reading every merged ref at the commit the run merged, so a ref rewritten
    or pruned since changes nothing; a recorded commit missing from the
@@ -878,9 +884,81 @@ exists to repair. Repair, then regenerate.
     Skipping this gate (`--skip-vignettes`) is allowed only for
     iteration. NEVER push without it green on the final pass.
 
-    Regression tests: `TestVerifyVignettesParallel` in
-    `tests/unit/test_merge_skill_scripts.py` (the render test needs R with
-    nlmixr2lib and rxode2; CI skips it).
+    **Render it on banksy: the default for a consolidation.** The gate is the
+    long pole of every consolidation, and picasso's cores are the task
+    runner's. `merge_branches.sh --vignette-host banksy` (or, by hand, the
+    script it calls) renders on banksy instead:
+
+    ```bash
+    bash remote_vignette_gate.sh --worktree <worktree> --host banksy
+    # options: --rxode2 <sha> --rxode2lincmt <sha> (default: the r-universe
+    # builds CI installs now), --jobs, --timeout, --only, --results, --log,
+    # --keep, --prepare-only
+    ```
+
+    - **The tree is shipped, not cloned.** The worktree as it is on disk,
+      without `.git` and `.claude/worktrees` (about 85 MB as tar + zstd),
+      goes to `~/nlmixr2lib-gate/runs/<run>/tree` on banksy, so uncommitted
+      and unpushed work renders exactly as the local gate would render it,
+      and nothing depends on a clone (the one tried on 2026-12-24 failed in
+      `index-pack`). The run directory is removed afterwards unless `--keep`.
+    - **The rxode2 build is pinned and asserted.** rxode2 and rxode2lincmt
+      at the pinned commits are built from GitHub's source inside the gate
+      image (`nlmixr2lib-gate:2026-12-24`, `--image`) into
+      `~/nlmixr2lib-gate/libs/rxode2-<sha>_lincmt-<sha>_img-<image id>`,
+      once per commit pair and image (4 to 8 minutes); the source
+      DESCRIPTIONs gain the `Remote*` fields a GitHub install writes. The
+      gate mounts that library read-only as `--libs` and is passed
+      `--expect-sha rxode2=<sha>,rxode2lincmt=<sha>`, so a library that is
+      not those commits stops it (exit 2) before anything renders, instead
+      of handing back a batch of seed-stream failures that are not real.
+      `--expect-sha` works locally too: give it with `--libs` to assert that
+      a hand-built library is the build you meant (it needs the library's
+      DESCRIPTION to record `RemoteSha`).
+    - **Results land where a local run puts them**
+      (`vignette-results.jsonl` and `vignette-build.log` in the worktree's
+      git directory), and the exit codes are the gate's (0, 1, 2), plus 3
+      when the host, the image, the library build or the transfer failed and
+      nothing was judged.
+    - **Measured 2026-12-29** on nlmixr2lib `main` at `0ec5705132`
+      (5,203 articles), rxode2 `66fa3d072`, rxode2lincmt `e2db156`:
+      99.5 minutes end to end for all 5,203 articles at 46 jobs:
+      the tree shipped in 7 s (204 s once, when picasso's disk was cold
+      under load), the package installed in about 3.5 minutes, and the
+      renders took 96 minutes (265,000 article-seconds; median article
+      33 s, 99th percentile 315 s), at a load average up to about 90 and
+      21 GB of banksy's 62 GB. A pinned library the host does not have yet
+      adds 4 to 8 minutes, once.
+      A 200-article sample rendered with the same verdict for every article
+      on banksy and on picasso (against `~/.cache/rxode2-ci-66fa3d072/lib`):
+      200 of 200 passed on both hosts; banksy rendered them in 305 s
+      at 46 jobs, picasso in 59 min 28 s at 14 jobs and a load average of
+      77 to 140, each article a median 3.6 times slower there. The three
+      articles banksy's full run failed failed the same way on picasso:
+      `FDA_2008_argatroban` (the same 19 unsolved subjects),
+      `Chigutsa_2026_abemaciclib` (the 900 s timeout) and
+      `Soheili_2026_glucosamine` (its assertion). All three pass against
+      `b98de80`, the build CI installed on 2026-12-29: they are skew from
+      the older `66fa3d072`, which is why the default pins the build CI
+      installs now rather than a library built earlier.
+      The full comparison is in the nlmixr2lib ingestion report
+      `maint-banksy-vignette-gate.md`.
+    - **A `callr timed out` on a full run is not yet a verdict.** 46 jobs
+      at 2 threads each oversubscribe banksy's 48 cores: under that load
+      `Chigutsa_2026_abemaciclib` took the full 900 s, and 265 s with 23
+      articles running. Re-render a timed-out article with `--only` before
+      treating it as real.
+    - **An interrupt stops the run at once.** INT, TERM or HUP stops ssh,
+      removes the container and the run directory, and exits 130.
+    - **Do not edit `remote_vignette_gate.sh` while a run uses it.** bash
+      reads a script as it goes, so an edit mid-run makes the rest of the
+      run execute shifted bytes; edit a copy.
+
+    Regression tests: `TestVerifyVignettesParallel`, `TestRemoteVignetteGate`
+    and `TestVignetteHost` in `tests/unit/test_merge_skill_scripts.py` (the
+    render tests need R with nlmixr2lib and rxode2, which CI skips; the
+    remote-gate tests play the host locally with stand-ins for ssh, docker
+    and curl).
 
 9. **Per-task tracking is automatic.** Because step 4 used real
    merges, each source `claude/<task-id>` branch tip is already an
@@ -1093,8 +1171,8 @@ round's `--base`):
   the R steps and the push run as on a first round, and the PR text counts
   the whole branch from the first round's `--base`.
 
-It reads `--pattern`, `--union-file`, the register files, `--vignette-libs`
-and `--extra-ref` from the round before (a given `--extra-ref` is added; another input that
+It reads `--pattern`, `--union-file`, the register files, `--vignette-libs`,
+`--vignette-host` and `--extra-ref` from the round before (a given `--extra-ref` is added; another input that
 conflicts exits 2), so the command needs only `--repo` and `--branch-name`.
 `--exclude-ref` and `--include-wip-ref` apply to the round they are given on:
 give them again. A round with nothing new to fold in -- no unmerged branch,

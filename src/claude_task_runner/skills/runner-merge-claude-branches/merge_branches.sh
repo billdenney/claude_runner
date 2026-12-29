@@ -149,6 +149,17 @@
 #                           is read from the current directory. Recorded with
 #                           the run's inputs, so --finish and --fold-in use
 #                           it; a different value given to either exits 2.
+#   --vignette-host <host>  Render step 9 on that ssh host instead of here,
+#                           with remote_vignette_gate.sh: the worktree is
+#                           shipped as it is on disk, rendered in the host's
+#                           gate image against the rxode2 build CI installs
+#                           now (pinned and asserted), and the results come
+#                           back to the same files a local run writes. The
+#                           consolidation default is banksy (see the
+#                           skill's step 8b). --vignette-jobs, when given,
+#                           is the host's job count. Recorded with the run's
+#                           inputs as --vignette-libs is; the two exclude
+#                           each other (exit 2).
 #   --skip-push             Don't push the branch (steps 1-9 only).
 #   --finish                Complete a run that stopped (a hand union, exit 9,
 #                           or a failed gate) once the fix is committed: run the
@@ -356,6 +367,9 @@ VIGNETTE_JOBS_GIVEN=0
 # --vignette-libs, as absolute paths joined with ':'.
 VIGNETTE_LIBS=""
 VIGNETTE_LIBS_GIVEN=0
+# --vignette-host: the ssh host step 9 renders on; empty renders here.
+VIGNETTE_HOST=""
+VIGNETTE_HOST_GIVEN=0
 SKIP_PUSH=0
 ACCEPT_VERIFIER_LOSSES=0
 ACCEPT_LINE_LOSSES=0
@@ -612,6 +626,7 @@ record_inputs() {  # the gates' inputs and every ref merged, at the commit merge
     printf 'pr-base\t%s\n' "$PR_BASE"
     printf 'pattern\t%s\n' "$PATTERN"
     if [[ -n "$VIGNETTE_LIBS" ]]; then printf 'vignette-libs\t%s\n' "$VIGNETTE_LIBS"; fi
+    if [[ -n "$VIGNETTE_HOST" ]]; then printf 'vignette-host\t%s\n' "$VIGNETTE_HOST"; fi
     printf 'union-file\t%s\n' "$UNION_FILE"
     for item in "${EXTRA_REFS[@]:-}"; do
       if [[ -n "$item" ]]; then printf 'extra-ref\t%s\n' "$item"; fi
@@ -634,7 +649,7 @@ same_list() {  # <a> <b>: two newline-separated lists hold the same items
 
 read_inputs() {  # <--finish|--fold-in>: the recorded inputs; a conflicting one given here is refused
   local mode=$1 key value sha base="" pr_base="" pattern="" union="" extras=() registers=() given
-  local vlibs=""
+  local vlibs="" vhost=""
   if [[ ! -s "$INPUTS_FILE" ]]; then
     die 3 "$mode: $WT_ABS has no recorded inputs: its run stopped before its merges completed. Re-run on a fresh --branch-name."
   fi
@@ -644,6 +659,7 @@ read_inputs() {  # <--finish|--fold-in>: the recorded inputs; a conflicting one 
       pr-base) pr_base=$value ;;
       pattern) pattern=$value ;;
       vignette-libs) vlibs=$value ;;
+      vignette-host) vhost=$value ;;
       union-file) union=$value ;;
       extra-ref) extras+=("$value") ;;
       register-file) registers+=("$value") ;;
@@ -676,6 +692,9 @@ read_inputs() {  # <--finish|--fold-in>: the recorded inputs; a conflicting one 
   if (( VIGNETTE_LIBS_GIVEN )) && [[ "$VIGNETTE_LIBS" != "$vlibs" ]]; then
     die 2 "$mode uses the run's --vignette-libs ${vlibs:-(none)}; --vignette-libs $VIGNETTE_LIBS conflicts with it."
   fi
+  if (( VIGNETTE_HOST_GIVEN )) && [[ "$VIGNETTE_HOST" != "$vhost" ]]; then
+    die 2 "$mode uses the run's --vignette-host ${vhost:-(none)}; --vignette-host $VIGNETTE_HOST conflicts with it."
+  fi
   given="$(printf '%s\n' "${EXTRA_REFS[@]:-}")"
   if [[ "$mode" == --finish && -n "$given" ]] && ! same_list "$given" "$(printf '%s\n' "${extras[@]:-}")"; then
     die 2 "--finish uses the run's --extra-ref values ($(join_paths "${extras[@]:-}")); those given conflict with them."
@@ -688,6 +707,7 @@ read_inputs() {  # <--finish|--fold-in>: the recorded inputs; a conflicting one 
   PATTERN=$pattern
   UNION_FILE=$union
   VIGNETTE_LIBS=$vlibs
+  VIGNETTE_HOST=$vhost
   REGISTER_FILES=("${registers[@]}")
   if [[ "$mode" == --fold-in ]]; then
     # The round before's extra refs that still resolve (one pruned since has
@@ -1142,11 +1162,15 @@ push_and_report() {  # push the branch (unless --skip-push) and print the PR tex
   fi
   if stage_ran vignettes; then
     vignette_line="- [x] Every vignette under \`vignettes/articles/\` rendered before the push"
-    if [[ -n "$VIGNETTE_LIBS" ]]; then
+    if [[ -n "$VIGNETTE_HOST" ]]; then
+      vignette_line+=", on \`$VIGNETTE_HOST\` against the rxode2 build CI installs (\`--vignette-host\`)"
+    elif [[ -n "$VIGNETTE_LIBS" ]]; then
       vignette_line+=", with \`$VIGNETTE_LIBS\` first on the library path (\`--vignette-libs\`)"
     fi
   else
-    vignette_line="- [ ] Every vignette under \`vignettes/articles/\` renders ($(stage_skip_note vignettes); run verify_vignettes_parallel.R${VIGNETTE_LIBS:+ --libs $VIGNETTE_LIBS} before merging)"
+    local gate_cmd="verify_vignettes_parallel.R${VIGNETTE_LIBS:+ --libs $VIGNETTE_LIBS}"
+    if [[ -n "$VIGNETTE_HOST" ]]; then gate_cmd="remote_vignette_gate.sh --host $VIGNETTE_HOST"; fi
+    vignette_line="- [ ] Every vignette under \`vignettes/articles/\` renders ($(stage_skip_note vignettes); run $gate_cmd before merging)"
   fi
   if (( ${#WIP_EXCLUDED[@]} )); then
     not_included="### Not included"$'\n\n'
@@ -1409,20 +1433,36 @@ run_check() {  # step 8: the devtools::check gate
 run_vignettes() {  # step 9: every vignette renders
   echo
   echo "==> Parallel vignette validation (every Rmd under vignettes/articles/)"
-  echo "    jobs=$VIGNETTE_JOBS  timeout=${VIGNETTE_TIMEOUT}s/vignette${VIGNETTE_LIBS:+  libs=$VIGNETTE_LIBS}"
+  if [[ -n "$VIGNETTE_HOST" ]]; then
+    echo "    host=$VIGNETTE_HOST  timeout=${VIGNETTE_TIMEOUT}s/vignette"
+  else
+    echo "    jobs=$VIGNETTE_JOBS  timeout=${VIGNETTE_TIMEOUT}s/vignette${VIGNETTE_LIBS:+  libs=$VIGNETTE_LIBS}"
+  fi
   # In the worktree's git directory, so they never dirty the tree a later
   # regeneration commits.
   VIGNETTE_RESULTS="$(git rev-parse --path-format=absolute --git-path vignette-results.jsonl)"
   VIGNETTE_LOG="$(git rev-parse --path-format=absolute --git-path vignette-build.log)"
   rm -f "$VIGNETTE_RESULTS"  # never judge this run by an earlier run's results
-  local vignette_rc=0 libs=()
-  if [[ -n "$VIGNETTE_LIBS" ]]; then libs=(--libs "$VIGNETTE_LIBS"); fi
-  Rscript "$SCRIPT_DIR/verify_vignettes_parallel.R" \
-       --worktree "$WT_ABS" \
-       --jobs "$VIGNETTE_JOBS" \
-       --timeout "$VIGNETTE_TIMEOUT" \
-       --results "$VIGNETTE_RESULTS" ${libs[@]+"${libs[@]}"} 2>&1 | tee "$VIGNETTE_LOG" \
-       | { grep -E '^\[FAIL|^SUMMARY|^FAILURES|^--- rxode2|^WARNING: rxode2' || true; } || vignette_rc=$?
+  local vignette_rc=0 libs=() jobs=()
+  if [[ -n "$VIGNETTE_HOST" ]]; then
+    # The remote gate writes the log and the results where a local run does, and prints the
+    # same summary lines; it picks the host's job count unless one was given.
+    if (( VIGNETTE_JOBS_GIVEN )); then jobs=(--jobs "$VIGNETTE_JOBS"); fi
+    bash "$SCRIPT_DIR/remote_vignette_gate.sh" \
+         --worktree "$WT_ABS" \
+         --host "$VIGNETTE_HOST" \
+         --timeout "$VIGNETTE_TIMEOUT" \
+         --results "$VIGNETTE_RESULTS" \
+         --log "$VIGNETTE_LOG" ${jobs[@]+"${jobs[@]}"} || vignette_rc=$?
+  else
+    if [[ -n "$VIGNETTE_LIBS" ]]; then libs=(--libs "$VIGNETTE_LIBS"); fi
+    Rscript "$SCRIPT_DIR/verify_vignettes_parallel.R" \
+         --worktree "$WT_ABS" \
+         --jobs "$VIGNETTE_JOBS" \
+         --timeout "$VIGNETTE_TIMEOUT" \
+         --results "$VIGNETTE_RESULTS" ${libs[@]+"${libs[@]}"} 2>&1 | tee "$VIGNETTE_LOG" \
+         | { grep -E '^\[FAIL|^SUMMARY|^FAILURES|^--- rxode2|^WARNING: rxode2' || true; } || vignette_rc=$?
+  fi
   if (( vignette_rc != 0 )) || grep -q '"ok":false' "$VIGNETTE_RESULTS" 2>/dev/null; then
     echo
     if [[ -s "$VIGNETTE_RESULTS" ]]; then
@@ -1578,6 +1618,7 @@ while [[ $# -gt 0 ]]; do
     --vignette-jobs) need_value "$@"; VIGNETTE_JOBS="$2"; VIGNETTE_JOBS_GIVEN=1; shift 2 ;;
     --vignette-timeout) need_value "$@"; VIGNETTE_TIMEOUT="$2"; shift 2 ;;
     --vignette-libs) need_value "$@"; VIGNETTE_LIBS="$2"; VIGNETTE_LIBS_GIVEN=1; shift 2 ;;
+    --vignette-host) need_value "$@"; VIGNETTE_HOST="$2"; VIGNETTE_HOST_GIVEN=1; shift 2 ;;
     --skip-push) SKIP_PUSH=1; shift ;;
     --finish) FINISH=1; shift ;;
     --fold-in) FOLD_IN=1; shift ;;
@@ -1607,11 +1648,16 @@ fi
 if (( HAND_UNION_DONE && ! FINISH && ! FOLD_IN )); then
   die 2 "--hand-union-done goes with --finish or --fold-in"
 fi
+# A library path here means nothing on another host, whose gate pins its own build.
+if (( VIGNETTE_LIBS_GIVEN && VIGNETTE_HOST_GIVEN )); then
+  die 2 "--vignette-libs names a library here and --vignette-host renders elsewhere; give one of them"
+fi
+[[ ! "$VIGNETTE_HOST" =~ ^- ]] || die 2 "--vignette-host needs a host name, not '$VIGNETTE_HOST'"
 
 # Each input is one line of the recorded inputs (record_inputs), fields split
 # by tabs, so a tab or a newline in one would cut it short there.
 for item in "--base=$BASE" "--pattern=$PATTERN" "--union-file=$UNION_FILE" \
-  "--vignette-libs=$VIGNETTE_LIBS" \
+  "--vignette-libs=$VIGNETTE_LIBS" "--vignette-host=$VIGNETTE_HOST" \
   "${REGISTER_FILES[@]/#/--register-file=}" "${EXTRA_REFS[@]/#/--extra-ref=}"; do
   if [[ "$item" == *$'\t'* || "$item" == *$'\n'* ]]; then
     die 2 "${item%%=*} $(printf '%q' "${item#*=}") holds a tab or a newline"
