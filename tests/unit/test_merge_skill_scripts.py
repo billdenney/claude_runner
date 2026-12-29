@@ -5716,3 +5716,116 @@ class TestVerifyVignettesParallel:
             2,
             f"--libs names {tmp_path / 'nope'}, which is not a directory\n",
         )
+
+    @staticmethod
+    def _lib_with_pinned(rscript: str, tmp_path: Path, sha: str) -> Path:
+        """``tmp_path/pin-lib``, holding the package pinned, whose DESCRIPTION
+        records RemoteSha ``sha`` as a GitHub install does."""
+        libs = tmp_path / "pin-lib"
+        libs.mkdir()
+        src = tmp_path / "pinned"
+        for rel, text in {
+            "DESCRIPTION": (
+                "Package: pinned\nVersion: 0.0.1\nTitle: P\nDescription: P.\n"
+                "License: MIT\nAuthor: A\nMaintainer: A <a@example.org>\n"
+                f"RemoteType: github\nRemoteSha: {sha}\n"
+            ),
+            "NAMESPACE": "",
+        }.items():
+            (src / rel).parent.mkdir(parents=True, exist_ok=True)
+            (src / rel).write_text(text)
+        installed = run(
+            rscript,
+            "-e",
+            f"install.packages({str(src)!r}, lib = {str(libs)!r}, repos = NULL,"
+            " type = 'source', quiet = TRUE)",
+        )
+        assert (libs / "pinned").is_dir(), installed.stdout + installed.stderr
+        return libs
+
+    @pytest.mark.parametrize("given", ["66fa3d07", "66FA3D07258BF3084C9C8064A643C64EEEED401C"])
+    def test_expect_sha_passes_the_build_it_names(
+        self, rscript_with_callr: str, tmp_path: Path, given: str
+    ) -> None:
+        """An abbreviation, or the full SHA in either case, matches the
+        RemoteSha the package records; the gate says so and goes on."""
+        sha = "66fa3d07258bf3084c9c8064a643c64eeeed401c"
+        libs = self._lib_with_pinned(rscript_with_callr, tmp_path, sha)
+        proc = run(
+            rscript_with_callr,
+            VIGNETTES_R,
+            "--worktree",
+            tmp_path,
+            "--skip-install",
+            "--libs",
+            libs,
+            "--expect-sha",
+            f"pinned={given}",
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert proc.stdout == (
+            f"--- --libs: {libs} first on the library path ---\n"
+            f"--- --expect-sha: pinned is RemoteSha {sha}, as asked ---\n"
+            "--- no DESCRIPTION found; falling back to the full library path ---\n"
+            "no vignettes found under vignettes/articles/; nothing to validate\n"
+        )
+
+    def test_expect_sha_stops_on_another_build(
+        self, rscript_with_callr: str, tmp_path: Path
+    ) -> None:
+        """A library that drifted from the build asked for stops the gate
+        before anything is installed or rendered (exit 2), naming both."""
+        sha = "1f74899217700a3535ebeacaccb15d8dbfc8298f"
+        libs = self._lib_with_pinned(rscript_with_callr, tmp_path, sha)
+        proc = run(
+            rscript_with_callr,
+            VIGNETTES_R,
+            "--worktree",
+            tmp_path,
+            "--libs",
+            libs,
+            "--expect-sha",
+            "pinned=66fa3d07",
+        )
+        assert (proc.returncode, proc.stdout.splitlines()[1:]) == (
+            2,
+            [
+                f"--expect-sha: pinned at {libs / 'pinned'} is RemoteSha {sha}, not 66fa3d07;"
+                " the library is not the build this gate was asked to render with"
+            ],
+        )
+
+    @pytest.mark.parametrize(
+        ("spec", "expected"),
+        [
+            (
+                "pinned=zz",
+                "--expect-sha needs <package>=<sha of 7 to 40 hex digits>[,...], not 'pinned=zz'",
+            ),
+            (
+                "pinned=66fa3d",
+                "--expect-sha needs <package>=<sha of 7 to 40 hex digits>[,...],"
+                " not 'pinned=66fa3d'",
+            ),
+            (
+                "nopkg=66fa3d07",
+                "--expect-sha: nopkg is not on the library path, so it is not build 66fa3d07",
+            ),
+        ],
+        ids=["not-hex", "too-short", "not-installed"],
+    )
+    def test_expect_sha_refuses_what_it_cannot_check(
+        self, rscript_with_callr: str, tmp_path: Path, spec: str, expected: str
+    ) -> None:
+        """A SHA too short to name one commit, or a package the library path
+        does not have, is exit 2: a pin that checks nothing must not pass."""
+        proc = run(
+            rscript_with_callr,
+            VIGNETTES_R,
+            "--worktree",
+            tmp_path,
+            "--skip-install",
+            "--expect-sha",
+            spec,
+        )
+        assert (proc.returncode, proc.stdout) == (2, expected + "\n")
