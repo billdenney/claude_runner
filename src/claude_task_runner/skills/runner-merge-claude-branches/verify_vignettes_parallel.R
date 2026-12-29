@@ -40,6 +40,11 @@
 #     --offline                             # do not ask r-universe which rxode2 CI installs
 #     --rxode2-api <url|file>               # where to read that build from; default
 #                                           # https://nlmixr2.r-universe.dev/api/packages/rxode2
+#     --expect-sha <pkg=sha,...>            # the commits the gate must render with, e.g.
+#                                           # rxode2=66fa3d07,rxode2lincmt=e2db156d: before
+#                                           # anything is installed or rendered, each package
+#                                           # the library path resolves must record a RemoteSha
+#                                           # starting with that SHA, or the gate exits 2
 #
 # Each worker renders an article as a render shard of nlmixr2lib's CI does
 # (.github/scripts/pkgdown-parallel-build.R, which calls pkgdown::build_article()):
@@ -71,7 +76,8 @@
 #   1  at least one vignette failed, or left no record (its worker died): details on stdout
 #      and in --results
 #   2  bad args (an unknown flag, a missing, repeated or malformed value) / setup failure
-#      (a results file that cannot be written, the install, an unknown --only name)
+#      (a results file that cannot be written, the install, an unknown --only name, a
+#      package that is not the build --expect-sha names)
 suppressPackageStartupMessages({
   library(parallel)
   library(callr)
@@ -84,7 +90,7 @@ bad_usage <- function(...) {
   quit(status = 2L, save = "no")
 }
 VALUE_FLAGS <- c("--worktree", "--jobs", "--timeout", "--rx-threads", "--results", "--only",
-                 "--libs", "--rxode2-api")
+                 "--libs", "--rxode2-api", "--expect-sha")
 SWITCH_FLAGS <- c("--full-lib", "--skip-install", "--offline")
 # Every argument is a flag of the gate; a value flag takes exactly one value, once. A misspelt
 # flag or a missing value is a usage error (exit 2), not something R's own error exit (1)
@@ -186,6 +192,37 @@ if (length(EXTRA_LIBS)) {
   cat(sprintf("--- --libs: %s first on the library path ---\n",
               paste(EXTRA_LIBS, collapse = .Platform$path.sep)))
 }
+
+# --expect-sha pins the build: a library that has drifted from the commits the caller asked for
+# (an image rebuilt with another rxode2, a --libs that is not the one meant) stops the gate here,
+# before a render can report failures that are not real or passes that are not.
+parse_expect_sha <- function(spec) {
+  if (!nzchar(spec)) return(character())
+  pairs <- trimws(strsplit(spec, ",", fixed = TRUE)[[1]])
+  ok <- grepl("^[A-Za-z][A-Za-z0-9.]*=[0-9a-fA-F]{7,40}$", pairs)
+  if (!length(pairs) || !all(ok)) {
+    bad_usage("--expect-sha needs <package>=<sha of 7 to 40 hex digits>[,...], not '%s'", spec)
+  }
+  stats::setNames(tolower(sub("^[^=]*=", "", pairs)), sub("=.*$", "", pairs))
+}
+check_expected_builds <- function(expect, libpath) {
+  for (pkg in names(expect)) {
+    here <- find.package(pkg, lib.loc = libpath, quiet = TRUE)
+    if (!length(here)) {
+      cat(sprintf("--expect-sha: %s is not on the library path, so it is not build %s\n",
+                  pkg, expect[[pkg]]))
+      quit(status = 2L, save = "no")
+    }
+    sha <- read.dcf(file.path(here[[1L]], "DESCRIPTION"), fields = "RemoteSha")[1L, 1L]
+    if (is.na(sha) || !startsWith(tolower(sha), expect[[pkg]])) {
+      cat(sprintf("--expect-sha: %s at %s is RemoteSha %s, not %s; the library is not the build this gate was asked to render with\n",
+                  pkg, normalizePath(here[[1L]]), if (is.na(sha)) "none" else sha, expect[[pkg]]))
+      quit(status = 2L, save = "no")
+    }
+    cat(sprintf("--- --expect-sha: %s is RemoteSha %s, as asked ---\n", pkg, sha))
+  }
+}
+check_expected_builds(parse_expect_sha(get_arg("--expect-sha", "")), .libPaths())
 
 # Everything the gate writes: the private library, the DESCRIPTION-only
 # library, the package tarball.
