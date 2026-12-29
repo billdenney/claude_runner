@@ -439,3 +439,28 @@ def test_a_branch_that_edits_a_frozen_markdown_register_stops_the_survey(
         proc.stderr
     )
     assert not (repo / ".worktrees" / "c").exists()
+
+
+def test_names_and_patterns_are_written_as_lists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R writes a list of one as a scalar. A branch that did so to an entry it
+    changed, or to one it added, leaves both as lists in the consolidation."""
+    repo = make_repo(tmp_path, monkeypatch)
+    changed = entry(names="WT", example_models=[*WT["example_models"], "New_2002_z.R"])
+    assert changed.startswith("names: WT\n")
+    added = entry(names="HT", source_aliases=[], example_models="New_2002_z.R", units="cm")
+    shape = ury.dump({"pattern": "lkp_<tissue>", "kind": "pattern", "notes": "A shape."})
+    push_task_branch(
+        repo,
+        "claude/a",
+        {f"{COV}/WT.yaml": changed, f"{COV}/HT.yaml": added, f"{PAR}/_lkp.yaml": shape},
+        "Add New 2002",
+    )
+    wt = consolidate(repo, ["origin/claude/a"], "c")
+    proc = union(repo, wt)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert read(wt, f"{COV}/WT.yaml")["names"] == ["WT"]
+    assert read(wt, f"{COV}/WT.yaml")["example_models"][-1] == "New_2002_z.R"
+    assert read(wt, f"{COV}/HT.yaml")["names"] == ["HT"]
+    assert read(wt, f"{PAR}/_lkp.yaml")["pattern"] == ["lkp_<tissue>"]
