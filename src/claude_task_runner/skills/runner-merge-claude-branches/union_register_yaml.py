@@ -122,6 +122,12 @@ _Dumper.add_representer(str, _represent_str)
 _Dumper.add_representer(bool, _represent_bool)
 
 
+def heading_lists(entry: Entry) -> Entry:
+    """``entry`` with its names and patterns as lists, as the register schema
+    has them; a branch that wrote its entry from R has a single one as a scalar."""
+    return {k: as_list(v) if k in ("names", "pattern") else v for k, v in entry.items()}
+
+
 def dump(entry: Entry) -> str:
     text: str = yaml.dump(entry, Dumper=_Dumper, sort_keys=False, allow_unicode=True, width=80)
     return text
@@ -584,6 +590,9 @@ def union(
             work.apply(path, change)
     others = {path: entry for path, entry in work.base.items() if path not in entries}
     work.fold_duplicates(others, [path for path in entries if path not in base_tree])
+    for path, entry in entries.items():
+        if entry is not None:
+            entries[path] = heading_lists(entry)
     return work.result, unmerged
 
 
