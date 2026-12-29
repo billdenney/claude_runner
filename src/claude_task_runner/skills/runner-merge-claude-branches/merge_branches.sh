@@ -29,10 +29,13 @@
 #      register content the base has that the merge lost and no merged branch
 #      removed stops the run, unless --accept-reverts
 #      (verify_no_base_reverts.py)
-#   7. R-side registry regeneration (buildModelDb + document), after a
-#      pre-check that stops the run early on what buildModelDb would stop
-#      on: a canonical registered twice in any register, or a convention
-#      error in a model the merge added or changed (precheck_regen.R)
+#   7. R-side registry regeneration (buildModelDb + document), after the
+#      rename of covariate effects that merged branches still spell with the
+#      retired prefix (data-raw/rename-covariate-effect-prefix.R, when the
+#      worktree has it) and a pre-check that stops the run early on what
+#      buildModelDb would stop on: a canonical registered twice in any
+#      register, or a convention error in a model the merge added or changed
+#      (precheck_regen.R)
 #   8. devtools::check pre-push gate, after the source-tree tests (8a): when
 #      the worktree has .github/scripts/run-source-tree-tests.R, it runs the
 #      tests R CMD check skips, since they read the checkout, not the
@@ -129,8 +132,8 @@
 #                           only when a merge-set member's own fork-to-merged
 #                           diff removed that same atom. The content goes into
 #                           the hand-union report, so the PR still carries it.
-#   --skip-r-regen          Skip step 7 (the pre-check, buildModelDb and
-#                           document). Use when merging into a repo that
+#   --skip-r-regen          Skip step 7 (the rename, the pre-check,
+#                           buildModelDb and document). Use when merging into a repo that
 #                           doesn't have these.
 #   --skip-source-tree      Skip step 8a (the source-tree tests). Use for fast
 #                           iteration; CI runs them, and fails on any
@@ -358,6 +361,9 @@ YAML_ROOT="data-raw/registers"
 YAML_REGISTERS=0
 # Compiles the YAML registers into package data, run from the worktree.
 BUILD_REGISTERS="data-raw/build-registers.R"
+# nlmixr2lib's script that brings files written before the covariate-effect
+# prefix changed from e_ to cov_ up to date, run from the worktree.
+RENAME_SCRIPT="data-raw/rename-covariate-effect-prefix.R"
 SKIP_R_REGEN=0
 SKIP_SOURCE_TREE=0
 # Relative to the worktree, as nlmixr2lib's CI runs it.
@@ -1324,6 +1330,28 @@ run_precheck() {  # step 7, first: what buildModelDb would stop on, in minutes r
   fi
 }
 
+run_rename() {  # step 7, first: names a branch from before a library-wide rename still uses
+  [[ -f "$RENAME_SCRIPT" ]] || return 0
+  echo "==> Renaming what merged branches still call by a retired name ($RENAME_SCRIPT)"
+  if ! Rscript "$RENAME_SCRIPT" 2>&1 | tail -20; then
+    {
+      echo "ERROR: $RENAME_SCRIPT failed (its last output is above)."
+      echo "  When both spellings of a register entry exist, merge them into the new one."
+      echo "  Undo any partial output in $WT_ABS, commit the fix, then run"
+      echo "     $(finish_command)"
+    } >&2
+    exit 5
+  fi
+  if [[ -n "$(git status --porcelain)" ]]; then
+    git add -A
+    git commit -m "Rename covariate effects of merged branches to the current prefix
+
+Written by $RENAME_SCRIPT: branches started before
+the rename still use the retired names, which the convention checks refuse." >/dev/null
+    echo "    committed the renames: $(git show --no-renames --format= --name-only HEAD | grep -c .) file(s)"
+  fi
+}
+
 run_register_build() {  # step 7, before the pre-check: the package data compiled from the YAML registers
   (( YAML_REGISTERS )) && [[ -f "$BUILD_REGISTERS" ]] || return 0
   echo "==> Compiling the YAML registers ($BUILD_REGISTERS)"
@@ -1365,6 +1393,7 @@ run_regen() {  # step 7: regenerate the registry artifacts and commit them
     } >&2
     exit 5
   fi
+  run_rename
   run_register_build
   run_precheck
   echo

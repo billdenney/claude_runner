@@ -123,6 +123,15 @@ each register entry is a file of its own,
   union (a prefix change applied to the merged result, say) passes. A
   problem stops the run as the verifier's losses do (exit 9), and
   `--accept-verifier-losses` accepts it;
+- **renames retired covariate-effect names** when the worktree has
+  `data-raw/rename-covariate-effect-prefix.R`, first thing in step 5: a
+  branch started before nlmixr2lib's `e_` prefix became `cov_` still brings
+  models, articles and register entries in the old spelling, which
+  `checkModelConventions()` refuses. The script is safe to run again, so it
+  runs on every round and every `--finish` that regenerates, and what it
+  changes is one commit. It stops the run (exit 5) when an entry exists in
+  both spellings: merge the two into the `cov_` file, commit, and `--finish`.
+  `--skip-r-regen` skips it with the rest of step 5;
 - **compiles the registers** (`buildAllRegisters()` from
   `data-raw/build-registers.R`) at the start of step 5, before the pre-check,
   whose convention checks read the compiled `data/*.rda`.
@@ -132,7 +141,8 @@ nothing to do and are skipped, unless `--union-file` or `--register-file`
 names a file. The NEWS.md union and every later step are unchanged. The
 helper needs PyYAML in the `python3` on PATH.
 
-Regression tests: `tests/unit/test_union_register_yaml.py`.
+Regression tests: `tests/unit/test_union_register_yaml.py`, and
+`TestRenameStep` in `tests/unit/test_merge_skill_scripts.py`.
 
 ## The merge set
 
