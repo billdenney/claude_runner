@@ -689,6 +689,12 @@ read_inputs() {  # <--finish|--fold-in>: the recorded inputs; a conflicting one 
   if (( UNION_FILE_GIVEN )) && [[ "$UNION_FILE" != "$union" ]]; then
     die 2 "$mode uses the run's --union-file '$union'; --union-file '$UNION_FILE' conflicts with it."
   fi
+  # The host a run named can be down by the time it is finished: a library given to --finish
+  # renders here instead.
+  if [[ "$mode" == --finish && -n "$vhost" ]] && (( VIGNETTE_LIBS_GIVEN )); then
+    vhost=""
+    vlibs=$VIGNETTE_LIBS
+  fi
   if (( VIGNETTE_LIBS_GIVEN )) && [[ "$VIGNETTE_LIBS" != "$vlibs" ]]; then
     die 2 "$mode uses the run's --vignette-libs ${vlibs:-(none)}; --vignette-libs $VIGNETTE_LIBS conflicts with it."
   fi
@@ -1469,7 +1475,7 @@ run_vignettes() {  # step 9: every vignette renders
       echo "ERROR: at least one vignette failed to render (validator exit $vignette_rc). Worktree at" >&2
     else
       echo "ERROR: the vignette validator exited $vignette_rc without recording a result. Its last lines:" >&2
-      tail -n 5 "$VIGNETTE_LOG" | sed 's/^/    /' >&2
+      if [[ -f "$VIGNETTE_LOG" ]]; then tail -n 5 "$VIGNETTE_LOG" | sed 's/^/    /' >&2; fi
       echo "Worktree at" >&2
     fi
     echo "  $WT_ABS" >&2

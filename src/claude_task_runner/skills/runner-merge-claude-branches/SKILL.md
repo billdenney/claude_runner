@@ -53,7 +53,8 @@ bash "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/runner-merge-claude-branches/me
 `--vignette-host banksy` renders the vignette gate (step 8b) on banksy, the idle
 48-core host, against the rxode2 build CI installs; it is the default for a
 consolidation. Leave it off only when banksy is unreachable, and then render
-locally with `--vignette-libs` (step 8b).
+locally with `--vignette-libs` (step 8b); a run that already recorded the host
+renders locally with `--finish --vignette-libs <path>`.
 
 That single command runs the entire end-to-end pipeline; branches pushed after
 it are folded into the same branch with `--fold-in` (see "Fold-in rounds"

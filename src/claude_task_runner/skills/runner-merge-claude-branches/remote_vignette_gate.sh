@@ -10,7 +10,7 @@
 #   remote_vignette_gate.sh --worktree <path> [options]
 #
 #   --worktree <path>       the tree to render (default: $PWD). Shipped as it is on disk, without
-#                           .git and .claude/worktrees, so uncommitted and unpushed work renders
+#                           .git, .worktrees and .claude/worktrees, so uncommitted and unpushed work renders
 #                           as the local gate would render it. Nothing is cloned.
 #   --host <ssh-host>       default: banksy
 #   --image <image>         the gate image on that host (default: nlmixr2lib-gate:2026-12-24)
@@ -50,7 +50,15 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GATE_R="$SCRIPT_DIR/verify_vignettes_parallel.R"
 
-die() { local code=$1; shift; echo "remote_vignette_gate: $*" >&2; exit "$code"; }
+LOG_STARTED=0
+die() {
+  local code=$1
+  shift
+  echo "remote_vignette_gate: $*" >&2
+  # A caller shows the end of the log to say what went wrong.
+  if (( LOG_STARTED )); then echo "remote_vignette_gate: $*" >> "$LOG"; fi
+  exit "$code"
+}
 
 WORKTREE="$PWD"
 HOST=banksy
@@ -65,6 +73,7 @@ RESULTS=""
 LOG=""
 KEEP=0
 PREPARE_ONLY=0
+FETCH_WAIT=${REMOTE_GATE_FETCH_WAIT:-10}  # seconds between attempts to fetch the results
 RUNIVERSE=https://nlmixr2.r-universe.dev/api/packages
 
 need_value() { [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || die 2 "missing value for $1"; }
@@ -109,8 +118,13 @@ if [[ -z "$RESULTS" ]]; then
     || die 2 "--worktree is not a git worktree; give --results"
 fi
 [[ -n "$LOG" ]] || LOG="$(dirname "$RESULTS")/vignette-build.log"
-mkdir -p "$(dirname "$RESULTS")" "$(dirname "$LOG")"
-rm -f "$RESULTS"  # never judge this run by an earlier run's results
+if (( ! PREPARE_ONLY )); then
+  mkdir -p "$(dirname "$RESULTS")" "$(dirname "$LOG")"
+  # Never judge this run by an earlier run's results, or explain it by an earlier run's log.
+  rm -f "$RESULTS"
+  : > "$LOG"
+  LOG_STARTED=1
+fi
 
 # Resolve a commit to its full SHA: the r-universe build's RemoteSha when none is given, else the
 # abbreviation GitHub expands. A commit that cannot be resolved stops the run: a guessed build is
@@ -228,7 +242,7 @@ trap interrupted INT TERM HUP
 # The worktree, as on disk, minus git's metadata and any nested worktrees. zstd keeps the
 # transfer to a fraction of the tree's size.
 t0=$SECONDS
-tar -C "$WORKTREE" --exclude=./.git --exclude=./.claude/worktrees -cf - . \
+tar -C "$WORKTREE" --exclude=./.git --exclude=./.worktrees --exclude=./.claude/worktrees -cf - . \
   | zstd -q -T0 -3 \
   | ssh -o BatchMode=yes "$HOST" "mkdir -p $(printf '%q' "$RUN_DIR")/tree $(printf '%q' "$RUN_DIR")/home \
       && zstd -q -d | tar -C $(printf '%q' "$RUN_DIR")/tree -xf -" \
@@ -253,17 +267,30 @@ EOS
 t0=$SECONDS
 rc=0
 remote "$RUN" "$RUN_DIR" "$LIB" "$IMAGE" "$CONTAINER" "$RXODE2_SHA" "$LINCMT_SHA" "$JOBS" "$TIMEOUT" "$ONLY" \
-  > "$LOG" 2>&1 < /dev/null &
+  >> "$LOG" 2>&1 < /dev/null &
 SSH_PID=$!
 wait "$SSH_PID" || rc=$?
 SSH_PID=""
 grep -E '^\[FAIL|^SUMMARY|^FAILURES|^--- rxode2|^WARNING|^--expect-sha|^--- [a-z0-9.-]+: [0-9]+ cores' "$LOG" || true
 echo "    rendered in $(( SECONDS - t0 ))s on $HOST (gate exit $rc)"
 
-if ssh -o BatchMode=yes "$HOST" "test -f $(printf '%q' "$RUN_DIR")/results.jsonl"; then
-  ssh -o BatchMode=yes "$HOST" "cat $(printf '%q' "$RUN_DIR")/results.jsonl" > "$RESULTS" \
-    || die 3 "could not fetch the results from $HOST:$RUN_DIR"
-fi
+# The host answers 44 when the gate recorded nothing, which a lost connection (255) cannot be
+# mistaken for. The host holds the only copy, so a fetch that keeps failing leaves it there.
+fetched=255
+for attempt in 1 2 3; do
+  (( attempt == 1 )) || sleep "$FETCH_WAIT"
+  fetched=0
+  ssh -o BatchMode=yes "$HOST" "f=$(printf '%q' "$RUN_DIR")/results.jsonl; [ -f \"\$f\" ] || exit 44; cat \"\$f\"" \
+    > "$RESULTS.part" || fetched=$?
+  if (( fetched == 0 || fetched == 44 )); then break; fi
+done
+case "$fetched" in
+  0) mv "$RESULTS.part" "$RESULTS" ;;
+  44) rm -f "$RESULTS.part" ;;
+  *) rm -f "$RESULTS.part"
+     KEEP=1
+     die 3 "could not fetch the results (gate exit $rc); they are kept in $HOST:$RUN_DIR" ;;
+esac
 echo "    results: $RESULTS"
 echo "    log:     $LOG"
 case "$rc" in

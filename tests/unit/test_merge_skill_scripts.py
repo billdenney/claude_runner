@@ -5851,6 +5851,7 @@ if [[ -n "$FAKE_SHIP_FAIL" && "$*" == *"tar -C"* ]]; then
   cd "$FAKE_HOME" && HOME="$FAKE_HOME" bash -c "$*"
   exit 255
 fi
+if [[ -n "$FAKE_FETCH_FAIL" && "$*" == *results.jsonl* ]]; then exit 255; fi
 cd "$FAKE_HOME" && HOME="$FAKE_HOME" exec bash -c "$*"
 """
 FAKE_DOCKER = """\
@@ -5933,6 +5934,7 @@ def _package_tree(root: Path) -> Path:
         "vignettes/articles/a.Rmd": "---\ntitle: a\n---\n",
         ".git": "gitdir: /elsewhere\n",
         ".claude/worktrees/other/DESCRIPTION": "Package: other\n",
+        ".worktrees/other/DESCRIPTION": "Package: other\n",
     }.items():
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
         (root / rel).write_text(text)
@@ -6124,6 +6126,68 @@ class TestRemoteVignetteGate:
         assert not (home / "nlmixr2lib-gate" / "runs").exists()
         assert not log.exists()
 
+    @pytest.mark.parametrize("gate_rc", [0, 1])
+    def test_results_that_cannot_be_fetched_stay_on_the_host(
+        self, tmp_path: Path, gate_rc: int
+    ) -> None:
+        """A connection lost after the render is exit 3 even when the gate
+        passed, and the run directory, the only copy, is kept and named."""
+        env, _, home = _fake_host(
+            tmp_path, FAKE_FETCH_FAIL="1", FAKE_RC=str(gate_rc), REMOTE_GATE_FETCH_WAIT="0"
+        )
+        wt = _package_tree(tmp_path / "wt")
+        results, gate_log = tmp_path / "r.jsonl", tmp_path / "gate.log"
+        proc = run(
+            "bash", REMOTE_GATE, "--worktree", wt, "--results", results, "--log", gate_log, env=env
+        )
+        (run_dir,) = (home / "nlmixr2lib-gate" / "runs").iterdir()
+        message = (
+            f"remote_vignette_gate: could not fetch the results (gate exit {gate_rc}); they are"
+            f" kept in banksy:nlmixr2lib-gate/runs/{run_dir.name}\n"
+        )
+        assert (proc.returncode, proc.stderr) == (3, message)
+        assert gate_log.read_text().endswith(message)
+        assert (run_dir / "results.jsonl").read_text() == '{"ok":true,"file":"a.Rmd"}\n'
+        assert not results.exists()
+        assert not Path(f"{results}.part").exists()
+
+    def test_a_failure_replaces_an_earlier_runs_results_and_log(self, tmp_path: Path) -> None:
+        env, _, _ = _fake_host(tmp_path, FAKE_NO_IMAGE="1")
+        wt = _package_tree(tmp_path / "wt")
+        results, gate_log = tmp_path / "r.jsonl", tmp_path / "gate.log"
+        results.write_text('{"ok":true,"file":"old.Rmd"}\n')
+        gate_log.write_text("SUMMARY: an earlier run\n")
+        proc = run(
+            "bash", REMOTE_GATE, "--worktree", wt, "--results", results, "--log", gate_log, env=env
+        )
+        assert proc.returncode == 3, proc.stdout + proc.stderr
+        assert not results.exists()
+        assert gate_log.read_text() == (
+            "remote_vignette_gate: could not prepare the pinned rxode2 library on banksy\n"
+        )
+
+    def test_prepare_only_leaves_the_last_results_and_log(self, tmp_path: Path) -> None:
+        env, log, _ = _fake_host(tmp_path)
+        wt = _package_tree(tmp_path / "wt")
+        results, gate_log = tmp_path / "r.jsonl", tmp_path / "gate.log"
+        results.write_text("results\n")
+        gate_log.write_text("log\n")
+        proc = run(
+            "bash",
+            REMOTE_GATE,
+            "--worktree",
+            wt,
+            "--prepare-only",
+            "--results",
+            results,
+            "--log",
+            gate_log,
+            env=env,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert (results.read_text(), gate_log.read_text()) == ("results\n", "log\n")
+        assert not log.exists(), "nothing rendered"
+
 
 class TestVignetteHost:
     """--vignette-host renders step 9 through remote_vignette_gate.sh, and is
@@ -6204,3 +6268,32 @@ class TestVignetteHost:
             "ERROR: --finish uses the run's --vignette-host idlehost; --vignette-host otherhost"
             " conflicts with it.\n",
         )
+
+    def test_a_host_failure_is_exit_8_and_finish_keeps_the_host_or_renders_here(
+        self, repo: Path, tmp_path: Path
+    ) -> None:
+        """A host that fails before it renders stops the run as any failed
+        gate does, with the reason and the --finish command. --finish alone
+        goes back to the recorded host; with --vignette-libs it renders here."""
+        update_main(repo, {"DESCRIPTION": "Package: gatepkg\nVersion: 0.0.1\n"}, "Add DESCRIPTION")
+        env, host_log, _ = _fake_host(tmp_path, FAKE_NO_IMAGE="1")
+        r_log, flags = tmp_path / "r-stages.log", tmp_path / "flags"
+        flags.mkdir()
+        bin_dir = _bin_dir(tmp_path, "bin", {"Rscript": _stub_rscript(r_log, flags)})
+        env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"
+        base = ["bash", MERGE_BRANCHES, "--repo", repo, "--branch-name", CONSOLIDATION]
+        base.append("--skip-push")
+        failed = run(*base, "--yes", "--vignette-host", "idlehost", env=env)
+        assert failed.returncode == 8, failed.stdout + failed.stderr
+        assert (
+            "    remote_vignette_gate: could not prepare the pinned rxode2 library on idlehost\n"
+        ) in failed.stderr
+        assert "--finish" in failed.stderr
+        again = run(*base, "--finish", env=env)
+        assert again.returncode == 8, again.stdout + again.stderr
+        assert set(Path(f"{host_log}.hosts").read_text().split()) == {"idlehost"}
+        assert "vignettes" not in r_log.read_text().split()
+        (tmp_path / "lib").mkdir()
+        here = run(*base, "--finish", "--vignette-libs", tmp_path / "lib", env=env)
+        assert here.returncode == 0, here.stdout + here.stderr
+        assert "vignettes" in r_log.read_text().split(), "the local validator ran"
