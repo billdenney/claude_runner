@@ -85,11 +85,22 @@ sidecar, exactly as described below.
 
 ## Parking work on hold
 
-When an answer puts the task on hold (pending an author query, say) and
-tells you to push what you have, **commit the parked work with a subject
-that starts `WIP:`**. The consolidation (`/runner-merge-claude-branches`)
-leaves out every branch whose tip commit is marked WIP or held, so the
-parked work stays out of the bulk PR until a later commit finishes it.
+**Commit unfinished work locally, and do not push it.** This holds whenever
+you stop before the task is done: to ask a question, because an answer puts
+the task on hold (pending an author query, say), or because you ran out of
+time. A branch on origin means the work is ready to merge: the consolidation
+(`/runner-merge-claude-branches`) takes its models from there.
+
+- Commit on the task branch with a subject that starts `WIP:`. The commit
+  keeps the work: the next attempt resumes in the same worktree, and
+  `worktree reclaim` never removes a worktree holding a commit that is on no
+  remote.
+- Do not commit it anywhere else, and do not copy it to another branch.
+- Push only once the task is finished and its checks pass, with a final commit
+  whose subject has no `WIP:`. The consolidation leaves out a branch whose tip
+  is marked WIP or held.
+- If an answer tells you in so many words to push unfinished work, push it with
+  the `WIP:` commit as the tip.
 
 ## Protocol
 

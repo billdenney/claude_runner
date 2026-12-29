@@ -90,6 +90,11 @@ any file, run `git status -s`:
   exit cleanly, or tear it down and redo the work.
 
 {REFRESH_BRANCH}
+**Push only finished work.** A branch on origin is taken as ready to merge.
+While the work is partial, or when you stop to ask a question, commit it on your
+task branch with a subject that starts `WIP:` and leave it local: the next
+attempt resumes in this worktree. Push when the task is done and its checks pass.
+
 **Never push to the default branch.** Push your task branch and open a pull
 request.
 

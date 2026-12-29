@@ -66,15 +66,20 @@ def _ends_in_abbreviation(piece: str) -> bool:
     )
 
 
-def sentences(text: str) -> frozenset[str]:
-    """The sentences of ``text``, whitespace normalised."""
+def sentence_list(text: str) -> list[str]:
+    """The sentences of ``text`` in order, whitespace normalised."""
     found: list[str] = []
     for piece in SENTENCE_BREAK.split(_norm(text)):
         if found and _ends_in_abbreviation(found[-1]):
             found[-1] += f" {piece}"
         elif piece:
             found.append(piece)
-    return frozenset(found)
+    return found
+
+
+def sentences(text: str) -> frozenset[str]:
+    """The sentences of ``text``, whitespace normalised."""
+    return frozenset(sentence_list(text))
 
 
 class Block:

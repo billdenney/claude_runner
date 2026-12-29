@@ -1300,6 +1300,24 @@ class TestWipBranches:
         assert self._merged(repo, "origin/claude/w")
         assert "### Not included" not in proc.stdout
 
+    def test_a_merge_on_top_of_a_wip_commit_leaves_it_held(
+        self, repo: Path, tmp_path: Path
+    ) -> None:
+        """Main merged into a parked branch does not finish its work."""
+        push_task_branch(repo, "claude/w", WIP_MODEL, "WIP: x")
+        git(repo, "checkout", "-q", "-B", "claude/w", "origin/claude/w")
+        git(repo, "checkout", "-q", "-b", "side", "HEAD~1")
+        git(repo, "commit", "-q", "--allow-empty", "-m", "Finish something else")
+        git(repo, "checkout", "-q", "claude/w")
+        git(repo, "merge", "-q", "--no-ff", "-m", "Merge main into claude/w", "side")
+        git(repo, "push", "-q", "origin", "claude/w")
+        git(repo, "checkout", "-q", "main")
+        proc = self._full(repo, tmp_path)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "    excluding origin/claude/w, whose tip is WIP or held: WIP: x\n" in proc.stdout
+        assert not self._merged(repo, "origin/claude/w")
+        assert _not_included("`claude/w`: WIP: x") in proc.stdout
+
     def test_include_wip_ref_merges_it(self, repo: Path, tmp_path: Path) -> None:
         """A named WIP branch is merged and said to be; a name that matches
         no WIP or held branch is a warning."""
@@ -2368,6 +2386,93 @@ class TestVignetteLibs:
         )
         assert (proc.returncode, proc.stdout, proc.stderr) == (2, "", message)
         assert not (repo / ".worktrees").exists()
+
+
+RENAME = "data-raw/rename-covariate-effect-prefix.R"
+
+
+class TestRenameStep:
+    """Step 7 first runs the repository's rename script, so a branch from
+    before the rename reaches the regeneration with current names. The stub
+    Rscript edits claude/a's model the way the script would."""
+
+    @staticmethod
+    def _env(tmp_path: Path, rename: str) -> tuple[dict[str, str], Path]:
+        log, flags = tmp_path / "r-stages.log", tmp_path / "flags"
+        flags.mkdir()
+        lead, rest = _stub_rscript(log, flags).split("\n", 1)
+        stub = (
+            f"{lead}\nif [[ $1 == {RENAME} ]]; then\n"
+            f"  echo rename >> {shlex.quote(str(log))}\n{rename}\nfi\n{rest}"
+        )
+        return _env_with_first(_bin_dir(tmp_path, "bin", {"Rscript": stub})), log
+
+    @staticmethod
+    def _run(repo: Path, env: dict[str, str], *flags: str) -> subprocess.CompletedProcess[str]:
+        skips = ("--skip-check", "--skip-vignettes", "--skip-push")
+        return run(
+            "bash",
+            MERGE_BRANCHES,
+            "--repo",
+            repo,
+            "--branch-name",
+            CONSOLIDATION,
+            *skips,
+            *flags,
+            env=env,
+        )
+
+    def test_the_rename_is_committed_before_the_regeneration(
+        self, repo: Path, tmp_path: Path
+    ) -> None:
+        update_main(repo, {RENAME: "# stand-in\n"}, "Rename e_ to cov_")
+        env, log = self._env(tmp_path, "  echo 'cov_wt_cl' > renamed.R; exit 0")
+        proc = self._run(repo, env, "--yes")
+        wt = repo / ".worktrees" / CONSOLIDATION
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert log.read_text() == "rename\nregen\n"
+        assert "    committed the renames: 1 file(s)\n" in proc.stdout
+        assert git(wt, "log", "-2", "--format=%s").splitlines()[1] == (
+            "Rename covariate effects of merged branches to the current prefix"
+        )
+        assert git(wt, "show", "--format=", "--name-only", "HEAD~1").split() == ["renamed.R"]
+        assert git(wt, "status", "--porcelain") == ""
+
+    def test_nothing_to_rename_makes_no_commit(self, repo: Path, tmp_path: Path) -> None:
+        update_main(repo, {RENAME: "# stand-in\n"}, "Rename e_ to cov_")
+        env, log = self._env(tmp_path, "  exit 0")
+        proc = self._run(repo, env, "--yes")
+        wt = repo / ".worktrees" / CONSOLIDATION
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert log.read_text() == "rename\nregen\n"
+        assert "Rename covariate effects" not in git(wt, "log", "--format=%s")
+
+    def test_a_repository_without_the_script_skips_it(self, repo: Path, tmp_path: Path) -> None:
+        env, log = self._env(tmp_path, "  exit 1")
+        proc = self._run(repo, env, "--yes")
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert log.read_text() == "regen\n"
+        assert "==> Renaming" not in proc.stdout
+
+    def test_a_failure_stops_before_the_regeneration_and_finish_runs_it_again(
+        self, repo: Path, tmp_path: Path
+    ) -> None:
+        update_main(repo, {RENAME: "# stand-in\n"}, "Rename e_ to cov_")
+        fixed = tmp_path / "fixed"
+        env, log = self._env(
+            tmp_path,
+            f"  [[ -e {shlex.quote(str(fixed))} ]] && exit 0\n"
+            "  echo 'Error: both spellings exist' >&2; exit 1",
+        )
+        proc = self._run(repo, env, "--yes")
+        assert proc.returncode == 5, proc.stdout + proc.stderr
+        assert "Error: both spellings exist" in proc.stdout
+        assert f"ERROR: {RENAME} failed (its last output is above)." in proc.stderr
+        assert log.read_text() == "rename\n"
+        fixed.touch()
+        finish = self._run(repo, env, "--finish")
+        assert finish.returncode == 0, finish.stdout + finish.stderr
+        assert log.read_text() == "rename\nrename\nregen\n"
 
 
 class TestSourceTreeStage:

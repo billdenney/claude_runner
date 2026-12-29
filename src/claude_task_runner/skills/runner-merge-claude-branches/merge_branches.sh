@@ -16,6 +16,10 @@
 #      headers, restore of dropped canonical blocks, then the contribution
 #      verifier: a loss it reports goes into the hand-union report and stops
 #      the run before the push (step 10), unless --accept-verifier-losses.
+#      A base with data-raw/registers/ keeps each entry as a YAML file and
+#      its markdown registers frozen: those repairs and checks are replaced
+#      by union_register_yaml.py, which rebuilds every entry a merged branch
+#      touched from each branch's own change to it, and its --check.
 #      Every repair and verify step reads only the merge set: the branches
 #      this run merged, each at the commit it merged (merge_set.py).
 #   6. Union-merge of NEWS.md, then the line check: a line a merged branch
@@ -25,10 +29,13 @@
 #      register content the base has that the merge lost and no merged branch
 #      removed stops the run, unless --accept-reverts
 #      (verify_no_base_reverts.py)
-#   7. R-side registry regeneration (buildModelDb + document), after a
-#      pre-check that stops the run early on what buildModelDb would stop
-#      on: a canonical registered twice in any register, or a convention
-#      error in a model the merge added or changed (precheck_regen.R)
+#   7. R-side registry regeneration (buildModelDb + document), after the
+#      rename of covariate effects that merged branches still spell with the
+#      retired prefix (data-raw/rename-covariate-effect-prefix.R, when the
+#      worktree has it) and a pre-check that stops the run early on what
+#      buildModelDb would stop on: a canonical registered twice in any
+#      register, or a convention error in a model the merge added or changed
+#      (precheck_regen.R)
 #   8. devtools::check pre-push gate, after the source-tree tests (8a): when
 #      the worktree has .github/scripts/run-source-tree-tests.R, it runs the
 #      tests R CMD check skips, since they read the checkout, not the
@@ -84,7 +91,7 @@
 #                           one it leaves out with the subject, and the PR text
 #                           lists them under "Not included". Only the tip
 #                           counts: a later commit on top of a WIP one makes
-#                           the branch eligible again.
+#                           the branch eligible again; a merge commit does not.
 #   --branch-name <name>    New consolidation branch name
 #                           (default: merge-all-claude-branches-<YYYY-MM-DD>).
 #   --forbid-path <path>    Repo-relative path that must NOT come back if the
@@ -96,7 +103,9 @@
 #                           inst/modeldb.qs2. Pass "" to disable.
 #   --union-file <path>     Structured markdown file requiring union merge
 #                           (default: inst/references/covariate-columns.md).
-#                           Pass "" to disable the union step.
+#                           Pass "" to disable the union step. A base with
+#                           YAML registers (data-raw/registers/) has no
+#                           default union or register file.
 #   --register-file <path>  Another '### CANONICAL' register that -X theirs
 #                           can gut; it gets the restore, a per-## section
 #                           dedup and the verifier (repeatable). Defaults:
@@ -123,8 +132,8 @@
 #                           only when a merge-set member's own fork-to-merged
 #                           diff removed that same atom. The content goes into
 #                           the hand-union report, so the PR still carries it.
-#   --skip-r-regen          Skip step 7 (the pre-check, buildModelDb and
-#                           document). Use when merging into a repo that
+#   --skip-r-regen          Skip step 7 (the rename, the pre-check,
+#                           buildModelDb and document). Use when merging into a repo that
 #                           doesn't have these.
 #   --skip-source-tree      Skip step 8a (the source-tree tests). Use for fast
 #                           iteration; CI runs them, and fails on any
@@ -253,8 +262,9 @@
 #      registers as they stand
 #   4  nothing merged: two branches add one path with different content, or a
 #      branch adds a path the base (on --fold-in, the consolidation) already
-#      has with other content (the survey stops before merging), or every
-#      merge failed
+#      has with other content, or a branch edits a markdown register the
+#      base keeps as YAML (the survey stops before merging), or every merge
+#      failed
 #   5  a repair or verification step failed: a union-merge, dedup or restore
 #      script crashed, duplicate canonical headers survived dedup (or a
 #      register on --base is missing from the worktree at --finish), the
@@ -343,6 +353,17 @@ UNION_FILE="$DEFAULT_UNION_FILE"
 DEFAULT_REGISTER_FILES=("inst/references/compartment-names.md" "inst/references/parameter-names.md")
 REGISTER_FILES=("${DEFAULT_REGISTER_FILES[@]}")
 FORBID_PATHS=("inst/modeldb.qs2")
+# nlmixr2lib's registers as one YAML file per entry. A base that has the
+# directory generates (or has frozen) the markdown registers above, so its
+# registers are unioned entry by entry (union_register_yaml.py) and the
+# markdown repairs and gates have nothing to do (use_yaml_registers).
+YAML_ROOT="data-raw/registers"
+YAML_REGISTERS=0
+# Compiles the YAML registers into package data, run from the worktree.
+BUILD_REGISTERS="data-raw/build-registers.R"
+# nlmixr2lib's script that brings files written before the covariate-effect
+# prefix changed from e_ to cov_ up to date, run from the worktree.
+RENAME_SCRIPT="data-raw/rename-covariate-effect-prefix.R"
 SKIP_R_REGEN=0
 SKIP_SOURCE_TREE=0
 # Relative to the worktree, as nlmixr2lib's CI runs it.
@@ -603,6 +624,56 @@ PY
   while IFS= read -r line; do
     if (( first )); then UNION_FILE=$line; first=0; elif [[ -n "$line" ]]; then REGISTER_FILES+=("$line"); fi
   done <<< "$normalised"
+}
+
+use_yaml_registers() {  # a base with YAML registers: no markdown register is unioned unless one was named
+  git cat-file -e "$BASE:$YAML_ROOT" 2>/dev/null || return 0
+  YAML_REGISTERS=1
+  if (( ! UNION_FILE_GIVEN )); then UNION_FILE=""; fi
+  if (( ! REGISTERS_GIVEN )); then REGISTER_FILES=(); fi
+}
+
+is_yaml_entry() {  # <path>: a file of the YAML registers, which the union rebuilds
+  # _schema.yaml and _policies.yaml hold no entry, and the union leaves them.
+  (( YAML_REGISTERS )) && [[ "$1" == "$YAML_ROOT"/*.yaml && "${1##*/}" != _* ]]
+}
+
+union_yaml_registers() {  # every YAML entry a merged branch touched, rebuilt from all branches' changes
+  (( YAML_REGISTERS )) || return 0
+  echo
+  echo "==> Union-merging the YAML registers in $YAML_ROOT"
+  "$PYTHON3" "$SCRIPT_DIR/union_register_yaml.py" --repo "$REPO" --branch "$BRANCH_NAME" \
+    --base "$BASE" --pattern "$PATTERN" "${EXTRA_REF_ARGS[@]}" --merged-record "$INPUTS_FILE" \
+    --root "$YAML_ROOT" --report "$HAND_UNION_REPORT" \
+    || die 5 "union_register_yaml.py failed on $YAML_ROOT"
+  if [[ -n "$(git status --porcelain -- "$YAML_ROOT")" ]]; then
+    git add -A -- "$YAML_ROOT"
+    git commit -m "Reconstruct $YAML_ROOT: union of all branches' contributions
+
+Two branches that touch one register entry leave only the later merge's
+side under -X theirs. Each entry a merged branch changed is rebuilt from
+the base's entry and every branch's own change to it." >/dev/null
+    echo "    committed the YAML register union"
+  fi
+}
+
+check_yaml_registers() {  # gate: every entry parses, no name twice, no merged branch's model lost
+  local rc=0 out
+  (( YAML_REGISTERS )) || return 0
+  echo
+  echo "==> Checking the YAML registers in $YAML_ROOT"
+  out="$(git rev-parse --path-format=absolute --git-path yaml-check-output.txt)"
+  "$PYTHON3" "$SCRIPT_DIR/union_register_yaml.py" --check --repo "$REPO" \
+    --branch "$BRANCH_NAME" --base "$BASE" --pattern "$PATTERN" "${EXTRA_REF_ARGS[@]}" \
+    --merged-record "$INPUTS_FILE" --root "$YAML_ROOT" | tee "$out" || rc=$?
+  if (( rc == 1 && ACCEPT_VERIFIER_LOSSES )); then
+    echo "WARNING: --accept-verifier-losses: the run goes on with the register problems above."
+  elif (( rc == 1 )); then
+    VERIFY_LOSS_FILES+=("$YAML_ROOT")
+    if [[ "$1" == run ]]; then record_verifier_losses "$YAML_ROOT" "$out"; fi
+  elif (( rc != 0 )); then
+    die 5 "union_register_yaml.py --check could not run on $YAML_ROOT (exit $rc)."
+  fi
 }
 
 record_inputs() {  # the gates' inputs and every ref merged, at the commit merged
@@ -877,6 +948,7 @@ verify_contributions() {  # <run|finish>: the contribution verifier on every reg
   local mode=$1 vf verify_rc out
   out="$(git rev-parse --path-format=absolute --git-path verifier-output.txt)"
   VERIFY_LOSS_FILES=()
+  if (( YAML_REGISTERS && ! ${#RESTORE_TARGETS[@]} )); then return 0; fi
   echo
   echo "==> Verifying no per-branch model contributions are missing"
   for vf in "${RESTORE_TARGETS[@]:-$UNION_FILE}"; do
@@ -1258,6 +1330,52 @@ run_precheck() {  # step 7, first: what buildModelDb would stop on, in minutes r
   fi
 }
 
+run_rename() {  # step 7, first: names a branch from before a library-wide rename still uses
+  [[ -f "$RENAME_SCRIPT" ]] || return 0
+  echo "==> Renaming what merged branches still call by a retired name ($RENAME_SCRIPT)"
+  if ! Rscript "$RENAME_SCRIPT" 2>&1 | tail -20; then
+    {
+      echo "ERROR: $RENAME_SCRIPT failed (its last output is above)."
+      echo "  When both spellings of a register entry exist, merge them into the new one."
+      echo "  Undo any partial output in $WT_ABS, commit the fix, then run"
+      echo "     $(finish_command)"
+    } >&2
+    exit 5
+  fi
+  if [[ -n "$(git status --porcelain)" ]]; then
+    git add -A
+    git commit -m "Rename covariate effects of merged branches to the current prefix
+
+Written by $RENAME_SCRIPT: branches started before
+the rename still use the retired names, which the convention checks refuse." >/dev/null
+    echo "    committed the renames: $(git show --no-renames --format= --name-only HEAD | grep -c .) file(s)"
+  fi
+}
+
+run_register_build() {  # step 7, before the pre-check: the package data compiled from the YAML registers
+  (( YAML_REGISTERS )) && [[ -f "$BUILD_REGISTERS" ]] || return 0
+  echo "==> Compiling the YAML registers ($BUILD_REGISTERS)"
+  # The convention checks read the compiled registers, which -X theirs left
+  # as one branch's copy.
+  if ! Rscript -e '
+    suppressPackageStartupMessages(library(devtools))
+    load_all(".", quiet = TRUE)
+    source("'"$BUILD_REGISTERS"'")
+    buildAllRegisters()
+  ' 2>&1 | tail -20; then
+    {
+      echo "ERROR: the YAML registers do not compile (its last output is above). Fix the"
+      echo "  entry it names in $WT_ABS and commit, then run"
+      echo "     $(finish_command)"
+    } >&2
+    exit 5
+  fi
+  if [[ -n "$(git status --porcelain)" ]]; then
+    git add -A
+    git commit -m "Regenerate the compiled registers from the merged YAML" >/dev/null
+  fi
+}
+
 run_regen() {  # step 7: regenerate the registry artifacts and commit them
   local dirty
   echo
@@ -1275,6 +1393,8 @@ run_regen() {  # step 7: regenerate the registry artifacts and commit them
     } >&2
     exit 5
   fi
+  run_rename
+  run_register_build
   run_precheck
   echo
   echo "==> Regenerating registry artifacts (Rscript)"
@@ -1489,6 +1609,7 @@ stage_stale() {  # <stage> <commit it completed at>: whether the branch has move
   git diff -z --no-renames --name-only "$done_at" HEAD > "$changed" \
     || die 5 "cannot tell whether the vignettes are out of date: git diff $done_at HEAD failed."
   while IFS= read -r -d '' path; do
+    if is_yaml_entry "$path"; then continue; fi
     for register in "$UNION_FILE" "${REGISTER_FILES[@]:-}"; do
       if [[ -n "$register" && "$path" == "$register" ]]; then continue 2; fi
     done
@@ -1705,10 +1826,12 @@ if (( FINISH )); then
     stage_set hand-union done
   fi
   # The run's gates again, on the branch as the hand edits left it.
+  use_yaml_registers
   check_no_duplicates
   register_targets
   revert_check
   verify_contributions finish
+  check_yaml_registers finish
   verify_lines finish
   if (( ${#VERIFY_LOSS_FILES[@]} || LINE_LOSSES )); then
     {
@@ -1748,6 +1871,8 @@ git fetch origin --prune 2>&1 | tail -5 || die 3 "git fetch origin --prune faile
 git rev-parse --verify --quiet "$BASE^{commit}" >/dev/null || die 3 "--base '$BASE' does not resolve to a commit"
 git rev-parse --verify --quiet "$PR_BASE^{commit}" >/dev/null \
   || die 3 "the base the PR text counts from, '$PR_BASE', does not resolve to a commit"
+
+use_yaml_registers
 
 # Survey.
 echo
@@ -1821,11 +1946,14 @@ fi
 # Leave out a branch whose tip is WIP or held. Parked work is committed with a
 # "WIP:" subject (the /agent-stop-and-ask hold path), and its task can be
 # completed while the branch waits, so neither the pattern nor the queue tells
-# it apart from finished work. Only the tip counts: a branch whose WIP commit a
-# later commit finished is merged. --include-wip-ref merges a named one anyway.
+# it apart from finished work. The tip here is the branch's newest commit of its
+# own: a merge on top of a WIP commit (main merged into a parked branch, say)
+# finishes nothing, while a later ordinary commit does. --include-wip-ref merges a named one anyway.
 KEPT=()
 for br in "${UNMERGED[@]}"; do
-  subj=$(git log -1 --format=%s "$br")
+  # --first-parent: a commit that came in with a merge is not the branch's own.
+  subj=$(git log -1 --format=%s --first-parent --no-merges "$BASE..$br")
+  if [[ -z "$subj" ]]; then subj=$(git log -1 --format=%s "$br"); fi
   SUBJECT["$br"]=$subj
   if ! [[ "$subj" =~ $WIP_RE ]]; then
     KEPT+=("$br")
@@ -1924,6 +2052,23 @@ done
 if (( collisions > 0 )); then
   echo "    -X theirs would keep only the last one merged. Reletter one branch's files or --exclude-ref one of them, then re-run." >&2
   exit 4
+fi
+
+# With YAML registers the markdown ones are frozen: an entry a branch wrote
+# there is in no register the package reads, and no repair would carry it over.
+if (( YAML_REGISTERS )); then
+  unconverted=0
+  for br in "${UNMERGED[@]}"; do
+    frozen=$(branch_diff "$br" "" "$DEFAULT_UNION_FILE" "${DEFAULT_REGISTER_FILES[@]}") || exit $?
+    [[ -n "$frozen" ]] || continue
+    echo "ERROR: $br edits a markdown register that $BASE_LABEL keeps as YAML: $(printf '%s' "$frozen" | tr '\n' ' ')" >&2
+    unconverted=$((unconverted + 1))
+  done
+  if (( unconverted > 0 )); then
+    echo "    Make each branch's edits in the entries of $YAML_ROOT instead and restore the" >&2
+    echo "    markdown, or --exclude-ref it, then re-run." >&2
+    exit 4
+  fi
 fi
 
 if (( DRY_RUN )); then
@@ -2043,7 +2188,9 @@ for br in "${UNMERGED[@]}"; do
   short=${br#origin/}
   ahead=$(git rev-list --count "$BASE..$br")
   echo "    --- $short ($ahead commit(s) ahead) ---"
-  if git merge --no-ff --no-edit -X theirs \
+  # .gitattributes may give a frozen file merge=ours, whose driver no clone has by default.
+  if GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=merge.ours.driver GIT_CONFIG_VALUE_0=true \
+        git merge --no-ff --no-edit -X theirs \
         -m "Merge branch '$short' into $BRANCH_NAME" \
         "$br" >/dev/null 2>&1; then
     SUCCESS=$((SUCCESS+1))
@@ -2059,11 +2206,13 @@ for br in "${UNMERGED[@]}"; do
     # merge. Anything else still aborts and is logged.
     mapfile -t UNRES < <(git diff --name-only --diff-filter=U)
     autoresolve=0
-    if (( ${#FORBID_PATHS[@]} > 0 )) && (( ${#UNRES[@]} > 0 )); then
+    if (( ${#FORBID_PATHS[@]} > 0 || YAML_REGISTERS )) && (( ${#UNRES[@]} > 0 )); then
       autoresolve=1
       for u in "${UNRES[@]}"; do
+        # Whatever is left of a register entry here, the union rebuilds it.
+        if is_yaml_entry "$u"; then continue; fi
         hit=0
-        for fp in "${FORBID_PATHS[@]}"; do [[ "$u" == "$fp" ]] && { hit=1; break; }; done
+        for fp in "${FORBID_PATHS[@]:-}"; do [[ "$u" == "$fp" ]] && { hit=1; break; }; done
         (( hit )) || { autoresolve=0; break; }
         # only auto-resolve if the BASE really deleted it
         if git cat-file -e "${BASE}:${u}" 2>/dev/null; then autoresolve=0; break; fi
@@ -2077,7 +2226,7 @@ for br in "${UNMERGED[@]}"; do
         SUCCESS=$((SUCCESS+1))
         MERGED_LIST+=("$short")
         MERGED_REFS+=("$br")
-        echo "      modify/delete on base-deleted path(s) -> kept deleted: ${UNRES[*]}"
+        echo "      modify/delete on base-deleted path(s) or register entries -> resolved: ${UNRES[*]}"
         continue
       fi
     fi
@@ -2171,6 +2320,8 @@ file must not undo that. Removed again."
     echo "    committed re-removal of ${#resurrected[@]} path(s)"
   fi
 fi
+
+union_yaml_registers
 
 # NOTE ON ORDER (changed 2026-08-20): the register repairs run BEFORE the R
 # regeneration, not after. buildModelDb() calls checkModelConventions(), which
@@ -2332,6 +2483,7 @@ fi
 # The report as the repairs left it, before the verifier adds to it.
 if [[ -s "$HAND_UNION_REPORT" ]]; then cp "$HAND_UNION_REPORT" "$REPAIRS_REPORT"; fi
 verify_contributions run
+check_yaml_registers run
 
 # Union-merge NEWS.md. It has ONE append point ("# development version"), so
 # every branch edits the same lines and -X theirs takes the last branch's whole

@@ -86,6 +86,64 @@ gates again on the branch and every R step that is not up to date, then
 pushes (step 6b). A run that stopped before its repairs completed is re-run
 on a fresh `--branch-name`.
 
+## Registers kept as YAML
+
+When `--base` has `data-raw/registers/` (nlmixr2lib since December 2026),
+each register entry is a file of its own,
+`data-raw/registers/<register>/<name>.yaml`, and the markdown registers in
+`inst/references/` are frozen. The run detects this itself and then:
+
+- **surveys for unconverted branches**: a branch whose own diff edits one of
+  the frozen markdown registers stops the survey (exit 4), since no register
+  the package reads would get its entries. Make its edits in the YAML
+  entries instead and restore the markdown, or `--exclude-ref` it;
+- **resolves a modify/delete conflict on an entry file** rather than failing
+  the branch, because the union below rebuilds the entry;
+- **unions the entries** with `union_register_yaml.py`, in place of steps 6,
+  6b and 6c. `-X theirs` still keeps one side of an entry two branches
+  touched. The helper takes nothing from the merge result: it starts from
+  the base's entry and applies each branch's own change, fork point to merged
+  commit. Names, models and source aliases a branch added are added and
+  those it removed are removed; sentences it added to the prose are
+  appended; a field only one side changed takes that side's value. An entry
+  the base renamed since the branch forked is found under its new path
+  (printed; similar text alone does not make two entries one), and
+  a new file whose names another file registers is folded into that file.
+  Where two sides disagree (both reworded one sentence, or set `type` or
+  `units` differently), the entry keeps the base's or the first branch's
+  and the other wording goes to the hand-union report (exit 9, step 6b). Of
+  two descriptions written independently for one new canonical, the longer is
+  kept and the other reported, but a text the base has is always kept;
+  `notes` keeps both. A repeated key in an entry stops the run (exit 5), since
+  one of its values would be dropped;
+- **checks the entries** with `union_register_yaml.py --check`, on the run
+  and again on `--finish`: every file parses, no name is registered twice in
+  a register, and every model a merged branch filed is still in that
+  register. It does not compare names, so a rename committed after the
+  union (a prefix change applied to the merged result, say) passes. A
+  problem stops the run as the verifier's losses do (exit 9), and
+  `--accept-verifier-losses` accepts it;
+- **renames retired covariate-effect names** when the worktree has
+  `data-raw/rename-covariate-effect-prefix.R`, first thing in step 5: a
+  branch started before nlmixr2lib's `e_` prefix became `cov_` still brings
+  models, articles and register entries in the old spelling, which
+  `checkModelConventions()` refuses. The script is safe to run again, so it
+  runs on every round and every `--finish` that regenerates, and what it
+  changes is one commit. It stops the run (exit 5) when an entry exists in
+  both spellings: merge the two into the `cov_` file, commit, and `--finish`.
+  `--skip-r-regen` skips it with the rest of step 5;
+- **compiles the registers** (`buildAllRegisters()` from
+  `data-raw/build-registers.R`) at the start of step 5, before the pre-check,
+  whose convention checks read the compiled `data/*.rda`.
+
+The markdown steps (6, 6b, 6c, 7, 7b, and 6e apart from NEWS.md) then have
+nothing to do and are skipped, unless `--union-file` or `--register-file`
+names a file. The NEWS.md union and every later step are unchanged. The
+helper needs PyYAML in the `python3` on PATH.
+
+Regression tests: `tests/unit/test_union_register_yaml.py`, and
+`TestRenameStep` in `tests/unit/test_merge_skill_scripts.py`.
+
 ## The merge set
 
 `--pattern` matches more than the branches a run merges: branches left out with
@@ -145,7 +203,9 @@ one `<ref> <merged commit> <fork point>` line each.
    tells it apart: on 2026-12-02 Kanodia 2016's `WIP: ... held for author
    query` branch reached the consolidation with no article and broke three
    source-tree tests and a navbar link in CI. Only the tip counts, so a
-   branch whose WIP commit a later commit finished is merged. Each exclusion
+   branch whose WIP commit a later commit finished is merged; the tip is the
+   branch's newest commit that is not a merge, since merging main into a
+   parked branch finishes nothing. Each exclusion
    is printed with its subject (by `--dry-run` too), and the PR text lists
    them under "Not included". `--include-wip-ref <ref>` (repeatable) merges a
    named one anyway; one that names no unmerged WIP or held branch is a
@@ -204,8 +264,8 @@ exists to repair. Repair, then regenerate.
    end. Before it starts, the script loads the worktree's package with
    `pkgload::load_all()` and runs, in minutes, the two checks that stop it:
 
-   - the package's own `.referenceDuplicateIssues()` over every
-     `inst/references/*.md`, as `buildModelDb()` runs it: a canonical
+   - in a package that keeps markdown registers, its own
+     `.referenceDuplicateIssues()` over every `inst/references/*.md`, as `buildModelDb()` runs it: a canonical
      registered twice under one `- **Type:**` anywhere in a register. It
      reads each register whole, so it finds a canonical filed under two `##`
      sections (`carboplatin` as a suffix twice), which the per-section dedup

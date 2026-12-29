@@ -4,8 +4,9 @@
 # only then raises the convention errors it collected. Two kinds of error are
 # found in minutes instead:
 #
-# * a canonical registered twice under one `- **Type:**` anywhere in
-#   inst/references/*.md, the package's own .referenceDuplicateIssues(), which
+# * in a package that keeps markdown registers (inst/references/*.md with a
+#   `### ` entry heading), a canonical registered twice under one
+#   `- **Type:**`, the package's own .referenceDuplicateIssues(), which
 #   buildModelDb() runs on the same files. It reads each register whole, so it
 #   sees a canonical filed under two `##` sections, which the merge's
 #   per-section dedup of compartment-names.md and parameter-names.md cannot;
@@ -21,9 +22,10 @@
 # The package is loaded from the worktree with pkgload::load_all(), so the
 # checks and the registers are the branch's, not the installed copy's. A
 # package without buildModelDb() has nothing to check. One with
-# buildModelDb() but without .referenceDuplicateIssues() or
-# checkModelConventions() cannot be checked as the build checks it, which is an
-# error: a rename upstream must not switch the pre-check off.
+# buildModelDb() but without checkModelConventions(), or with markdown registers
+# but without .referenceDuplicateIssues(), cannot be checked as the build checks
+# it, which is an error: a rename upstream must not switch the pre-check off.
+# Registers kept as YAML refuse a duplicate name when they are compiled.
 #
 # Invocation:
 #
@@ -79,8 +81,13 @@ error_rows <- function(found) {
   if (nrow(bad)) bad else NULL
 }
 
-check_registers <- function(dups_check) {
-  registers <- sort(Sys.glob(file.path("inst", "references", "*.md")))
+has_entries <- function(path) any(startsWith(readLines(path, warn = FALSE), "### "))
+
+markdown_registers <- function() {
+  Filter(has_entries, sort(Sys.glob(file.path("inst", "references", "*.md"))))
+}
+
+check_registers <- function(registers, dups_check) {
   dups <- error_rows(dups_check(registers))
   if (is.null(dups)) {
     cat(sprintf("    (precheck) no canonical is registered twice in %d register(s)\n", length(registers)))
@@ -168,7 +175,8 @@ main <- function(args) {
     cat(sprintf("    (precheck) %s has no buildModelDb(); nothing to check\n", pkg))
     return(0L)
   }
-  for (needed in c(".referenceDuplicateIssues", "checkModelConventions")) {
+  registers <- markdown_registers()
+  for (needed in c(if (length(registers)) ".referenceDuplicateIssues", "checkModelConventions")) {
     if (!has_function(ns, needed)) {
       cat(sprintf("ERROR: (precheck) %s has buildModelDb() but no %s(), so the pre-check cannot run the build's checks\n",
                   pkg, needed))
@@ -180,7 +188,12 @@ main <- function(args) {
     return(2L)
   }
 
-  errors <- check_registers(get(".referenceDuplicateIssues", envir = ns))
+  errors <- 0L
+  if (length(registers)) {
+    errors <- check_registers(registers, get(".referenceDuplicateIssues", envir = ns))
+  } else {
+    cat("    (precheck) no markdown register to check for duplicates\n")
+  }
   errors <- errors + check_models(models, get("checkModelConventions", envir = ns))
   if (errors) {
     cat(sprintf("\nSUMMARY: %d error(s); buildModelDb() would stop on them\n", errors))
