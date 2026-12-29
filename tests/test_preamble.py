@@ -11,8 +11,10 @@ import pytest
 
 from claude_task_runner.config.schema import DispatchSettings
 from claude_task_runner.runner.preamble import (
+    REFRESH_BRANCH,
     WORKER_PREAMBLE,
     apply_preamble,
+    resume_preamble,
     worker_preamble,
 )
 
@@ -71,6 +73,38 @@ def test_builtin_is_queue_agnostic() -> None:
         "poppk",
     ):
         assert leak not in lowered, f"preamble leaked queue-specific token {leak!r}"
+
+
+def test_builtin_keeps_shell_braces() -> None:
+    """The block is an f-string: a brace left undoubled would be lost or raise."""
+    assert "{{" not in WORKER_PREAMBLE
+    assert 'git log "origin/${BRANCH}..HEAD"' in WORKER_PREAMBLE
+    assert '|| { echo "detached HEAD: no branch to verify"; exit 1; }' in WORKER_PREAMBLE
+
+
+def test_a_restarted_task_merges_the_default_branch() -> None:
+    """Fresh and resumed sessions both get the block, after the clean-tree check
+    that must come first, and it merges rather than rebases."""
+    assert REFRESH_BRANCH in WORKER_PREAMBLE
+    assert WORKER_PREAMBLE.index("git status -s") < WORKER_PREAMBLE.index(REFRESH_BRANCH)
+    assert resume_preamble(DispatchSettings(worker_preamble=True)) == REFRESH_BRANCH
+    fetch, head, merge = (
+        REFRESH_BRANCH.index(command)
+        for command in (
+            "git fetch origin",
+            "git remote set-head origin --auto",
+            "git merge --no-edit origin/HEAD",
+        )
+    )
+    assert fetch < head < merge
+    assert "never rebase" in REFRESH_BRANCH
+
+
+def test_resume_preamble_follows_the_switch_not_the_text() -> None:
+    assert resume_preamble(DispatchSettings()) is None
+    assert resume_preamble(DispatchSettings(worker_preamble_text="CUSTOM")) is None
+    custom = DispatchSettings(worker_preamble=True, worker_preamble_text="CUSTOM")
+    assert resume_preamble(custom) == REFRESH_BRANCH
 
 
 def test_builtin_covers_the_three_things_a_worker_cannot_infer() -> None:

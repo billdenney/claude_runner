@@ -1149,7 +1149,9 @@ class DispatchSettings(_StrictModel):
     queue rather than a silent upgrade. See
     ``runner.preamble.WORKER_PREAMBLE`` for the text.
 
-    RESUME dispatches are unaffected -- the session already carries it."""
+    A RESUME dispatch gets one part of it, the instruction to merge the current
+    default branch (``runner.preamble.REFRESH_BRANCH``): the session already
+    carries the rest, and the default branch moves while a task waits."""
 
     worker_preamble_text: str | None = None
     """Override for ``worker_preamble``'s text. ``None`` uses the

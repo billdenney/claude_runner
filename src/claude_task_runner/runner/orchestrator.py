@@ -85,7 +85,7 @@ from claude_task_runner.runner import lease_dispatch as lease_dispatch_mod
 from claude_task_runner.runner import readiness as readiness_mod
 from claude_task_runner.runner.block_list import blocked_task_ids
 from claude_task_runner.runner.in_flight import DispatchSlot, to_in_flight_records
-from claude_task_runner.runner.preamble import worker_preamble
+from claude_task_runner.runner.preamble import resume_preamble, worker_preamble
 from claude_task_runner.runner.session import SessionLookupError, plan_next_spawn
 from claude_task_runner.runner.spawn_gate import SpawnGate, StopRequested
 from claude_task_runner.runner.turn_backs import TurnBackLog
@@ -2581,6 +2581,7 @@ def _dispatch_one(
                 session_id, claude_config_dir, linux_user
             ),
             preamble=worker_preamble(settings.dispatch),
+            resume_preamble=resume_preamble(settings.dispatch),
         )
         if settings.agent_of(account) is not None:
             if lease_table is None:
