@@ -29,7 +29,45 @@ from __future__ import annotations
 
 from claude_task_runner.config.schema import DispatchSettings
 
-WORKER_PREAMBLE = """\
+REFRESH_BRANCH = """\
+**Bring your branch up to date with the default branch before you go on.** Your
+worktree may have been created days ago. The project's instructions, skills, file
+formats and checks can have changed since, and work done to the old ones has to be
+redone. Once the working tree is clean (commit work you are keeping, on your task
+branch):
+
+```
+git fetch origin
+git remote set-head origin --auto   # sets origin/HEAD to the default branch
+git merge --no-edit origin/HEAD
+```
+
+- *"Already up to date"*: nothing changed, so carry on.
+- *Something was merged*: read the project's instructions and any skill you are
+  using again, from the files as they are now. What you remember of them may be
+  out of date, and so may work you already did: bring it in line.
+- *Conflicts*: keep both your work and the default branch's changes, and rebuild
+  generated files with the project's own command instead of merging them by hand.
+  If you cannot tell which side is right, run `git merge --abort`, then stop and
+  ask.
+- *A file you changed was deleted on the default branch*: it was replaced, not
+  dropped, and "keep both" is not a resolution. Do not restore it. Find what
+  replaced it, which the default branch's own instructions or skill say, then
+  `git rm` the old file and re-file your change in the new form. Restoring it
+  gives you a branch that passes its own checks and quietly undoes the
+  replacement. If you cannot find what replaced it, `git merge --abort`, then
+  stop and ask.
+- *The fetch fails*: carry on, and say in your report that the branch was not
+  brought up to date.
+
+Merge; never rebase or force-push. Skip all of this when your work is already
+committed and pushed and only the final report is left.
+"""
+"""How a restarted task picks up the current default branch. Part of
+:data:`WORKER_PREAMBLE`, and sent on its own to a resumed session
+(:func:`resume_preamble`), which started from an older default branch too."""
+
+WORKER_PREAMBLE = f"""\
 # Your environment (from the task runner, not the task)
 
 You are a dispatched task, not an interactive session.
@@ -51,6 +89,7 @@ any file, run `git status -s`:
   not re-extract over it. Stop and ask whether to verify the pushed branch and
   exit cleanly, or tear it down and redo the work.
 
+{REFRESH_BRANCH}
 **Never push to the default branch.** Push your task branch and open a pull
 request.
 
@@ -59,10 +98,10 @@ the branch name from git rather than retyping it, and stop if there is none:
 
 ```
 BRANCH="$(git rev-parse --abbrev-ref HEAD)"
-test "$BRANCH" != HEAD || { echo "detached HEAD: no branch to verify"; exit 1; }
+test "$BRANCH" != HEAD || {{ echo "detached HEAD: no branch to verify"; exit 1; }}
 git status --porcelain                       # must print NOTHING
-git log "origin/${BRANCH}..HEAD"             # must print NOTHING
-git ls-remote origin "refs/heads/${BRANCH}"  # the tip as origin actually holds it
+git log "origin/${{BRANCH}}..HEAD"             # must print NOTHING
+git ls-remote origin "refs/heads/${{BRANCH}}"  # the tip as origin actually holds it
 git rev-parse HEAD                           # must equal the SHA printed above
 ```
 
@@ -72,7 +111,7 @@ never landed. If `ls-remote` prints no line at all, the branch does not exist on
 origin -- that is an unpushed branch, not a clean one.
 
 Set `BRANCH` from git for the same reason the test above exists: an empty or
-mistyped value turns `origin/${BRANCH}..HEAD` into a range git reads
+mistyped value turns `origin/${{BRANCH}}..HEAD` into a range git reads
 differently, and a range matching nothing prints nothing, which is exactly what
 this check treats as success.
 
@@ -99,6 +138,18 @@ def worker_preamble(settings: DispatchSettings) -> str | None:
     if not settings.worker_preamble:
         return None
     return settings.worker_preamble_text or WORKER_PREAMBLE
+
+
+def resume_preamble(settings: DispatchSettings) -> str | None:
+    """Return what to prepend to a resumed session's continuation prompt.
+
+    The session already carries the preamble it was started with, so only
+    :data:`REFRESH_BRANCH` is sent: the default branch moves while a task waits,
+    for a sidecar answer say, and a session started before this block existed
+    never had it. ``worker_preamble`` switches it too; ``worker_preamble_text``
+    replaces the text of a fresh prompt only.
+    """
+    return REFRESH_BRANCH if settings.worker_preamble else None
 
 
 def apply_preamble(prompt: str, preamble: str | None) -> str:

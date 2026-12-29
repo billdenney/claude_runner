@@ -86,6 +86,24 @@ class TestPlanNextSpawn:
         assert plan.prompt == CONTINUATION_PROMPT
         assert plan.session_id == "sess-abc"
 
+    def test_each_strategy_gets_its_own_preamble(self, task: Task, projects_dir: Path) -> None:
+        _seed_session_jsonl(projects_dir, "sess-abc")
+        plans = [
+            plan_next_spawn(
+                task,
+                TaskState(task_id=task.id, session_id=session_id),
+                settings=_settings(),
+                session_exists=_exists_in(projects_dir),
+                preamble="FRESH RULES",
+                resume_preamble="RESUME RULES",
+            )
+            for session_id in (None, "sess-abc")
+        ]
+        assert [plan.prompt for plan in plans] == [
+            f"FRESH RULES\n\n{task.prompt}",
+            f"RESUME RULES\n\n{CONTINUATION_PROMPT}",
+        ]
+
     def test_resume_attempts_capped(self, task: Task, projects_dir: Path) -> None:
         _seed_session_jsonl(projects_dir, "sess-abc")
         state = TaskState(task_id=task.id, session_id="sess-abc", resume_attempts=3)
