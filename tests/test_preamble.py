@@ -100,6 +100,19 @@ def test_a_restarted_task_merges_the_default_branch() -> None:
     assert "never rebase" in REFRESH_BRANCH
 
 
+def test_a_deleted_file_is_not_restored() -> None:
+    """A worker whose branch changed a file the default branch deleted must not
+    put it back: "keep both" cannot resolve a modify/delete, and restoring it
+    undoes the replacement on a branch that still passes its own checks."""
+    lowered = REFRESH_BRANCH.lower()
+    assert "was deleted on the default branch" in lowered
+    assert "do not restore it" in lowered
+    assert "git rm" in REFRESH_BRANCH
+    # The general rule must not be the last word on a conflict, or a worker
+    # that reads only the first case resolves a deletion by keeping the file.
+    assert REFRESH_BRANCH.index("keep both your work") < REFRESH_BRANCH.index("Do not restore it")
+
+
 def test_resume_preamble_follows_the_switch_not_the_text() -> None:
     assert resume_preamble(DispatchSettings()) is None
     assert resume_preamble(DispatchSettings(worker_preamble_text="CUSTOM")) is None

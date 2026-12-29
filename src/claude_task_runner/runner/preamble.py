@@ -50,6 +50,13 @@ git merge --no-edit origin/HEAD
   generated files with the project's own command instead of merging them by hand.
   If you cannot tell which side is right, run `git merge --abort`, then stop and
   ask.
+- *A file you changed was deleted on the default branch*: it was replaced, not
+  dropped, and "keep both" is not a resolution. Do not restore it. Find what
+  replaced it, which the default branch's own instructions or skill say, then
+  `git rm` the old file and re-file your change in the new form. Restoring it
+  gives you a branch that passes its own checks and quietly undoes the
+  replacement. If you cannot find what replaced it, `git merge --abort`, then
+  stop and ask.
 - *The fetch fails*: carry on, and say in your report that the branch was not
   brought up to date.
 
