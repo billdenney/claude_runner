@@ -1300,6 +1300,24 @@ class TestWipBranches:
         assert self._merged(repo, "origin/claude/w")
         assert "### Not included" not in proc.stdout
 
+    def test_a_merge_on_top_of_a_wip_commit_leaves_it_held(
+        self, repo: Path, tmp_path: Path
+    ) -> None:
+        """Main merged into a parked branch does not finish its work."""
+        push_task_branch(repo, "claude/w", WIP_MODEL, "WIP: x")
+        git(repo, "checkout", "-q", "-B", "claude/w", "origin/claude/w")
+        git(repo, "checkout", "-q", "-b", "side", "HEAD~1")
+        git(repo, "commit", "-q", "--allow-empty", "-m", "Finish something else")
+        git(repo, "checkout", "-q", "claude/w")
+        git(repo, "merge", "-q", "--no-ff", "-m", "Merge main into claude/w", "side")
+        git(repo, "push", "-q", "origin", "claude/w")
+        git(repo, "checkout", "-q", "main")
+        proc = self._full(repo, tmp_path)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "    excluding origin/claude/w, whose tip is WIP or held: WIP: x\n" in proc.stdout
+        assert not self._merged(repo, "origin/claude/w")
+        assert _not_included("`claude/w`: WIP: x") in proc.stdout
+
     def test_include_wip_ref_merges_it(self, repo: Path, tmp_path: Path) -> None:
         """A named WIP branch is merged and said to be; a name that matches
         no WIP or held branch is a warning."""

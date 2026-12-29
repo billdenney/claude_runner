@@ -193,7 +193,9 @@ one `<ref> <merged commit> <fork point>` line each.
    tells it apart: on 2026-12-02 Kanodia 2016's `WIP: ... held for author
    query` branch reached the consolidation with no article and broke three
    source-tree tests and a navbar link in CI. Only the tip counts, so a
-   branch whose WIP commit a later commit finished is merged. Each exclusion
+   branch whose WIP commit a later commit finished is merged; the tip is the
+   branch's newest commit that is not a merge, since merging main into a
+   parked branch finishes nothing. Each exclusion
    is printed with its subject (by `--dry-run` too), and the PR text lists
    them under "Not included". `--include-wip-ref <ref>` (repeatable) merges a
    named one anyway; one that names no unmerged WIP or held branch is a

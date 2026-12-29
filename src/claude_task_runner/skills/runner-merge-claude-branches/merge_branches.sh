@@ -88,7 +88,7 @@
 #                           one it leaves out with the subject, and the PR text
 #                           lists them under "Not included". Only the tip
 #                           counts: a later commit on top of a WIP one makes
-#                           the branch eligible again.
+#                           the branch eligible again; a merge commit does not.
 #   --branch-name <name>    New consolidation branch name
 #                           (default: merge-all-claude-branches-<YYYY-MM-DD>).
 #   --forbid-path <path>    Repo-relative path that must NOT come back if the
@@ -1917,11 +1917,14 @@ fi
 # Leave out a branch whose tip is WIP or held. Parked work is committed with a
 # "WIP:" subject (the /agent-stop-and-ask hold path), and its task can be
 # completed while the branch waits, so neither the pattern nor the queue tells
-# it apart from finished work. Only the tip counts: a branch whose WIP commit a
-# later commit finished is merged. --include-wip-ref merges a named one anyway.
+# it apart from finished work. The tip here is the branch's newest commit of its
+# own: a merge on top of a WIP commit (main merged into a parked branch, say)
+# finishes nothing, while a later ordinary commit does. --include-wip-ref merges a named one anyway.
 KEPT=()
 for br in "${UNMERGED[@]}"; do
-  subj=$(git log -1 --format=%s "$br")
+  # --first-parent: a commit that came in with a merge is not the branch's own.
+  subj=$(git log -1 --format=%s --first-parent --no-merges "$BASE..$br")
+  if [[ -z "$subj" ]]; then subj=$(git log -1 --format=%s "$br"); fi
   SUBJECT["$br"]=$subj
   if ! [[ "$subj" =~ $WIP_RE ]]; then
     KEPT+=("$br")
