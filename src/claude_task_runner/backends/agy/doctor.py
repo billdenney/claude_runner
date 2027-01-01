@@ -1111,12 +1111,54 @@ def check_agy_access(
     return CheckResult(name="agy_access", status=CheckStatus.PASS, detail="; ".join(passed))
 
 
+def check_agy_commit_trailer(settings: Settings) -> CheckResult:
+    """Whether commits an ``agy`` worker makes will say which model made them.
+
+    An ``agy`` worker commits with the operator's git identity and, without
+    ``[backends.agy].commit_trailer``, writes no ``Co-Authored-By`` of its own, so its
+    work is indistinguishable in the history from the operator's and from a Claude
+    worker's. That is how 1,176 of nlmixr2lib's 10,431 model files came to be
+    unattributed. A WARN and not a FAIL: it costs attribution, not correctness or
+    isolation.
+
+    Whether the hook itself is intact is not checked here -- the hook root is named for
+    the digest of its content, so ``agy_guard``'s ``verify_account`` already reports a
+    hook that was changed or removed.
+    """
+    from claude_task_runner.doctor.checks import CheckResult, CheckStatus
+
+    cfg = agy_settings(settings.backends.get("agy"))
+    if not cfg.enabled:
+        return CheckResult(name="agy_commit_trailer", status=CheckStatus.PASS, detail="agy is off")
+    if not cfg.commit_trailer:
+        models = sorted({row.agy_model for row in cfg.model_table().values()})
+        return CheckResult(
+            name="agy_commit_trailer",
+            status=CheckStatus.WARN,
+            detail=(
+                "no [backends.agy].commit_trailer: commits an agy worker makes will "
+                "carry the operator's git identity and no trailer naming the model"
+            ),
+            remediation=(
+                "Set [backends.agy].commit_trailer to the model the pool serves, for "
+                'example commit_trailer = "Gemini 4 Neon <noreply@google.com>"'
+                + (f" (this queue serves: {', '.join(models)})" if models else "")
+            ),
+        )
+    return CheckResult(
+        name="agy_commit_trailer",
+        status=CheckStatus.PASS,
+        detail=f"every agy commit carries Co-Authored-By: {cfg.commit_trailer}",
+    )
+
+
 def agy_checks(settings: Settings, queue_dir: Path) -> list[Callable[[], CheckResult]]:
     """The checks, in the order to run them."""
     return [
         lambda: check_agy_binary(settings),
         lambda: check_agy_models(settings),
         lambda: check_agy_guard(settings),
+        lambda: check_agy_commit_trailer(settings),
         lambda: check_agy_isolation(settings),
         lambda: check_agy_access(settings, queue_dir),
     ]
@@ -1126,6 +1168,7 @@ __all__ = [
     "agy_checks",
     "check_agy_access",
     "check_agy_binary",
+    "check_agy_commit_trailer",
     "check_agy_guard",
     "check_agy_isolation",
     "check_agy_models",

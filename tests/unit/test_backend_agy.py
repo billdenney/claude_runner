@@ -13,12 +13,19 @@ from pydantic import ValidationError
 
 from claude_task_runner.backends.agy import AgyBackend
 from claude_task_runner.backends.agy.guard import main as guard_main
-from claude_task_runner.backends.agy.root import CONFIG_FILE, verify_root
+from claude_task_runner.backends.agy.root import (
+    CONFIG_FILE,
+    account_dir,
+    githooks_dir,
+    plan_root,
+    verify_root,
+)
 from claude_task_runner.backends.agy.settings import (
     AGY_EFFORTS,
     DEFAULT_MODELS,
     AgySettings,
     UnmappedClaudeTools,
+    agy_settings,
 )
 from claude_task_runner.backends.base import (
     BackendUnavailable,
@@ -825,3 +832,144 @@ class TestSkillNames:
     ) -> None:
         with pytest.raises(ValueError, match=r"is not the name of one skill directory"):
             AgySettings(skills=[name])
+
+
+class TestTheWorkerGitEnvironment:
+    """``worker_git_env``: how the commit trailer reaches a worker's git.
+
+    Optional on purpose -- the runner reaches it through ``getattr``, so it is not in
+    ``check_backend``'s list and a backend written against ``api_version`` 1 is
+    unaffected. ``account_env`` is given only ``config_dir``, and the hook root's path
+    carries the digest of its content, so the account and the settings have to arrive
+    some other way.
+    """
+
+    def test_nothing_without_a_trailer_configured(self, tmp_path: Path, home: Path) -> None:
+        assert AgyBackend().worker_git_env(str(home), "acct", _settings(tmp_path)) == {}
+
+    def test_it_points_core_hookspath_at_the_accounts_root(
+        self, tmp_path: Path, home: Path
+    ) -> None:
+        settings = _settings(tmp_path, commit_trailer="Gemini 4 Neon <noreply@google.com>")
+        env = AgyBackend().worker_git_env(str(home), "acct", settings)
+        assert env["GIT_CONFIG_COUNT"] == "1"
+        assert env["GIT_CONFIG_KEY_0"] == "core.hooksPath"
+        # The same root prepare() builds, and the directory the hook is written into.
+        cfg = agy_settings(settings.backends.get("agy"))
+        _files, root = plan_root(cfg, account_dir(cfg, "acct"), str(home))
+        assert env["GIT_CONFIG_VALUE_0"] == str(githooks_dir(root))
+
+    def test_the_path_is_returned_before_the_root_exists(self, tmp_path: Path, home: Path) -> None:
+        """It runs before ``prepare``, which is what creates the root, so it must not
+        require the directory to be there yet."""
+        settings = _settings(tmp_path, commit_trailer="Gemini 4 Neon <noreply@google.com>")
+        env = AgyBackend().worker_git_env(str(home), "acct", settings)
+        assert not Path(env["GIT_CONFIG_VALUE_0"]).exists()
+
+    def test_nothing_when_the_caller_has_no_account_or_settings(
+        self, tmp_path: Path, home: Path
+    ) -> None:
+        settings = _settings(tmp_path, commit_trailer="Gemini 4 Neon <noreply@google.com>")
+        assert AgyBackend().worker_git_env(str(home), None, settings) == {}
+        assert AgyBackend().worker_git_env(str(home), "acct", None) == {}
+        assert AgyBackend().worker_git_env("", "acct", settings) == {}
+
+    def test_a_root_that_cannot_be_planned_cannot_start_a_worker(
+        self, tmp_path: Path, home: Path
+    ) -> None:
+        settings = _settings(
+            tmp_path, commit_trailer="Gemini 4 Neon <noreply@google.com>", git_guard=""
+        )
+        with pytest.raises(BackendUnavailable):
+            AgyBackend().worker_git_env(str(home), "acct", settings)
+
+    def test_a_trailer_over_more_than_one_line_is_refused_when_the_settings_load(
+        self, tmp_path: Path
+    ) -> None:
+        with pytest.raises(ValidationError, match="one line"):
+            _settings(tmp_path, commit_trailer="Gemini\nStill Gemini")
+        with pytest.raises(ValidationError, match="only whitespace"):
+            _settings(tmp_path, commit_trailer="   ")
+
+
+class TestTheTrailerReachesTheWorker:
+    """The sudo ``env`` wrapper carries an exact list of names (``ENV_PAIR_NAMES``), so a
+    variable a backend returns that is not on it parks the dispatch instead of being
+    exported. These three are the whole path from the setting to the worker's git."""
+
+    def test_the_git_config_names_may_travel_as_env_pairs(self) -> None:
+        from claude_task_runner.config.linux_user import ENV_PAIR_NAMES
+
+        assert {"GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"} <= ENV_PAIR_NAMES
+
+    def test_worker_env_merges_what_the_backend_configures_for_git(
+        self, tmp_path: Path, home: Path
+    ) -> None:
+        from claude_task_runner.runner.dispatcher import _worker_env
+
+        settings = _settings(tmp_path, commit_trailer="Gemini 4 Neon <noreply@google.com>")
+        _additions, worker_env, secrets = _worker_env(
+            AgyBackend(), str(home), "t1", account="acct", settings=settings
+        )
+        assert worker_env["TASK_ID"] == "t1"
+        assert worker_env["HOME"] == str(home)
+        assert worker_env["GIT_CONFIG_KEY_0"] == "core.hooksPath"
+        assert not secrets
+
+    def test_a_backend_without_the_optional_member_is_unaffected(self, tmp_path: Path) -> None:
+        """``worker_git_env`` is reached through ``getattr``, so a backend written
+        against api_version 1 -- every plugin, and ``claude`` -- keeps working."""
+        from claude_task_runner.backends.claude import ClaudeBackend
+        from claude_task_runner.runner.dispatcher import _worker_env
+
+        assert not hasattr(ClaudeBackend(), "worker_git_env")
+        _additions, worker_env, _secrets = _worker_env(
+            ClaudeBackend(), str(tmp_path), "t2", account="acct", settings=_settings(tmp_path)
+        )
+        assert worker_env == {"TASK_ID": "t2", "CLAUDE_CONFIG_DIR": str(tmp_path)}
+
+
+class TestTheCommitTrailerCheck:
+    """``agy_commit_trailer``: a queue running agy with no trailer produces commits
+    nothing in the history attributes to a model. A WARN, not a FAIL: it costs
+    attribution, not correctness."""
+
+    def test_it_warns_when_no_trailer_is_configured(self, tmp_path: Path) -> None:
+        from claude_task_runner.backends.agy.doctor import check_agy_commit_trailer
+        from claude_task_runner.doctor.checks import CheckStatus
+
+        got = check_agy_commit_trailer(_settings(tmp_path))
+        assert got.status is CheckStatus.WARN
+        assert "commit_trailer" in got.detail
+        assert "commit_trailer =" in (got.remediation or "")
+
+    def test_it_passes_with_a_trailer(self, tmp_path: Path) -> None:
+        from claude_task_runner.backends.agy.doctor import check_agy_commit_trailer
+        from claude_task_runner.doctor.checks import CheckStatus
+
+        got = check_agy_commit_trailer(
+            _settings(tmp_path, commit_trailer="Gemini 4 Neon <noreply@google.com>")
+        )
+        assert got.status is CheckStatus.PASS
+        assert "Gemini 4 Neon" in got.detail
+
+    def test_agy_being_off_is_not_a_warning(self) -> None:
+        """A queue that does not use agy has nothing to attribute. Built from the bare
+        defaults: ``_settings`` always adds an agy account, and the settings refuse one
+        while the backend is off."""
+        from claude_task_runner.backends.agy.doctor import check_agy_commit_trailer
+        from claude_task_runner.doctor.checks import CheckStatus
+
+        got = check_agy_commit_trailer(Settings.model_validate(load_defaults()))
+        assert got.status is CheckStatus.PASS
+        assert got.detail == "agy is off"
+
+    def test_the_check_is_in_the_list_the_doctor_runs(self, tmp_path: Path) -> None:
+        from claude_task_runner.backends.agy.doctor import agy_checks
+
+        names = {
+            check().name
+            for check in agy_checks(_settings(tmp_path), tmp_path)
+            if "isolation" not in repr(check)
+        }
+        assert "agy_commit_trailer" in names

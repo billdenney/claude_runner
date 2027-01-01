@@ -43,6 +43,8 @@ from claude_task_runner.backends.agy.root import (
     account_dir,
     ensure_root,
     git_guard_script,
+    githooks_dir,
+    plan_root,
     state_root,
     verify_account,
 )
@@ -60,6 +62,7 @@ from claude_task_runner.backends.base import (
     Backend,
     BackendUnavailable,
     Capabilities,
+    ConfiguresWorkerGit,
     ModelResolution,
     Refusal,
     RefusalCode,
@@ -117,7 +120,14 @@ class AgyBackend:
         This is the whole environment the worker is given. It runs through ``sudo -n -u``
         as its own user, so nothing else of the supervisor's environment (tokens, API
         keys, ``PATH``) crosses; ``config_dir`` is that user's home, and an account
-        without one cannot start a worker.
+        without one cannot start a worker. Because nothing else crosses, the
+        ``GIT_CONFIG_COUNT`` written here cannot collide with one the supervisor has.
+
+        This is the whole environment the worker is given, bar what
+        :meth:`worker_git_env` adds. It runs through ``sudo -n -u`` as its own user, so
+        nothing else of the supervisor's environment (tokens, API keys, ``PATH``)
+        crosses; ``config_dir`` is that user's home, and an account without one cannot
+        start a worker.
         """
         if not config_dir:
             raise BackendUnavailable(
@@ -131,6 +141,42 @@ class AgyBackend:
         if not exists:
             raise BackendUnavailable(f"the agy account's HOME does not exist: {home}")
         return {"HOME": str(home)}
+
+    def worker_git_env(
+        self, config_dir: str, account: str | None, settings: Settings | None
+    ) -> dict[str, str]:
+        """``core.hooksPath``, pointed at the account's hook root, when a
+        ``commit_trailer`` is configured; nothing when it is not.
+
+        That is what makes every commit an ``agy`` worker writes carry a
+        ``Co-Authored-By`` naming the model. ``core.hooksPath`` rather than a
+        ``commit.template``, because ``git commit -m`` ignores the template and an agent
+        always commits with ``-m``, so a template would be configured, correct and never
+        applied. Setting it also means the worker's clone runs NO repository hooks of
+        its own; an ``agy`` workspace is a clone the pre-dispatch hook made, so there
+        are none to lose.
+
+        Nothing else of the supervisor's environment crosses ``sudo``, so the
+        ``GIT_CONFIG_COUNT`` written here cannot collide with one the supervisor has.
+
+        The root path carries the digest of the root's content, so it is computed the
+        same way :meth:`prepare` builds it. The directory need not exist yet: this runs
+        before ``prepare``, which creates it before the worker starts.
+        """
+        if settings is None or account is None or not config_dir:
+            return {}
+        cfg = self._cfg(settings)
+        if not cfg.commit_trailer:
+            return {}
+        try:
+            _files, root = plan_root(cfg, account_dir(cfg, account), config_dir)
+        except RootError as exc:
+            raise BackendUnavailable(str(exc)) from exc
+        return {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "core.hooksPath",
+            "GIT_CONFIG_VALUE_0": str(githooks_dir(root)),
+        }
 
     def resolve_model(
         self, model: str, effort: str, settings: Settings
@@ -437,5 +483,6 @@ class AgyBackend:
 
 if TYPE_CHECKING:
     _satisfies_the_interface: Backend = AgyBackend()
+    _configures_worker_git: ConfiguresWorkerGit = AgyBackend()
 
 __all__ = ["AgyBackend"]

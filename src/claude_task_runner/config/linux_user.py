@@ -43,12 +43,29 @@ class SudoUnavailable(RuntimeError):
     """``sudo`` is not on ``PATH``, so a command cannot be run as another user."""
 
 
-ENV_PAIR_NAMES = frozenset({"HOME", "TASK_ID", "CLAUDE_CONFIG_DIR", "TMPDIR", "TMP", "TEMP"})
+ENV_PAIR_NAMES = frozenset(
+    {
+        "HOME",
+        "TASK_ID",
+        "CLAUDE_CONFIG_DIR",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_KEY_0",
+        "GIT_CONFIG_VALUE_0",
+    }
+)
 """The only names that travel as ``NAME=value`` arguments of the ``env`` wrapper. They are on the
 command line, where ``/proc/<pid>/cmdline`` shows them to every local user for as long as
 ``sudo`` runs, so what they hold is a path or an id and never a secret. ``TMPDIR``, ``TMP`` and
 ``TEMP`` carry the worker's per-task on-disk temp directory so workers run as another user never
-exhaust a small ``/tmp`` tmpfs. A name is judged exactly: one that merely looks harmless
+exhaust a small ``/tmp`` tmpfs. The three ``GIT_CONFIG_*`` names carry one setting --
+``core.hooksPath``, pointed at the account's read-only hook root, so every commit an ``agy``
+worker makes carries a ``Co-Authored-By`` naming the model
+(:meth:`backends.agy.AgyBackend.worker_git_env`). Only index 0 is listed, because one setting is
+all a backend has needed: a second would be ``GIT_CONFIG_KEY_1`` and belongs here too, with its
+reason. A name is judged exactly: one that merely looks harmless
 (``MAX_TOKENS``) is refused like one that looks secret, because the builder cannot tell from a
 name what a value is. A backend that needs another one adds it here, with the reason."""
 

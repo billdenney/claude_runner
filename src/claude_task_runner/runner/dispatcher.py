@@ -2493,6 +2493,8 @@ def _prepare_attempt(
                 linux_user,
                 task.id,
                 working_dir=task.working_dir,
+                account=account,
+                settings=backend_settings,
             )
             worker_tmpdir = _resolve_worker_tmpdir(
                 backend, claude_config_dir, linux_user, task.id, task.working_dir
@@ -4658,15 +4660,29 @@ def _hand_over_secrets(process: subprocess.Popen[str], text: str) -> None:
 
 
 def _worker_env(
-    backend: Backend, config_dir: str, task_id: str
+    backend: Backend,
+    config_dir: str,
+    task_id: str,
+    *,
+    account: str | None = None,
+    settings: Settings | None = None,
 ) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
     """What the backend adds for the account, the worker's environment without its
     secrets (``TASK_ID`` and the additions), and the secrets.
+
+    ``account`` and ``settings`` reach a backend whose variables depend on per-account
+    state it builds from them (``agy``: ``core.hooksPath``, pointed at the account's
+    hook root). Omitted, such a backend leaves those variables out.
 
     Raises :class:`DispatchError` when the backend refuses the account's state root.
     """
     try:
         additions = backend.account_env(config_dir)
+        # Optional and reached through getattr, so a backend written against
+        # api_version 1 (every plugin, and ``claude``) is unaffected by its absence.
+        git_env = getattr(backend, "worker_git_env", None)
+        if git_env is not None:
+            additions = {**additions, **git_env(config_dir, account, settings)}
     except BackendUnavailable as exc:
         raise DispatchError(str(exc)) from exc
     secrets = {k: v for k, v in additions.items() if k in SECRET_NAMES}
@@ -4761,6 +4777,8 @@ def _account_spawn(
     task_id: str,
     *,
     working_dir: Path | None = None,
+    account: str | None = None,
+    settings: Settings | None = None,
 ) -> tuple[dict[str, str] | None, list[str], str | None]:
     """The worker's environment (``None``: the one ``sudo`` builds), the ``sudo`` prefix of
     its command line (empty: none), and what goes on its standard input (``None``: nothing),
@@ -4799,7 +4817,9 @@ def _account_spawn(
             f"the {backend.name} backend runs its workers as a separate Linux user "
             f"(linux_user is {linux_user!r}, the supervisor's own or none)"
         )
-    additions, worker_env, secrets = _worker_env(backend, config_dir, task_id)
+    additions, worker_env, secrets = _worker_env(
+        backend, config_dir, task_id, account=account, settings=settings
+    )
     spawn_env: dict[str, str] | None = {**os.environ, **worker_env, **secrets}
 
     # Multi-Linux-user dispatch: when the resolved account has a

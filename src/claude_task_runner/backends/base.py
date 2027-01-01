@@ -149,6 +149,40 @@ class SpawnRequest:
 
 
 @runtime_checkable
+class ConfiguresWorkerGit(Protocol):
+    """A backend that also configures git for its workers.
+
+    Separate from :class:`Backend` on purpose. Adding this method to ``Backend`` would
+    make every backend that does not define it -- ``claude``, and every plugin written
+    against ``api_version`` 1 -- stop satisfying the protocol, for a method the runner
+    only ever calls through ``getattr``. Keeping it here leaves the extension typed and
+    checkable (``agy`` asserts it) while ``Backend`` and ``api_version`` are unchanged.
+    """
+
+    def worker_git_env(
+        self, config_dir: str, account: str | None, settings: Settings | None
+    ) -> dict[str, str]:
+        """The ``GIT_CONFIG_*`` variables a worker of this account needs, or empty.
+
+        It exists because :meth:`Backend.account_env` is given only ``config_dir``, and
+        a backend may need to configure git for per-account state it builds from the
+        settings: ``agy`` points ``core.hooksPath`` at the account's hook root, whose
+        path carries the digest of the root's content, so every commit its worker makes
+        carries a ``Co-Authored-By`` naming the model.
+
+        Every name it returns must be in
+        :data:`config.linux_user.ENV_PAIR_NAMES`, since a worker run as another user
+        gets them as ``NAME=value`` arguments of the ``sudo ... env`` wrapper and one
+        that is not on that list parks the dispatch.
+
+        Called once per dispatch, before :meth:`Backend.prepare`, so it must not require
+        the state it names to exist yet. ``account`` or ``settings`` being ``None`` means
+        the caller has neither; return what can be built without them, or nothing.
+        Raises :class:`BackendUnavailable` when the account cannot start a worker."""
+        ...
+
+
+@runtime_checkable
 class Backend(Protocol):
     """One agent CLI the runner can drive."""
 

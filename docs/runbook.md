@@ -811,6 +811,7 @@ supervisor):
    state_dir = "/var/lib/claude_task_runner/agy"
    operator_repos = ["~/src/my-repo"]
    workspace_template = "/srv/agy-work/{task_id}"   # when tasks name worktrees of yours
+   commit_trailer = "Gemini 4 Neon <noreply@google.com>"   # who made the commit
 
    [[accounts]]
    name = "work-agy"
@@ -818,6 +819,25 @@ supervisor):
    config_dir = "/home/agy-worker"    # the user's home: its login lives there
    linux_user = "agy-worker"
    ```
+
+   **`commit_trailer` is what says a model made the commit.** An `agy` worker commits
+   with your own git identity -- the worker runs as its own Linux user but `git` reads
+   the committer from the repository and your global config -- and writes no
+   `Co-Authored-By` of its own. Without this setting its work is indistinguishable in
+   the history from yours and from a Claude worker's, which is how 1,176 of
+   nlmixr2lib's 10,431 model files came to be unattributed. Set it to the model the
+   pool serves; `doctor`'s `agy_commit_trailer` check WARNs while it is unset.
+
+   It is applied by a `prepare-commit-msg` hook written into the account's read-only
+   hook root, which the worker's `core.hooksPath` points at, **not** by a
+   `commit.template`: git ignores the template for `git commit -m`, and an agent always
+   commits with `-m`, so a template would be configured, correct and never applied. Two
+   consequences worth knowing. The worker's clone runs no repository hooks of its own
+   while this is set (an `agy` workspace is a clone the pre-dispatch hook made, so
+   there are normally none to lose). And the trailer is added to merge commits the
+   worker makes as well as to its own, which is right -- it made them -- but means a
+   consolidation merge run by you, in your own checkout, carries no trailer, because
+   none of this reaches a shell you start yourself.
 
    **The account's throttle policy** (`runner-account.toml`: its `max_concurrency` and
    `[dispatch_pct.*]` overrides) is read from below `<state_dir>`, in the directory you

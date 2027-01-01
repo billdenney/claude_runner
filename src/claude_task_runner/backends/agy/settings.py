@@ -165,6 +165,32 @@ class AgySettings(_Strict):
     owned by the operator, outside every home, and readable but not writable by the
     ``agy`` user: the hook roots must be something the worker cannot change, so the
     default is not under ``~``, which the worker's user cannot enter."""
+    commit_trailer: str = ""
+    """The ``Co-Authored-By`` value every commit an ``agy`` worker makes carries, for
+    example ``Gemini 4 Neon <noreply@google.com>``. Empty means no trailer, which is
+    what the backend did before: an ``agy`` worker commits with the operator's git
+    identity and writes no trailer of its own, so its work is indistinguishable in the
+    history from the operator's (1,176 of nlmixr2lib's 10,431 model files on
+    2027-01-01). A ``commit.template`` cannot fix that -- ``git commit -m`` ignores it,
+    and an agent always commits with ``-m`` -- so the trailer is added by a
+    ``prepare-commit-msg`` hook in the account's read-only hook root, which runs for
+    ``-m`` as well as for an editor message. Set it to the model the account's pool
+    serves; ``agy_commit_trailer`` in the doctor reports a value that names no model
+    the account serves, so it cannot quietly go stale when the pool's model changes."""
+
+    @field_validator("commit_trailer")
+    @classmethod
+    def _commit_trailer_is_one_line(cls, value: str) -> str:
+        """A trailer is one line of a commit message. A newline in it would end the
+        trailer and write the rest of the value as message text, and a value that is
+        only whitespace would write an empty trailer; both are refused when the
+        settings load rather than in a commit nobody reads again."""
+        if value and not value.strip():
+            raise ValueError("commit_trailer: it is only whitespace")
+        if any(c in value for c in "\r\n"):
+            raise ValueError("commit_trailer: it holds a line break; a trailer is one line")
+        return value.strip()
+
     workspace_template: str = ""
     """Where an ``agy`` worker runs each task, ``{task_id}`` substituted (for example
     ``/srv/agy-work/{task_id}``), in place of the task's ``working_dir``: the hooks get

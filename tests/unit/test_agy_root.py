@@ -873,3 +873,178 @@ class TestTheRetentionIsCountedOnTheInjectedClock:
             ensure_root(settings, "acct", str(home), clock=self._clock(t0 + 5 * self.DAY)) == root
         )
         assert root.stat().st_mtime == t0 + 5 * self.DAY
+
+
+TRAILER = "Gemini 4 Neon <noreply@google.com>"
+
+
+def _git(repo: Path, *args: str, env: dict[str, str] | None = None) -> str:
+    """Run git in ``repo``, failing the test on a non-zero exit."""
+    done = subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=True,
+        env={**os.environ, **(env or {})},
+    )
+    return done.stdout
+
+
+@pytest.fixture
+def trailer_settings(settings: AgySettings) -> AgySettings:
+    return settings.model_copy(update={"commit_trailer": TRAILER})
+
+
+class TestTheCommitTrailerHook:
+    """``[backends.agy].commit_trailer``: every commit an agy worker makes names the
+    model that made it. A worker commits with the operator's git identity and writes no
+    trailer of its own, so without this its work is indistinguishable in the history."""
+
+    def test_no_trailer_configured_writes_no_hook(self, settings: AgySettings, home: Path) -> None:
+        root = _build(settings, home)
+        assert not (root / root_module.PREPARE_COMMIT_MSG_FILE).exists()
+
+    def test_a_trailer_writes_the_hook_and_changes_the_digest(
+        self, settings: AgySettings, trailer_settings: AgySettings, home: Path
+    ) -> None:
+        plain = _build(settings, home)
+        with_hook = _build(trailer_settings, home)
+        assert (with_hook / root_module.PREPARE_COMMIT_MSG_FILE).is_file()
+        # The root is named for its content, so the hook is covered by verify_root
+        # without any list of its own: changing or removing it breaks the digest.
+        assert plain.name != with_hook.name
+        assert verify_root(with_hook) is None
+
+    def test_the_hook_is_executable_and_not_writable(
+        self, trailer_settings: AgySettings, home: Path
+    ) -> None:
+        """A git hook git cannot execute is skipped without a word, so the one file in
+        the root git runs itself needs its executable bit -- and must still not be
+        writable by the worker, which is the whole point of the root."""
+        hook = _build(trailer_settings, home) / root_module.PREPARE_COMMIT_MSG_FILE
+        mode = stat.S_IMODE(hook.stat().st_mode)
+        assert mode & stat.S_IXUSR and mode & stat.S_IXGRP and mode & stat.S_IXOTH
+        assert not mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)
+
+    def test_removing_the_hook_is_caught(self, trailer_settings: AgySettings, home: Path) -> None:
+        root = _build(trailer_settings, home)
+        root.chmod(0o755)
+        (root / root_module.GITHOOKS_DIR).chmod(0o755)
+        (root / root_module.PREPARE_COMMIT_MSG_FILE).unlink()
+        assert verify_root(root) is not None
+
+    def test_a_commit_made_with_dash_m_carries_the_trailer(
+        self, trailer_settings: AgySettings, home: Path, tmp_path: Path
+    ) -> None:
+        """The reason this is a hook and not a commit.template: git ignores the
+        template for ``git commit -m``, which is how an agent always commits."""
+        root = _build(trailer_settings, home)
+        repo = tmp_path / "clone"
+        repo.mkdir()
+        _git(repo, "init", "-q", ".")
+        _git(repo, "config", "user.email", "worker@example.com")
+        _git(repo, "config", "user.name", "Worker")
+        (repo / "model.R").write_text("model\n")
+        _git(repo, "add", "model.R")
+        env = {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "core.hooksPath",
+            "GIT_CONFIG_VALUE_0": str(root_module.githooks_dir(root)),
+        }
+        _git(repo, "commit", "-q", "-m", "Add a model", env=env)
+        assert _git(repo, "log", "-1", "--format=%B").strip().endswith(f"Co-Authored-By: {TRAILER}")
+
+    def test_a_trailer_the_message_already_has_is_not_repeated(
+        self, trailer_settings: AgySettings, home: Path, tmp_path: Path
+    ) -> None:
+        root = _build(trailer_settings, home)
+        repo = tmp_path / "clone2"
+        repo.mkdir()
+        _git(repo, "init", "-q", ".")
+        _git(repo, "config", "user.email", "worker@example.com")
+        _git(repo, "config", "user.name", "Worker")
+        (repo / "a.R").write_text("a\n")
+        _git(repo, "add", "a.R")
+        env = {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "core.hooksPath",
+            "GIT_CONFIG_VALUE_0": str(root_module.githooks_dir(root)),
+        }
+        _git(repo, "commit", "-q", "-m", f"Add a\n\nCo-Authored-By: {TRAILER}", env=env)
+        body = _git(repo, "log", "-1", "--format=%B")
+        assert body.count(f"Co-Authored-By: {TRAILER}") == 1
+
+    def test_a_human_co_author_is_kept_alongside(
+        self, trailer_settings: AgySettings, home: Path, tmp_path: Path
+    ) -> None:
+        """``--if-exists addIfDifferent``: a co-author the worker was told to credit is
+        not replaced by the model's trailer."""
+        root = _build(trailer_settings, home)
+        repo = tmp_path / "clone3"
+        repo.mkdir()
+        _git(repo, "init", "-q", ".")
+        _git(repo, "config", "user.email", "worker@example.com")
+        _git(repo, "config", "user.name", "Worker")
+        (repo / "b.R").write_text("b\n")
+        _git(repo, "add", "b.R")
+        env = {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "core.hooksPath",
+            "GIT_CONFIG_VALUE_0": str(root_module.githooks_dir(root)),
+        }
+        _git(
+            repo, "commit", "-q", "-m", "Add b\n\nCo-Authored-By: A Person <p@example.com>", env=env
+        )
+        body = _git(repo, "log", "-1", "--format=%B")
+        assert "Co-Authored-By: A Person <p@example.com>" in body
+        assert f"Co-Authored-By: {TRAILER}" in body
+
+    def test_a_quote_in_the_trailer_does_not_break_the_hook(
+        self, settings: AgySettings, home: Path, tmp_path: Path
+    ) -> None:
+        """The trailer is interpolated into a shell single-quoted string, so a value
+        holding an apostrophe ("O'Brien") must still produce a runnable hook."""
+        odd = settings.model_copy(update={"commit_trailer": "O'Brien Model <o@example.com>"})
+        root = _build(odd, home)
+        repo = tmp_path / "clone4"
+        repo.mkdir()
+        _git(repo, "init", "-q", ".")
+        _git(repo, "config", "user.email", "worker@example.com")
+        _git(repo, "config", "user.name", "Worker")
+        (repo / "c.R").write_text("c\n")
+        _git(repo, "add", "c.R")
+        env = {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "core.hooksPath",
+            "GIT_CONFIG_VALUE_0": str(root_module.githooks_dir(root)),
+        }
+        _git(repo, "commit", "-q", "-m", "Add c", env=env)
+        assert "Co-Authored-By: O'Brien Model <o@example.com>" in _git(
+            repo, "log", "-1", "--format=%B"
+        )
+
+    def test_a_hooks_path_that_is_not_there_does_not_fail_the_commit(self, tmp_path: Path) -> None:
+        """``worker_git_env`` runs before ``prepare`` builds the root, and a worker whose
+        commits failed because its trailer could not be written would lose its run. git
+        treats a missing ``core.hooksPath`` as no hooks, which is the behaviour relied on."""
+        repo = tmp_path / "clone5"
+        repo.mkdir()
+        _git(repo, "init", "-q", ".")
+        _git(repo, "config", "user.email", "worker@example.com")
+        _git(repo, "config", "user.name", "Worker")
+        (repo / "d.R").write_text("d\n")
+        _git(repo, "add", "d.R")
+        _git(
+            repo,
+            "commit",
+            "-q",
+            "-m",
+            "Add d",
+            env={
+                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": "core.hooksPath",
+                "GIT_CONFIG_VALUE_0": str(tmp_path / "never-built" / "githooks"),
+            },
+        )
+        assert _git(repo, "log", "-1", "--format=%s").strip() == "Add d"

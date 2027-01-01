@@ -77,9 +77,17 @@ HOOKS_FILE = ".agents/hooks.json"
 GUARD_FILE = ".agents/guard.py"
 CONFIG_FILE = ".agents/guard.json"
 GIT_GUARD_FILE = ".agents/git-guard.sh"
+# git reads its hooks from one directory, so they get one of their own rather than
+# sharing .agents with the guard: core.hooksPath names this, and anything else in it
+# would be a file git looks for by name.
+GITHOOKS_DIR = ".agents/githooks"
+PREPARE_COMMIT_MSG_FILE = f"{GITHOOKS_DIR}/prepare-commit-msg"
 
 _READ_ONLY_FILE = stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH
 _READ_ONLY_DIR = _READ_ONLY_FILE | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
+# A git hook git cannot execute is skipped without a word, so the one file in the root
+# that git runs itself is read-only AND executable. Still not writable by the worker.
+_READ_ONLY_EXEC = _READ_ONLY_DIR
 
 
 class RootError(RuntimeError):
@@ -135,6 +143,43 @@ def hooks_text(root: Path, python: str) -> str:
         }
     }
     return json.dumps(hooks, indent=2) + "\n"
+
+
+def githooks_dir(root: Path) -> Path:
+    """The directory ``core.hooksPath`` names for a worker under ``root``."""
+    return root / GITHOOKS_DIR
+
+
+def prepare_commit_msg_text(trailer: str) -> str:
+    """The ``prepare-commit-msg`` hook that adds ``trailer`` as a ``Co-Authored-By``.
+
+    Why a hook and not ``commit.template``: git ignores the template for
+    ``git commit -m``, which is how an agent always commits, so a template would be
+    configured, correct and never applied. ``prepare-commit-msg`` runs for ``-m`` too.
+
+    ``--if-exists addIfDifferent`` keeps a human co-author already in the message and
+    does not repeat a trailer the message already carries, so re-running it on a
+    message that has it changes nothing.
+
+    The hook never fails a commit. A commit refused because its trailer could not be
+    written would cost a worker its run; a commit that lands without one costs a line
+    of attribution. ``||`` and the final ``exit 0`` make that the worst case.
+    """
+    quoted = trailer.replace("'", "'\\''")
+    return f"""\
+#!/bin/sh
+# Written by claude_task_runner ([backends.agy].commit_trailer). Read-only: the
+# worker's user cannot change this file, and a root whose content changed fails
+# verify_root at the next dispatch.
+#
+# $1 is the file holding the message, $2 how it was supplied.
+case "${{2-}}" in
+  commit|squash) exit 0 ;;  # an existing commit's message (--amend, -C, squash)
+esac
+git interpret-trailers --in-place --if-exists addIfDifferent \\
+  --trailer 'Co-Authored-By: {quoted}' "$1" || :
+exit 0
+"""
 
 
 def state_root(settings: AgySettings) -> Path:
@@ -226,20 +271,27 @@ def plan_root(settings: AgySettings, accounts: Path, home: str) -> tuple[RootFil
         bash=settings.guard_bash,
         hook_python=settings.guard_python,
     )
-    base = RootFiles(
-        {
-            CONFIG_FILE: config.to_json().encode(),
-            GUARD_FILE: _read(Path(guard_module.__file__)),
-            GIT_GUARD_FILE: _read(script),
-            **_skill_files(settings),
-        }
-    )
+    files = {
+        CONFIG_FILE: config.to_json().encode(),
+        GUARD_FILE: _read(Path(guard_module.__file__)),
+        GIT_GUARD_FILE: _read(script),
+        **_skill_files(settings),
+    }
+    if settings.commit_trailer:
+        files[PREPARE_COMMIT_MSG_FILE] = prepare_commit_msg_text(settings.commit_trailer).encode()
+    base = RootFiles(files)
     return base, accounts / f"{ROOT_PREFIX}{base.digest()}"
 
 
 def _make_read_only(path: Path) -> None:
+    hooks = path / GITHOOKS_DIR
     for entry in sorted(path.rglob("*"), reverse=True):
-        entry.chmod(_READ_ONLY_DIR if entry.is_dir() else _READ_ONLY_FILE)
+        if entry.is_dir():
+            entry.chmod(_READ_ONLY_DIR)
+        elif entry.parent == hooks:
+            entry.chmod(_READ_ONLY_EXEC)
+        else:
+            entry.chmod(_READ_ONLY_FILE)
     path.chmod(_READ_ONLY_DIR)
 
 
